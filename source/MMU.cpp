@@ -4043,7 +4043,7 @@ void FASTCALL _MMU_ARM7_write16(u32 adr, u16 val)
 									break;
 								case 0x10 :
 									//emu_halt();
-									if(MMU.SPI_CNT&(1<<11))
+									if(spicnt & 0x800)
 									{
 										if(partie)
 										{
