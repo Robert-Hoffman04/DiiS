@@ -370,6 +370,9 @@ static FORCEINLINE void jitResultInit(JITResult& r)
 // fetch into cpu.instruction is deferred behind the stale flag.
 u8 g_jitPipeStale[2] = { 0, 0 };
 
+extern "C" { u8* g_jitTraceFrame = nullptr; }   // jit_trampoline.S, see jit.h
+u32 g_jit9DmaYieldBias = 0;
+
 static FORCEINLINE void jitPointPipeline(armcpu_t& cpu, u32 npc, int core)
 {
 	const u32 step = cpu.CPSR.bits.T ? 2u : 4u;
@@ -708,7 +711,8 @@ u32 jitRunArm9(s32 budget)
 	JCC_EXEC_BEGIN();
 	{ PZ_SCOPE(PZ_JIT9_EXEC); ExecuteJITTrace(b->execute, &r, &st, start); }
 	JCC_EXEC_END(1);
-	r.cycles -= start;
+	r.cycles -= start + g_jit9DmaYieldBias;
+	g_jit9DmaYieldBias = 0;
 
 #ifdef DIIS_JIT_TRACE_FIRST
 	{

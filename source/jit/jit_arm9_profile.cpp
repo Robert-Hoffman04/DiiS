@@ -28,6 +28,7 @@
 #include "../MMU.h"
 #include "../armcpu.h"
 #include "jit_arm9_region.h"
+#include "jit_trace.h"      // JIT_YIELD_NUMBER
 #include "../perf_zones.h"
 
 #ifdef DIIS_PERFZONES
@@ -69,6 +70,37 @@ static u32 arm9_slowRead(u32 addr, u32 size)
 	}
 }
 
+static FORCEINLINE void arm9_write(u32 addr, u32 val, u32 size)
+{
+	switch (size) {
+		case 1:  _MMU_write08<ARMCPU_ARM9>(addr, (u8)val);  break;
+		case 2:  _MMU_write16<ARMCPU_ARM9>(addr, (u16)val); break;
+		default: _MMU_write32<ARMCPU_ARM9>(addr, val);      break;
+	}
+}
+
+#if !defined(JIT_DIFFERENTIAL_TESTING)
+// A DMA register store (0x040000B0-0x040000DF) that scheduled a DMA
+// (DmaController::doSchedule()). The interpreter stops armInnerLoop right after
+// the store and the DMA runs before the next instruction; compiled code would
+// run on to the end of the chain first. Kirby Canvas Curse maps VRAM F/G to
+// LCDC, starts an immediate DMA into it and maps the bank back a few
+// instructions later (another block), so every extended-palette upload landed
+// unmapped and was dropped. Raise the r3 stash (restored by the caller after
+// this call) to the quota guard's zero point: the next block entry yields,
+// armInnerLoop sees the reschedule and the DMA runs. jitRunArm9() subtracts the
+// bias again, so the emulated cycle count is unchanged. The rest of the current
+// block still runs before the DMA (a remap inside the same block would still
+// be early).
+static __attribute__((noinline)) void arm9_slowWriteDma(u32 addr, u32 val, u32 size)
+{
+	arm9_write(addr, val, size);
+	if (!MMU_new.dma[ARMCPU_ARM9][(addr - 0x040000B0u) / 12].dmaCheck) return;
+	s32* const r3 = (s32*)(g_jitTraceFrame + 92);
+	if (*r3 < JIT_YIELD_NUMBER) { g_jit9DmaYieldBias += (u32)(JIT_YIELD_NUMBER - *r3); *r3 = JIT_YIELD_NUMBER; }
+}
+#endif
+
 static void arm9_slowWrite(u32 addr, u32 val, u32 size)
 {
 	PZ_SCOPE(arm9MemZone(addr));
@@ -76,12 +108,9 @@ static void arm9_slowWrite(u32 addr, u32 val, u32 size)
 	// IME / IE / IF skip the generic decode (the differential build keeps the
 	// journaled _MMU_write* path).
 	if (size == 4 && (addr >> 12) == 0x04000 && MMU_ARM9_irqWrite32(addr, val)) return;
+	if (addr - 0x040000B0u < 0x30u) { arm9_slowWriteDma(addr, val, size); return; }
 #endif
-	switch (size) {
-		case 1:  _MMU_write08<ARMCPU_ARM9>(addr, (u8)val);  break;
-		case 2:  _MMU_write16<ARMCPU_ARM9>(addr, (u16)val); break;
-		default: _MMU_write32<ARMCPU_ARM9>(addr, val);      break;
-	}
+	arm9_write(addr, val, size);
 }
 
 static void arm9_smcInvalidate(u32 addr) { jitCacheArm9.invalidateSMCTarget(addr); }

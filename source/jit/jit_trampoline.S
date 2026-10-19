@@ -28,6 +28,8 @@
  *    80(r1)  guest gpr base pointer   (== r14 for the whole trace)
  *    84(r1)  guest cpsr word pointer
  *    88(r1)  JITResult* out
+ *    92(r1)  r3 (cycle accumulator) across slow-memory C calls; the frame
+ *            address is published in g_jitTraceFrame
  *     8(r1)  saved host r14..r31
  *   132(r1)  saved host LR   (128 + 4, in the caller-provided linkage area)
  *
@@ -62,6 +64,8 @@ ExecuteJITTrace:
 
     stwu 1, -128(1)             # new frame
     stmw 14, 8(1)               # save host non-volatiles r14..r31
+    lis 12, g_jitTraceFrame@ha  # publish the frame: arm9_slowWrite's DMA-start
+    stw 1, g_jitTraceFrame@l(12)  #   yield edits the r3 stash at 92(r1)
 
     # GPR residency: guest R0..R15 live in r14..r29 for the whole (chained)
     # trace, CPSR in r30 (== &R[0] + 16, contiguous in armcpu_t), synced to

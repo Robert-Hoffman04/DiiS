@@ -45,6 +45,13 @@ struct JITResult {
 // returned out->cycles includes it -- see jitQuotaStart() in jit_trace.h.
 extern "C" void ExecuteJITTrace(JITBlockFunc execute, JITResult* out, jit_cpu_state* st, u32 startCycles);
 extern "C" void ExecuteJITTrace_Return();
+// The running trace's stack frame (r1 inside ExecuteJITTrace), stored by the
+// trampoline on entry. Its 92(r1) slot holds r3 (the cycle accumulator) across
+// every slowRead/slowWrite C call; arm9_slowWrite's DMA-start yield edits it.
+extern "C" u8* g_jitTraceFrame;
+// Cycles arm9_slowWrite added to r3 to make the chain yield (see there);
+// jitRunArm9() takes them back out of JITResult.cycles.
+extern u32 g_jit9DmaYieldBias;
 
 // Lifecycle -- called from NDS_Init() / NDS_DeInit().
 void jitInit();
