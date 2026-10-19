@@ -3110,6 +3110,37 @@ static bool gxDsA3dScan(bool clearOnly = false)
 	return true;
 }
 
+// A 3D-layer texture the CPU rewrites in place (s_3dGx, s_3dGxFx, s_3d/s_3dFx, the alpha texture)
+// gets a new stamp in its never-sampled padding rows (192..255) every rewrite. Dolphin's default
+// texture cache accuracy hashes only sampled 8-byte words (128 or 512 per texture, evenly spaced
+// from the start: every 1 KB or 256 B of a 16bpp layer, 512 B or 128 B of the I8 one) and kept
+// serving the previous upload while the change missed every sample: New Super Mario Bros. showed
+// Mario frozen in whatever pose last happened to cover one. One 8-byte word per 128 B of padding
+// is in every such sample set; a 16bpp texel stays transparent (RGB5A3 alpha 0, top 4 bits clear).
+// Nothing samples rows 192.. (the bands' v stops at 192/256), so the picture is unchanged.
+// Dolphin-only artifact (real hardware rereads RAM), so it costs hardware nothing unless
+// built with -DDSA_GXTEX_DOLPHINSTAMP.
+#ifdef DSA_GXTEX_DOLPHINSTAMP
+static u32 s_3dPadStamp;
+#endif
+static void gxDsA3dStampPad(void *texData, u32 texelBytes)
+{
+#ifndef DSA_GXTEX_DOLPHINSTAMP
+	(void)texData; (void)texelBytes;
+#else
+	const u16 lo = (u16)(++s_3dPadStamp & 0x0FFF), hi = (u16)((s_3dPadStamp >> 12) & 0x0FFF);
+	u8 *p = (u8 *)texData + (u32)k3dW * k3dH * texelBytes;
+	u8 *const end = (u8 *)texData + (u32)k3dW * k3dTexH * texelBytes;
+	for (; p < end; p += 128) {
+		gxDsBDcbz(p);   // the rest of the line stays zero padding
+		u16 *w = (u16 *)p;
+		w[0] = lo; w[1] = hi; w[2] = lo; w[3] = hi;
+		__asm__ volatile("dcbf 0,%0" : : "r"(p) : "memory");
+	}
+	__asm__ volatile("sync" : : : "memory");
+#endif
+}
+
 // Bake (or reuse) one variant. `fadeMode`/`fadeLvl` as for every other plane (0/0 = plain).
 static void gxDsA3dEnsureTex(GxDsA3dTex &t, int fadeMode, int fadeLvl)
 {
@@ -3132,6 +3163,7 @@ static void gxDsA3dEnsureTex(GxDsA3dTex &t, int fadeMode, int fadeLvl)
 	GXBlockShape blk = gxBlockShape(GXTEXFMT_RGB5A3);
 	gxSwizzle16bpp(s_3dScratch, (u16 *)t.texData, blk.texelsWide, blk.texelsTall, k3dW, k3dTexH);
 	DCFlushRange(t.texData, needed);
+	gxDsA3dStampPad(t.texData, sizeof(u16));
 	GX_InitTexObj(&t.texObj, t.texData, k3dW, k3dTexH, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObjFilterMode(&t.texObj, GX_NEAR, GX_NEAR);
 	t.seq = s_3dScanSeq;
@@ -3198,6 +3230,7 @@ static void gxDsA3dEnsureAlphaTex()
 	GXBlockShape blk = gxBlockShape(GXTEXFMT_I8);
 	gxSwizzle8bpp(lin, (u8 *)s_3dAlphaTexData, blk.texelsWide, blk.texelsTall, k3dW, k3dTexH);
 	DCFlushRange(s_3dAlphaTexData, needed);
+	gxDsA3dStampPad(s_3dAlphaTexData, sizeof(u8));
 	// I8, not GX_TF_A8: the latter is a copy-only format that samples as invalid hw format 7.
 	GX_InitTexObj(&s_3dAlphaTexObj, s_3dAlphaTexData, k3dW, k3dTexH, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObjFilterMode(&s_3dAlphaTexObj, GX_NEAR, GX_NEAR);
@@ -4574,6 +4607,7 @@ static void gxDsA3dRenderGeomTex()
 		GX_PixModeSync();
 		{ PZ_SUB_SCOPE(PZ_GX_WAIT); GX_DrawDone(); }
 		gxDsA3dMoveCopy(s_3dGx.texData, s_3dScratch, cb);
+		gxDsA3dStampPad(s_3dGx.texData, sizeof(u16));
 	}
 #endif
 	// The repeat-frame key (above): only a replayable GxFast pass has one.
@@ -4629,6 +4663,7 @@ static void gxDsA3dEnsureGeomTexFx(int fadeMode, int fadeLvl)
 		gxDsA3dDcbf(d);
 	}
 	__asm__ volatile("sync" : : : "memory");
+	gxDsA3dStampPad(s_3dGxFx.texData, sizeof(u16));
 	s_3dGxFx.seq = s_3dGxSerial;
 	s_3dGxFx.cfgFx = fx;
 	s_3dGxFx.valid = true;
