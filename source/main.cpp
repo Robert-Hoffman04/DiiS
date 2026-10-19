@@ -998,6 +998,14 @@ static void *draw_thread(void*){
 
 		GX_LoadPosMtxImm (mv, GX_PNMTX0);
 
+		// No depth test for the screen/cursor/FPS quads. The compositors draw their 3D into the
+		// EFB corner (0,0)-(256,192), which the top screen overlaps on the TV (its left 64
+		// columns in the default layout), and copy it out with Z update off (gxDsBSetup2DState),
+		// so the copy clear leaves that Z in place: a LEQUAL test then dropped the top screen
+		// wherever the 3D had written a nearer depth (GxFast: a black box at the top screen's
+		// left, every other frame).
+		GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
+
 		GXDBG_MAIN("draw_thread: matrix set up");
 
 		// TOP SCREEN
@@ -1084,6 +1092,7 @@ static void *draw_thread(void*){
 			edgeClears++;
 		}
 
+		GX_SetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);   // GxRestorePresentState's; Z update on so this clear resets Z too
 		GX_CopyDisp(xfbCopyDst(currfb),GX_TRUE);
 		GXDBG_MAIN("draw_thread: GX_CopyDisp done");
 		const u16 presentTok = g_gxFencePresent = gxFenceIssue();
