@@ -441,6 +441,10 @@ static u8  s_3dLineTrans[192];     // line has a texel with alpha 1..30
 static u8  s_3dLineHole[192];      // line has a texel with alpha 0 (the 3D layer does not cover the whole line)
 static u32 s_3dScanSeq;             // (g_gfx3dRenderSeq << 1), or (clear generation << 1) | 1 for a clear-only scan (gxDsA3dScan): the key every 3D texture is baked against
 static bool s_3dScanValid;
+// Task scan-feed: set while gxDsA3dScan resolves the deferred raster, so the GX readback
+// (gxDsEngineA3dReadback) does that scan and the s_3d bake itself (gxDsA3dFeed*), keyed s_3dFeedKey.
+static bool s_3dFeed;
+static u32 s_3dFeedKey;
 // Deferred-raster frames (gfx3d_VBlankEndSignal / gxDsA3dScan): when set, the 3D layer
 // is read as a uniform clear-colour texel line instead of gfx3d_convertedScreen.
 static bool s_3dClearOnly;
@@ -3257,7 +3261,12 @@ static bool gxDsA3dScan(bool clearOnly = false)
 	if (clearOnly) {
 		for (int x = 0; x < k3dW; ++x) memcpy(s_3dClearLine + x * 4, cf, 4);
 	} else {
+		// Task scan-feed: a GX readback resolving the raster here (GxFast: a frame whose 3D alpha
+		// matters, a texture-mode fallback) also writes s_3dLinear, the line flags and s_3d.
+		s_3dFeed = true; s_3dFeedKey = key;
 		gfx3d_ensureRendered();
+		s_3dFeed = false;
+		if (s_3dScanValid && s_3dScanSeq == key) return true;
 	}
 	u16 *o = s_3dLinear;
 	for (int y = 0; y < k3dH; ++y) {
@@ -4863,6 +4872,62 @@ static void gxDsA3dEnsureGeomTexFx(int fadeMode, int fadeLvl)
 }
 #endif
 
+// Task scan-feed: gxDsA3dScan + gxDsA3dEnsureTex(s_3d, 0, 0) done by the readback that resolves
+// the scan's raster, one 4x4 block at a time right after it lands in gfx3d_convertedScreen (still
+// in the cache), writing the texture in its tiled layout instead of through s_3dScratch and
+// gxSwizzle16bpp. Same per-pixel arithmetic as those two, so the same bytes. NSMB's world map
+// and translucent-polygon level frames (gxDs3dGeomFrameTransAlpha) took this path every frame
+// at ~4.6 ms of scan and bake on hardware.
+static bool gxDsA3dFeedBegin()
+{
+	if (!s_3dLinear) s_3dLinear = (u16 *)malloc((size_t)k3dW * k3dH * sizeof(u16));
+	if (!s_3dLinear) return false;
+	s_3d.valid = false;
+	s_3dScanValid = false;
+	if (!gxDsBEnsureCap(&s_3d.texData, &s_3d.texDataCap, (u32)k3dW * k3dTexH * sizeof(u16)))
+		return false;
+	memset(s_3dLineTrans, 0, sizeof(s_3dLineTrans));
+	memset(s_3dLineHole, 0, sizeof(s_3dLineHole));
+	return true;
+}
+
+static inline void gxDsA3dFeedBlock(int bx, int by)
+{
+	u16 *tex = (u16 *)s_3d.texData + ((by >> 2) * (k3dW >> 2) + (bx >> 2)) * 16;
+	gxDsBDcbz(tex);   // one 4x4 RGB5A3 block is one 32-byte line, all written below
+	for (int y = by; y < by + 4; ++y) {
+		const u8 *c = gfx3d_convertedScreen + ((size_t)y * k3dW + bx) * 4;
+		u16 *lin = s_3dLinear + (size_t)y * k3dW + bx;
+		u8 trans = 0, hole = 0;
+		for (int x = 0; x < 4; ++x, c += 4, ++tex) {
+			const u8 a = c[0];
+			if (a == 0) { lin[x] = 0; *tex = kDsBTransparentTexel; hole = 1; continue; }
+			if (a < 31) trans = 1;
+			const u16 v = (u16)(0x8000 | (c[3] >> 1) | ((c[2] & 0x3E) << 4) | ((c[1] & 0x3E) << 9));
+			lin[x] = v;
+			*tex = gxPackRGB5A3Opaque(gxExtractBGR555(v));   // gxDsBOpaqueTexel, no fade
+		}
+		s_3dLineTrans[y] |= trans;
+		s_3dLineHole[y] |= hole;
+	}
+}
+
+static void gxDsA3dFeedEnd()
+{
+	const u32 needed = (u32)k3dW * k3dTexH * sizeof(u16);
+	memset((u16 *)s_3d.texData + (size_t)k3dW * k3dH, 0, (size_t)k3dW * (k3dTexH - k3dH) * sizeof(u16));   // padding rows: transparent
+	DCFlushRange(s_3d.texData, needed);
+	gxDsA3dStampPad(s_3d.texData, sizeof(u16));
+	GX_InitTexObj(&s_3d.texObj, s_3d.texData, k3dW, k3dTexH, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	GX_InitTexObjFilterMode(&s_3d.texObj, GX_NEAR, GX_NEAR);
+	s_3d.seq = s_3dFeedKey;
+	s_3d.cfgFx = 0;
+	s_3d.valid = true;
+	++s_3dBakeGen;
+	s_3dScanSeq = s_3dFeedKey;
+	s_3dScanValid = true;
+}
+
 // Task P1-6a-flicker: set while the compositor holds vidmutex (not recursive), so a raster
 // resolved from inside that section never tries to take it again (it gets the CPU raster).
 static bool s_inVidLock;
@@ -4918,6 +4983,7 @@ bool gxDsEngineA3dReadback()
 	gxDs3dClearFrag(cfrag);
 
 	gxFenceWait(s_fenceTok);   // Task gpu-overlap: the pass below may re-record s_dl, which the GPU may still read
+	const bool feed = s_3dFeed && gxDsA3dFeedBegin();   // after the wait: s_3d's texels are rewritten below
 	LWP_MutexLock(vidmutex);
 	gxDsBSetup2DState();
 	if (cover || alphaRb) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
@@ -4966,7 +5032,7 @@ bool gxDsEngineA3dReadback()
 		// RGBA8, 4x4 texel blocks of 64 bytes: 16 (A, R) pairs, then 16 (G, B) pairs.
 		const u8 *t = s_3dRbAlpha;
 		for (int by = 0; by < k3dH; by += 4)
-			for (int bx = 0; bx < k3dW; bx += 4, t += 64)
+			for (int bx = 0; bx < k3dW; bx += 4, t += 64) {
 				for (int j = 0; j < 16; ++j) {
 					const int y = by + (j >> 2), x = bx + (j & 3);
 					u8 *o = gfx3d_convertedScreen + ((size_t)y * k3dW + x) * 4;
@@ -4988,6 +5054,8 @@ bool gxDsEngineA3dReadback()
 					o[2] = t[32 + 2 * j] >> 2;
 					o[3] = t[2 * j + 1] >> 2;
 				}
+				if (feed) gxDsA3dFeedBlock(bx, by);
+			}
 	} else {
 		GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
 		DCFlushRange(s_3dScratch, cb);   // no dirty line may be written back over the copy
@@ -5001,7 +5069,7 @@ bool gxDsEngineA3dReadback()
 		const u8 *cf = cfrag;
 		const u16 *t = s_3dScratch;
 		for (int by = 0; by < k3dH; by += 4)
-			for (int bx = 0; bx < k3dW; bx += 4)
+			for (int bx = 0; bx < k3dW; bx += 4) {
 				for (int y = by; y < by + 4; ++y) {
 					u8 *o = gfx3d_convertedScreen + ((size_t)y * k3dW + bx) * 4;
 					for (int x = 0; x < 4; ++x, ++t, o += 4) {
@@ -5025,7 +5093,10 @@ bool gxDsEngineA3dReadback()
 						o[3] = (u8)GFX3D_5TO6((v >> 10) & 0x1F);
 					}
 				}
+				if (feed) gxDsA3dFeedBlock(bx, by);
+			}
 	}
+	if (feed) gxDsA3dFeedEnd();
 	if (cover || alphaRb) {
 		GX_SetPixelFmt(rmode->aa ? GX_PF_RGB565_Z16 : GX_PF_RGB8_Z24, GX_ZC_LINEAR);   // main.cpp InitVideo's choice
 		GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
