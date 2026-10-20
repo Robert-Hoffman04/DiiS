@@ -87,7 +87,10 @@ void gxMaskEnd(GXMaskTarget *mt, u16 efbX, u16 efbY)
 	GX_SetCopyFilter(GX_FALSE, (u8 (*)[2])kNoSamplePattern, GX_FALSE, (u8 *)kNoVFilter);
 
 	GX_SetTexCopyDst(mt->width, mt->height, mt->texFmt, GX_FALSE);
-	GX_CopyTex(mt->texData, GX_FALSE);
+	// Clear the scratch region with the copy: it lies inside the TV frame outside the DS
+	// screens (Engine B's under-3D mask at EFB (256,0)), and draw_thread's display copy
+	// would otherwise show the mask's 255 rows there as a white box.
+	GX_CopyTex(mt->texData, GX_TRUE);
 	GX_PixModeSync();
 	GX_InvalidateTexAll();
 

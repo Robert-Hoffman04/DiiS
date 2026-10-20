@@ -53,7 +53,8 @@ void gxMaskTarget_Free(GXMaskTarget *mt);
 // GX_SetViewport/GX_SetScissor after gxMaskEnd().
 void gxMaskBegin(GXMaskTarget *mt, u16 efbX, u16 efbY);
 
-// Copies the scratch region into mt's texture (GX_CopyTex) and invalidates
+// Copies the scratch region into mt's texture (GX_CopyTex, clearing the region to
+// the copy-clear colour/Z) and invalidates
 // the texture cache so a subsequent GX_LoadTexObj picks up the fresh
 // content rather than a stale TMEM copy.
 void gxMaskEnd(GXMaskTarget *mt, u16 efbX, u16 efbY);
