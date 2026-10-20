@@ -137,9 +137,10 @@ bool gxDs3dGeomFrameTransAlpha();
 // gate counts as `a3dalpha` (gxDs3dGeomFramePrepare). Index 0: other frames, 1: alpha frames.
 // rb*: gxDsEngineA3dReadback calls (us: whole call, wait: its GX_DrawDone, dec: the decode
 // after it), rbScan those resolved by gxDsA3dScan (the rest: GetLineData, remap, flush,
-// savestate); atex*: gxDsA3dEnsureAlphaTex builds; disp*: compositor frames with a 3D band.
+// savestate); atex*: gxDsA3dEnsureAlphaTex builds; disp*: compositor frames with a 3D band;
+// gtexN: readbacks that built s_3d and the alpha texture on the GPU (step 3, gxDsA3dGpuTexCopy).
 struct GxDs3dAlphaStats {
-	u32 rbN[2], rbScan[2], atexN[2], dispN, dispA;
+	u32 rbN[2], rbScan[2], atexN[2], dispN, dispA, gtexN;
 	u64 rbUs[2], rbWaitUs[2], rbDecUs[2], atexUs[2];
 };
 extern GxDs3dAlphaStats g_gxDs3dAlphaStats;
