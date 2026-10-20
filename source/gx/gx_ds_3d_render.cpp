@@ -2431,6 +2431,10 @@ bool gxDs3dGeomFrameNeedsAlpha() { return (s_gateFogPass && s_gateFogAlpha) || g
 
 bool gxDs3dGeomFrameTransAlpha() { return s_transMode != kTransPlain && s_gateHasTrans; }
 
+#ifdef DSA_RASTERSKIP_STATS
+GxDs3dAlphaStats g_gxDs3dAlphaStats;
+#endif
+
 bool gxDs3dClearFrag(u8 out[4])
 {
 	if (s_clearFragFog && s_gateFog) { memcpy(out, s_clearFrag, 4); return true; }
@@ -2544,6 +2548,35 @@ bool gxDs3dGeomFramePrepare()
 	GXDS3D_TP_BEGIN(tp0);
 	const int g = gxDs3dFrameGate(false);
 	GXDS3D_TP_END(kTpPrep, tp0);
+#ifdef DSA_RASTERSKIP_STATS
+	{
+		// a3dalpha= gate-ok 3D frames / gxDs3dGeomFrameNeedsAlpha ones; trans= gxDs3dGeomFrameTransAlpha
+		// by s_transMode (blending off / dst alpha / dst alpha with prefill); fog= fog pass writes
+		// alpha (s_gateFogPass && s_gateFogAlpha); both= the two at once. The rest: GxDs3dAlphaStats.
+		static u32 s_aSeq, s_aOk, s_aN, s_aTr[3], s_aFog, s_aBoth;
+		++s_aSeq;
+		if (g == kGateOk) {
+			++s_aOk;
+			const bool tr = gxDs3dGeomFrameTransAlpha(), fog = s_gateFogPass && s_gateFogAlpha;
+			s_aN += tr || fog;
+			if (tr) ++s_aTr[s_transMode == kTransBlendOff ? 0 : s_transPrefill ? 2 : 1];
+			s_aFog += fog;
+			s_aBoth += tr && fog;
+		}
+		if ((s_aSeq & 63) == 0) {
+			const GxDs3dAlphaStats &a = g_gxDs3dAlphaStats;
+			harness_profile_emitf("a3dalpha seq=%u ok=%u alpha=%u trans=%u,%u,%u fog=%u both=%u disp=%u,%u rb=%u,%u rbscan=%u,%u rbus=%llu,%llu waitus=%llu,%llu decus=%llu,%llu atex=%u,%u atexus=%llu,%llu",
+			                      (unsigned)s_aSeq, (unsigned)s_aOk, (unsigned)s_aN, (unsigned)s_aTr[0], (unsigned)s_aTr[1], (unsigned)s_aTr[2],
+			                      (unsigned)s_aFog, (unsigned)s_aBoth, (unsigned)a.dispN, (unsigned)a.dispA,
+			                      (unsigned)a.rbN[0], (unsigned)a.rbN[1], (unsigned)a.rbScan[0], (unsigned)a.rbScan[1],
+			                      (unsigned long long)a.rbUs[0], (unsigned long long)a.rbUs[1],
+			                      (unsigned long long)a.rbWaitUs[0], (unsigned long long)a.rbWaitUs[1],
+			                      (unsigned long long)a.rbDecUs[0], (unsigned long long)a.rbDecUs[1],
+			                      (unsigned)a.atexN[0], (unsigned)a.atexN[1],
+			                      (unsigned long long)a.atexUs[0], (unsigned long long)a.atexUs[1]);
+		}
+	}
+#endif
 #ifdef DSA_GXGEOM_TEXSTATS
 	// Per-3D-frame first failing gate, plus per-format polygon counts, every 32 frames.
 	// transidclash: the ID-rule check on every 3D frame regardless of earlier gates.

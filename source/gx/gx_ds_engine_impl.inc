@@ -3396,6 +3396,13 @@ static void gxDsA3dEnsureAlphaTex()
 	if (!gxDsA3dScan(s_3dClearOnly)) return;   // same source as this frame's scan
 	if (s_3dAlphaValid && s_3dAlphaSeq == s_3dScanSeq)
 		return;
+#ifdef DSA_RASTERSKIP_STATS
+	struct StAtex {
+		const u64 t0; const int k;
+		StAtex() : t0(gettime()), k(gxDs3dGeomFrameNeedsAlpha()) {}
+		~StAtex() { ++g_gxDs3dAlphaStats.atexN[k]; g_gxDs3dAlphaStats.atexUs[k] += ticks_to_microsecs(gettime() - t0); }
+	} stAtex;
+#endif
 	s_3dAlphaValid = false;
 	const u32 needed = (u32)k3dW * k3dTexH * sizeof(u8);
 	if (!gxDsBEnsureCap(&s_3dAlphaTexData, &s_3dAlphaTexDataCap, needed))
@@ -4981,6 +4988,10 @@ bool gxDsEngineA3dReadback()
 	if (alphaRb && !s_3dRbAlpha) return false;
 	u8 cfrag[4];   // the uncovered pixels' fragment (fogged on the CPU when the CPU fogs it)
 	gxDs3dClearFrag(cfrag);
+#ifdef DSA_RASTERSKIP_STATS
+	const u64 stT0 = gettime();
+	u64 stW0 = stT0, stW1 = stT0;
+#endif
 
 	gxFenceWait(s_fenceTok);   // Task gpu-overlap: the pass below may re-record s_dl, which the GPU may still read
 	const bool feed = s_3dFeed && gxDsA3dFeedBegin();   // after the wait: s_3d's texels are rewritten below
@@ -5027,7 +5038,13 @@ bool gxDsEngineA3dReadback()
 		DCFlushRange(s_3dRbAlpha, cb32);
 		GX_CopyTex(s_3dRbAlpha, GX_FALSE);   // cleared by the second copy below
 		GX_PixModeSync();
+#ifdef DSA_RASTERSKIP_STATS
+		stW0 = gettime();
+#endif
 		{ PZ_SUB_SCOPE(PZ_GX_WAIT); GX_DrawDone(); }
+#ifdef DSA_RASTERSKIP_STATS
+		stW1 = gettime();
+#endif
 		DCInvalidateRange(s_3dRbAlpha, cb32);
 		// RGBA8, 4x4 texel blocks of 64 bytes: 16 (A, R) pairs, then 16 (G, B) pairs.
 		const u8 *t = s_3dRbAlpha;
@@ -5063,7 +5080,13 @@ bool gxDsEngineA3dReadback()
 		// an RGBA6 pass is cleared by a second copy once the format is back.
 		GX_CopyTex(s_3dScratch, cover ? GX_FALSE : GX_TRUE);
 		GX_PixModeSync();
+#ifdef DSA_RASTERSKIP_STATS
+		stW0 = gettime();
+#endif
 		{ PZ_SUB_SCOPE(PZ_GX_WAIT); GX_DrawDone(); }
+#ifdef DSA_RASTERSKIP_STATS
+		stW1 = gettime();
+#endif
 		DCInvalidateRange(s_3dScratch, cb);
 		// RGB5A3, 4x4 texel blocks; out: gfx3d_convertedScreen's (a, b, g, r) bytes, 6-bit colour.
 		const u8 *cf = cfrag;
@@ -5097,6 +5120,9 @@ bool gxDsEngineA3dReadback()
 			}
 	}
 	if (feed) gxDsA3dFeedEnd();
+#ifdef DSA_RASTERSKIP_STATS
+	const u64 stD1 = gettime();
+#endif
 	if (cover || alphaRb) {
 		GX_SetPixelFmt(rmode->aa ? GX_PF_RGB565_Z16 : GX_PF_RGB8_Z24, GX_ZC_LINEAR);   // main.cpp InitVideo's choice
 		GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
@@ -5111,6 +5137,17 @@ bool gxDsEngineA3dReadback()
 	GX_InvalidateTexAll();
 	GxRestorePresentState();
 	LWP_MutexUnlock(vidmutex);
+#ifdef DSA_RASTERSKIP_STATS
+	{
+		GxDs3dAlphaStats &st = g_gxDs3dAlphaStats;
+		const int k = alphaRb;
+		++st.rbN[k];
+		st.rbScan[k] += s_3dFeed;
+		st.rbUs[k] += ticks_to_microsecs(gettime() - stT0);
+		st.rbWaitUs[k] += ticks_to_microsecs(stW1 - stW0);
+		st.rbDecUs[k] += ticks_to_microsecs(stD1 - stW1);
+	}
+#endif
 	return true;
 #endif
 }
@@ -5333,6 +5370,10 @@ static bool gxDsBRenderFrameImpl()
 	// Task fog-edge: per-pixel 3D alpha (fog alpha != 31) only survives the readback, so such a
 	// frame's 3D layer is s_3d from gfx3d_convertedScreen (resolved by gxDsEngineA3dReadback).
 	if (pzGate && gxDs3dGeomFrameNeedsAlpha()) pzGate = false;
+#ifdef DSA_RASTERSKIP_STATS
+	g_gxDs3dAlphaStats.dispN += any3dBand;
+	g_gxDs3dAlphaStats.dispA += any3dBand && !gxRenderModeIsSoftware() && gxDs3dGeomFrameSupported() && gxDs3dGeomFrameNeedsAlpha();
+#endif
 	if (pzGate) {
 		geomOverlay = gxDsA3dOverlaySafe(bandCount);
 		// Not frontmost/untargeted: the pass is drawn to a texture in BG0's slot instead

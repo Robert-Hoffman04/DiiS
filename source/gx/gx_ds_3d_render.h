@@ -132,6 +132,18 @@ bool gxDs3dGeomFrameNeedsAlpha();
 // for 0, instead of the fog pass's 2 a + 1; the background is the clear fragment's own
 // encoding (gxDsEngineA3dReadback).
 bool gxDs3dGeomFrameTransAlpha();
+#ifdef DSA_RASTERSKIP_STATS
+// docs/3d-alpha-gx.md step 1: the cost of gxDs3dGeomFrameNeedsAlpha frames, emitted with the
+// gate counts as `a3dalpha` (gxDs3dGeomFramePrepare). Index 0: other frames, 1: alpha frames.
+// rb*: gxDsEngineA3dReadback calls (us: whole call, wait: its GX_DrawDone, dec: the decode
+// after it), rbScan those resolved by gxDsA3dScan (the rest: GetLineData, remap, flush,
+// savestate); atex*: gxDsA3dEnsureAlphaTex builds; disp*: compositor frames with a 3D band.
+struct GxDs3dAlphaStats {
+	u32 rbN[2], rbScan[2], atexN[2], dispN, dispA;
+	u64 rbUs[2], rbWaitUs[2], rbDecUs[2], atexUs[2];
+};
+extern GxDs3dAlphaStats g_gxDs3dAlphaStats;
+#endif
 // Task fog-edge: the uniform rear plane's fragment as the CPU raster leaves it, in
 // gfx3d_convertedScreen's byte order (a, b, g, r; 6-bit colour): the clear colour, or, when
 // the last accepted frame fogs a rear plane of alpha < 31, that colour fogged on the CPU

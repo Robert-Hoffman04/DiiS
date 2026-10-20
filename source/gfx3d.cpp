@@ -78,8 +78,9 @@ static bool s_rasterLatchValid = false;  // see gfx3d_rasterLatch; false until t
 static u32 s_texVramGen = 1;             // gfx3d_texVramGen (gfx3d.h)
 static bool s_flushFromVBlank = false;
 #ifdef DSA_RASTERSKIP_STATS
-// Why a deferred raster got resolved (index): 7 GetLineData 8 VRAM remap 9 non-VBlank flush;
-// the rest is savestate/scan. (1-6 were the raster-input writers before gfx3d_rasterLatch.)
+// Why a deferred raster got resolved (index): 6 GetLineData15bpp (display capture of 3D),
+// 7 GetLineData 8 VRAM remap 9 non-VBlank flush; the rest is savestate/scan. (1-5 were the
+// raster-input writers before gfx3d_rasterLatch.)
 static u32 s_rsWhy[10];
 #define RS_WHY(k) do { if (s_rasterDeferred) ++s_rsWhy[k]; } while (0)
 #else
@@ -2830,9 +2831,9 @@ void gfx3d_VBlankEndSignal(bool skipFrame){
 #ifdef DSA_RASTERSKIP_STATS
 		++s_rsDeferred;
 		if ((g_gfx3dRenderSeq & 63) == 0)
-			harness_profile_emitf("rasterskip seq=%u deferred=%u dropped=%u resolved=%u why: line=%u remap=%u flush=%u",
+			harness_profile_emitf("rasterskip seq=%u deferred=%u dropped=%u resolved=%u why: line=%u remap=%u flush=%u cap=%u",
 			                      (unsigned)g_gfx3dRenderSeq, (unsigned)s_rsDeferred, (unsigned)s_rsDropped, (unsigned)s_rsResolved,
-			                      (unsigned)s_rsWhy[7], (unsigned)s_rsWhy[8], (unsigned)s_rsWhy[9]);
+			                      (unsigned)s_rsWhy[7], (unsigned)s_rsWhy[8], (unsigned)s_rsWhy[9], (unsigned)s_rsWhy[6]);
 #endif
 		return;
 	}
@@ -2978,6 +2979,9 @@ void gfx3d_GetLineData15bpp(int line, u16** dst){
 	static u16 buf[256];
 	*dst = buf;
 
+#ifdef DSA_RASTERSKIP_STATS
+	RS_WHY(6); gfx3d_ensureRendered();   // counted as a capture, not a GetLineData
+#endif
 	u8* lineData;
 	gfx3d_GetLineData(line, &lineData);
 	for(int i=0;i<256;i++){
