@@ -57,4 +57,18 @@ static inline bool gxRenderModeIsSoftware()
 	return gxRenderMode() == RenderMode::Software;
 }
 
+// docs/3d-alpha-gx.md §5.5: where a GxFast 3D alpha frame's per-line flags come from.
+// Wait (the setting's "cpu", step 4): GX_DrawDone, then a CPU scan of the A8 copy (exact
+// flags). Gpu (step 6): no wait and no scan; every 3D line counts as translucent with holes,
+// so the band plan takes the two-pass draw wherever a 2nd target is under the 3D. Set by
+// harness PKT_CTRL "alpha3d cpu|gpu"; -DDIIS_FORCE_A3DMODE=1 defaults a test build to Gpu.
+// Default Wait until the user-facing setting exists (step 7).
+enum class A3dMode {
+	Wait,   // "cpu"
+	Gpu,    // "gpu"
+};
+
+A3dMode gxA3dMode();
+void gxSetA3dMode(A3dMode mode);
+
 #endif // GX_RENDERMODE_H

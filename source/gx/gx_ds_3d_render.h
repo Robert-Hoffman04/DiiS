@@ -141,10 +141,14 @@ bool gxDs3dGeomFrameTransAlpha();
 // gtexN: readbacks that built s_3d and the alpha texture on the GPU (step 3, gxDsA3dGpuTexCopy);
 // waitN: those that took the line flags from the A8 copy and left gfx3d_convertedScreen stale
 // (step 4, mode wait); ssN: savestate saves, [0] all, [1] / [2] those that resolved a deferred
-// raster of another / an alpha frame (saves.cpp).
+// raster of another / an alpha frame (saves.cpp). Step 6: gpuN: readbacks in mode gpu (no wait);
+// syncN/syncUs: their s_3d copy waited for by a CPU reader (gxDsA3dLinearFromTex); tpN / mkN:
+// two-pass 3D band draws / under-stack mask builds ([1]: on alpha frames).
 struct GxDs3dAlphaStats {
 	u32 rbN[2], rbScan[2], atexN[2], dispN, dispA, gtexN, waitN, ssN[3];
 	u64 rbUs[2], rbWaitUs[2], rbDecUs[2], atexUs[2];
+	u32 gpuN, syncN, tpN[2], mkN[2];
+	u64 syncUs;
 };
 extern GxDs3dAlphaStats g_gxDs3dAlphaStats;
 #endif

@@ -2565,7 +2565,7 @@ bool gxDs3dGeomFramePrepare()
 		}
 		if ((s_aSeq & 63) == 0) {
 			const GxDs3dAlphaStats &a = g_gxDs3dAlphaStats;
-			harness_profile_emitf("a3dalpha seq=%u ok=%u alpha=%u trans=%u,%u,%u fog=%u both=%u disp=%u,%u rb=%u,%u rbscan=%u,%u rbus=%llu,%llu waitus=%llu,%llu decus=%llu,%llu atex=%u,%u atexus=%llu,%llu gtex=%u wait=%u ss=%u,%u,%u",
+			harness_profile_emitf("a3dalpha seq=%u ok=%u alpha=%u trans=%u,%u,%u fog=%u both=%u disp=%u,%u rb=%u,%u rbscan=%u,%u rbus=%llu,%llu waitus=%llu,%llu decus=%llu,%llu atex=%u,%u atexus=%llu,%llu gtex=%u wait=%u ss=%u,%u,%u gpu=%u sync=%u syncus=%llu tp=%u,%u mk=%u,%u",
 			                      (unsigned)s_aSeq, (unsigned)s_aOk, (unsigned)s_aN, (unsigned)s_aTr[0], (unsigned)s_aTr[1], (unsigned)s_aTr[2],
 			                      (unsigned)s_aFog, (unsigned)s_aBoth, (unsigned)a.dispN, (unsigned)a.dispA,
 			                      (unsigned)a.rbN[0], (unsigned)a.rbN[1], (unsigned)a.rbScan[0], (unsigned)a.rbScan[1],
@@ -2574,7 +2574,9 @@ bool gxDs3dGeomFramePrepare()
 			                      (unsigned long long)a.rbDecUs[0], (unsigned long long)a.rbDecUs[1],
 			                      (unsigned)a.atexN[0], (unsigned)a.atexN[1],
 			                      (unsigned long long)a.atexUs[0], (unsigned long long)a.atexUs[1], (unsigned)a.gtexN,
-			                      (unsigned)a.waitN, (unsigned)a.ssN[0], (unsigned)a.ssN[1], (unsigned)a.ssN[2]);
+			                      (unsigned)a.waitN, (unsigned)a.ssN[0], (unsigned)a.ssN[1], (unsigned)a.ssN[2],
+			                      (unsigned)a.gpuN, (unsigned)a.syncN, (unsigned long long)a.syncUs,
+			                      (unsigned)a.tpN[0], (unsigned)a.tpN[1], (unsigned)a.mkN[0], (unsigned)a.mkN[1]);
 		}
 	}
 #endif

@@ -20,3 +20,20 @@ void gxSetRenderMode(RenderMode mode)
 {
 	s_gxRenderMode = mode;
 }
+
+#ifdef DIIS_FORCE_A3DMODE
+// Test-only compile-time default: -DDIIS_FORCE_A3DMODE=1 (0 Wait, 1 Gpu)
+static A3dMode s_gxA3dMode = (A3dMode)DIIS_FORCE_A3DMODE;
+#else
+static A3dMode s_gxA3dMode = A3dMode::Wait;
+#endif
+
+A3dMode gxA3dMode()
+{
+	return s_gxA3dMode;
+}
+
+void gxSetA3dMode(A3dMode mode)
+{
+	s_gxA3dMode = mode;
+}

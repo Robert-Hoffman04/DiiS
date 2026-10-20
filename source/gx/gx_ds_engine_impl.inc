@@ -439,6 +439,9 @@ static u16 *s_3dLinear;            // 256*192: bit15 = present, low 15 = R6G6B6T
 // docs/3d-alpha-gx.md step 4: the readback of this scan key left s_3dLinear unwritten (mode wait,
 // gxDsA3dFlagsFromAlpha); gxDsA3dEnsureTex rebuilds it from s_3d's GPU-copied texels on first use.
 static bool s_3dLinearLazy;
+// docs/3d-alpha-gx.md step 6 (mode gpu): s_3d's texels are the GPU's straight copy and nothing has
+// waited for it; the fence that covers it, waited on before the CPU reads them (gxDsA3dLinearFromTex).
+static u16 s_3dTexFence;
 static u16 *s_3dScratch;
 static u8  s_3dLineTrans[192];     // line has a texel with alpha 1..30
 static u8  s_3dLineHole[192];      // line has a texel with alpha 0 (the 3D layer does not cover the whole line)
@@ -3355,9 +3358,22 @@ static void gxDsA3dStampPad(void *texData, u32 texelBytes)
 // and keyed to the same scan (gxDsA3dFeedEnd; s_3d is valid whenever the scan is). They are
 // gxDsA3dFeedBlock's texels from s_3dLinear bit for bit (step 3's verify build): a present texel
 // is the opaque RGB5A3 pack of its 15 bits, a hole has the top bit clear and stays 0.
+// Mode gpu (step 6): the copy went straight into s_3d with no wait, so this waits for it first.
 static void gxDsA3dLinearFromTex(u16 *lin)
 {
 	const u16 *t = (const u16 *)s_3d.texData;
+	if (s_3dTexFence) {
+#ifdef DSA_RASTERSKIP_STATS
+		const u64 t0 = gettime();
+#endif
+		gxFenceWait(s_3dTexFence);
+		s_3dTexFence = 0;
+		DCInvalidateRange(s_3d.texData, (u32)k3dW * k3dH * sizeof(u16));   // the GPU wrote it
+#ifdef DSA_RASTERSKIP_STATS
+		++g_gxDs3dAlphaStats.syncN;
+		g_gxDs3dAlphaStats.syncUs += ticks_to_microsecs(gettime() - t0);
+#endif
+	}
 #ifdef DSA_GXTEX_DIRECTCOPY
 	DCInvalidateRange(s_3d.texData, (u32)k3dW * k3dH * sizeof(u16));   // the GPU wrote it
 #endif
@@ -4100,6 +4116,9 @@ static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBB
 					// behaviour is unchanged.
 #ifndef DSA_MASK3D_BISECT_SKIP
 					if (s_3dMaskBand != b || s_3dMaskCfg != ru.cfg) {
+#ifdef DSA_RASTERSKIP_STATS
+						++g_gxDs3dAlphaStats.mkN[gxDs3dGeomFrameNeedsAlpha()];
+#endif
 						gxDsBBuildUnder3DMask(b, r, p, ru.cfg, y0, y1);
 						s_3dMaskBand = b; s_3dMaskCfg = ru.cfg;
 						GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
@@ -4107,6 +4126,9 @@ static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBB
 #ifndef DSA_MASK3D_BISECT_SKIP_DRAW
 					const GxDsA3dTex &tB = ((p.fade3dCfg >> ru.cfg) & 1) ? s_3dFx : s_3d;
 					if (tB.valid) {
+#ifdef DSA_RASTERSKIP_STATS
+						++g_gxDs3dAlphaStats.tpN[gxDs3dGeomFrameNeedsAlpha()];
+#endif
 						GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
 						gxDsA3dDrawBandTwoPass(tB, (int)r.hofs[0] & 0x1FF, y0, y1);
 					}
@@ -5033,7 +5055,9 @@ static bool gxDsA3dGpuTexBegin(bool tAlpha)
 }
 
 // In the readback's GX sequence, right after the pass and its RGBA8 copy (EFB still RGBA6).
-static void gxDsA3dGpuTexCopy()
+// direct (mode gpu, step 6): the colour goes straight into s_3d.texData, so no CPU move and no
+// wait; exact on hardware, but Dolphin samples its own 6-bit GPU-side copy (see gxDsA3dRenderGeomTex).
+static void gxDsA3dGpuTexCopy(bool direct)
 {
 	const u32 cb16 = (u32)k3dW * k3dH * sizeof(u16);
 	GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_CTF_A8, GX_FALSE);
@@ -5061,19 +5085,21 @@ static void gxDsA3dGpuTexCopy()
 #endif
 	GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
 #ifdef DSA_GXTEX_DIRECTCOPY
-	DCFlushRange(s_3d.texData, cb16);
-	GX_CopyTex(s_3d.texData, GX_FALSE);
-#else
-	DCFlushRange(s_3dScratch, cb16);
-	GX_CopyTex(s_3dScratch, GX_FALSE);
+	direct = true;
 #endif
+	void *const dst = direct ? s_3d.texData : (void *)s_3dScratch;
+	DCFlushRange(dst, cb16);
+	GX_CopyTex(dst, GX_FALSE);
 }
 
 // After the readback's decode (GX_DrawDone passed): s_3d's texels into place, the alpha texture keyed.
-static void gxDsA3dGpuTexEnd()
+// direct (mode gpu): no wait happened and the copy is already in s_3d; only the keys are set.
+static void gxDsA3dGpuTexEnd(bool direct)
 {
 #ifndef DSA_GXTEX_DIRECTCOPY
-	gxDsA3dMoveCopy(s_3d.texData, s_3dScratch, (u32)k3dW * k3dH * sizeof(u16));   // (gxDsA3dFeedEnd stamps the padding)
+	if (!direct) gxDsA3dMoveCopy(s_3d.texData, s_3dScratch, (u32)k3dW * k3dH * sizeof(u16));   // (gxDsA3dFeedEnd stamps the padding)
+#else
+	(void)direct;
 #endif
 	s_3dAlphaCi = true;
 	s_3dAlphaSeq = s_3dFeedKey;
@@ -5169,6 +5195,12 @@ static void gxDsA3dFlagsFromAlpha()
 // gfx3d_convertedScreen was not written, so the raster stays deferred and its first reader
 // (GetLineData, a VRAM remap, a non-VBlank flush, a savestate save) runs this again in full.
 // -DDSA_A3DWAIT_OFF: the old full readback; -DDSA_A3DWAIT_VERIFY: both, flags and s_3dLinear compared.
+// docs/3d-alpha-gx.md step 6, mode gpu (gxA3dMode, §5.3): such a frame does not wait at all. The
+// colour copy goes straight into s_3d (gxDsA3dGpuTexCopy), every line is flagged translucent with
+// holes (the band plan then takes the two-pass draw wherever a 2nd target is under the 3D, and
+// never treats a band as covered), and s_3dTexFence makes the one CPU reader of the copy
+// (gxDsA3dLinearFromTex, for a fade bake) wait for it. -DDSA_A3DGPU_MUTATE_NOTRANS: mode gpu
+// flags no line translucent (a mutation; must change the output).
 bool gxDsEngineA3dReadback(bool *lazy)
 {
 	*lazy = false;
@@ -5218,17 +5250,22 @@ bool gxDsEngineA3dReadback(bool *lazy)
 	const bool feed = s_3dFeed && gxDsA3dFeedBegin();   // after the wait: s_3d's texels are rewritten below
 	// docs/3d-alpha-gx.md step 3: s_3d and the alpha texture from the EFB (gxDsA3dGpuTexBegin).
 	const bool gpuTex = feed && alphaRb && !(cover && (ci || cfrag[0])) && gxDsA3dGpuTexBegin(tAlpha);
+#if !defined(DSA_A3DWAIT_OFF) && !defined(DSA_A3DWAIT_VERIFY) && !defined(DSA_A3DGPU_VERIFY)
+	const bool gpuMode = gpuTex && gxA3dMode() == A3dMode::Gpu;   // mode gpu (step 6)
+#else
+	const bool gpuMode = false;
+#endif
 #ifndef DSA_A3DWAIT_OFF
-	const bool wait = gpuTex;   // mode wait (step 4)
+	const bool wait = gpuTex && !gpuMode;   // mode wait (step 4)
 #else
 	const bool wait = false;
 #endif
 #ifdef DSA_A3DWAIT_VERIFY
 	const bool rgba = true;
 #else
-	const bool rgba = !wait;   // the RGBA8 copy and its decode into gfx3d_convertedScreen
+	const bool rgba = !wait && !gpuMode;   // the RGBA8 copy and its decode into gfx3d_convertedScreen
 #endif
-	// docs/3d-alpha-gx.md §6: mode-wait frames never touch s_3dRbAlpha (192 KB of MEM1), so it is
+	// docs/3d-alpha-gx.md §6: mode-wait and mode-gpu frames never touch s_3dRbAlpha (192 KB of MEM1), so it is
 	// freed on them and allocated again only when a frame needs the RGBA8 readback (a lazy fill,
 	// or a frame the GPU textures can't take).
 	if (alphaRb && rgba && !s_3dRbAlpha) s_3dRbAlpha = (u8 *)memalign(32, cb32);
@@ -5279,12 +5316,12 @@ bool gxDsEngineA3dReadback(bool *lazy)
 			DCFlushRange(s_3dRbAlpha, cb32);
 			GX_CopyTex(s_3dRbAlpha, GX_FALSE);   // cleared by the second copy below
 		}
-		if (gpuTex) gxDsA3dGpuTexCopy();
+		if (gpuTex) gxDsA3dGpuTexCopy(gpuMode);
 		GX_PixModeSync();
 #ifdef DSA_RASTERSKIP_STATS
 		stW0 = gettime();
 #endif
-		{ PZ_SUB_SCOPE(PZ_GX_WAIT); GX_DrawDone(); }
+		if (!gpuMode) { PZ_SUB_SCOPE(PZ_GX_WAIT); GX_DrawDone(); }
 #ifdef DSA_RASTERSKIP_STATS
 		stW1 = gettime();
 #endif
@@ -5321,7 +5358,13 @@ bool gxDsEngineA3dReadback(bool *lazy)
 		if (wait) { memcpy(vT, s_3dLineTrans, sizeof(vT)); memcpy(vH, s_3dLineHole, sizeof(vH)); }
 #endif
 		if (wait) gxDsA3dFlagsFromAlpha();
-		if (gpuTex) gxDsA3dGpuTexEnd();
+		if (gpuMode) {
+#ifndef DSA_A3DGPU_MUTATE_NOTRANS
+			memset(s_3dLineTrans, 1, sizeof(s_3dLineTrans));
+#endif
+			memset(s_3dLineHole, 1, sizeof(s_3dLineHole));
+		}
+		if (gpuTex) gxDsA3dGpuTexEnd(gpuMode);
 #ifdef DSA_A3DWAIT_VERIFY
 		if (wait) {
 			// The A8 scan's flags against the decode's, and gxDsA3dLinearFromTex against the decoded s_3dLinear.
@@ -5387,7 +5430,7 @@ bool gxDsEngineA3dReadback(bool *lazy)
 			}
 	}
 	if (feed) gxDsA3dFeedEnd(gpuTex);
-	if (wait) { s_3dLinearLazy = true; *lazy = true; }
+	if (wait || gpuMode) { s_3dLinearLazy = true; *lazy = true; }
 #ifdef DSA_RASTERSKIP_STATS
 	const u64 stD1 = gettime();
 #endif
@@ -5402,12 +5445,14 @@ bool gxDsEngineA3dReadback(bool *lazy)
 		// its entry wait on s_fenceTok, so a fence is enough.
 	}
 	s_fenceTok = g_gxFence3d = gxFenceIssue();
+	if (feed) s_3dTexFence = gpuMode ? s_fenceTok : 0;   // (a later readback of the same frame leaves s_3d alone)
 	GX_InvalidateTexAll();
 	GxRestorePresentState();
 	LWP_MutexUnlock(vidmutex);
 #ifdef DSA_RASTERSKIP_STATS
 	{
 		GxDs3dAlphaStats &st = g_gxDs3dAlphaStats;
+		st.gpuN += gpuMode;
 		const int k = alphaRb;
 		++st.rbN[k];
 		st.rbScan[k] += s_3dFeed;

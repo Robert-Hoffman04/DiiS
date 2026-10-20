@@ -1724,6 +1724,18 @@ static void harness_poll_host()
 					gxSetRenderMode(RenderMode::GxAccurate);
 				else if (!strncmp(_m, "fast", 4))
 					gxSetRenderMode(RenderMode::GxFast);
+			} else if (!strncmp(_rx, "alpha3d", 7)) {
+				// docs/3d-alpha-gx.md §5.5: "alpha3d cpu" / "alpha3d gpu", the GxFast 3D
+				// alpha frames' flag source (gx_rendermode.h). Applies from the next frame.
+				const char *_m = _rx + 7;
+				while (*_m == ' ') _m++;
+				if (!strncmp(_m, "cpu", 3))
+					gxSetA3dMode(A3dMode::Wait);
+				else if (!strncmp(_m, "gpu", 3))
+					gxSetA3dMode(A3dMode::Gpu);
+				char _l[48];
+				snprintf(_l, sizeof(_l), "alpha3d %s", gxA3dMode() == A3dMode::Gpu ? "gpu" : "cpu");
+				harness_send(HARNESS_PKT_LOG, _l, strlen(_l));
 			} else if (!strncmp(_rx, "cpumode", 7)) {
 				// F1 runtime CPU mode: "cpumode interp" / "cpumode jit" -- the
 				// harness twin of the startup picker's CPU line. Only requested
