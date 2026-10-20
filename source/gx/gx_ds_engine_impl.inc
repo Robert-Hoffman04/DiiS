@@ -5196,12 +5196,19 @@ bool gxDsEngineA3dReadback(bool *lazy)
 	// (the pass writes 2 a' + 1, opaque polygons 63); in cover mode a6 == 0 is uncovered.
 	// tAlpha frames: a6 = 2 (a + 1) for 0 < a < 31 (see gxDs3dGeomFrameTransAlpha).
 	const bool alphaRb = gxDs3dGeomFrameNeedsAlpha();
-	static u8 *s_3dRbAlpha;
+	static u8 *s_3dRbAlpha;   // allocated only while the RGBA8 readback (`rgba` below) is in use
 	const u32 cb32 = (u32)k3dW * k3dH * 4;
-	if (alphaRb && !s_3dRbAlpha) s_3dRbAlpha = (u8 *)memalign(32, cb32);
-	if (alphaRb && !s_3dRbAlpha) return false;
 	u8 cfrag[4];   // the uncovered pixels' fragment (fogged on the CPU when the CPU fogs it)
 	gxDs3dClearFrag(cfrag);
+	// The RGBA8 buffer is needed unless this frame takes the GPU textures (mode wait); a frame that
+	// will need it allocates it here, before any state is touched, so a failed allocation bails cleanly.
+#if defined(DSA_A3DWAIT_OFF) || defined(DSA_A3DWAIT_VERIFY)
+	const bool rgbaLikely = alphaRb;
+#else
+	const bool rgbaLikely = alphaRb && (!s_3dFeed || (cover && (ci || cfrag[0])));
+#endif
+	if (rgbaLikely && !s_3dRbAlpha) s_3dRbAlpha = (u8 *)memalign(32, cb32);
+	if (rgbaLikely && !s_3dRbAlpha) return false;
 #ifdef DSA_RASTERSKIP_STATS
 	const u64 stT0 = gettime();
 	u64 stW0 = stT0, stW1 = stT0;
@@ -5221,6 +5228,13 @@ bool gxDsEngineA3dReadback(bool *lazy)
 #else
 	const bool rgba = !wait;   // the RGBA8 copy and its decode into gfx3d_convertedScreen
 #endif
+	// docs/3d-alpha-gx.md §6: mode-wait frames never touch s_3dRbAlpha (192 KB of MEM1), so it is
+	// freed on them and allocated again only when a frame needs the RGBA8 readback (a lazy fill,
+	// or a frame the GPU textures can't take).
+	if (alphaRb && rgba && !s_3dRbAlpha) s_3dRbAlpha = (u8 *)memalign(32, cb32);
+	if (!rgba && s_3dRbAlpha) { free(s_3dRbAlpha); s_3dRbAlpha = NULL; }
+	// (GPU-texture setup failed AND this allocation failed: no RGBA8 copy, the frame keeps a stale raster)
+	const bool rgbaOk = rgba && s_3dRbAlpha;
 	LWP_MutexLock(vidmutex);
 	gxDsBSetup2DState();
 	if (cover || alphaRb) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
@@ -5260,7 +5274,7 @@ bool gxDsEngineA3dReadback(bool *lazy)
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
 	GX_SetTexCopySrc(0, 0, kDsBScreenW, kDsBScreenH);
 	if (alphaRb) {
-		if (rgba) {
+		if (rgbaOk) {
 			GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGBA8, GX_FALSE);
 			DCFlushRange(s_3dRbAlpha, cb32);
 			GX_CopyTex(s_3dRbAlpha, GX_FALSE);   // cleared by the second copy below
@@ -5274,10 +5288,10 @@ bool gxDsEngineA3dReadback(bool *lazy)
 #ifdef DSA_RASTERSKIP_STATS
 		stW1 = gettime();
 #endif
-		if (rgba) DCInvalidateRange(s_3dRbAlpha, cb32);
+		if (rgbaOk) DCInvalidateRange(s_3dRbAlpha, cb32);
 		// RGBA8, 4x4 texel blocks of 64 bytes: 16 (A, R) pairs, then 16 (G, B) pairs.
 		const u8 *t = s_3dRbAlpha;
-		for (int by = 0; by < (rgba ? k3dH : 0); by += 4)
+		for (int by = 0; by < (rgbaOk ? k3dH : 0); by += 4)
 			for (int bx = 0; bx < k3dW; bx += 4, t += 64) {
 				for (int j = 0; j < 16; ++j) {
 					const int y = by + (j >> 2), x = bx + (j & 3);
