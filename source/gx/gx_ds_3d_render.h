@@ -138,9 +138,12 @@ bool gxDs3dGeomFrameTransAlpha();
 // rb*: gxDsEngineA3dReadback calls (us: whole call, wait: its GX_DrawDone, dec: the decode
 // after it), rbScan those resolved by gxDsA3dScan (the rest: GetLineData, remap, flush,
 // savestate); atex*: gxDsA3dEnsureAlphaTex builds; disp*: compositor frames with a 3D band;
-// gtexN: readbacks that built s_3d and the alpha texture on the GPU (step 3, gxDsA3dGpuTexCopy).
+// gtexN: readbacks that built s_3d and the alpha texture on the GPU (step 3, gxDsA3dGpuTexCopy);
+// waitN: those that took the line flags from the A8 copy and left gfx3d_convertedScreen stale
+// (step 4, mode wait); ssN: savestate saves, [0] all, [1] / [2] those that resolved a deferred
+// raster of another / an alpha frame (saves.cpp).
 struct GxDs3dAlphaStats {
-	u32 rbN[2], rbScan[2], atexN[2], dispN, dispA, gtexN;
+	u32 rbN[2], rbScan[2], atexN[2], dispN, dispA, gtexN, waitN, ssN[3];
 	u64 rbUs[2], rbWaitUs[2], rbDecUs[2], atexUs[2];
 };
 extern GxDs3dAlphaStats g_gxDs3dAlphaStats;
@@ -200,7 +203,9 @@ void gxDs3dApplyFogFast();
 // GxFast raster (gfx3d_ensureRendered) by drawing the geometry pass off-screen and reading it
 // back into gfx3d_convertedScreen, so the CPU compositor shows the same 3D as the GX overlay.
 // False (the caller runs rasterize.cpp) outside GxFast, when this frame's gate refuses, or
-// when called from under vidmutex.
-bool gxDsEngineA3dReadback();
+// when called from under vidmutex. *lazy: true when the call (an alpha frame resolved for
+// Engine A's scan, docs/3d-alpha-gx.md step 4) did not write gfx3d_convertedScreen; the raster
+// then stays deferred and the next gfx3d_ensureRendered calls this again for the full readback.
+bool gxDsEngineA3dReadback(bool *lazy);
 
 #endif // GX_DS_3D_RENDER_H

@@ -436,6 +436,9 @@ static GxDsA3dTex s_3dGxFx;
 static u32 s_3dGxSerial;    // bumped whenever gxDsA3dRenderGeomTex rewrites s_3dGx.texData
 static u32 s_3dBakeGen;     // bumped by every gxDsA3dEnsureTex bake (any variant)
 static u16 *s_3dLinear;            // 256*192: bit15 = present, low 15 = R6G6B6TORGB15 colour
+// docs/3d-alpha-gx.md step 4: the readback of this scan key left s_3dLinear unwritten (mode wait,
+// gxDsA3dFlagsFromAlpha); gxDsA3dEnsureTex rebuilds it from s_3d's GPU-copied texels on first use.
+static bool s_3dLinearLazy;
 static u16 *s_3dScratch;
 static u8  s_3dLineTrans[192];     // line has a texel with alpha 1..30
 static u8  s_3dLineHole[192];      // line has a texel with alpha 0 (the 3D layer does not cover the whole line)
@@ -950,7 +953,7 @@ void GXDS_API(RenderShutdown)()
 #if GXDS_CORE == 0
 	free(s_3d.texData); s_3d.texData = NULL; s_3d.texDataCap = 0; s_3d.valid = false;
 	free(s_3dFx.texData); s_3dFx.texData = NULL; s_3dFx.texDataCap = 0; s_3dFx.valid = false;
-	free(s_3dLinear); s_3dLinear = NULL; free(s_3dScratch); s_3dScratch = NULL; s_3dScanValid = false;
+	free(s_3dLinear); s_3dLinear = NULL; free(s_3dScratch); s_3dScratch = NULL; s_3dScanValid = false; s_3dLinearLazy = false;
 	free(s_3dGx.texData); s_3dGx.texData = NULL; s_3dGx.valid = false; s_3dGxKey.valid = false;
 	free(s_3dGxFx.texData); s_3dGxFx.texData = NULL; s_3dGxFx.texDataCap = 0; s_3dGxFx.valid = false;
 #endif
@@ -3277,6 +3280,7 @@ static bool gxDsA3dScan(bool clearOnly = false)
 		s_3dFeed = false;
 		if (s_3dScanValid && s_3dScanSeq == key) return true;
 	}
+	s_3dLinearLazy = false;
 	u16 *o = s_3dLinear;
 	for (int y = 0; y < k3dH; ++y) {
 		u8 trans = 0, hole = 0;
@@ -3346,6 +3350,28 @@ static void gxDsA3dStampPad(void *texData, u32 texelBytes)
 #endif
 }
 
+// docs/3d-alpha-gx.md step 4: s_3dLinear for a scan whose readback left it unwritten
+// (s_3dLinearLazy), from s_3d's texels, which that readback copied from the EFB (gxDsA3dGpuTexCopy)
+// and keyed to the same scan (gxDsA3dFeedEnd; s_3d is valid whenever the scan is). They are
+// gxDsA3dFeedBlock's texels from s_3dLinear bit for bit (step 3's verify build): a present texel
+// is the opaque RGB5A3 pack of its 15 bits, a hole has the top bit clear and stays 0.
+static void gxDsA3dLinearFromTex(u16 *lin)
+{
+	const u16 *t = (const u16 *)s_3d.texData;
+#ifdef DSA_GXTEX_DIRECTCOPY
+	DCInvalidateRange(s_3d.texData, (u32)k3dW * k3dH * sizeof(u16));   // the GPU wrote it
+#endif
+	for (int by = 0; by < k3dH; by += 4)
+		for (int bx = 0; bx < k3dW; bx += 4)
+			for (int y = by; y < by + 4; ++y) {
+				u16 *o = lin + (size_t)y * k3dW + bx;
+				for (int x = 0; x < 4; ++x, ++t) {
+					const u16 g = *t;
+					o[x] = (g & 0x8000) ? (u16)(0x8000 | ((g >> 10) & 0x1F) | (g & 0x03E0) | ((g & 0x1F) << 10)) : 0;
+				}
+			}
+}
+
 // Bake (or reuse) one variant. `fadeMode`/`fadeLvl` as for every other plane (0/0 = plain).
 static void gxDsA3dEnsureTex(GxDsA3dTex &t, int fadeMode, int fadeLvl)
 {
@@ -3359,6 +3385,7 @@ static void gxDsA3dEnsureTex(GxDsA3dTex &t, int fadeMode, int fadeLvl)
 	if (!s_3dScratch) s_3dScratch = (u16 *)memalign(32, needed);   // 32-aligned: also gxDsA3dRenderGeomTex's copy target
 	if (!s_3dScratch) return;
 	memset(s_3dScratch + (size_t)k3dW * k3dH, 0, (size_t)k3dW * (k3dTexH - k3dH) * sizeof(u16));   // padding rows: transparent
+	if (s_3dLinearLazy) { gxDsA3dLinearFromTex(s_3dLinear); s_3dLinearLazy = false; }
 	s_bakeFadeMode = fadeMode; s_bakeFadeLvl = fadeLvl;
 	for (int i = 0; i < k3dW * k3dH; ++i) {
 		const u16 v = s_3dLinear[i];
@@ -4905,6 +4932,7 @@ static bool gxDsA3dFeedBegin()
 	if (!s_3dLinear) return false;
 	s_3d.valid = false;
 	s_3dScanValid = false;
+	s_3dLinearLazy = false;
 	if (!gxDsBEnsureCap(&s_3d.texData, &s_3d.texDataCap, (u32)k3dW * k3dTexH * sizeof(u16)))
 		return false;
 	memset(s_3dLineTrans, 0, sizeof(s_3dLineTrans));
@@ -5084,6 +5112,40 @@ static void gxDsA3dGpuTexEnd()
 #endif
 }
 
+// docs/3d-alpha-gx.md step 4 (§5.2, mode "wait"; the setting's "cpu"): the per-line flags of a
+// gxDsA3dGpuTexCopy frame from its A8 copy (after the GX_DrawDone; tiled I8, 8x4 blocks of 32
+// bytes) instead of the RGBA8 readback's decode. a6 = a8 >> 2 decodes as there (s_3dAlphaTlutK
+// 0: transalpha, 1: fog alpha): 0 (a hole, also the cover-mode background, whose fragment
+// alpha is 0 on these frames) for a6 < 4 / < 2, 31 for a6 63 / >= 62, a translucent 1..30 between.
+static void gxDsA3dFlagsFromAlpha()
+{
+	DCInvalidateRange(s_3dAlphaTexData, (u32)k3dW * k3dH);
+	const u32 holeLim = s_3dAlphaTlutK == 0 ? 16 : 8;
+	const u32 opq = s_3dAlphaTlutK == 0 ? 0xFCFCFCFCu : 0xF8F8F8F8u;   // all four bytes decode to 31
+	const u32 *w = (const u32 *)s_3dAlphaTexData;
+	for (int by = 0; by < k3dH; by += 4) {
+		u8 trans[4] = { 0, 0, 0, 0 }, hole[4] = { 0, 0, 0, 0 };
+		for (int b = 0; b < k3dW / 8; ++b)
+			for (int r = 0; r < 4; ++r)
+				for (int j = 0; j < 2; ++j) {
+					const u32 v = *w++;
+					if ((v & opq) == opq) continue;
+					for (int sh = 0; sh < 32; sh += 8) {
+						const u32 a8 = (v >> sh) & 0xFF;
+						if (a8 < holeLim) hole[r] = 1;
+						else if ((a8 & opq & 0xFF) != (opq & 0xFF)) trans[r] = 1;
+					}
+				}
+		for (int r = 0; r < 4; ++r) {
+#ifdef DSA_A3DWAIT_MUTATE_NOTRANS
+			trans[r] = 0;   // mutation test: translucent texels go unnoticed (the verify build must fail)
+#endif
+			s_3dLineTrans[by + r] = trans[r];
+			s_3dLineHole[by + r] = hole[r];
+		}
+	}
+}
+
 // Task P1-6a-flicker (gx_ds_3d_render.h): a deferred GxFast raster resolved by the GX
 // geometry pass instead of rasterize.cpp. Each 3D frame is shown on two 60 Hz frames, and a
 // compositor bail (`midframewrite`: SM64DS gameplay, every other frame) used to show the CPU
@@ -5101,8 +5163,15 @@ static void gxDsA3dGpuTexEnd()
 // fragments (gxDs3dClearImage), so the pass always runs over the alpha-0 background, except
 // with translucent polygons (every texel opaque then, gxDs3dFrameGate), which blend over the
 // image drawn as the background (gxDs3dClearImageTex).
-bool gxDsEngineA3dReadback()
+// docs/3d-alpha-gx.md step 4: a frame the scan resolves with the GPU textures (gpuTex) skips the
+// RGBA8 copy and its decode: the line flags come from the A8 copy (gxDsA3dFlagsFromAlpha),
+// s_3dLinear is left to gxDsA3dLinearFromTex, and *lazy tells gfx3d_ensureRendered that
+// gfx3d_convertedScreen was not written, so the raster stays deferred and its first reader
+// (GetLineData, a VRAM remap, a non-VBlank flush, a savestate save) runs this again in full.
+// -DDSA_A3DWAIT_OFF: the old full readback; -DDSA_A3DWAIT_VERIFY: both, flags and s_3dLinear compared.
+bool gxDsEngineA3dReadback(bool *lazy)
 {
+	*lazy = false;
 #ifdef GXDS_FORCE_CPU
 	return false;
 #else
@@ -5142,6 +5211,16 @@ bool gxDsEngineA3dReadback()
 	const bool feed = s_3dFeed && gxDsA3dFeedBegin();   // after the wait: s_3d's texels are rewritten below
 	// docs/3d-alpha-gx.md step 3: s_3d and the alpha texture from the EFB (gxDsA3dGpuTexBegin).
 	const bool gpuTex = feed && alphaRb && !(cover && (ci || cfrag[0])) && gxDsA3dGpuTexBegin(tAlpha);
+#ifndef DSA_A3DWAIT_OFF
+	const bool wait = gpuTex;   // mode wait (step 4)
+#else
+	const bool wait = false;
+#endif
+#ifdef DSA_A3DWAIT_VERIFY
+	const bool rgba = true;
+#else
+	const bool rgba = !wait;   // the RGBA8 copy and its decode into gfx3d_convertedScreen
+#endif
 	LWP_MutexLock(vidmutex);
 	gxDsBSetup2DState();
 	if (cover || alphaRb) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
@@ -5181,9 +5260,11 @@ bool gxDsEngineA3dReadback()
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
 	GX_SetTexCopySrc(0, 0, kDsBScreenW, kDsBScreenH);
 	if (alphaRb) {
-		GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGBA8, GX_FALSE);
-		DCFlushRange(s_3dRbAlpha, cb32);
-		GX_CopyTex(s_3dRbAlpha, GX_FALSE);   // cleared by the second copy below
+		if (rgba) {
+			GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGBA8, GX_FALSE);
+			DCFlushRange(s_3dRbAlpha, cb32);
+			GX_CopyTex(s_3dRbAlpha, GX_FALSE);   // cleared by the second copy below
+		}
 		if (gpuTex) gxDsA3dGpuTexCopy();
 		GX_PixModeSync();
 #ifdef DSA_RASTERSKIP_STATS
@@ -5193,10 +5274,10 @@ bool gxDsEngineA3dReadback()
 #ifdef DSA_RASTERSKIP_STATS
 		stW1 = gettime();
 #endif
-		DCInvalidateRange(s_3dRbAlpha, cb32);
+		if (rgba) DCInvalidateRange(s_3dRbAlpha, cb32);
 		// RGBA8, 4x4 texel blocks of 64 bytes: 16 (A, R) pairs, then 16 (G, B) pairs.
 		const u8 *t = s_3dRbAlpha;
-		for (int by = 0; by < k3dH; by += 4)
+		for (int by = 0; by < (rgba ? k3dH : 0); by += 4)
 			for (int bx = 0; bx < k3dW; bx += 4, t += 64) {
 				for (int j = 0; j < 16; ++j) {
 					const int y = by + (j >> 2), x = bx + (j & 3);
@@ -5221,7 +5302,30 @@ bool gxDsEngineA3dReadback()
 				}
 				if (feed) gxDsA3dFeedBlock(bx, by, !gpuTex);
 			}
+#ifdef DSA_A3DWAIT_VERIFY
+		u8 vT[k3dH], vH[k3dH];
+		if (wait) { memcpy(vT, s_3dLineTrans, sizeof(vT)); memcpy(vH, s_3dLineHole, sizeof(vH)); }
+#endif
+		if (wait) gxDsA3dFlagsFromAlpha();
 		if (gpuTex) gxDsA3dGpuTexEnd();
+#ifdef DSA_A3DWAIT_VERIFY
+		if (wait) {
+			// The A8 scan's flags against the decode's, and gxDsA3dLinearFromTex against the decoded s_3dLinear.
+			static u32 s_wN, s_wBadN, s_wTrans, s_wLinBad;
+			static u16 *s_wLin;
+			if (!s_wLin) s_wLin = (u16 *)malloc((size_t)k3dW * k3dH * sizeof(u16));
+			u32 bf = 0, bl = 0, tl = 0;
+			for (int y = 0; y < k3dH; ++y) { bf += vT[y] != s_3dLineTrans[y] || vH[y] != s_3dLineHole[y]; tl += vT[y]; }
+			if (s_wLin) {
+				gxDsA3dLinearFromTex(s_wLin);
+				for (int i = 0; i < k3dW * k3dH; ++i) bl += s_wLin[i] != s_3dLinear[i];
+			}
+			++s_wN; s_wBadN += (bf || bl); s_wTrans += tl != 0; s_wLinBad += bl;
+			if (bf || bl) harness_profile_emitf("a3dwaitv bad frame lines=%u lin=%u", (unsigned)bf, (unsigned)bl);
+			if ((s_wN & 63) == 1)
+				harness_profile_emitf("a3dwaitv n=%u badframes=%u transframes=%u linbad=%u", (unsigned)s_wN, (unsigned)s_wBadN, (unsigned)s_wTrans, (unsigned)s_wLinBad);
+		}
+#endif
 	} else {
 		GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
 		DCFlushRange(s_3dScratch, cb);   // no dirty line may be written back over the copy
@@ -5269,6 +5373,7 @@ bool gxDsEngineA3dReadback()
 			}
 	}
 	if (feed) gxDsA3dFeedEnd(gpuTex);
+	if (wait) { s_3dLinearLazy = true; *lazy = true; }
 #ifdef DSA_RASTERSKIP_STATS
 	const u64 stD1 = gettime();
 #endif
@@ -5293,6 +5398,7 @@ bool gxDsEngineA3dReadback()
 		++st.rbN[k];
 		st.rbScan[k] += s_3dFeed;
 		st.gtexN += gpuTex;
+		st.waitN += wait;
 		st.rbUs[k] += ticks_to_microsecs(gettime() - stT0);
 		st.rbWaitUs[k] += ticks_to_microsecs(stW1 - stW0);
 		st.rbDecUs[k] += ticks_to_microsecs(stD1 - stW1);

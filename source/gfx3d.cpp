@@ -2699,7 +2699,7 @@ u32 g_gfx3dRenderSeq = 0;
 // it. GX Engine A draws such a frame's 3D as the geometry-pass overlay over a
 // clear-colour-only BG0 texture (gxDsA3dScan) and never asks for it.
 #ifdef DSA_RASTERSKIP_STATS
-static u32 s_rsDeferred, s_rsDropped, s_rsResolved;
+static u32 s_rsDeferred, s_rsDropped, s_rsResolved, s_rsLazy;   // lazy: gxDsEngineA3dReadback calls that left it deferred
 #endif
 
 // The raster inputs that are plain register writes, not latched by the flush:
@@ -2758,8 +2758,17 @@ void gfx3d_ensureRendered(){
 #endif
 #ifndef DSA_RASTER_NOGXREADBACK
 	{
-		bool gx;
-		{ PZ_SCOPE(PZ_GPU_RENDER); PZ_SUB_CLS(4); gx = gxDsEngineA3dReadback(); }
+		bool gx, lazy;
+		{ PZ_SCOPE(PZ_GPU_RENDER); PZ_SUB_CLS(4); gx = gxDsEngineA3dReadback(&lazy); }
+		if (gx && lazy) {
+			// docs/3d-alpha-gx.md step 4: Engine A got its 3D layer from the pass without
+			// gfx3d_convertedScreen; the next reader resolves it.
+			s_rasterDeferred = true;
+#ifdef DSA_RASTERSKIP_STATS
+			--s_rsResolved; ++s_rsLazy;
+#endif
+			return;
+		}
 		if (gx) { s_rasterGx = true; return; }
 	}
 #endif
@@ -2831,8 +2840,8 @@ void gfx3d_VBlankEndSignal(bool skipFrame){
 #ifdef DSA_RASTERSKIP_STATS
 		++s_rsDeferred;
 		if ((g_gfx3dRenderSeq & 63) == 0)
-			harness_profile_emitf("rasterskip seq=%u deferred=%u dropped=%u resolved=%u why: line=%u remap=%u flush=%u cap=%u",
-			                      (unsigned)g_gfx3dRenderSeq, (unsigned)s_rsDeferred, (unsigned)s_rsDropped, (unsigned)s_rsResolved,
+			harness_profile_emitf("rasterskip seq=%u deferred=%u dropped=%u resolved=%u lazy=%u why: line=%u remap=%u flush=%u cap=%u",
+			                      (unsigned)g_gfx3dRenderSeq, (unsigned)s_rsDeferred, (unsigned)s_rsDropped, (unsigned)s_rsResolved, (unsigned)s_rsLazy,
 			                      (unsigned)s_rsWhy[7], (unsigned)s_rsWhy[8], (unsigned)s_rsWhy[9], (unsigned)s_rsWhy[6]);
 #endif
 		return;

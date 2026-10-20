@@ -46,6 +46,9 @@
 #include "GPU.h"
 #include "gfx3d.h"
 #include "movie.h"
+#ifdef DSA_RASTERSKIP_STATS
+#include "gx/gx_ds_3d_render.h"   // g_gxDs3dAlphaStats (savestate-save counter)
+#endif
 #include "mic.h"
 #include "MMU_timing.h"
 
@@ -1122,6 +1125,10 @@ static void writechunks(EMUFILE* os) {
 	WC(savestate_WriteChunk(os,7,gpu_savestate));
 	WC(savestate_WriteChunk(os,8,spu_savestate));
 	WC(savestate_WriteChunk(os,81,mic_savestate));
+#ifdef DSA_RASTERSKIP_STATS
+	++g_gxDs3dAlphaStats.ssN[0];
+	if (gfx3d_renderDeferred()) ++g_gxDs3dAlphaStats.ssN[gxDs3dGeomFrameNeedsAlpha() ? 2 : 1];
+#endif
 	gfx3d_ensureRendered();   // SF_GFX3D carries gfx3d_convertedScreen (G3CX); resolve a deferred raster
 	WC(savestate_WriteChunk(os,90,SF_GFX3D));
 	WC(savestate_WriteChunk(os,91,gfx3d_savestate));
