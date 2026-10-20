@@ -56,7 +56,50 @@ static void gxDsLzVisRecompute()
 }
 
 void gxDsLazyFlushAll() { gxDsEngineALazyBarrier(0); gxDsEngineBLazyBarrier(0); }
-void gxDsLazyVramRemapped() { s_lzVisDirty = true; }
+
+// Task vramcnt: which engines' BG / OBJ / extended-palette slots VRAMCNT byte `cnt` of bank `block`
+// (0x04000240 + block; 7 = WRAMCNT) maps into, bit 0 = Engine A, bit 1 = Engine B, per
+// MMU_VRAMmapRefreshBank's table. Disabled, LCDC, texture / texture palette and ARM7 mappings feed
+// neither; an unsupported MST value counts as both.
+static u32 gxDsLzBankSees(u32 block, u8 cnt)
+{
+	if (!(cnt & 0x80) || block == 7) return 0;
+	const u32 mst = cnt & 7;
+	switch (block) {
+	case 0: case 1: return (mst & 3) == 1 || (mst & 3) == 2 ? 1u : 0u;              // A, B: ABG / AOBJ
+	case 2: case 3: return mst == 1 ? 1u : mst == 4 ? 2u : mst <= 3 ? 0u : 3u;      // C, D: ABG / BBG or BOBJ
+	case 4:         return mst == 1 || mst == 2 || mst == 4 ? 1u : mst <= 3 ? 0u : 3u;  // E: ABG / AOBJ / A BG ext pal
+	case 5: case 6: return mst == 1 || mst == 2 || mst == 4 || mst == 5 ? 1u : mst <= 3 ? 0u : 3u;  // F, G: + A OBJ ext pal
+	default:        return (mst & 3) ? 2u : 0u;                                     // H: BBG / B BG ext pal; I: BBG / BOBJ / B OBJ ext pal
+	}
+}
+
+// MMU_VRAMmapControl, before bank `block` is remapped from `oldCnt` to `newCnt`. A remap during a
+// visible frame changes what the CPU compositor reads from that line on, whereas the GX pass bakes
+// the frame-final mapping: an engine whose slots the bank leaves or enters takes it like a data
+// write (flush + its GX pass bails). Task vramcnt: an engine whose slots the bank feeds neither
+// before nor after is untouched (MKDS / PH move the 3D texture banks to LCDC for a DMA upload and
+// back mid-frame): the rest of the map is rebuilt identically, so its pending lines would render
+// the same. Engine A's display capture writes (source B / display mode 2 read) banks A-D by number
+// whatever they are mapped as, so it keeps the barrier for those while capture or mode 2 is on.
+void gxDsLazyVramRemapped(u32 block, u8 oldCnt, u8 newCnt)
+{
+	s_lzVisDirty = true;
+	if (!g_gxDsLazyOn || oldCnt == newCnt) return;
+#ifndef DSLZ_MUTATE_VRAMCNT   // mutation: no VRAMCNT remap is a barrier (the BG-bank fixture must FAIL)
+	u32 m = gxDsLzBankSees(block, oldCnt) | gxDsLzBankSees(block, newCnt);
+#else
+	u32 m = 0;
+#endif
+#ifndef DSLZ_MUTATE_VRAMCNTCAP   // mutation: capture / mode 2 do not keep the barrier (lz_c35 frame f % 4 == 2 must FAIL)
+	if (block < 4) {
+		const GPU *g = MainScreen.gpu;
+		if (g->dispCapCnt.enabled || (g->dispCapCnt.val & 0x80000000u) || g->dispMode == 2) m |= 1;
+	}
+#endif
+	if (m & 1) gxDsEngineALazyBarrier(1);
+	if (m & 2) gxDsEngineBLazyBarrier(1);
+}
 
 // Register / remap writes (adr = 0x04xxxxxx, called before the write lands).
 void gxDsLazyIoWriteSlow(u32 adr, u32 size)
@@ -97,14 +140,7 @@ void gxDsLazyIoWriteSlow(u32 adr, u32 size)
 		}
 		return;
 	}
-	if (adr - 0x04000240u < 0xAu) {          // VRAMCNT_A..I / WRAMCNT: remaps what the engines see
-		s_lzVisDirty = true;
-		// A remap during a visible frame changes what the CPU compositor reads from that line on, whereas
-		// the GX pass bakes the frame-final mapping: treat it like a data write (flush + GX bails).
-		gxDsEngineALazyBarrier(1);
-		gxDsEngineBLazyBarrier(1);
-		return;
-	}
+	// VRAMCNT_A..I: MMU_VRAMmapControl calls gxDsLazyVramRemapped per bank (it knows the old and new value).
 	if ((adr & ~3u) == 0x04000304u) {        // POWCNT1: screen swap / engine enables
 #ifdef DSLZ_STATS
 		gxDsEngineALazyStatIo(0x7C); gxDsEngineBLazyStatIo(0x7C);

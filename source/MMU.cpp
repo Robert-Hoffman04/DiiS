@@ -724,7 +724,8 @@ void MMU_VRAM_unmap_all()
 
 static inline void MMU_VRAMmapControl(u8 block, u8 VRAMBankCnt)
 {
-	gxDsLazyVramRemapped();   // item 13j: the 2D engines' VRAM visibility map (deferred-line barriers) must be recomputed
+	// item 13j: deferred-line barrier for the 2D engines this bank can affect + their VRAM visibility map
+	gxDsLazyVramRemapped(block, T1ReadByte(MMU.MMU_MEM[ARMCPU_ARM9][0x40], 0x240 + block), VRAMBankCnt);
 	//dont handle wram mappings in here
 	if(block == 7) {
 		//wram

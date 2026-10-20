@@ -102,6 +102,16 @@
 //      the pending lines render from the snapshot;  2 A BG palette 12 changed at 69 and a MOSAIC = 0 write in the same
 //      hblank (register flush while the snapshot is pending: A bails), B OAM 0 net-zero + BG0HOFS at 99 (B GX);
 //      3 nothing (GX).
+//  35  A+B: mid-frame VRAMCNT remaps of the 3D banks (task vramcnt; MKDS / PH do this around texture uploads): bank D =
+//      texture slot 0, bank E = texture palette (neither feeds a 2D engine). Per frame (f % 4): 0 D -> LCD at line 59,
+//      64 bytes written through LCDC, D back at 60; D -> LCD again at 99 / back at 100 by a 16-bit VRAMCNT_C+D write
+//      (C rewritten with its own value); E -> LCD at 129, LCDC writes, back at 130 (GX handles both engines);  1 D in LCD
+//      for lines 60..139, plus a same-value VRAMCNT_A write at 69 (GX);  2 display capture armed in vblank (source A,
+//      to bank D, which is LCD this frame), D -> texture at 80 and back to LCD at 81 (capture target remapped: A bails,
+//      the CPU skips line 81's capture);  3 nothing (GX).
+//  36  A+B: mid-frame VRAMCNT remaps of the 2D banks (must still bail). Per frame (f % 4): 0 bank A (main BG) -> LCD
+//      lines 80..139 (A bails, B GX);  1 bank C (sub BG) -> LCD lines 60..99 (B bails, A GX);  2 bank I (sub OBJ) -> LCD
+//      for line 90 (B bails);  3 bank B (main OBJ) -> LCD for line 20 (A bails).
 
 #include <nds.h>
 #include <stdio.h>
@@ -150,6 +160,7 @@
 #define B_BG2Y    R32(0x0400102C)
 #define R_POWCNT1 R16(0x04000304)
 #define R_VRAMCNT_A (*(volatile u8 *)0x04000240)
+#define R8(a) (*(volatile u8 *)(a))
 
 #define L_BG0 1
 #define L_BG1 2
@@ -460,6 +471,34 @@ static void hb(void)
 			if (L == 99) { const u16 a = oB[0 * 4 + 2]; oB[0 * 4 + 2] = (u16)(a ^ 0xF000); oB[0 * 4 + 2] = a; B_BG0HOFS = 5; }
 		}
 	}
+#elif LZ_CASE == 35
+	{
+		const int v = ff & 3;
+		volatile u16 *lcdD = (volatile u16 *)0x06860000, *lcdE = (volatile u16 *)0x06880000;
+		if (v == 0) {
+			if (L == 59) { R8(0x04000243) = 0x80; for (int i = 0; i < 32; i++) lcdD[(ff & 63) * 32 + i] = (u16)(ff * 5 + i); }
+			if (L == 60) R8(0x04000243) = 0x83;
+			if (L == 99) { R16(0x04000242) = 0x84 | (0x80 << 8); lcdD[0x4000 + (ff & 255)] = (u16)ff; }
+			if (L == 100) R16(0x04000242) = 0x84 | (0x83 << 8);
+			if (L == 129) { R8(0x04000244) = 0x80; for (int i = 0; i < 16; i++) lcdE[(ff & 31) * 16 + i] = (u16)(ff + i * 3); }
+			if (L == 130) R8(0x04000244) = 0x83;
+		} else if (v == 1) {
+			if (L == 59) R8(0x04000243) = 0x80;
+			if (L == 69) R_VRAMCNT_A = 0x81;
+			if (L == 139) R8(0x04000243) = 0x83;
+		} else if (v == 2) {
+			if (L == 80) R8(0x04000243) = 0x83;
+			if (L == 81) R8(0x04000243) = 0x80;
+		}
+	}
+#elif LZ_CASE == 36
+	{
+		const int v = ff & 3;
+		if (v == 0) { if (L == 79) R_VRAMCNT_A = 0x80; else if (L == 139) R_VRAMCNT_A = 0x81; }
+		if (v == 1) { if (L == 59) R8(0x04000242) = 0x80; else if (L == 99) R8(0x04000242) = 0x84; }
+		if (v == 2) { if (L == 89) R8(0x04000249) = 0x80; else if (L == 90) R8(0x04000249) = 0x82; }
+		if (v == 3) { if (L == 19) R8(0x04000241) = 0x80; else if (L == 20) R8(0x04000241) = 0x82; }
+	}
 #elif LZ_CASE == 22
 	if ((ff % 3) == 0) { if (L == 49) A_BG0HOFS = 33; else if (L == 149) A_BG0HOFS = 0; if (L == 59) B_BG0VOFS = 17; else if (L == 159) B_BG0VOFS = 0; }
 #endif
@@ -513,6 +552,10 @@ int main(void)
 	B_BG1CNT = BG_32x32 | BG_COLOR_16 | BG_MAP_BASE(25) | BG_TILE_BASE(1) | BG_PRIORITY(2);
 	for (int i = 0; i < 4; i++) oamMain.oamMemory[i].priority = OBJPRIORITY_3;
 	for (int i = 0; i < 2; i++) oamSub.oamMemory[i].priority = OBJPRIORITY_2;
+#endif
+#if LZ_CASE == 35
+	R8(0x04000243) = 0x83;   // D = texture slot 0
+	R8(0x04000244) = 0x83;   // E = texture palette
 #endif
 #if LZ_CASE == 30
 	gfxBz = oamAllocateGfx(&oamSub, SpriteSize_32x32, SpriteColorFormat_16Color);
@@ -643,6 +686,10 @@ int main(void)
 			A_DISPCNT &= ~(1u << 13);
 			A_BLDCNT = L_OBJ; A_BLDY = 0;
 		}
+#endif
+#if LZ_CASE == 35
+		if ((f & 3) == 2) { R8(0x04000243) = 0x80; A_DISPCAPCNT = (1u << 31) | (3u << 20) | (3u << 16) | 16; }
+		else R8(0x04000243) = 0x83;
 #endif
 #if LZ_CASE == 4
 		if ((f & 3) == 2) A_DISPCAPCNT = (1u << 31) | (0u << 29) | (3u << 20) | (0u << 18) | (3u << 16) | 16;

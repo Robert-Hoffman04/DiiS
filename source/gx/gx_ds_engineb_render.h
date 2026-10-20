@@ -418,9 +418,9 @@
        lines [rendered, seen) are rendered late by the CPU only if (a) a write
        that could change what they render is about to land (BARRIER: any write
        to this engine's registers, its palette/OAM half, a VRAM page it can
-       see, a VRAMCNT / POWCNT1 remap -- MMU.cpp's ARM9 write funnel calls
-       gxDsLazyIoWriteSlow / gxDsMarkWrite / gxDsMarkVram BEFORE the write
-       lands), (b) the per-line trace latches an out-of-scope state (the rest
+       see, a VRAMCNT remap of a bank its slots use / a POWCNT1 write -- MMU.cpp's
+       ARM9 write funnel calls gxDsLazyIoWriteSlow / gxDsMarkWrite / gxDsMarkVram,
+       MMU_VRAMmapControl gxDsLazyVramRemapped, BEFORE the write lands), (b) the per-line trace latches an out-of-scope state (the rest
        of the frame is then eager, exactly as before), or (c) the frame-end GX
        pass bails. Between two barriers no state the CPU pass reads changes,
        so a late render is byte-identical to an on-time one. If GX handles
@@ -576,7 +576,7 @@ void gxDsInvalidateAll();
 extern u32 g_gxDsLazyPend;   // bit 0 = Engine A has deferred lines, bit 1 = Engine B
 extern u32 g_gxDsLazyOn;     // bit n = engine n is inside a lazy frame (data writes bail its GX pass)
 void gxDsLazyIoWriteSlow(u32 adr, u32 size);   // size: write width in bytes (1, 2 or 4)
-void gxDsLazyVramRemapped();   // MMU_VRAMmapControl: a bank was (re)mapped, recompute which LCDC pages each engine sees
+void gxDsLazyVramRemapped(u32 block, u8 oldCnt, u8 newCnt);   // MMU_VRAMmapControl, before bank `block` is remapped: barrier for the engines it can affect, recompute which LCDC pages each engine sees
 void gxDsEngineALazyBarrier(int data);
 void gxDsEngineBLazyBarrier(int data);
 // Task midframewrite: palette / OAM write (region 5 / 7) to that engine's half; snapshots instead of a flush.
