@@ -238,8 +238,8 @@ static GxDsBBandRegs s_lastBandRegs;
 static u8 s_frameExtBgPal = 0;
 static u8 s_frameExtObjPal = 0;   // task 11: same, for DISPCNT.ExOBJPalette_Enable
 static bool s_frameExtBgPalKnown = false;
-// Task kn-perf: DISPCNT.WinOBJ_Enable was set on some visible line of this frame. In scope only
-// while the OBJ window is provably empty (gxDsBCollectVisibleObj); reset at every line 0.
+// Task kn-perf: DISPCNT.WinOBJ_Enable was set on some visible line of this frame; reset at every
+// line 0. gxDsBCollectVisibleObj then gathers the non-empty window sprites (item 44).
 static bool s_frameObjWin = false;
 // Task 44: OR of the MOSAIC register's BG H/V size byte over this frame's lines; reset at every
 // line 0. GPU.cpp's sprite mosaic (mosaicSpriteLine) uses those BG sizes, not the OBJ ones
@@ -1083,10 +1083,14 @@ static void gxDsBSnapshotBandRegs(GPU *gpu, GxDsBBandRegs *r, int line, bool *af
 			r->winEn |= 2;
 			r->win1h0 = gpu->WIN1H0; r->win1h1 = gpu->WIN1H1; r->win1v0 = gpu->WIN1V0; r->win1v1 = gpu->WIN1V1;
 		}
-		if (gpu->WINOBJ_ENABLED) r->winEn |= 4;   // task kn-perf: an (empty) OBJ window still selects WINOUT
+		if (gpu->WINOBJ_ENABLED) {
+			r->winEn |= 4;   // task kn-perf: an (empty) OBJ window still selects WINOUT
+			r->winObj = gpu->WINOBJ & 0x1F;   // item 44: the OBJ window's own region (s_owMask)
+		}
 		if (r->winEn) {
 			r->winIn0 = gpu->WININ0 & 0x1F; r->winIn1 = gpu->WININ1 & 0x1F; r->winOut = gpu->WINOUT & 0x1F;
-			r->winSp = (u8)((gpu->WININ0_SPECIAL ? 1 : 0) | (gpu->WININ1_SPECIAL ? 2 : 0) | (gpu->WINOUT_SPECIAL ? 4 : 0));
+			r->winSp = (u8)((gpu->WININ0_SPECIAL ? 1 : 0) | (gpu->WININ1_SPECIAL ? 2 : 0) | (gpu->WINOUT_SPECIAL ? 4 : 0) |
+			                ((gpu->WINOBJ_ENABLED && gpu->WINOBJ_SPECIAL) ? 8 : 0));
 		}
 	}
 	for (int w = 0; w < 2; ++w) {
@@ -1187,7 +1191,7 @@ static bool gxDsBScanlineOutOfScope(GPU *gpu)
 	s_frameExtObjPal = d.ExOBJPalette_Enable;
 	s_frameExtBgPalKnown = true;
 	// Task 9: WIN0/WIN1, BLDCNT effects, semi-transparent OBJ and MASTER_BRIGHT are
-	// now in scope. Still out: a non-empty OBJ window (a sprite-shaped mask). A window
+	// now in scope. A window
 	// combined with brighten/darken is in scope since task winfade: GPU.cpp's
 	// WINDOWED backdrop path tests `blend1 && windowEffect` where `blend1` is stale
 	// state left by whichever layer the PREVIOUS line composited last (not the
@@ -1195,7 +1199,8 @@ static bool gxDsBScanlineOutOfScope(GPU *gpu)
 	// Task kn-perf: an enabled OBJ window whose window sprites have no opaque texel (Kirby
 	// Canvas Curse keeps one transparent 8x16 window sprite up) is exact without the mask:
 	// GPU.cpp's sprWin[] stays 0, so renderline_checkWindows only ever reaches WIN0 / WIN1 /
-	// WINOUT. Its region is never drawn; the frame-end sprite scan bails if a texel is set.
+	// WINOUT. Its region is never drawn. Item 44: a non-empty one is the s_owMask texture
+	// (gxDsBObjWinBuildMask), consulted where no WIN0/WIN1 claims the pixel.
 	if (gpu->WINOBJ_ENABLED) s_frameObjWin = true;
 #ifdef DSB_MUTATE_WINFADE   // mutation: the pre-task-winfade bail
 	if ((gpu->WIN0_ENABLED || gpu->WIN1_ENABLED) && (((gpu->BLDCNT >> 6) & 3) >= 2)) { DSB_WHY("winfade"); return true; }
@@ -2813,41 +2818,112 @@ static GxDsBObjDraw s_objDraws[128];
 static int s_objDrawCount;
 static int gxDsBObjIndexAt(const GxDsBObjDraw &d, int sx, int sy);
 
-// Task kn-perf: true when a plain OBJ-window (Mode 2) sprite has no opaque texel, i.e. GPU.cpp's
-// render_sprite_Win never sets sprWin[] for it (same addressing as an ordinary sprite).
-static bool gxDsBObjWinSpriteEmpty(u16 a0, u16 a2, int w, int h)
+// Item 44: the OBJ window. GPU.cpp's render_sprite_Win ORs every opaque texel of the plain
+// Mode-2 sprites of a line into sprWin[] (same addressing as an ordinary sprite, no priority or
+// palette), only on lines that draw OBJ (spriteRender runs under LayersEnable[4]), and
+// renderline_checkWindows gives a pixel with sprWin set the WINOBJ layers / effect wherever
+// WIN0 and WIN1 do not claim it first. The window sprites of the frame (frame-final OAM, as for
+// every other sprite) are gathered here and rasterized on the CPU into s_owMask, an I4 256x192
+// 0/15 texture; the band plan splits each run outside WIN0/WIN1 into WINOUT (mask's complement)
+// and WINOBJ (mask) draws (gxDsBObjWinMaskOn). Exact: the mask is GPU.cpp's sprWin bit for bit,
+// sampled 1:1 by a screen-position texgen and TEV-multiplied in as 0 or 255.
+static GxDsBObjDraw s_owSpr[128];
+static int s_owSprN = 0;
+static bool s_owAny = false;            // this frame's mask has a set texel
+static GXMaskTarget s_owMask;           // texData: the I4 texels (texFmt unused: never an EFB copy)
+static bool s_owMaskInit = false;
+static int s_owRow0 = 0, s_owRow1 = 0;  // 8-line tile rows the mask has set texels in, [s_owRow0, s_owRow1)
+enum { kOwTileRowBytes = (kDsBScreenW / 8) * 32 };   // I4: 8x8-texel tiles of 32 bytes
+
+// Rasterizes s_owSpr[] into s_owMask (GPU.cpp's sprWin for every line) and sets s_owAny;
+// false if the texture cannot be allocated.
+// Clears only the tile rows the previous frame set. CPU-side; the GPU's last read of the
+// texture (this engine's previous frame) is behind the entry gxFenceWait.
+static bool gxDsBObjWinBuildMask()
 {
-#ifdef DSB_MUTATE_OBJWINEMPTY   // mutation: every window sprite counts as empty
-	return true;
+	s_owAny = false;
+	if (!s_owSprN && s_owRow0 == s_owRow1) return true;
+	if (!s_owMaskInit) {
+		const u32 sz = GX_GetTexBufferSize(kDsBScreenW, kDsBScreenH, GX_TF_I4, GX_FALSE, 0);
+		s_owMask.texData = memalign(32, sz);
+		if (!s_owMask.texData) return false;
+		memset(s_owMask.texData, 0, sz);
+		s_owMask.width = kDsBScreenW; s_owMask.height = kDsBScreenH; s_owMask.texFmt = GX_TF_I4;
+		GX_InitTexObj(&s_owMask.texObj, s_owMask.texData, kDsBScreenW, kDsBScreenH, GX_TF_I4, GX_CLAMP, GX_CLAMP, GX_FALSE);
+		GX_InitTexObjFilterMode(&s_owMask.texObj, GX_NEAR, GX_NEAR);
+		s_owMaskInit = true;
+	}
+	u8 *const tex = (u8 *)s_owMask.texData;
+	int fl0 = s_owRow0, fl1 = s_owRow1;
+	if (s_owRow1 > s_owRow0) memset(tex + s_owRow0 * kOwTileRowBytes, 0, (s_owRow1 - s_owRow0) * kOwTileRowBytes);
+	s_owRow0 = s_owRow1 = 0;
+	GPU *gpu = GXDS_SCREEN.gpu;
+	const bool oneDim = (gpu->spriteRenderMode == GPU::SPRITE_1D);
+	int ylo = kDsBScreenH, yhi = 0;
+#ifndef DSB_MUTATE_OBJWINEMPTY   // mutation: every window sprite counts as empty (no mask texel)
+	for (int i = 0; i < s_owSprN; ++i) {
+		const GxDsBObjDraw &d = s_owSpr[i];
+		const int rowBytes = d.depth ? 8 : 4;
+		const int sx0 = std::max((int)d.x, 0), sx1 = std::min(d.x + (int)d.w, kDsBScreenW);
+		const int sy0 = std::max((int)d.y, 0), sy1 = std::min(d.y + (int)d.h, kDsBScreenH);
+		for (int sy = sy0; sy < sy1; ++sy) {
+			int y = sy - d.y;
+			if (d.vflip) y = d.h - 1 - y;
+			// gxDsBObjIndexAt's row address (GPU.cpp maps once per sprite row too)
+			const u8 *src = oneDim
+				? (const u8 *)MMU_gpu_map(gpu->sprMem + ((u32)d.tileIndex << gpu->sprBoundary) + (u32)(y >> 3) * (u32)d.w * rowBytes + (u32)(y & 7) * rowBytes)
+				: (const u8 *)MMU_gpu_map(gpu->sprMem + ((u32)d.tileIndex << 5) + ((u32)(y >> 3) << 10) + (u32)(y & 7) * rowBytes);
+			u8 *trow = tex + (sy >> 3) * kOwTileRowBytes + (sy & 7) * 4;
+			bool set = false;
+			for (int sx = sx0; sx < sx1; ++sx) {
+				int x = sx - d.x;
+				if (d.hflip) x = d.w - 1 - x;
+				int v;
+				if (d.depth) v = src[(x & 7) + ((x & 0xFFF8) << 3)];
+				else { const int x1 = x >> 1; const u8 b = src[(x1 & 3) + ((x1 & 0xFFFC) << 3)]; v = (x & 1) ? (b >> 4) : (b & 0xF); }
+				if (!v) continue;
+				trow[(sx >> 3) * 32 + ((sx & 7) >> 1)] |= (u8)((sx & 1) ? 0x0F : 0xF0);
+				set = true;
+			}
+			if (set) { if (sy < ylo) ylo = sy; if (sy >= yhi) yhi = sy + 1; }
+		}
+	}
 #endif
-	GxDsBObjDraw d;
-	memset(&d, 0, sizeof(d));
-	d.w = (u16)w; d.h = (u16)h;
-	d.depth = ((a0 >> 13) & 1) != 0;
-	d.tileIndex = (u16)(a2 & 0x3FF);
-	for (int y = 0; y < h; ++y)
-		for (int x = 0; x < w; ++x)
-			if (gxDsBObjIndexAt(d, x, y)) return false;
+	if (yhi > ylo) {
+		s_owAny = true;
+		s_owRow0 = ylo >> 3; s_owRow1 = (yhi + 7) >> 3;
+		if (fl1 <= fl0) { fl0 = s_owRow0; fl1 = s_owRow1; }
+		else { fl0 = std::min(fl0, s_owRow0); fl1 = std::max(fl1, s_owRow1); }
+	}
+	if (fl1 > fl0) DCFlushRange(tex + fl0 * kOwTileRowBytes, (fl1 - fl0) * kOwTileRowBytes);
 	return true;
 }
 
-// Scans Engine B's OAM (MMU.ARM9_OAM + 0x400) for this frame's drawable,
-// in-scope sprites. Mirrors GPU.cpp's _spriteRender()/compute_sprite_vars()
-// field decode exactly -- including that RotScale==2 is the OBJ-disable
-// encoding (skip, not a bail) while RotScale 1/3 are rot/scale (out of
-// scope), and that a Y >= 192 is reinterpreted as a signed 8-bit offset.
-// OAM words are read with T1ReadWord rather than through GPU.h's `OAM`
-// struct on purpose: that struct needs GPU.cpp's WORDS_BIGENDIAN word
-// rotations to be read correctly, whereas T1ReadWord already reads the
-// little-endian DS-native OAM bytes directly on either host endianness
-// (the same choice gx_gba_render.cpp makes for GBA OAM).
-//
-// Returns false if any sprite that would actually be drawn uses a feature
-// outside this phase's scope, in which case the whole frame bails.
+// The OBJ-window split of one draw: mm 1 = only where the mask is set (WINOBJ), 2 = only where
+// it is not (WINOUT). `stage` = the TEV stages the draw's own wiring uses (1, or 2 for
+// gxDsBTevAlphaAB); the mask multiplies colour and alpha by 0 or 255 after them, so a masked-off
+// texel is alpha 0 under every blend mode this file uses (SRCALPHA or the premultiplied ONE).
+static void gxDsBObjWinMaskOn(int mm, int stage)
+{
+	static const Mtx kScreenToUv = { { 1.0f / kDsBScreenW, 0, 0, 0 }, { 0, 1.0f / kDsBScreenH, 0, 0 }, { 0, 0, 1, 0 } };
+	GX_LoadTexMtxImm(const_cast<f32 (*)[4]>(kScreenToUv), GX_TEXMTX9, GX_MTX2x4);
+	GX_SetNumTexGens(2);
+	GX_SetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_POS, GX_TEXMTX9);
+	if (mm == 1) gxMaskApply(&s_owMask, (u8)stage, GX_TEXMAP4, GX_TEXCOORD1);
+	else gxMaskApplyInverse(&s_owMask, (u8)stage, GX_TEXMAP4, GX_TEXCOORD1);
+	GX_SetNumTevStages((u8)(stage + 1));
+}
+static void gxDsBObjWinMaskOff(int stage)
+{
+	GX_SetNumTevStages((u8)stage);
+	GX_SetNumTexGens(1);
+}
+
 static bool gxDsBCollectVisibleObj()
 {
 	u8 *const oam = MMU.ARM9_OAM + kDsBOamOff;
 	s_objDrawCount = 0;
+	s_owSprN = 0;
 
 	for (int i = 0; i < 128; ++i) {
 		u32 off = (u32)i * 8;
@@ -2894,17 +2970,23 @@ static bool gxDsBCollectVisibleObj()
 		// wrap isn't worth a quad split, so bail on it.
 		if (sprY >= 0 && sprY + boxH > 256) { DSB_WHY("objwrap"); return false; }
 		// Mode 2 (OBJ window) sprites only ever write GPU.cpp's sprWin[]
-		// mask, which is read exclusively when WINOBJ_ENABLED -- and this
-		// file already bails the frame for that (gxDsBScanlineOutOfScope).
-		// With the OBJ window off they draw no pixels and take no part in
-		// prioTab, so skipping them is exact, not a shortcut.
+		// mask, which is read exclusively when WINOBJ_ENABLED (item 44:
+		// s_owMask). With the OBJ window off they draw no pixels and take
+		// no part in prioTab, so skipping them is exact, not a shortcut.
 		// (An AFFINE Mode-2 sprite is different: GPU.cpp's rot/scale branch
 		// has no Mode-2 special case and draws its texels as ordinary pixels
 		// tagged type 2, a path this file has no model for -> bail.)
 		if (mode == 2 && !affine) {
-			// Task kn-perf: ... unless the OBJ window is on (s_frameObjWin), where only an empty one
-			// is in scope (see gxDsBScanlineOutOfScope).
-			if (s_frameObjWin && !gxDsBObjWinSpriteEmpty(a0, a2, w, h)) { DSB_WHY("objwin"); return false; }
+			// Item 44: ... unless the OBJ window is on (s_frameObjWin): then it is a mask sprite.
+			if (s_frameObjWin) {
+				GxDsBObjDraw &d = s_owSpr[s_owSprN++];
+				memset(&d, 0, sizeof(d));
+				d.x = (s16)sprX; d.y = (s16)sprY; d.w = (u16)w; d.h = (u16)h;
+				d.hflip = ((a1 >> 12) & 1) != 0; d.vflip = ((a1 >> 13) & 1) != 0;
+				d.depth = ((a0 >> 13) & 1) != 0;
+				d.tileIndex = (u16)(a2 & 0x3FF);
+				d.oamIndex = (u8)i;
+			}
 			continue;
 		}
 		// Mode 1 (semi-transparent) blends against the layer beneath
@@ -3574,8 +3656,9 @@ struct GxDsBSlab { s16 y0, y1; u8 nrun; GxDsBRun run[10]; };
 struct GxDsBBandPlan {
 	u8 nslab;
 	GxDsBSlab slab[10];
-	GxDsBCfg cfg[3];       // 0 = outside all windows (or "no windows"), 1 = WIN1, 2 = WIN0
-	u8 cfgUsed;            // bit c: some run uses cfg c
+	GxDsBCfg cfg[4];       // 0 = outside all windows (or "no windows"), 1 = WIN1, 2 = WIN0, 3 = OBJ window
+	u8 cfgUsed;            // bit c: some run uses cfg c (bit 3: objWin)
+	bool objWin;           // item 44: every cfg-0 run is split by s_owMask into cfg 0 (outside) and cfg 3 (inside)
 	u8 mode, t1, t2, eva, evb, evy;
 	u8 fadeBg, fadeObj;    // BGs / OBJ that need their faded variant in this band
 	u8 fade3d;             // task 13 (Engine A): the 3D layer needs its faded variant in this band
@@ -3584,7 +3667,7 @@ struct GxDsBBandPlan {
 	                       // 3D slot is a MIX in this region -> two-pass mask-and-discard draw instead
 	                       // of the single-pass draw (see gxDsBBuildUnder3DMask / the bg==0+r.bg3d branch
 	                       // of gxDsBDrawBgLayer)
-	u8 blendLive[3];       // per cfg, slot-indexed (BG b -> bit b, OBJ tier p -> bit 4+p): items that really alpha-blend
+	u8 blendLive[4];       // per cfg, slot-indexed (BG b -> bit b, OBJ tier p -> bit 4+p): items that really alpha-blend
 	u8 tierHas, tierSemi;  // bit p: a sprite / a semi-transparent sprite of priority p touches this band
 	bool backdropFade;
 	bool backdropWinFade;  // task winfade: windows + brighten/darken -> backdrop faded per line/region (s_bdB1)
@@ -3677,6 +3760,16 @@ static void gxDsBBuildRegions(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandP
 			p.cfgUsed |= (u8)(1 << c);
 		}
 	}
+	// Item 44: GPU.cpp tests sprWin after WIN0/WIN1 and before WINOUT, i.e. inside the cfg-0 runs
+	// only, and sets it only on lines that draw OBJ.
+	p.objWin = false;
+#ifndef DSB_MUTATE_OBJWINMASK   // mutation: the mask is ignored (WINOUT outside WIN0/WIN1); lz_c32 must differ
+	if ((r.winEn & 4) && r.objEnable && s_owAny && (p.cfgUsed & 1)) {
+		p.objWin = true;
+		p.cfg[3].mask = r.winObj; p.cfg[3].effect = (r.winSp >> 3) & 1;
+		p.cfgUsed |= 8;
+	}
+#endif
 }
 
 // What BLDCNT asks of `layer` (0-3 BG, 4 OBJ) in window region `c`.
@@ -3742,7 +3835,7 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 	p.fade3d = 0;
 	p.fade3dCfg = 0;
 	p.mask3dCfg = 0;
-	p.blendLive[0] = p.blendLive[1] = p.blendLive[2] = 0;
+	p.blendLive[0] = p.blendLive[1] = p.blendLive[2] = p.blendLive[3] = 0;
 	p.tierHas = p.tierSemi = 0;
 	for (int i = 0; i < s_objDrawCount; ++i) {
 		const GxDsBObjDraw &d = s_objDraws[i];
@@ -3760,8 +3853,11 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 	// (gxDsBDrawBackdropWinFade).
 	p.backdropWinFade = p.windows && p.mode >= 2;
 
+	// Item 44: the colour effect is chosen per run, not per pixel; the OBJ window's and WINOUT's
+	// must agree wherever an effect is on (semi-transparent OBJ ignore it).
+	if (p.objWin && p.mode != 0 && p.cfg[3].effect != p.cfg[0].effect) { DSB_WHY("objwinfx"); return false; }
 	bool needOverlapCheck = false, anyLive = false;
-	for (int c = 0; c < 3; ++c) {
+	for (int c = 0; c < 4; ++c) {
 		if (!((p.cfgUsed >> c) & 1)) continue;
 		const GxDsBCfg &cf = p.cfg[c];
 		u8 under = 0x20; // the backdrop is always beneath everything
@@ -3897,6 +3993,8 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 			}
 		}
 	}
+	// Item 44: the two-pass 3D draw has no OBJ-window split (it uses the mask stage itself).
+	if (p.objWin && (p.mask3dCfg & 9)) { DSB_WHY("objwin3d"); return false; }
 	// Task gxfast-perf: EVA+EVB != 16 has no SRCALPHA/INVSRCALPHA form; GxFast draws it
 	// with the two-stage premultiplied blend (gxDsBTevAlphaAB), GxAccurate bails.
 	if (anyLive && (int)p.eva + (int)p.evb != 16 && !gxRenderModeIsFast()) {
@@ -4123,76 +4221,107 @@ static void gxDsBBuildUnder3DMask(int b, const GxDsBBandRegs &r, const GxDsBBand
 static void gxDsA3dDrawBandTwoPass(const GxDsA3dTex &tB, int hofs, int y0, int y1);
 #endif
 
+// Item 44: the draws one run needs. A cfg-0 run of a band with the OBJ window split is drawn
+// twice, as cfg 0 outside the mask (mv 2) and as cfg 3 inside it (mv 1); otherwise once, as
+// its own cfg, unmasked (mv 0). Returns the count.
+static inline int gxDsBObjWinSplit(const GxDsBBandPlan &p, const GxDsBRun &ru, u8 cv[2], u8 mv[2])
+{
+	if (!p.objWin || ru.cfg != 0) { cv[0] = ru.cfg; mv[0] = 0; return 1; }
+	cv[0] = 0; mv[0] = 2; cv[1] = 3; mv[1] = 1;
+	return 2;
+}
+
 static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBBandPlan &p, int y0, int y1)
 {
 	for (int si = 0; si < p.nslab; ++si) {
 		const GxDsBSlab &sl = p.slab[si];
 		for (int ri = 0; ri < sl.nrun; ++ri) {
 			const GxDsBRun &ru = sl.run[ri];
-			const GxDsBCfg &cf = p.cfg[ru.cfg];
-			if (!((cf.mask >> bg) & 1)) continue;
-			bool fade, want;
-			gxDsBResolveFx(p, cf, bg, false, fade, want);
+			u8 cv[2], mv[2];
+			int key[2];
+			const int nv = gxDsBObjWinSplit(p, ru, cv, mv);
+			for (int v = 0; v < nv; ++v) {
+				const GxDsBCfg &cf = p.cfg[cv[v]];
+				key[v] = -1;
+				if (!((cf.mask >> bg) & 1)) continue;
+				bool fade, want;
+				gxDsBResolveFx(p, cf, bg, false, fade, want);
+				key[v] = (bg == 0 && r.bg3d) ? (((p.fade3dCfg >> cv[v]) & 1) | (((p.mask3dCfg >> cv[v]) & 1) << 1))
+				                             : ((fade ? 1 : 0) | ((want && ((p.blendLive[cv[v]] >> bg) & 1)) ? 2 : 0));
+			}
+			const int nd = (nv == 2 && key[0] >= 0 && key[0] == key[1]) ? 1 : nv;   // same draw on both sides: unmasked
+			if (nd == 1) mv[0] = 0;
+			for (int v = 0; v < nd; ++v) {
+				if (key[v] < 0) continue;
+				const int c = cv[v], mm = mv[v];
+				const GxDsBCfg &cf = p.cfg[c];
+				bool fade, want;
+				gxDsBResolveFx(p, cf, bg, false, fade, want);
 #if GXDS_CORE == 0
-			if (bg == 0 && r.bg3d) {   // task 13: the 3D layer (never alpha-blended by BLDCNT)
-				if ((p.mask3dCfg >> ru.cfg) & 1) {   // task 13d: mixed under -> two-pass draw
-					// Task 13d-bg13only (2026-09-22) bisection points, inert unless defined,
-					// left in place for whoever picks this back up (Task
-					// 13d-bg13only): DSA_MASK3D_BISECT_SKIP skips
-					// gxDsBBuildUnder3DMask()+gxDsA3dDrawBandTwoPass() entirely (proved bad=0 on
-					// a3_c25); DSA_MASK3D_BISECT_SKIP_DRAW keeps the mask build but skips the
-					// two-pass draw call (also bad=0 -- mask build is NOT the corruptor);
-					// DSA_MASK3D_BISECT_NOPASSA/NOPASSB (in gxDsA3dDrawTwoPassQuad below) isolate
-					// pass A as the actual corruptor (pass A alone reproduces the FULL bad=57/60,
-					// pass B alone is bad=0); DSA_MASK3D_BISECT_PASSA_NOCOLOR/_NOALPHA (also below)
-					// found GX_SetColorUpdate(GX_FALSE) around pass A's own draw call alone makes
-					// a3_c25 bad=0 again, even though the real alpha data feeding that draw is
-					// independently proven all-zero (scandbg/alphatexdbg stats) -- i.e. pass A's
-					// GX_BM_BLEND draw is NOT behaving as the mathematical no-op its own alpha=0
-					// implies. None of these are defined by default, so the shipped (gated-off)
-					// behaviour is unchanged.
+				if (bg == 0 && r.bg3d) {   // task 13: the 3D layer (never alpha-blended by BLDCNT)
+					if ((p.mask3dCfg >> c) & 1) {   // task 13d: mixed under -> two-pass draw
+						// Task 13d-bg13only (2026-09-22) bisection points, inert unless defined,
+						// left in place for whoever picks this back up (Task
+						// 13d-bg13only): DSA_MASK3D_BISECT_SKIP skips
+						// gxDsBBuildUnder3DMask()+gxDsA3dDrawBandTwoPass() entirely (proved bad=0 on
+						// a3_c25); DSA_MASK3D_BISECT_SKIP_DRAW keeps the mask build but skips the
+						// two-pass draw call (also bad=0 -- mask build is NOT the corruptor);
+						// DSA_MASK3D_BISECT_NOPASSA/NOPASSB (in gxDsA3dDrawTwoPassQuad below) isolate
+						// pass A as the actual corruptor (pass A alone reproduces the FULL bad=57/60,
+						// pass B alone is bad=0); DSA_MASK3D_BISECT_PASSA_NOCOLOR/_NOALPHA (also below)
+						// found GX_SetColorUpdate(GX_FALSE) around pass A's own draw call alone makes
+						// a3_c25 bad=0 again, even though the real alpha data feeding that draw is
+						// independently proven all-zero (scandbg/alphatexdbg stats) -- i.e. pass A's
+						// GX_BM_BLEND draw is NOT behaving as the mathematical no-op its own alpha=0
+						// implies. None of these are defined by default, so the shipped (gated-off)
+						// behaviour is unchanged.
 #ifndef DSA_MASK3D_BISECT_SKIP
-					if (s_3dMaskBand != b || s_3dMaskCfg != ru.cfg) {
+						if (s_3dMaskBand != b || s_3dMaskCfg != c) {
 #ifdef DSA_RASTERSKIP_STATS
-						++g_gxDs3dAlphaStats.mkN[gxDs3dGeomFrameNeedsAlpha()];
+							++g_gxDs3dAlphaStats.mkN[gxDs3dGeomFrameNeedsAlpha()];
 #endif
-						gxDsBBuildUnder3DMask(b, r, p, ru.cfg, y0, y1);
-						s_3dMaskBand = b; s_3dMaskCfg = ru.cfg;
-						GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
-					}
+							gxDsBBuildUnder3DMask(b, r, p, c, y0, y1);
+							s_3dMaskBand = b; s_3dMaskCfg = c;
+							GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
+						}
 #ifndef DSA_MASK3D_BISECT_SKIP_DRAW
-					const GxDsA3dTex &tB = ((p.fade3dCfg >> ru.cfg) & 1) ? s_3dFx : s_3d;
-					if (tB.valid) {
+						const GxDsA3dTex &tB = ((p.fade3dCfg >> c) & 1) ? s_3dFx : s_3d;
+						if (tB.valid) {
 #ifdef DSA_RASTERSKIP_STATS
-						++g_gxDs3dAlphaStats.tpN[gxDs3dGeomFrameNeedsAlpha()];
+							++g_gxDs3dAlphaStats.tpN[gxDs3dGeomFrameNeedsAlpha()];
 #endif
-						GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
-						gxDsA3dDrawBandTwoPass(tB, (int)r.hofs[0] & 0x1FF, y0, y1);
+							GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
+							gxDsA3dDrawBandTwoPass(tB, (int)r.hofs[0] & 0x1FF, y0, y1);
+						}
+#endif
+#endif
+						continue;
 					}
-#endif
-#endif
+					const bool fx3 = (p.fade3dCfg >> c) & 1;
+					const GxDsA3dTex &t3 = s_3dTexMode ? (fx3 ? s_3dGxFx : s_3dGx) : fx3 ? s_3dFx : s_3d;
+					if (!t3.valid) continue;
+					gxDsBTevReplace();
+					GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
+					if (mm) gxDsBObjWinMaskOn(mm, 1);
+					gxDsA3dDrawBand(t3, (int)r.hofs[0] & 0x1FF, y0, y1);
+					if (mm) gxDsBObjWinMaskOff(1);
 					continue;
 				}
-				const bool fx3 = (p.fade3dCfg >> ru.cfg) & 1;
-				const GxDsA3dTex &t3 = s_3dTexMode ? (fx3 ? s_3dGxFx : s_3dGx) : fx3 ? s_3dFx : s_3d;
-				if (!t3.valid) continue;
-				gxDsBTevReplace();
-				GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
-				gxDsA3dDrawBand(t3, (int)r.hofs[0] & 0x1FF, y0, y1);
-				continue;
-			}
 #endif
-			const bool alpha = want && ((p.blendLive[ru.cfg] >> bg) & 1);
-			const GxDsBBgPlaneCache &pc = fade ? s_bgPlaneFx[bg] : s_bgPlane[bg];
-			if (!pc.valid) continue;
-			const bool ab = alpha && gxDsBAlphaNeedsAB(p);
-			if (ab) gxDsBTevAlphaAB(p.eva, p.evb);
-			else if (alpha) gxDsBTevAlpha(gxDsBAlphaK(p.eva)); else gxDsBTevReplace();
-			if (pc.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&pc.tlutObj), gxDsBBgSlotFor(bg));
-			GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
-			if (r.bgType[bg] == (u8)BGType_Text) gxDsBDrawBgQuad(pc, r, bg, y0, y1);
-			else gxDsBDrawAffineBgQuad(pc, r, bg, y0, y1);
-			if (ab) gxDsBTevAlphaABEnd();
+				const bool alpha = want && ((p.blendLive[c] >> bg) & 1);
+				const GxDsBBgPlaneCache &pc = fade ? s_bgPlaneFx[bg] : s_bgPlane[bg];
+				if (!pc.valid) continue;
+				const bool ab = alpha && gxDsBAlphaNeedsAB(p);
+				if (ab) gxDsBTevAlphaAB(p.eva, p.evb);
+				else if (alpha) gxDsBTevAlpha(gxDsBAlphaK(p.eva)); else gxDsBTevReplace();
+				if (pc.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&pc.tlutObj), gxDsBBgSlotFor(bg));
+				GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
+				if (mm) gxDsBObjWinMaskOn(mm, ab ? 2 : 1);
+				if (r.bgType[bg] == (u8)BGType_Text) gxDsBDrawBgQuad(pc, r, bg, y0, y1);
+				else gxDsBDrawAffineBgQuad(pc, r, bg, y0, y1);
+				if (mm) gxDsBObjWinMaskOff(ab ? 2 : 1);
+				if (ab) gxDsBTevAlphaABEnd();
+			}
 		}
 	}
 }
@@ -4236,27 +4365,42 @@ static void gxDsBDrawObjLayer(int prio, const GxDsBBandPlan &p, int y0, int y1)
 			for (int ri = 0; ri < sl.nrun; ++ri) {
 				const GxDsBRun &ru = sl.run[ri];
 				if (d.x >= ru.x1 || d.x + d.boxW <= ru.x0) continue;
-				const GxDsBCfg &cf = p.cfg[ru.cfg];
-				if (!((cf.mask >> 4) & 1)) continue;
-				bool fade, want;
-				gxDsBResolveFx(p, cf, 4, d.semi, fade, want);
-				const bool alpha = want && ((p.blendLive[ru.cfg] >> (4 + prio)) & 1);
-				const GxDsBObjTexSlot &slot = fade ? s_objTexFx[d.oamIndex] : s_objTex[d.oamIndex];
-				if (!slot.valid) continue;
-				const bool ab = alpha && gxDsBAlphaNeedsAB(p);
-				if (ab) gxDsBTevAlphaAB(p.eva, p.evb);
-				else if (alpha) gxDsBTevAlpha(gxDsBAlphaK(p.eva)); else gxDsBTevReplace();
-				if (slot.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&slot.tlutObj), gxDsBObjSlotFor());
-				GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
-				if (d.affine) {
-					gxDsBDrawAffineObj(d, slot);
-				} else {
-					f32 s0 = d.hflip ? 1.0f : 0.0f, s1 = d.hflip ? 0.0f : 1.0f;
-					f32 t0 = d.vflip ? 1.0f : 0.0f, t1 = d.vflip ? 0.0f : 1.0f;
-					gxDsBDrawQuad(const_cast<GXTexObj *>(&slot.texObj), (f32)d.x, (f32)d.y,
-					              (f32)(d.x + d.w), (f32)(d.y + d.h), s0, t0, s1, t1);
+				u8 cv[2], mv[2];
+				int key[2];
+				const int nv = gxDsBObjWinSplit(p, ru, cv, mv);
+				for (int v = 0; v < nv; ++v) {
+					const GxDsBCfg &cf = p.cfg[cv[v]];
+					key[v] = -1;
+					if (!((cf.mask >> 4) & 1)) continue;
+					bool fade, want;
+					gxDsBResolveFx(p, cf, 4, d.semi, fade, want);
+					key[v] = (fade ? 1 : 0) | ((want && ((p.blendLive[cv[v]] >> (4 + prio)) & 1)) ? 2 : 0);
 				}
-				if (ab) gxDsBTevAlphaABEnd();
+				const int nd = (nv == 2 && key[0] >= 0 && key[0] == key[1]) ? 1 : nv;   // same draw on both sides: unmasked
+				if (nd == 1) mv[0] = 0;
+				for (int v = 0; v < nd; ++v) {
+					if (key[v] < 0) continue;
+					const bool fade = (key[v] & 1) != 0, alpha = (key[v] & 2) != 0;
+					const int mm = mv[v];
+					const GxDsBObjTexSlot &slot = fade ? s_objTexFx[d.oamIndex] : s_objTex[d.oamIndex];
+					if (!slot.valid) continue;
+					const bool ab = alpha && gxDsBAlphaNeedsAB(p);
+					if (ab) gxDsBTevAlphaAB(p.eva, p.evb);
+					else if (alpha) gxDsBTevAlpha(gxDsBAlphaK(p.eva)); else gxDsBTevReplace();
+					if (slot.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&slot.tlutObj), gxDsBObjSlotFor());
+					GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
+					if (mm) gxDsBObjWinMaskOn(mm, ab ? 2 : 1);
+					if (d.affine) {
+						gxDsBDrawAffineObj(d, slot);
+					} else {
+						f32 s0 = d.hflip ? 1.0f : 0.0f, s1 = d.hflip ? 0.0f : 1.0f;
+						f32 t0 = d.vflip ? 1.0f : 0.0f, t1 = d.vflip ? 0.0f : 1.0f;
+						gxDsBDrawQuad(const_cast<GXTexObj *>(&slot.texObj), (f32)d.x, (f32)d.y,
+						              (f32)(d.x + d.w), (f32)(d.y + d.h), s0, t0, s1, t1);
+					}
+					if (mm) gxDsBObjWinMaskOff(ab ? 2 : 1);
+					if (ab) gxDsBTevAlphaABEnd();
+				}
 			}
 		}
 	}
@@ -5829,8 +5973,11 @@ static bool gxDsBRenderFrameImpl()
 	// sprite on a line whose DISPCNT OBJ bit is off, so a frame with OBJ off everywhere
 	// draws none, whatever OAM holds (PH parks a bitmap-OBJ grid there on its BG frames).
 	s_objDrawCount = 0;
+	s_owSprN = 0;
 	if (objEnabledAnyBand && !gxDsBCollectVisibleObj())
 		return false;   // (DSB_WHY: objwrap / objwin / objbmpaff / objbmpalpha / objmosaic)
+	// Item 44: before the plan, which only splits a band by the OBJ window if a texel is set.
+	if (!gxDsBObjWinBuildMask()) { DSB_WHY("objwin"); return false; }   // (no memory for the mask)
 
 	// Task 9: plan + validate every band before any GX work or cache mutation,
 	// so a bail is always clean. Brighten/darken planes/sprites are baked into a
@@ -6289,7 +6436,7 @@ static bool gxDsBRenderFrameImpl()
 		const GxDsBBandPlan &pl = s_bandPlan[b];
 		if (pl.windows) s_dsbFrWin = true;
 		if (pl.fadeBg || pl.fadeObj || pl.backdropFade || pl.backdropWinFade) s_dsbFrFade = true;
-		if (pl.blendLive[0] | pl.blendLive[1] | pl.blendLive[2]) s_dsbFrAlpha = true;
+		if (pl.blendLive[0] | pl.blendLive[1] | pl.blendLive[2] | pl.blendLive[3]) s_dsbFrAlpha = true;
 	}
 	for (int i = 0; i < s_objDrawCount; ++i)
 		if (s_objDraws[i].semi) { s_dsbFrSemi = true; break; }

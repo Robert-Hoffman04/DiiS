@@ -79,6 +79,12 @@
 //      0 MOSAIC = 0 (GX handles);  1 MOSAIC = 0x3300, OBJ sizes only (no effect in GPU.cpp: GX handles);
 //      2 MOSAIC = 0x0033 (sprites in 4x4 blocks: GX bails objmosaic);  3 MOSAIC = 0 until line 100, then 0x0033
 //      (mid-frame MOSAIC write: flush, bail).
+//  32  A+B: non-empty OBJ window (item 44: the s_owMask texture). A: window sprites OAM 4 (32x32 16-colour, over
+//      sprite 1) and 5 (over the WIN0 corner); B: OAM 2 (32x32 16-colour, over sprite 1) and 3 (16x16 256-colour,
+//      over the WIN0 corner). WIN0 150..230 x 100..170 = BG1|OBJ; WINOUT = A BG0|BG2|OBJ, B BG0|OBJ; WINOBJ =
+//      A BG1|BG3, B BG1. Per frame (f % 4): 0 plain;  1 window sprites h+v-flipped, WIN0 off, brighten (EVY 8,
+//      1st target BG1|BG3|OBJ|BD) with the effect on in WINOUT and WINOBJ;  2 as 1 with WIN0 on and the WINOBJ
+//      effect off (per-pixel effect: GX bails objwinfx);  3 plain, OBJ off for lines 80..139 (no OBJ window there).
 
 #include <nds.h>
 #include <stdio.h>
@@ -242,6 +248,9 @@ static void setupObjs(void)
 		oamSet(&oamSub, i, 20 + i * 90, 30 + i * 40, i & 1, i & 7, SpriteSize_32x32, SpriteColorFormat_16Color, gfxB, -1, false, false, false, false, false);
 	for (int i = 2; i < 128; i++) oamSub.oamMemory[i].isHidden = true;
 }
+#if LZ_CASE == 32
+static u16 *gfxB8;   // 16x16 256-colour window sprite (sub)
+#endif
 #if LZ_CASE == 30
 static u16 *gfxBz;   // all-zero (transparent) 32x32 16-colour tiles for the empty window sprite
 #endif
@@ -264,6 +273,11 @@ static void hb(void)
 	if ((ff % 5) == 1) { if (L == 79) A_DISPCNT |= (1u << 15); else if (L == 149) A_DISPCNT &= ~(1u << 15); }
 #elif LZ_CASE == 31
 	if ((ff & 3) == 3 && L == 99) { A_MOSAIC = 0x0033; B_MOSAIC = 0x0033; }   // (reset in vblank by main)
+#elif LZ_CASE == 32
+	if ((ff & 3) == 3) {
+		if (L == 79) { A_DISPCNT &= ~(1u << 12); B_DISPCNT &= ~(1u << 12); }
+		else if (L == 139) { A_DISPCNT |= (1u << 12); B_DISPCNT |= (1u << 12); }
+	}
 #elif LZ_CASE == 4
 	if ((ff & 3) == 0 && L == 95) A_DISPCAPCNT = (1u << 31) | (0u << 29) | (3u << 20) | (0u << 18) | (3u << 16) | 16;
 #elif LZ_CASE == 5
@@ -434,6 +448,14 @@ int main(void)
 	for (int i = 0; i < 4; i++) oamMain.oamMemory[i].isMosaic = true;
 	for (int i = 0; i < 2; i++) oamSub.oamMemory[i].isMosaic = true;
 #endif
+#if LZ_CASE == 32
+	gfxB8 = oamAllocateGfx(&oamSub, SpriteSize_16x16, SpriteColorFormat_256Color);
+	for (int i = 0; i < 16 * 16 / 2; i++) {   // (VRAM takes no 8-bit writes)
+		const u8 lo = (hashb(2 * i, 51) % 3) ? 0 : (u8)(1 + hashb(2 * i, 52) % 250);
+		const u8 hi = (hashb(2 * i + 1, 51) % 3) ? 0 : (u8)(1 + hashb(2 * i + 1, 52) % 250);
+		gfxB8[i] = (u16)(lo | (hi << 8));
+	}
+#endif
 #if LZ_CASE == 30
 	gfxBz = oamAllocateGfx(&oamSub, SpriteSize_32x32, SpriteColorFormat_16Color);
 	for (int i = 0; i < 32 * 32 / 4; i++) gfxBz[i] = 0;
@@ -483,6 +505,28 @@ int main(void)
 			B_DISPCNT = d;
 			oamSet(&oamSub, 2, 70, 50, 0, 0, SpriteSize_32x32, SpriteColorFormat_16Color, ph == 0 ? gfxB : gfxBz, -1, false, false, ph == 2, false, false);
 			oamSub.oamMemory[2].blendMode = OBJMODE_WINDOWED;
+		}
+#endif
+#if LZ_CASE == 32
+		{
+			const int ph = f % 4;
+			const bool fx = (ph == 1 || ph == 2), fl = fx;
+			A_WIN0H = (150 << 8) | 230; A_WIN0V = (100 << 8) | 170; B_WIN0H = (150 << 8) | 230; B_WIN0V = (100 << 8) | 170;
+			A_WININ = L_BG1 | L_OBJ; B_WININ = L_BG1 | L_OBJ;
+			const u16 objFx = (ph == 1) ? (1u << 13) : 0;
+			A_WINOUT = (u16)(((L_BG1 | L_BG3) << 8) | objFx | L_BG0 | L_BG2 | L_OBJ | (1u << 5));
+			B_WINOUT = (u16)((L_BG1 << 8) | objFx | L_BG0 | L_OBJ | (1u << 5));
+			A_BLDCNT = fx ? (u16)((2 << 6) | L_BG1 | L_BG3 | L_OBJ | L_BD) : 0; A_BLDY = 8;
+			B_BLDCNT = fx ? (u16)((2 << 6) | L_BG1 | L_OBJ | L_BD) : 0; B_BLDY = 8;
+			u32 da = (A_DISPCNT | (1u << 15) | (1u << 12)) & ~(1u << 13), db = (B_DISPCNT | (1u << 15) | (1u << 12)) & ~(1u << 13);
+			if (ph != 1) { da |= (1u << 13); db |= (1u << 13); }
+			A_DISPCNT = da; B_DISPCNT = db;
+			oamSet(&oamMain, 4, 90, 12, 0, 0, SpriteSize_32x32, SpriteColorFormat_16Color, gfxA, -1, false, false, fl, fl, false);
+			oamSet(&oamMain, 5, 160, 92, 0, 0, SpriteSize_32x32, SpriteColorFormat_16Color, gfxA, -1, false, false, fl, false, false);
+			oamMain.oamMemory[4].blendMode = OBJMODE_WINDOWED; oamMain.oamMemory[5].blendMode = OBJMODE_WINDOWED;
+			oamSet(&oamSub, 2, 96, 56, 0, 0, SpriteSize_32x32, SpriteColorFormat_16Color, gfxB, -1, false, false, fl, fl, false);
+			oamSet(&oamSub, 3, 140, 92, 0, 0, SpriteSize_16x16, SpriteColorFormat_256Color, gfxB8, -1, false, false, false, fl, false);
+			oamSub.oamMemory[2].blendMode = OBJMODE_WINDOWED; oamSub.oamMemory[3].blendMode = OBJMODE_WINDOWED;
 		}
 #endif
 #if LZ_CASE == 31

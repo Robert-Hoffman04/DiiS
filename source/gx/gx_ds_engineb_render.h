@@ -128,8 +128,8 @@
      - Every drawn sprite is a regular OBJ or (task 8) an affine one
        (OAM RotScale 1 = normal box, 3 = double-size box), both in Mode 0.
      - No mosaic on any enabled BG or (task 44: while the MOSAIC BG sizes are
-       non-zero on some line) any drawn sprite, no forced blank, no OBJ
-       window (DISPCNT WinOBJ_Enable). (Extended BG palettes ARE handled since
+       non-zero on some line) any drawn sprite, no forced blank, no affine
+       OBJ-window sprite (item 44: the plain OBJ window is a mask texture). (Extended BG palettes ARE handled since
        task 8: 256-colour text BGs and the 256x16 extended-affine flavour, nothing
        else -- see "Extended BG palettes" below; extended OBJ palettes since task
        11, see "Native CI4/CI8 + TLUT".)
@@ -245,7 +245,7 @@
        windows fades by the region's effect bit alone (renderline_checkWindows
        overwrites the BG0 1st-target seed), also reproduced.
        -DDSB_MUTATE_WINFADE restores the old "winfade" bail.
-     - Still bails: OBJ window; mosaic (BG and OBJ; OBJ narrowed by task 44); two bands
+     - Still bails: mosaic (BG and OBJ; OBJ narrowed by task 44); two bands
        needing different (mode, EVY) fade variants ("fadekeys").
      - Two big-endian bugs in the CPU reference's backdrop were fixed on the way
        (GPU.cpp GPU_RenderLine_layer): the brighten/darken backdrop fill indexed
@@ -493,11 +493,12 @@ struct GxDsBBandRegs {
 	// frame-region with no window at all, so an unused register being rewritten
 	// does not spawn a needless band boundary.
 	u16 bldcnt;       // BLDCNT & 0x3FFF (effect field, 1st-target bits 0-5, 2nd-target bits 8-13)
-	u8  winEn;        // bit0 WIN0 enabled, bit1 WIN1 enabled, bit2 OBJ window enabled (only an empty one is in scope)
+	u8  winEn;        // bit0 WIN0 enabled, bit1 WIN1 enabled, bit2 OBJ window enabled (item 44: a mask texture)
 	u8  win0h0, win0h1, win0v0, win0v1;   // WIN0 X1/X2/Y1/Y2 as GPU.cpp stores them (0 if disabled)
 	u8  win1h0, win1h1, win1v0, win1v1;
 	u8  winIn0, winIn1, winOut;           // 5-bit layer-enable masks (BG0-3, OBJ)
-	u8  winSp;        // bit0 WININ0 effect, bit1 WININ1 effect, bit2 WINOUT effect
+	u8  winObj;       // WINOUT bits 8-12 (the OBJ window's layers); 0 unless the OBJ window is on
+	u8  winSp;        // bit0 WININ0 effect, bit1 WININ1 effect, bit2 WINOUT effect, bit3 OBJ window effect
 	u8  bg3d;         // task 13: Engine A only -- DISPCNT.BG0_3D (BG0 is the 3D layer this band); always 0 for Engine B
 	u8  eva, evb;     // BLDALPHA EVA/EVB (already clamped to 16 by GPU.h)
 	u8  evy;          // BLDY EVY (already clamped to 16); 0 unless the effect is brighten/darken
