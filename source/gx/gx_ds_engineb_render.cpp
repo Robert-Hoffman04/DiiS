@@ -79,14 +79,15 @@ void gxDsLazyIoWriteSlow(u32 adr, u32 size)
 				const bool seg = (off < 0x10 || off >= 0x50);
 #endif
 				const u32 reload = latch ? (1u << (((off >> 2) & 1) + (off >= 0x38 ? 2 : 0))) : 0u;
-				if (seg && ((adr & 0x1000u) ? gxDsEngineBLazySegWrite(reload) : gxDsEngineALazySegWrite(reload)))
+				const bool scroll = off >= 0x10 && off < 0x20;
+				if (seg && ((adr & 0x1000u) ? gxDsEngineBLazySegWrite(reload, scroll) : gxDsEngineALazySegWrite(reload, scroll)))
 					return;
 			} else if (off < 4) {
 				// Task 2d-bails-3: DISPCNT, a segment too (with GPU_setVideoProp's derived state).
 #ifdef DSLZ_STATS
 				if (adr & 0x1000u) gxDsEngineBLazyStatDc(); else gxDsEngineALazyStatDc();
 #endif
-				if ((adr & 0x1000u) ? gxDsEngineBLazySegWrite(0) : gxDsEngineALazySegWrite(0))
+				if ((adr & 0x1000u) ? gxDsEngineBLazySegWrite(0, false) : gxDsEngineALazySegWrite(0, false))
 					return;
 			}
 #ifdef DSLZ_STATS

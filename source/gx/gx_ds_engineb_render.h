@@ -578,9 +578,10 @@ void gxDsLazyVramRemapped();   // MMU_VRAMmapControl: a bank was (re)mapped, rec
 void gxDsEngineALazyBarrier(int data);
 void gxDsEngineBLazyBarrier(int data);
 // Task 2d-bails-1/-2: BGxCNT / scroll / affine / window / colour-effect register write (`reload` = BGxX/BGxY
-// latches it reloads); true = absorbed as a pending-line segment (no flush).
-bool gxDsEngineALazySegWrite(u32 reload);
-bool gxDsEngineBLazySegWrite(u32 reload);
+// latches it reloads; `scroll`: the write only touches the scroll registers 0x10-0x1F); true = absorbed
+// as a pending-line segment (no flush).
+bool gxDsEngineALazySegWrite(u32 reload, bool scroll);
+bool gxDsEngineBLazySegWrite(u32 reload, bool scroll);
 #ifdef DSLZ_STATS
 void gxDsEngineALazyStatIo(u32 off);
 void gxDsEngineBLazyStatIo(u32 off);

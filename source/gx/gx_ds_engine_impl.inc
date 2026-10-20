@@ -344,6 +344,22 @@ struct GxDsLzRegSeg {
 enum { kLzMaxRegSegs = 4 };
 static GxDsLzRegSeg s_lzSeg[kLzMaxRegSegs];
 static int s_lzSegN = 0;
+// Task kn-perf: a write that only touches the scroll registers (0x10-0x1F; DeSmuME derives nothing
+// from them) is saved as a compact entry instead: its line, reloads and the 16 scroll bytes. Its
+// full state is that of the next full segment (or the flush-time state) with those scroll bytes,
+// since only scroll bytes change between the two (a non-scroll write merged into a compact entry's
+// line converts it to a full segment first). NSMB rewrites BG1HOFS every line (HDMA), which used to
+// hit the 4-segment cap and render all 192 Engine A lines on the CPU although GX handles the frame.
+// s_lzEnt lists every segment in line order; full = index into s_lzSeg, or -1 for a compact one.
+struct GxDsLzSegEnt {
+	s16 line;
+	s8 full;
+	u8 reload;
+	u8 scr[16];                        // IO 0x10-0x1F (compact entries)
+};
+enum { kLzMaxSegEnts = 192 };
+static GxDsLzSegEnt s_lzEnt[kLzMaxSegEnts];
+static int s_lzEntN = 0;
 static u8 s_lzSegReloadPend = 0;   // latches reloaded by absorbed writes since the last segment was saved
 static u8 s_lzAffReloadHook = 0;   // ... since the last scanline hook (see gxDsLzAffHook)
 static s32 s_lzAffRun[2][2];       // BG2/BG3 latch (x, y) the eager pass would have at line s_lzSeen
@@ -1408,26 +1424,35 @@ static void gxDsLzFlush(int why)
 		else if (why == 2) s_lzStFlushBailLines += n; else s_lzStFlushOosLines += n;
 #endif
 		(void)why; (void)n;
-		if (s_lzSegN == 0) {
+		if (s_lzEntN == 0) {
 			while (s_lzRendered < s_lzSeen) {
 				GPU_RenderLine(&GXDS_SCREEN, (u16)s_lzRendered, false);
 				++s_lzRendered;
 			}
 		} else {
-			// Task 2d-bails-1: per-segment register state (see GxDsLzRegSeg).
+			// Task 2d-bails-1: per-segment register state (see GxDsLzRegSeg / GxDsLzSegEnt).
 			GxDsLzRegSeg now;
 			gxDsLzSegSave(&now, s_lzSeen);
 			now.reload = s_lzSegReloadPend;
+			// the full state each entry borrows: its own, or the next full segment's / `now` (compact)
+			const GxDsLzRegSeg *src[kLzMaxSegEnts];
+			for (int k = s_lzEntN - 1; k >= 0; --k)
+				src[k] = s_lzEnt[k].full >= 0 ? &s_lzSeg[s_lzEnt[k].full] : (k + 1 < s_lzEntN ? src[k + 1] : &now);
+			u8 *io = MMU.ARM9_REG + GXDS_CORE * 0x1000;
 			int si = 0, applied = -1;
 			while (s_lzRendered < s_lzSeen) {
-				while (si < s_lzSegN && s_lzRendered >= s_lzSeg[si].line) ++si;
+				while (si < s_lzEntN && s_lzRendered >= s_lzEnt[si].line) ++si;
 				if (si != applied) {
 #ifndef DSB_MUTATE_LZSEG   // mutation: render every pending line with the current (frame-later) state
-					const GxDsLzRegSeg *sg = si < s_lzSegN ? &s_lzSeg[si] : &now;
+					const GxDsLzRegSeg *sg = si < s_lzEntN ? src[si] : &now;
+					const u32 rl = si < s_lzEntN ? s_lzEnt[si].reload : now.reload;
 #ifdef DSB_MUTATE_LZAFF
 					gxDsLzSegApply(sg, applied < 0 ? 0xFu : 0u);
 #else
-					gxDsLzSegApply(sg, applied < 0 ? 0xFu : sg->reload);
+					gxDsLzSegApply(sg, applied < 0 ? 0xFu : rl);
+#endif
+#ifndef DSLZ_MUTATE_SCRSEG   // mutation: compact entries keep the borrowed (later) scroll bytes
+					if (si < s_lzEntN && s_lzEnt[si].full < 0) memcpy(io + 0x10, s_lzEnt[si].scr, 16);
 #endif
 #endif
 					applied = si;
@@ -1438,9 +1463,9 @@ static void gxDsLzFlush(int why)
 #ifndef DSB_MUTATE_LZSEG
 			// the current state (where `now` was not reached, i.e. its range is empty: its reloads too;
 			// otherwise it is in place and the latches have advanced from it)
-			if (applied != s_lzSegN) gxDsLzSegApply(&now, now.reload);
+			if (applied != s_lzEntN) gxDsLzSegApply(&now, now.reload);
 #endif
-			s_lzSegN = 0;
+			s_lzSegN = 0; s_lzEntN = 0;
 		}
 	}
 	s_lzSegReloadPend = 0; s_lzAffReloadHook = 0;   // nothing pending: the hook reads the live latch
@@ -1472,29 +1497,56 @@ void GXDS_API(LazyBarrier)(int data)
 // `reload` = the reference-point latches the write reloads (GxDsLzRegSeg::reload bits). Returns
 // true when it was absorbed as a new pending-line segment (no flush needed); false = the caller
 // takes the ordinary register barrier.
-bool GXDS_API(LazySegWrite)(u32 reload)
+bool GXDS_API(LazySegWrite)(u32 reload, bool scroll)
 {
 #if GXDS_LAZY_COMPILED && !defined(DSLZ_MUTATE_NOBARRIER)
 	if (s_lzFlushing || s_lzSeen <= s_lzRendered)
 		return false;                                  // nothing pending: the barrier is a no-op anyway
-	if (s_lzSegN > 0 && s_lzSeg[s_lzSegN - 1].line == s_lzSeen) {
+	if (s_lzEntN > 0 && s_lzEnt[s_lzEntN - 1].line == s_lzSeen) {
+		GxDsLzSegEnt &e = s_lzEnt[s_lzEntN - 1];
+		if (!scroll && e.full < 0) {
+			// Task kn-perf: a non-scroll write after a compact entry's write at the same line: make it a
+			// full segment. Only scroll writes have landed since it was saved, so its state is the
+			// current one with the saved scroll bytes.
+			if (s_lzSegN >= kLzMaxRegSegs) {
+#ifdef DSLZ_STATS
+				++s_lzStSegCap;
+#endif
+				return false;
+			}
+			GxDsLzRegSeg &sg = s_lzSeg[s_lzSegN];
+			gxDsLzSegSave(&sg, e.line);
+			memcpy(sg.io + (0x10 - 0x08), e.scr, 16);
+			sg.reload = e.reload;
+			e.full = (s8)s_lzSegN++;
+		}
 		s_lzSegReloadPend |= (u8)reload; s_lzAffReloadHook |= (u8)reload;
 		return true;                                   // another write before the next line: the saved state already precedes it
 	}
-	if (s_lzSegN >= kLzMaxRegSegs) {
+	if (s_lzEntN >= kLzMaxSegEnts || (!scroll && s_lzSegN >= kLzMaxRegSegs)) {
 #ifdef DSLZ_STATS
 		++s_lzStSegCap;
 #endif
 		return false;
 	}
-	gxDsLzSegSave(&s_lzSeg[s_lzSegN], s_lzSeen);
-	s_lzSeg[s_lzSegN++].reload = s_lzSegReloadPend;   // the reloads at its start (the previous write's)
+	GxDsLzSegEnt &e = s_lzEnt[s_lzEntN++];
+	e.line = (s16)s_lzSeen;
+	e.reload = s_lzSegReloadPend;                      // the reloads at its start (the previous write's)
+	if (scroll) {
+		e.full = -1;
+		memcpy(e.scr, MMU.ARM9_REG + GXDS_CORE * 0x1000 + 0x10, 16);
+	} else {
+		gxDsLzSegSave(&s_lzSeg[s_lzSegN], s_lzSeen);
+		s_lzSeg[s_lzSegN].reload = e.reload;
+		e.full = (s8)s_lzSegN++;
+	}
 	s_lzSegReloadPend = (u8)reload; s_lzAffReloadHook |= (u8)reload;
 #ifdef DSLZ_STATS
 	++s_lzStRegSeg;
 #endif
 	return true;
 #else
+	(void)scroll;
 	return false;
 #endif
 }
@@ -1534,7 +1586,7 @@ bool GXDS_API(LazyPending)()
 
 static void gxDsLzReset()
 {
-	s_lzOn = false; s_lzRendered = 0; s_lzSeen = 0; s_lzFlushing = false; s_lzDataHit = false; s_lzSegN = 0;
+	s_lzOn = false; s_lzRendered = 0; s_lzSeen = 0; s_lzFlushing = false; s_lzDataHit = false; s_lzSegN = 0; s_lzEntN = 0;
 	s_lzSegReloadPend = 0; s_lzAffReloadHook = 0;
 	g_gxDsLazyPend &= ~(1u << GXDS_CORE);
 	g_gxDsLazyOn &= ~(1u << GXDS_CORE);
@@ -1552,7 +1604,7 @@ static void gxDsLzDiscard()
 #ifndef DSLZ_MUTATE_NODISCARD   // mutation check: skip the side-effect replay (lz_c24 must then differ)
 	BGxPARMS *pp[2] = { &GXDS_SCREEN.gpu->dispx_st->dispx_BG2PARMS, &GXDS_SCREEN.gpu->dispx_st->dispx_BG3PARMS };
 	const s32 live[2][2] = { { pp[0]->BGxX, pp[0]->BGxY }, { pp[1]->BGxX, pp[1]->BGxY } };
-	const bool segs = s_lzSegN > 0 || s_lzSegReloadPend != 0;
+	const bool segs = s_lzEntN > 0 || s_lzSegReloadPend != 0;
 	GPU_DiscardDeferredLines(&GXDS_SCREEN, s_lzRendered, s_lzSeen - 1);
 	if (segs) {
 		// Task 2d-bails-2: the latch the eager pass would have left (a reload after the last line wins).
