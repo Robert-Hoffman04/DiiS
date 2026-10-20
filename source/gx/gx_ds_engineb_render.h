@@ -579,6 +579,9 @@ void gxDsLazyIoWriteSlow(u32 adr, u32 size);   // size: write width in bytes (1,
 void gxDsLazyVramRemapped();   // MMU_VRAMmapControl: a bank was (re)mapped, recompute which LCDC pages each engine sees
 void gxDsEngineALazyBarrier(int data);
 void gxDsEngineBLazyBarrier(int data);
+// Task midframewrite: palette / OAM write (region 5 / 7) to that engine's half; snapshots instead of a flush.
+void gxDsEngineALazyDataWrite(u32 adr);
+void gxDsEngineBLazyDataWrite(u32 adr);
 // Task 2d-bails-1/-2: BGxCNT / scroll / affine / window / colour-effect register write (`reload` = BGxX/BGxY
 // latches it reloads; `scroll`: the write only touches the scroll registers 0x10-0x1F); true = absorbed
 // as a pending-line segment (no flush).

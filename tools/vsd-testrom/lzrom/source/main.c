@@ -94,6 +94,14 @@
 //      blend with their own alpha);  1 the same, 2nd target BG0 only (nothing beneath is a 2nd target: no blend);
 //      2 as 0 with OBJ as 1st target (ordinary sprites blend 4/12, bitmap ones still their own alpha: LEGO Indy);
 //      3 brighten EVY 8 on OBJ|BG1, 2nd target BG1|BD (bitmap sprites brightened, then blended).
+//  34  A+B: mid-frame palette / OAM writes (task midframewrite: snapshot at the first write, compared at the next line).
+//      Per frame (f % 4): 0 net-zero writes (a value written and put back in the same hblank): A BG palette at line 89,
+//      A OAM 3 attr2 at 119 (sprite rows 110..141), B OBJ palette 14 at 59, B OAM 1 attr2 at 79 + B BG0HOFS (segment),
+//      A BG0HOFS at 49 (GX handles both engines);  1 A BG palette 1..15 changed at 89 and put back at 90 (only line 91
+//      sees it), B OAM 1 palette bank changed at 84 (lines 85..101; restored by oamUpdate): both bail midframewrite,
+//      the pending lines render from the snapshot;  2 A BG palette 12 changed at 69 and a MOSAIC = 0 write in the same
+//      hblank (register flush while the snapshot is pending: A bails), B OAM 0 net-zero + BG0HOFS at 99 (B GX);
+//      3 nothing (GX).
 
 #include <nds.h>
 #include <stdio.h>
@@ -433,6 +441,25 @@ static void hb(void)
 			if (L == 149) { for (int i = 1; i < 16; i++) BG_PALETTE[i] = RGB15((i * 2 + ff) & 31, (i * 3) & 31, 31 - i); }
 		}
 	}
+#elif LZ_CASE == 34
+	{
+		const int v = ff & 3;
+		volatile u16 *oA = (volatile u16 *)0x07000000, *oB = (volatile u16 *)0x07000400;
+		if (v == 0) {
+			if (L == 49) A_BG0HOFS = 21;
+			if (L == 89) { const u16 c = BG_PALETTE[13]; BG_PALETTE[13] = (u16)(c ^ 0x7FFF); BG_PALETTE[13] = c; }
+			if (L == 119) { const u16 a = oA[3 * 4 + 2]; oA[3 * 4 + 2] = (u16)(a ^ 0xF000); oA[3 * 4 + 2] = a; }
+			if (L == 59) { const u16 c = SPRITE_PALETTE_SUB[14]; SPRITE_PALETTE_SUB[14] = (u16)(c ^ 0x7FFF); SPRITE_PALETTE_SUB[14] = c; }
+			if (L == 79) { const u16 a = oB[1 * 4 + 2]; oB[1 * 4 + 2] = (u16)(a ^ 0xF000); oB[1 * 4 + 2] = a; B_BG0HOFS = 9; }
+		} else if (v == 1) {
+			if (L == 89) { for (int i = 1; i < 16; i++) BG_PALETTE[i] = RGB15((i * 2 + ff) & 31, (i * 3) & 31, 31 - i); }
+			if (L == 90) { for (int i = 1; i < 16; i++) BG_PALETTE[i] = RGB15((i * 5 + 9) & 31, (i * 11 + 4) & 31, (i * 7 + 17) & 31); }
+			if (L == 84) oB[1 * 4 + 2] ^= 0xF000;
+		} else if (v == 2) {
+			if (L == 69) { BG_PALETTE[12] ^= 0x7FFF; A_MOSAIC = 0; }
+			if (L == 99) { const u16 a = oB[0 * 4 + 2]; oB[0 * 4 + 2] = (u16)(a ^ 0xF000); oB[0 * 4 + 2] = a; B_BG0HOFS = 5; }
+		}
+	}
 #elif LZ_CASE == 22
 	if ((ff % 3) == 0) { if (L == 49) A_BG0HOFS = 33; else if (L == 149) A_BG0HOFS = 0; if (L == 59) B_BG0VOFS = 17; else if (L == 159) B_BG0VOFS = 0; }
 #endif
@@ -501,6 +528,10 @@ int main(void)
 #endif
 #if LZ_CASE == 12
 		B_BG0HOFS = 0;
+#endif
+#if LZ_CASE == 34
+		A_BG0HOFS = 0; B_BG0HOFS = 0;
+		BG_PALETTE[12] = RGB15((12 * 5 + 9) & 31, (12 * 11 + 4) & 31, (12 * 7 + 17) & 31);
 #endif
 #if LZ_CASE == 16
 		B_BG0VOFS = 0;

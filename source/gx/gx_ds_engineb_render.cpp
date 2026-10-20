@@ -118,7 +118,7 @@ static void gxDsLazyDataWrite(u32 adr)
 {
 	const u32 region = (adr >> 24) & 0xF;
 	if (region != 5 && region != 7) return;
-	if ((adr >> 10) & 1) gxDsEngineBLazyBarrier(1); else gxDsEngineALazyBarrier(1);
+	if ((adr >> 10) & 1) gxDsEngineBLazyDataWrite(adr); else gxDsEngineALazyDataWrite(adr);
 }
 
 // VRAM, by LCDC byte offset (post MMU_LCDmap).

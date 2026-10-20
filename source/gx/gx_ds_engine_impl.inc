@@ -295,6 +295,16 @@ static int s_lzRendered = 0;      // lines [0, s_lzRendered) are CPU-rendered (e
 static int s_lzSeen = 0;          // lines [0, s_lzSeen) have passed the hook; pending = [s_lzRendered, s_lzSeen)
 static bool s_lzFlushing = false; // re-entrancy guard (a flushed line's capture write hits the barrier again)
 static bool s_lzDataHit = false;  // a data write (VRAM/palette/OAM) hit this engine's read set during the frame
+// Task midframewrite: a palette / OAM write does not flush when it lands. The first one since the
+// last line hook saves this engine's 1 KB half of that region (the data every pending line was
+// deferred with) and later writes before the next hook land freely. At the next hook (or any flush
+// before it) the half is compared with its snapshot: equal = the writes put back what was there
+// (LEGO Indiana Jones rewrites a bitmap sprite's attr2 alpha 0 -> 15 -> 0 in one hblank on most
+// frames), so no line can see them and the frame stays on GX; different = the old midframewrite
+// path, with the pending lines rendered from the snapshot (swapped in for the flush, then back).
+// Exact: between two hooks no line is rendered and nothing else reads these halves.
+static u8 s_lzSnap[2][0x400];     // [0] palette (BG + OBJ), [1] OAM, this engine's half
+static u8 s_lzSnapPend = 0;       // bit r: s_lzSnap[r] holds the region as of the last hook
 // Task 2d-bails-1: a write to BGxCNT (IO 0x08-0x0F) or to the colour-effect registers (BLDCNT /
 // BLDALPHA / BLDY, 0x50-0x57) does NOT flush. SM64DS's stage sub screen rewrites BLDCNT+BLDALPHA
 // and BG2CNT once per game frame around line 55-65, which used to render ~60 deferred lines on the
@@ -377,6 +387,8 @@ extern u32 g_gxDsLazyOn;          // bit `core` = this engine is inside a lazy f
 #ifdef DSLZ_STATS
 static u32 s_lzStFrames, s_lzStDeferredLines, s_lzStFlushRegLines, s_lzStFlushDataLines, s_lzStFlushBailLines,
            s_lzStFlushOosLines, s_lzStDiscardFrames, s_lzStEagerLines, s_lzStBarrierIo, s_lzStBarrierData, s_lzStDataBail, s_lzStRegSeg;
+// Task midframewrite: palette / OAM snapshots taken, and how many of them the next hook found unchanged.
+static u32 s_lzStSnap, s_lzStSnapSame;
 // Task 2d-bails-2: register barriers with pending lines by IO offset (0x7C = POWCNT1), and segment-cap hits.
 static u32 s_lzStIoOff[0x80], s_lzStIoOffLines[0x80], s_lzStSegCap;
 // Task 2d-bails-3: DISPCNT writes with lines pending: count, same-value count, OR of the changed bits.
@@ -1465,14 +1477,55 @@ static void gxDsLzSegApply(const GxDsLzRegSeg *sg, u32 latch)
 	gpu->blendTable = sg->table;
 }
 
+// Task midframewrite: this engine's 1 KB half of the palette (r = 0) / OAM (r = 1).
+static inline u8 *gxDsLzSnapBase(int r)
+{
+	return (r ? MMU.ARM9_OAM : MMU.ARM9_VMEM) + GXDS_CORE * 0x400;
+}
+
+// Drops the snapshots whose region holds what it held at the last hook; returns the others.
+static u8 gxDsLzSnapChanged()
+{
+	for (int r = 0; r < 2; ++r)
+		if ((s_lzSnapPend & (1u << r)) && memcmp(s_lzSnap[r], gxDsLzSnapBase(r), 0x400) == 0) {
+			s_lzSnapPend &= (u8)~(1u << r);
+#ifdef DSLZ_STATS
+			++s_lzStSnapSame;
+#endif
+		}
+	return s_lzSnapPend;
+}
+
+// Exchanges the snapshots in `m` with the live regions (twice = no change).
+static void gxDsLzSnapSwap(u8 m)
+{
+#ifndef DSLZ_MUTATE_SNAPSWAP   // mutation: the pending lines render with the new data (lz_c34 must then differ)
+	for (int r = 0; r < 2; ++r) {
+		if (!(m & (1u << r))) continue;
+		u32 *a = (u32 *)s_lzSnap[r], *b = (u32 *)gxDsLzSnapBase(r);
+		for (int i = 0; i < 0x100; ++i) { const u32 t = a[i]; a[i] = b[i]; b[i] = t; }
+	}
+#else
+	(void)m;
+#endif
+}
+
 // Renders every pending line on the CPU, in order (exactly the GPU_RenderLine call the eager path
 // would have made at that line's hblank, with the state constant since then: see the header
 // comment on s_lzOn). `why`: 0 register write, 1 data write, 2 frame-end bail, 3 out-of-scope line.
 static void gxDsLzFlush(int why)
 {
-	if (s_lzFlushing || s_lzSeen <= s_lzRendered)
+	if (s_lzFlushing)
+		return;
+	// Task midframewrite: a palette / OAM half that really changed since the last hook makes the frame
+	// bail, and the pending lines (all deferred before the write) render with its snapshot.
+	const u8 sw = s_lzSnapPend ? gxDsLzSnapChanged() : 0;
+	s_lzSnapPend = 0;
+	if (sw) s_lzDataHit = true;
+	if (s_lzSeen <= s_lzRendered)
 		return;
 	s_lzFlushing = true;
+	if (sw) gxDsLzSnapSwap(sw);
 	{
 		PZ_SCOPE(PZ_GPU_2D);
 		PZ_SUB_SCOPE(GXDS_CORE == 0 ? PZ_2DA_CPU : PZ_2DB_CPU);
@@ -1526,6 +1579,7 @@ static void gxDsLzFlush(int why)
 			s_lzSegN = 0; s_lzEntN = 0;
 		}
 	}
+	if (sw) gxDsLzSnapSwap(sw);
 	s_lzSegReloadPend = 0; s_lzAffReloadHook = 0;   // nothing pending: the hook reads the live latch
 	g_gxDsLazyPend &= ~(1u << GXDS_CORE);
 	s_lzFlushing = false;
@@ -1547,6 +1601,33 @@ void GXDS_API(LazyBarrier)(int data)
 	gxDsLzFlush(data ? 1 : 0);
 #else
 	(void)data;
+#endif
+}
+
+// Task midframewrite: a palette (region 5) or OAM (region 7) write to this engine's half, before it
+// lands. Inside the visible frame it only snapshots the half (see s_lzSnap); otherwise (vblank, no
+// lazy frame) it is the ordinary data barrier.
+void GXDS_API(LazyDataWrite)(u32 adr)
+{
+#if GXDS_LAZY_COMPILED && !defined(DSLZ_MUTATE_NOBARRIER)
+	if (s_lzFlushing)
+		return;
+#if !defined(DSLZ_NODATABAIL) && !defined(DSLZ_MUTATE_NOSNAP)
+	if (s_lzOn && s_lzSeen < kDsBScreenH) {
+		const int r = ((adr >> 24) & 0xF) == 7;
+		if (!(s_lzSnapPend & (1u << r))) {
+			memcpy(s_lzSnap[r], gxDsLzSnapBase(r), 0x400);
+			s_lzSnapPend |= (u8)(1u << r);
+#ifdef DSLZ_STATS
+			++s_lzStSnap;
+#endif
+		}
+		return;
+	}
+#endif
+	GXDS_API(LazyBarrier)(1);
+#else
+	(void)adr;
 #endif
 }
 
@@ -1645,6 +1726,7 @@ bool GXDS_API(LazyPending)()
 static void gxDsLzReset()
 {
 	s_lzOn = false; s_lzRendered = 0; s_lzSeen = 0; s_lzFlushing = false; s_lzDataHit = false; s_lzSegN = 0; s_lzEntN = 0;
+	s_lzSnapPend = 0;
 	s_lzSegReloadPend = 0; s_lzAffReloadHook = 0;
 	g_gxDsLazyPend &= ~(1u << GXDS_CORE);
 	g_gxDsLazyOn &= ~(1u << GXDS_CORE);
@@ -1680,6 +1762,11 @@ bool GXDS_API(Scanline)(int line)
 {
 #ifdef DSLZ_STATS
 	gxDsLzStatDcHook();
+#endif
+#if GXDS_LAZY_COMPILED
+	// Task midframewrite: palette / OAM writes since the last hook that changed the data (else nothing to do).
+	if (s_lzSnapPend && gxDsLzSnapChanged())
+		gxDsLzFlush(1);
 #endif
 	if (line == 0)
 		gxDsLzReset();
@@ -6513,6 +6600,8 @@ static void gxDsACaptureDiscarded()
 bool GXDS_API(RenderFrame)()
 {
 #if GXDS_LAZY_COMPILED
+	if (s_lzSnapPend && gxDsLzSnapChanged())
+		gxDsLzFlush(1);
 #ifdef DSB_ABCMP
 	// The in-process A/B compare needs the CPU compositor's result in GPU_screen before the GX pass
 	// overwrites it: replay the pending lines first (this also exercises the deferred-render path
@@ -6529,10 +6618,11 @@ bool GXDS_API(RenderFrame)()
 	++s_lzStFrames;
 	if ((s_lzStFrames % 30) == 0) {
 #ifdef HARNESS_PROFILE_SINK
-		harness_profile_emitf(GXDS_TAG "lz n=%u defer=%u eager=%u disc=%u flushreg=%u flushdata=%u flushbail=%u flushoos=%u barrio=%u barrdata=%u databail=%u regseg=%u",
+		harness_profile_emitf(GXDS_TAG "lz n=%u defer=%u eager=%u disc=%u flushreg=%u flushdata=%u flushbail=%u flushoos=%u barrio=%u barrdata=%u databail=%u regseg=%u snap=%u snapsame=%u",
 		                      (unsigned)s_lzStFrames, (unsigned)s_lzStDeferredLines, (unsigned)s_lzStEagerLines, (unsigned)s_lzStDiscardFrames,
 		                      (unsigned)s_lzStFlushRegLines, (unsigned)s_lzStFlushDataLines, (unsigned)s_lzStFlushBailLines, (unsigned)s_lzStFlushOosLines,
-		                      (unsigned)s_lzStBarrierIo, (unsigned)s_lzStBarrierData, (unsigned)s_lzStDataBail, (unsigned)s_lzStRegSeg);
+		                      (unsigned)s_lzStBarrierIo, (unsigned)s_lzStBarrierData, (unsigned)s_lzStDataBail, (unsigned)s_lzStRegSeg,
+		                      (unsigned)s_lzStSnap, (unsigned)s_lzStSnapSame);
 		// Task 2d-bails-2: top register-barrier offsets (offset:barriers/lines) and segment-cap hits.
 		char buf[160]; int len = 0;
 		u8 used[0x80] = {0};
