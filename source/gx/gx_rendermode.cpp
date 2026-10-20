@@ -22,10 +22,11 @@ void gxSetRenderMode(RenderMode mode)
 }
 
 #ifdef DIIS_FORCE_A3DMODE
-// Test-only compile-time default: -DDIIS_FORCE_A3DMODE=1 (0 Wait, 1 Gpu)
+// Test-only compile-time default: -DDIIS_FORCE_A3DMODE=0|1 (0 Wait, 1 Gpu); ApplyLibrary
+// (main.cpp) leaves it alone, the harness "alpha3d" command still changes it.
 static A3dMode s_gxA3dMode = (A3dMode)DIIS_FORCE_A3DMODE;
 #else
-static A3dMode s_gxA3dMode = A3dMode::Wait;
+static A3dMode s_gxA3dMode = A3dMode::Gpu;
 #endif
 
 A3dMode gxA3dMode()

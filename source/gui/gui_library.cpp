@@ -57,10 +57,10 @@ static const GuiImage &entryIcon(const LibEntry &e)
 static const char *const kTabs[4] = { "All", "DS", "GBA", "Settings" };
 
 // The games page's dialog box, anchored to the bottom safe edge: closed
-// under the grid; the game panel grows it up to just under the top bar.
+// under the grid; the game panel grows it up over the top bar to the safe edge.
 #define DLG_BOTTOM (GUI_H - GUI_SAFE_Y)
 #define DLG_CLOSED_H (DLG_BOTTOM - (GRID_Y + GRID_ROWS * CELL_H + 4))
-#define DLG_OPEN_H (DLG_BOTTOM - (GUI_TOPBAR_H + 4))
+#define DLG_OPEN_H (DLG_BOTTOM - GUI_SAFE_Y)   // over the top bar: room for 2 rows of slots
 // Opening / closing eases out: each frame covers this share of what's
 // left (at least DLG_MIN_STEP px), about 18 frames end to end. Steps are
 // even: guiDialogBox() draws even heights (stripes in phase), so an odd
@@ -101,6 +101,7 @@ static void drawGameHeader(const LibEntry &e, const GuiRect &box)
 #define GP_PLAY 0
 #define GP_CPU 1
 #define GP_RENDER 2
+#define GP_A3D 3
 #define GP_SLOT 100   // + slot
 #define GP_LABEL_W 100
 
@@ -128,6 +129,7 @@ public:
 
 		ov.cpu = LIB_CPU_DEFAULT;
 		ov.render = LIB_RENDER_DEFAULT;
+		ov.alpha3d = LIB_A3D_DEFAULT;
 		if (!dir.empty())
 			libLoadGameSettings(dir, ov);
 		const LibConfig &c = libConfig();
@@ -143,6 +145,10 @@ public:
 		for (int r = LIB_RENDER_SOFTWARE; r <= LIB_RENDER_GXFAST; r++)
 			render.add(libRenderName((LibRender)r));
 		render.sel = ov.render;   // DEFAULT, SOFTWARE, GXACCURATE, GXFAST
+		a3d.add(std::string("Default (") + libAlpha3dName(c.alpha3d) + ")");
+		for (int a = LIB_A3D_GPU; a <= LIB_A3D_CPU; a++)
+			a3d.add(libAlpha3dName((LibAlpha3d)a));
+		a3d.sel = ov.alpha3d;   // DEFAULT, GPU, CPU
 	}
 
 	bool opaque() const { return false; }
@@ -157,8 +163,9 @@ public:
 		focus.add(g, GP_PLAY, GuiRect(x, y + 2, 100, 22));
 		focus.add(g, GP_CPU, GuiRect(x, y + 28, w, 20));
 		focus.add(g, GP_RENDER, GuiRect(x, y + 50, w, 20));
+		focus.add(g, GP_A3D, GuiRect(x, y + 72, w, 20));
 		for (int i = 0; i < nslots; i++)
-			focus.add(g, GP_SLOT + slot[i], GuiRect(x + (i % 5) * 57, y + 89 + (i / 5) * 29, 55, 26));
+			focus.add(g, GP_SLOT + slot[i], GuiRect(x + (i % 5) * 57, y + 111 + (i / 5) * 29, 55, 26));
 		if (!focus.has(focus.focused()))
 			focus.setFocus(GP_PLAY, true);
 	}
@@ -197,8 +204,10 @@ public:
 		guiChoiceDraw(at(GP_CPU), "CPU", cpu, focus.isFocused(GP_CPU), ov.cpu != LIB_CPU_DEFAULT, GP_LABEL_W);
 		guiChoiceDraw(at(GP_RENDER), "Render mode", render, focus.isFocused(GP_RENDER),
 		              ov.render != LIB_RENDER_DEFAULT, GP_LABEL_W);
+		guiChoiceDraw(at(GP_A3D), "3D transparency", a3d, focus.isFocused(GP_A3D),
+		              ov.alpha3d != LIB_A3D_DEFAULT, GP_LABEL_W);
 
-		const GuiRect r0 = at(GP_RENDER);
+		const GuiRect r0 = at(GP_A3D);
 		guiText(GUI_FONT_BODY, r0.x, r0.y + r0.h + 6, "Load state", GUI_COL_TEXT_LIGHT);
 		if (!nslots)
 			guiText(GUI_FONT_BODY, r0.x + 60, r0.y + r0.h + 6, "none saved yet", kDlgDim);
@@ -217,7 +226,7 @@ public:
 
 	bool step(int id, int dir)
 	{
-		if (!isOpen() || (id != GP_CPU && id != GP_RENDER))
+		if (!isOpen() || (id != GP_CPU && id != GP_RENDER && id != GP_A3D))
 			return !isOpen();   // no navigation while it moves
 		change(id, dir);
 		return true;
@@ -227,7 +236,7 @@ public:
 	{
 		if (!isOpen())
 			return;
-		if (id == GP_CPU || id == GP_RENDER) {
+		if (id == GP_CPU || id == GP_RENDER || id == GP_A3D) {
 			change(id, guiChoiceClick(focus.screenRect(id), GP_LABEL_W));
 			return;
 		}
@@ -250,7 +259,7 @@ private:
 	int slot[NUM_SLOTS];
 	char date[NUM_SLOTS][20];
 	LibGameSettings ov;
-	GuiChoice cpu, render;
+	GuiChoice cpu, render, a3d;
 	std::string error;
 
 	bool isOpen() const { return !closing && h == DLG_OPEN_H; }
@@ -269,9 +278,12 @@ private:
 			if (!cpu.step(dir))
 				return;
 			ov.cpu = (LibCpu)cpu.sel;
-		} else {
+		} else if (id == GP_RENDER) {
 			render.step(dir);
 			ov.render = (LibRender)render.sel;
+		} else {
+			a3d.step(dir);
+			ov.alpha3d = (LibAlpha3d)a3d.sel;
 		}
 		error = libSaveGameOverrides(*entry.game, ov) ? "" : "Could not write game.ini.";
 	}

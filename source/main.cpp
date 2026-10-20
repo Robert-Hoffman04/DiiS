@@ -2201,9 +2201,9 @@ void Pause(){
 
 #ifdef DIIS_USE_LIBRARY
 // After a ROM is picked: find/create its game folder, move its old saves in,
-// point saves/states/logs at the folder and apply the CPU and render mode
-// (the game's own override, else the global default from config.ini).
-// Pre-boot (NDS_Init() hasn't run), so both apply at once.
+// point saves/states/logs at the folder and apply the CPU, render and 3D
+// alpha mode (the game's own override, else the global default from config.ini).
+// Pre-boot (NDS_Init() hasn't run), so they apply at once.
 static void ApplyLibrary(const char *rom)
 {
 	LibLaunch L;
@@ -2218,6 +2218,9 @@ static void ApplyLibrary(const char *rom)
 #endif
 	gxSetRenderMode(L.render == LIB_RENDER_SOFTWARE ? RenderMode::Software :
 	                L.render == LIB_RENDER_GXACCURATE ? RenderMode::GxAccurate : RenderMode::GxFast);
+#ifndef DIIS_FORCE_A3DMODE
+	gxSetA3dMode(L.alpha3d == LIB_A3D_CPU ? A3dMode::Wait : A3dMode::Gpu);
+#endif
 	if (ok) {
 		path.setGameDir(L.dir.c_str());
 		sdLogSetDir(L.dir.c_str());

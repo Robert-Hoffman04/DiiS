@@ -233,7 +233,7 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 
 	libInit((sd + "/DiiS").c_str(), saves.c_str());
 	CHECK(exists(sd + "/DiiS/config.ini"));
-	CHECK(libConfig().cpu == LIB_CPU_JIT && libConfig().render == LIB_RENDER_GXFAST);
+	CHECK(libConfig().cpu == LIB_CPU_JIT && libConfig().render == LIB_RENDER_GXFAST && libConfig().alpha3d == LIB_A3D_GPU);
 	CHECK(libConfig().folders.size() == 2 && libConfig().folders[0].path == "sd:/ROMS/DS");
 
 	// Point the folder list at the scratch tree, non-recursive first.
@@ -242,7 +242,7 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 	libConfig().render = LIB_RENDER_GXACCURATE;
 	CHECK(libSaveConfig());
 	libInit((sd + "/DiiS").c_str(), saves.c_str());   // reload from disk
-	CHECK(libConfig().folders.size() == 1 && libConfig().render == LIB_RENDER_GXACCURATE);
+	CHECK(libConfig().folders.size() == 1 && libConfig().render == LIB_RENDER_GXACCURATE && libConfig().alpha3d == LIB_A3D_GPU);
 	CHECK(libScan(false).size() == 1);
 
 	libConfig().folders[0].subfolders = true;
@@ -275,14 +275,14 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 		LibLaunch L;
 		CHECK(libPrepareLaunch(rom.c_str(), L));
 		CHECK(L.dir == sd + "/DiiS/games/" + libFolderName(ds->info) + "/");
-		CHECK(L.cpu == LIB_CPU_JIT && L.render == LIB_RENDER_GXACCURATE);
+		CHECK(L.cpu == LIB_CPU_JIT && L.render == LIB_RENDER_GXACCURATE && L.alpha3d == LIB_A3D_GPU);
 		CHECK(exists(L.dir + "save.dsv") && exists(L.dir + "state0.ds0") && exists(L.dir + "state9.ds9"));
 		CHECK(!exists(saves + "/" + base + ".dsv") && !exists(saves + "/" + base + ".ds0"));
 		CHECK(L.messages.size() == 3);
 		for (size_t m = 0; m < L.messages.size(); m++) printf("  launch 1: %s\n", L.messages[m].c_str());
 		LibIni gi;
 		CHECK(gi.load((L.dir + "game.ini").c_str()));
-		CHECK(gi.get("id") == ds->info.id && gi.get("rom") == rom && !gi.find("cpu") && !gi.find("render"));
+		CHECK(gi.get("id") == ds->info.id && gi.get("rom") == rom && !gi.find("cpu") && !gi.find("render") && !gi.find("alpha3d"));
 
 		// Per-game override + a conflicting old file: the old one stays.
 		LibGameSettings s = { LIB_CPU_INTERP, LIB_RENDER_DEFAULT };
@@ -290,10 +290,36 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 		write_text(saves + "/" + base + ".ds0", "another state zero");
 		LibLaunch L2;
 		CHECK(libPrepareLaunch(rom.c_str(), L2));
-		CHECK(L2.dir == L.dir && L2.cpu == LIB_CPU_INTERP && L2.render == LIB_RENDER_GXACCURATE);
+		CHECK(L2.dir == L.dir && L2.cpu == LIB_CPU_INTERP && L2.render == LIB_RENDER_GXACCURATE && L2.alpha3d == LIB_A3D_GPU);
 		CHECK(exists(saves + "/" + base + ".ds0"));
 		CHECK(L2.messages.size() == 1 && L2.messages[0].find("Kept") == 0);
 		for (size_t m = 0; m < L2.messages.size(); m++) printf("  launch 2: %s\n", L2.messages[m].c_str());
+
+		// 3D transparency override: written as alpha3d=CPU, read back, resolved at launch;
+		// back to Default removes the key.
+		s.alpha3d = LIB_A3D_CPU;
+		CHECK(libSaveGameSettings(L.dir, L.info, rom.c_str(), s));
+		LibIni gi3;
+		CHECK(gi3.load((L.dir + "game.ini").c_str()) && gi3.get("alpha3d") == "CPU");
+		LibGameSettings s3;
+		CHECK(libLoadGameSettings(L.dir, s3) && s3.cpu == LIB_CPU_INTERP && s3.alpha3d == LIB_A3D_CPU);
+		LibLaunch L3;
+		CHECK(libPrepareLaunch(rom.c_str(), L3));
+		CHECK(L3.game.alpha3d == LIB_A3D_CPU && L3.alpha3d == LIB_A3D_CPU && L3.cpu == LIB_CPU_INTERP);
+		s.alpha3d = LIB_A3D_DEFAULT;
+		CHECK(libSaveGameSettings(L.dir, L.info, rom.c_str(), s));
+		LibLaunch L4;
+		CHECK(libPrepareLaunch(rom.c_str(), L4) && L4.alpha3d == LIB_A3D_GPU);
+		CHECK(gi3.load((L.dir + "game.ini").c_str()) && !gi3.find("alpha3d"));
+		// Global CPU: config.ini round trip, a game without an override follows it.
+		libConfig().alpha3d = LIB_A3D_CPU;
+		CHECK(libSaveConfig());
+		libInit((sd + "/DiiS").c_str(), saves.c_str());
+		CHECK(libConfig().alpha3d == LIB_A3D_CPU);
+		LibLaunch L5;
+		CHECK(libPrepareLaunch(rom.c_str(), L5) && L5.alpha3d == LIB_A3D_CPU);
+		libConfig().alpha3d = LIB_A3D_GPU;
+		CHECK(libSaveConfig());
 
 		// A renamed title still finds the folder by id prefix.
 		LibRomInfo renamed = ds->info;

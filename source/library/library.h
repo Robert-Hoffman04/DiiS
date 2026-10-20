@@ -8,10 +8,10 @@
  *
  * On the app's device (sd: or usb:, whichever boot.dol was started from):
  *
- *   DiiS/config.ini               cpu=, render=, folderN= / folderN_subfolders=
+ *   DiiS/config.ini               cpu=, render=, alpha3d=, folderN= / folderN_subfolders=
  *   DiiS/library.cache            path, size, mtime, id, titles, icon per ROM
  *   DiiS/games/<id> <title>/      one per game, found by its id prefix:
- *       game.ini                  id=, rom= (last seen), cpu= / render= overrides only
+ *       game.ini                  id=, rom= (last seen), cpu= / render= / alpha3d= overrides only
  *       banner.ini, icon.png      GBA only, optional, user-written (line1=..line3=, 32x32)
  *       save.dsv | save.sav       backup memory
  *       state0.ds0 .. state9.ds9  savestates
@@ -30,6 +30,8 @@
 
 enum LibCpu    { LIB_CPU_DEFAULT, LIB_CPU_JIT, LIB_CPU_INTERP };
 enum LibRender { LIB_RENDER_DEFAULT, LIB_RENDER_SOFTWARE, LIB_RENDER_GXACCURATE, LIB_RENDER_GXFAST };
+// GxFast 3D alpha frames (docs/3d-alpha-gx.md §5.5): GPU = gxA3dMode Gpu, CPU = Wait.
+enum LibAlpha3d { LIB_A3D_DEFAULT, LIB_A3D_GPU, LIB_A3D_CPU };
 
 struct LibFolder {
 	std::string path;
@@ -39,12 +41,14 @@ struct LibFolder {
 struct LibConfig {
 	LibCpu cpu;         // never DEFAULT
 	LibRender render;   // never DEFAULT
+	LibAlpha3d alpha3d; // never DEFAULT
 	std::vector<LibFolder> folders;
 };
 
 struct LibGameSettings {
 	LibCpu cpu;         // DEFAULT = follow LibConfig
 	LibRender render;
+	LibAlpha3d alpha3d;
 };
 
 struct LibGame {
@@ -63,6 +67,7 @@ struct LibLaunch {
 	LibGameSettings game;                         // the game's own overrides (may be DEFAULT)
 	LibCpu cpu;                                   // resolved: game override, else global
 	LibRender render;
+	LibAlpha3d alpha3d;
 	std::vector<std::string> messages;            // migration notes for the screen
 };
 
@@ -103,5 +108,6 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out);
 
 const char *libCpuName(LibCpu c);
 const char *libRenderName(LibRender r);
+const char *libAlpha3dName(LibAlpha3d a);
 
 #endif // DIIS_LIBRARY_H

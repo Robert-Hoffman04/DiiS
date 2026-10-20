@@ -69,6 +69,15 @@ const char *libRenderName(LibRender r)
 	}
 }
 
+const char *libAlpha3dName(LibAlpha3d a)
+{
+	switch (a) {
+	case LIB_A3D_GPU: return "GPU";
+	case LIB_A3D_CPU: return "CPU";
+	default:          return "Default";
+	}
+}
+
 static LibCpu parse_cpu(const std::string &s)
 {
 	if (!strcasecmp(s.c_str(), "JIT")) return LIB_CPU_JIT;
@@ -84,6 +93,13 @@ static LibRender parse_render(const std::string &s)
 	return LIB_RENDER_DEFAULT;
 }
 
+static LibAlpha3d parse_alpha3d(const std::string &s)
+{
+	if (!strcasecmp(s.c_str(), "GPU")) return LIB_A3D_GPU;
+	if (!strcasecmp(s.c_str(), "CPU")) return LIB_A3D_CPU;
+	return LIB_A3D_DEFAULT;
+}
+
 //---------------------------------------------------------------------------
 // config.ini
 //---------------------------------------------------------------------------
@@ -91,6 +107,7 @@ static void default_config(LibConfig &c)
 {
 	c.cpu = LIB_CPU_JIT;
 	c.render = LIB_RENDER_GXFAST;
+	c.alpha3d = LIB_A3D_GPU;
 	c.folders.clear();
 	LibFolder f;
 	f.subfolders = false;
@@ -116,8 +133,10 @@ void libInit(const char *root, const char *legacySaves)
 	}
 	const LibCpu cpu = parse_cpu(ini.get("cpu"));
 	const LibRender render = parse_render(ini.get("render"));
+	const LibAlpha3d alpha3d = parse_alpha3d(ini.get("alpha3d"));
 	if (cpu != LIB_CPU_DEFAULT) s_cfg.cpu = cpu;
 	if (render != LIB_RENDER_DEFAULT) s_cfg.render = render;
+	if (alpha3d != LIB_A3D_DEFAULT) s_cfg.alpha3d = alpha3d;
 	std::vector<LibFolder> folders;
 	bool anyFolderKey = false;
 	for (int i = 1; i <= LIB_MAX_FOLDERS; i++) {
@@ -144,6 +163,7 @@ bool libSaveConfig()
 	LibIni ini;
 	ini.set("cpu", libCpuName(s_cfg.cpu));
 	ini.set("render", libRenderName(s_cfg.render));
+	ini.set("alpha3d", libAlpha3dName(s_cfg.alpha3d));
 	for (size_t i = 0; i < s_cfg.folders.size() && i < LIB_MAX_FOLDERS; i++) {
 		char k[32];
 		snprintf(k, sizeof(k), "folder%d", (int)i + 1);
@@ -151,7 +171,7 @@ bool libSaveConfig()
 		snprintf(k, sizeof(k), "folder%d_subfolders", (int)i + 1);
 		ini.set(k, s_cfg.folders[i].subfolders ? "1" : "0");
 	}
-	return ini.save(config_path().c_str(), "DiiS settings (cpu: JIT|Interpreter, render: Software|GxAccurate|GxFast)");
+	return ini.save(config_path().c_str(), "DiiS settings (cpu: JIT|Interpreter, render: Software|GxAccurate|GxFast, alpha3d: GPU|CPU)");
 }
 
 //---------------------------------------------------------------------------
@@ -205,10 +225,12 @@ bool libLoadGameSettings(const std::string &dir, LibGameSettings &out)
 {
 	out.cpu = LIB_CPU_DEFAULT;
 	out.render = LIB_RENDER_DEFAULT;
+	out.alpha3d = LIB_A3D_DEFAULT;
 	LibIni ini;
 	if (!ini.load(join(dir, "game.ini").c_str())) return false;
 	out.cpu = parse_cpu(ini.get("cpu"));
 	out.render = parse_render(ini.get("render"));
+	out.alpha3d = parse_alpha3d(ini.get("alpha3d"));
 	return true;
 }
 
@@ -219,7 +241,8 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 	ini.set("rom", romPath ? romPath : "");
 	if (s.cpu != LIB_CPU_DEFAULT) ini.set("cpu", libCpuName(s.cpu));
 	if (s.render != LIB_RENDER_DEFAULT) ini.set("render", libRenderName(s.render));
-	return ini.save(join(dir, "game.ini").c_str(), "DiiS per-game settings (cpu/render only when not the global default)");
+	if (s.alpha3d != LIB_A3D_DEFAULT) ini.set("alpha3d", libAlpha3dName(s.alpha3d));
+	return ini.save(join(dir, "game.ini").c_str(), "DiiS per-game settings (cpu/render/alpha3d only when not the global default)");
 }
 
 bool libSaveGameOverrides(const LibGame &g, const LibGameSettings &s)
@@ -500,8 +523,10 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 	out.messages.clear();
 	out.game.cpu = LIB_CPU_DEFAULT;
 	out.game.render = LIB_RENDER_DEFAULT;
+	out.game.alpha3d = LIB_A3D_DEFAULT;
 	out.cpu = s_cfg.cpu;
 	out.render = s_cfg.render;
+	out.alpha3d = s_cfg.alpha3d;
 	if (!libProbeRom(romPath, out.info)) return false;
 	out.dir = libEnsureGameDir(out.info);
 	if (out.dir.empty()) {
@@ -516,5 +541,6 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 	libMigrate(out.info, romPath, out.dir, out.messages);
 	if (out.game.cpu != LIB_CPU_DEFAULT) out.cpu = out.game.cpu;
 	if (out.game.render != LIB_RENDER_DEFAULT) out.render = out.game.render;
+	if (out.game.alpha3d != LIB_A3D_DEFAULT) out.alpha3d = out.game.alpha3d;
 	return true;
 }
