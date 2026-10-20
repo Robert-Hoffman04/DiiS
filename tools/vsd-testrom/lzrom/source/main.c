@@ -85,6 +85,15 @@
 //      A BG1|BG3, B BG1. Per frame (f % 4): 0 plain;  1 window sprites h+v-flipped, WIN0 off, brighten (EVY 8,
 //      1st target BG1|BG3|OBJ|BD) with the effect on in WINOUT and WINOBJ;  2 as 1 with WIN0 on and the WINOBJ
 //      effect off (per-pixel effect: GX bails objwinfx);  3 plain, OBJ off for lines 80..139 (no OBJ window there).
+//  33  A+B: bitmap OBJ (item 44). OBJ VRAM from 4 KB up holds hashed direct colour (bit 15 clear on ~1/3 of the
+//      texels). Per engine 4 bitmap sprites: 32x32 alpha 7, 32x32 alpha 15, 16x16 alpha 0 (not drawn), 16x16 alpha 3
+//      h+v-flipped; all sprites (the 2 / 4 ordinary ones too) at the priority of the lowest BG (A BG1 prio 3, B BG1
+//      prio 2), disjoint boxes. Bitmap mapping per (f / 4) % 4: 1D 128 B; 2D 128 px; A 2D 256 px (B 2D 128 px);
+//      A 1D 256 B (B 1D 128 B). Per
+//      frame (f % 4), BLDALPHA EVA 4 / EVB 12: 0 alpha effect, no 1st target, 2nd target BG1|BD (bitmap sprites
+//      blend with their own alpha);  1 the same, 2nd target BG0 only (nothing beneath is a 2nd target: no blend);
+//      2 as 0 with OBJ as 1st target (ordinary sprites blend 4/12, bitmap ones still their own alpha: LEGO Indy);
+//      3 brighten EVY 8 on OBJ|BG1, 2nd target BG1|BD (bitmap sprites brightened, then blended).
 
 #include <nds.h>
 #include <stdio.h>
@@ -250,6 +259,20 @@ static void setupObjs(void)
 }
 #if LZ_CASE == 32
 static u16 *gfxB8;   // 16x16 256-colour window sprite (sub)
+#endif
+#if LZ_CASE == 33
+// raw bitmap-OBJ OAM entry: attr0 = y | mode 3 | square, attr1 = x | flips | size, attr2 = tile | prio | alpha
+static void bmpObj(OamState *o, int i, int x, int y, int sz, int tile, int prio, int alpha, bool fl)
+{
+	o->oamMemory[i].attribute[0] = (u16)((y & 0xFF) | (3u << 10));
+	o->oamMemory[i].attribute[1] = (u16)((x & 0x1FF) | (fl ? (3u << 12) : 0) | ((u16)sz << 14));
+	o->oamMemory[i].attribute[2] = (u16)(tile | (prio << 10) | (alpha << 12));
+}
+static void fillBmp(u16 *dst, int n, int seed)
+{
+	for (int i = 0; i < n; i++)
+		dst[i] = (u16)(((hashb(i, seed) % 3) ? 0x8000 : 0) | (hashb(i, seed + 1) & 0x7F) << 8 | hashb(i, seed + 2));
+}
 #endif
 #if LZ_CASE == 30
 static u16 *gfxBz;   // all-zero (transparent) 32x32 16-colour tiles for the empty window sprite
@@ -456,6 +479,14 @@ int main(void)
 		gfxB8[i] = (u16)(lo | (hi << 8));
 	}
 #endif
+#if LZ_CASE == 33
+	fillBmp((u16 *)0x06401000, (32768 - 4096) / 2, 61);   // bank B (main OBJ), 4 KB..32 KB
+	fillBmp((u16 *)0x06601000, (16384 - 4096) / 2, 71);   // bank I (sub OBJ), 4 KB..16 KB
+	A_BG1CNT = BG_32x32 | BG_COLOR_16 | BG_MAP_BASE(24) | BG_TILE_BASE(1) | BG_PRIORITY(3);
+	B_BG1CNT = BG_32x32 | BG_COLOR_16 | BG_MAP_BASE(25) | BG_TILE_BASE(1) | BG_PRIORITY(2);
+	for (int i = 0; i < 4; i++) oamMain.oamMemory[i].priority = OBJPRIORITY_3;
+	for (int i = 0; i < 2; i++) oamSub.oamMemory[i].priority = OBJPRIORITY_2;
+#endif
 #if LZ_CASE == 30
 	gfxBz = oamAllocateGfx(&oamSub, SpriteSize_32x32, SpriteColorFormat_16Color);
 	for (int i = 0; i < 32 * 32 / 4; i++) gfxBz[i] = 0;
@@ -527,6 +558,28 @@ int main(void)
 			oamSet(&oamSub, 2, 96, 56, 0, 0, SpriteSize_32x32, SpriteColorFormat_16Color, gfxB, -1, false, false, fl, fl, false);
 			oamSet(&oamSub, 3, 140, 92, 0, 0, SpriteSize_16x16, SpriteColorFormat_256Color, gfxB8, -1, false, false, false, fl, false);
 			oamSub.oamMemory[2].blendMode = OBJMODE_WINDOWED; oamSub.oamMemory[3].blendMode = OBJMODE_WINDOWED;
+		}
+#endif
+#if LZ_CASE == 33
+		{
+			const int ph = f % 4, m = (f / 4) % 4;
+			static const u16 bld[4] = { (1 << 6) | ((L_BG1 | L_BD) << 8), (1 << 6) | (L_BG0 << 8),
+			                            (1 << 6) | L_OBJ | ((L_BG1 | L_BD) << 8), (2 << 6) | L_OBJ | L_BG1 | ((L_BG1 | L_BD) << 8) };
+			A_BLDCNT = bld[ph]; B_BLDCNT = bld[ph];
+			A_BLDALPHA = 4 | (12 << 8); R16(0x04001052) = 4 | (12 << 8);
+			A_BLDY = 8; B_BLDY = 8;
+			// DISPCNT bits 5-6 (bitmap OBJ mapping), A bit 22 (1D boundary 256 B)
+			static const u32 mapA[4] = { (4u << 4), 0, (2u << 4), (4u << 4) | (1u << 22) }, mapB[4] = { (4u << 4), 0, 0, (4u << 4) };
+			A_DISPCNT = (A_DISPCNT & ~((6u << 4) | (1u << 22))) | mapA[m];
+			B_DISPCNT = (B_DISPCNT & ~((6u << 4) | (1u << 22))) | mapB[m];
+			bmpObj(&oamMain, 4, 70, 140, 2, 0x20, 3, 7, false);
+			bmpObj(&oamMain, 5, 110, 140, 2, 0x24, 3, 15, false);
+			bmpObj(&oamMain, 6, 160, 150, 1, 0x28, 3, 0, false);
+			bmpObj(&oamMain, 7, 200, 140, 1, 0x29, 3, 3, true);
+			bmpObj(&oamSub, 2, 150, 20, 2, 0x20, 2, 7, false);
+			bmpObj(&oamSub, 3, 200, 20, 2, 0x24, 2, 15, false);
+			bmpObj(&oamSub, 4, 150, 100, 1, 0x28, 2, 0, false);
+			bmpObj(&oamSub, 5, 190, 110, 1, 0x29, 2, 3, true);
 		}
 #endif
 #if LZ_CASE == 31

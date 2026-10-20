@@ -2809,7 +2809,7 @@ struct GxDsBObjDraw {
 	bool hflip, vflip;
 	bool semi;       // task 9: OAM Mode == 1 (semi-transparent: blends with the layer beneath)
 	bool depth;      // OAM attr0 bit13: 0 = 16-colour, 1 = 256-colour
-	bool bmp;        // task gxfast-engb-ph: Mode 3 bitmap OBJ (plain, alpha 15)
+	bool bmp;        // task gxfast-engb-ph: Mode 3 bitmap OBJ (plain; alpha = palIndex 1..15)
 	u8 palIndex;
 	u16 tileIndex;
 	u8 oamIndex;
@@ -3002,18 +3002,18 @@ static bool gxDsBCollectVisibleObj()
 		// Task gxfast-engb-ph: bitmap OBJ (Mode 3, 16-bit direct colour). GPU.cpp skips one whose
 		// alpha (the PaletteIndex field) is 0 and draws the rest with bit-15 transparency, tagged
 		// type 3; _master_setFinalOBJColor then blends a type-3 pixel over a 2nd-target layer with
-		// EVA = alpha + 1, EVB = 15 - alpha, which at alpha 15 is (c*16 + b*0) >> 4 = c. So an
-		// alpha-15 bitmap sprite is an ordinary opaque sprite that never alpha-blends (see
-		// gxDsBPlanBand's `objbmpblend` for the one case where an ordinary sprite would).
-		// Alpha 1..14 needs its own blend coefficients and the affine bitmap path its own
-		// addressing (neither is modelled).
+		// EVA = alpha + 1, EVB = 15 - alpha, whatever BLDCNT's effect, 1st targets, BLDALPHA or the
+		// window effect bit say. At alpha 15 that is (c*16 + b*0) >> 4 = c: an opaque sprite that
+		// never blends. Item 44: alpha 1..14 is a semi-transparent sprite with its own EVA/EVB
+		// (always summing to 16, so the SRCALPHA draw; see gxDsBPlanBand / gxDsBDrawObjLayer;
+		// GxFast only where it really blends: `objbmpalpha`).
+		// The affine bitmap path has its own addressing (not modelled).
 		if (mode == 3) {
 #ifdef DSB_MUTATE_OBJBMP
 			DSB_WHY("objbmp"); return false;   // mutation: the pre-task bail on every bitmap OBJ
 #endif
 			if (((a2 >> 12) & 0xF) == 0) continue;
 			if (affine) { DSB_WHY("objbmpaff"); return false; }
-			if (((a2 >> 12) & 0xF) != 15) { DSB_WHY("objbmpalpha"); return false; }
 		}
 		// Task 44: a Mosaic sprite draws unchanged while the MOSAIC BG sizes stay 0 on every line
 		// (s_frameMosaicBg; GPU.cpp applies those to sprites). Non-zero sizes have no GX model.
@@ -3669,6 +3669,7 @@ struct GxDsBBandPlan {
 	                       // of gxDsBDrawBgLayer)
 	u8 blendLive[4];       // per cfg, slot-indexed (BG b -> bit b, OBJ tier p -> bit 4+p): items that really alpha-blend
 	u8 tierHas, tierSemi;  // bit p: a sprite / a semi-transparent sprite of priority p touches this band
+	u8 tierOrd, tierBmpA;  // item 44: bit p: ... a non-bitmap sprite / a bitmap sprite with alpha 1..14
 	bool backdropFade;
 	bool backdropWinFade;  // task winfade: windows + brighten/darken -> backdrop faded per line/region (s_bdB1)
 	bool windows;
@@ -3823,6 +3824,14 @@ static bool gxDsBObjOpaqueOverlap(const GxDsBObjDraw &a, const GxDsBObjDraw &b, 
 	return false;
 }
 
+// Item 44: whether sprite `d` can alpha-blend with the layer beneath in this band (window effect
+// bits aside). A bitmap sprite blends only with its own alpha, which at 15 changes nothing.
+static inline bool gxDsBObjBlends(const GxDsBObjDraw &d, const GxDsBBandPlan &p)
+{
+	if (d.bmp) return d.palIndex < 15;
+	return d.semi || (p.mode == 1 && (p.t1 & 0x10));
+}
+
 // Builds and validates one band's plan. Returns false (with DSB_WHY set) when
 // the band needs something GX can't do exactly -> the whole frame bails.
 static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan &p)
@@ -3836,16 +3845,17 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 	p.fade3dCfg = 0;
 	p.mask3dCfg = 0;
 	p.blendLive[0] = p.blendLive[1] = p.blendLive[2] = p.blendLive[3] = 0;
-	p.tierHas = p.tierSemi = 0;
+	p.tierHas = p.tierSemi = p.tierOrd = p.tierBmpA = 0;
 	for (int i = 0; i < s_objDrawCount; ++i) {
 		const GxDsBObjDraw &d = s_objDraws[i];
 		if (d.y >= y1 || d.y + d.boxH <= y0) continue;
 		p.tierHas |= (u8)(1 << d.priority);
 		if (d.semi) p.tierSemi |= (u8)(1 << d.priority);
-		// Task gxfast-engb-ph: the alpha effect with OBJ as a 1st target blends an ordinary sprite
-		// with EVA/EVB but an alpha-15 bitmap sprite with 16/0 (unchanged); the tier plan below
-		// can't tell them apart. Fades treat both alike.
-		if (d.bmp && p.mode == 1 && (p.t1 & 0x10)) { DSB_WHY("objbmpblend"); return false; }
+		// Item 44: the alpha effect with OBJ as a 1st target blends an ordinary sprite with
+		// EVA/EVB but a bitmap sprite only with its own alpha (none at alpha 15), so the tier's
+		// effect blend counts only the non-bitmap sprites (gxDsBObjBlends). Fades treat both alike.
+		if (!d.bmp) p.tierOrd |= (u8)(1 << d.priority);
+		else if (d.palIndex < 15) p.tierBmpA |= (u8)(1 << d.priority);
 	}
 	gxDsBBuildRegions(r, y0, y1, p);
 	p.backdropFade = !p.windows && p.mode >= 2 && (p.t1 & 0x20);
@@ -3978,15 +3988,21 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 				bool fade, want;
 				gxDsBResolveFx(p, cf, 4, false, fade, want);
 				if (fade) p.fadeObj = 1;
-				want = want || ((p.tierSemi >> prio) & 1);
+				// EVA/EVB blends (the effect on a non-bitmap sprite, a semi-transparent one) and the
+				// bitmap sprites' own-alpha blends; only the former care about BLDALPHA (blendcoef).
+				const bool wantEv = (want && ((p.tierOrd >> prio) & 1)) || ((p.tierSemi >> prio) & 1);
+				want = wantEv || ((p.tierBmpA >> prio) & 1);
 				const u8 u = (u8)(under & ~0x10); // a sprite never blends with another sprite
 				if (want && (u & p.t2)) {
 					if (u & ~p.t2) { DSB_WHY("blendunder"); return false; }
 #if GXDS_CORE == 0
 					if (r.bg3d && (u & p.t2 & 1) && !gxRenderModeIsFast()) { DSB_WHY("3dblend"); return false; } // P0-4, as above
 #endif
+					// Item 44: the own-alpha blend is the same SRCALPHA draw as the EVA/EVB one, GX-high
+					// by one 5-bit step on part of the pixels (lz_c33), so GxAccurate bails it.
+					if (((p.tierBmpA >> prio) & 1) && !gxRenderModeIsFast()) { DSB_WHY("objbmpalpha"); return false; }
 					p.blendLive[c] |= (u8)(1 << (4 + prio));
-					anyLive = true;
+					if (wantEv) anyLive = true;
 					needOverlapCheck = true;
 				}
 				under |= 0x10;
@@ -4012,7 +4028,7 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 		for (int i = 0; i < s_objDrawCount; ++i) {
 			const GxDsBObjDraw &a = s_objDraws[i];
 			if (a.y >= y1 || a.y + a.boxH <= y0) continue;
-			if (!(a.semi || (p.mode == 1 && (p.t1 & 0x10)))) continue;
+			if (!gxDsBObjBlends(a, p)) continue;
 			for (int j = 0; j < s_objDrawCount; ++j) {
 				if (j == i) continue;
 				const GxDsBObjDraw &o = s_objDraws[j];
@@ -4374,6 +4390,7 @@ static void gxDsBDrawObjLayer(int prio, const GxDsBBandPlan &p, int y0, int y1)
 					if (!((cf.mask >> 4) & 1)) continue;
 					bool fade, want;
 					gxDsBResolveFx(p, cf, 4, d.semi, fade, want);
+					if (d.bmp) want = d.palIndex < 15;   // item 44: its own alpha only (gxDsBObjBlends)
 					key[v] = (fade ? 1 : 0) | ((want && ((p.blendLive[cv[v]] >> (4 + prio)) & 1)) ? 2 : 0);
 				}
 				const int nd = (nv == 2 && key[0] >= 0 && key[0] == key[1]) ? 1 : nv;   // same draw on both sides: unmasked
@@ -4384,9 +4401,15 @@ static void gxDsBDrawObjLayer(int prio, const GxDsBBandPlan &p, int y0, int y1)
 					const int mm = mv[v];
 					const GxDsBObjTexSlot &slot = fade ? s_objTexFx[d.oamIndex] : s_objTex[d.oamIndex];
 					if (!slot.valid) continue;
-					const bool ab = alpha && gxDsBAlphaNeedsAB(p);
+					// Item 44: a bitmap sprite blends with EVA = alpha + 1, EVB = 15 - alpha (sum 16).
+#ifdef DSB_MUTATE_OBJBMPALPHA
+					const int eva = p.eva;   // mutation: BLDALPHA's EVA instead (lz_c33 must then differ)
+#else
+					const int eva = d.bmp ? d.palIndex + 1 : p.eva;
+#endif
+					const bool ab = alpha && !d.bmp && gxDsBAlphaNeedsAB(p);
 					if (ab) gxDsBTevAlphaAB(p.eva, p.evb);
-					else if (alpha) gxDsBTevAlpha(gxDsBAlphaK(p.eva)); else gxDsBTevReplace();
+					else if (alpha) gxDsBTevAlpha(gxDsBAlphaK(eva)); else gxDsBTevReplace();
 					if (slot.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&slot.tlutObj), gxDsBObjSlotFor());
 					GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
 					if (mm) gxDsBObjWinMaskOn(mm, ab ? 2 : 1);
@@ -5975,7 +5998,7 @@ static bool gxDsBRenderFrameImpl()
 	s_objDrawCount = 0;
 	s_owSprN = 0;
 	if (objEnabledAnyBand && !gxDsBCollectVisibleObj())
-		return false;   // (DSB_WHY: objwrap / objwin / objbmpaff / objbmpalpha / objmosaic)
+		return false;   // (DSB_WHY: objwrap / objwin / objbmpaff / objmosaic)
 	// Item 44: before the plan, which only splits a band by the OBJ window if a texel is set.
 	if (!gxDsBObjWinBuildMask()) { DSB_WHY("objwin"); return false; }   // (no memory for the mask)
 
