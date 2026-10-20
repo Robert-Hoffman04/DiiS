@@ -515,9 +515,18 @@ void GXDS_API(MarkWrite)(u32 adr, u32 size)
 // through MMU_gpu_map(), whose result is a pointer into that same array, so a
 // dependency recorded as an LCDC range and a write tagged as an LCDC range meet on
 // the same bytes regardless of which ARM9 page / mirror / bank remap either used.
+// Task kn-perf: the same trace at 64-byte granularity (one 8bpp tile), read only by the partial
+// affine re-bake (gxDsBBakeAffineBgPlanePartial); marked and cleared together with GXDS_PLAN.vram.
+enum { kDsBVramChunks = 0xA4000 / 64 };
+static u32 s_vramChunk[kDsBVramChunks / 32];
 void GXDS_API(MarkVram)(u32 off, u32 size)
 {
 	GXDS_PLAN.vram.markRange(off, size);
+	if (size && off < 0xA4000u) {
+		u32 c1 = (off + size - 1) >> 6;
+		if (c1 >= kDsBVramChunks) c1 = kDsBVramChunks - 1;
+		for (u32 c = off >> 6; c <= c1; ++c) s_vramChunk[c >> 5] |= 1u << (c & 31);
+	}
 }
 
 // Reset / savestate load rewrite VRAM/palette/OAM without a single MMU write.
@@ -849,6 +858,7 @@ bool GXDS_API(RenderInit)()
 	GXDS_PLAN.palette.init(0x800, 32);
 	GXDS_PLAN.oam.init(0x800, 32);
 	GXDS_PLAN.vram.init(kDsBLcdcBytes, 1024);
+	memset(s_vramChunk, 0, sizeof(s_vramChunk));
 	GXDS_PLAN.beginFrame();
 
 	if (!gxDsBEnsureBgScratch((u32)kDsBBgPlaneMaxPx * kDsBBgPlaneMaxPx)) return false;
@@ -2132,6 +2142,17 @@ static inline bool gxDsBHostPageDirty(const void *host)
 	const u32 off = (u32)((const u8 *)host - (const u8 *)MMU.ARM9_LCD);
 	return off < kDsBLcdcBytes && GXDS_PLAN.vram.isPageDirty(off >> 10);
 }
+// Task kn-perf: some byte of [host, host+len) was written this frame (64-byte chunks, s_vramChunk).
+static inline bool gxDsBHostBytesDirty(const void *host, u32 len)
+{
+	const u32 off = (u32)((const u8 *)host - (const u8 *)MMU.ARM9_LCD);
+	if (off >= kDsBLcdcBytes || !GXDS_PLAN.vram.anyDirty()) return false;
+	u32 c1 = (off + len - 1) >> 6;
+	if (c1 >= kDsBVramChunks) c1 = kDsBVramChunks - 1;
+	for (u32 c = off >> 6; c <= c1; ++c)
+		if ((s_vramChunk[c >> 5] >> (c & 31)) & 1) return true;
+	return false;
+}
 
 // Task gebake: gxDsBBakeBgPlaneGeneric() for the case that is always CI8 (a text plane on the
 // regular palette, no -DDSB_NOCI): the same decode, but each tile is written straight into
@@ -2529,6 +2550,87 @@ static void gxDsBBakeAffineBgPlane(int bg, GxDsBBgPlaneCache &pc)
 	pc.usedPal = usedPal;   // task 23: see gxDsBBakeBgPlane's identical field for the rationale
 	pc.cfgBorderless = 0;
 	pc.valid = true;
+}
+
+// Task kn-perf: PARTIAL re-bake of an extended-palette 256x16 plane in its RGB5A3 form (several
+// palette slices: no CI8). `pc` holds the bake of the same configuration (the caller's fingerprint
+// check passed) and only VRAM it read was written since; then only the tiles whose map entry, tile
+// data or palette slice had a byte written (64-byte chunks, gxDsBHostBytesDirty) are decoded again and written into the swizzled
+// texture in place, with the full bake's texel rule (index 0 transparent, else the slice colour
+// through gxDsBOpaqueTexel). NSMB animates a few background tiles every other frame, which used to
+// re-bake its two 512x512 planes (~22 ms each on the Wii). The read-set and usedPal gain what the
+// decoded tiles read, as in gxDsBBakeBgPlaneCI's partial form. Returns false (nothing written)
+// when the cached texture does not have the layout the bake would produce.
+static bool gxDsBBakeAffineBgPlanePartial(int bg, GxDsBBgPlaneCache &pc)
+{
+	GPU *gpu = GXDS_SCREEN.gpu;
+	const int lg = pc.wpx, ht = pc.hpx;
+	const int border = pc.cfgWrap ? 0 : 1;
+	const u32 bufW = pc.bufW;
+	const u8 *const extPal = pc.cfgExtPal;
+	if (pc.ci || !pc.valid || !extPal || pc.cfgType != (u8)BGType_AffineExt_256x16 ||
+	    pc.texBytes != bufW * pc.bufH * sizeof(u16) || (bufW & 3) || (lg & 7) || (ht & 7))
+		return false;
+	s_rec = &pc.deps;
+	s_recLastPage = ~0u;
+	GxDsBRecGuard recGuard;
+	u16 *const dst = (u16 *)pc.texData;
+	const u32 tileBase = gpu->BG_tile_ram[bg];
+	const u32 mapBase = gpu->BG_map_ram[bg];
+	const int tw = lg >> 3, th = ht >> 3;
+	u32 usedPal = pc.usedPal;
+	u32 wLo = ~0u, wHi = 0;   // u16 index range of the texture written
+	// Which tile numbers / palette slices had a byte written (the per-entry test below, hoisted:
+	// MMU_gpu_map once per tile number and slice instead of once per map entry).
+	u32 tileDirty[32] = { 0 };
+	u32 sliceDirty = 0;
+	for (int tn = 0; tn < 1024; ++tn)
+		if (gxDsBHostBytesDirty(MMU_gpu_map(tileBase + ((u32)tn << 6)), 64)) tileDirty[tn >> 5] |= 1u << (tn & 31);
+	for (int pn = 0; pn < 16; ++pn)
+		if (gxDsBHostBytesDirty(extPal + (u32)pn * 512, 512)) sliceDirty |= 1u << pn;
+#ifdef DSB_MUTATE_AFFPARTIAL   // mutation: only a written map entry re-decodes a tile (missed tile/palette writes)
+	memset(tileDirty, 0, sizeof(tileDirty)); sliceDirty = 0;
+#endif
+	for (int ty = 0; ty < th; ++ty) {
+		// One map row (tw entries, <= 256 bytes) never crosses a 16KB VRAM page: the map base is
+		// 2KB-aligned and the row offset a multiple of the row size, so MMU_gpu_map once per row.
+		const u8 *const mrow = (const u8 *)MMU_gpu_map(mapBase + (u32)(ty * tw) * 2);
+		const bool rowDirty = gxDsBHostBytesDirty(mrow, (u32)tw * 2);
+		for (int tx = 0; tx < tw; ++tx) {
+			const u8 *const mh = mrow + tx * 2;
+			const u16 e = T1ReadWord((void *)mh, 0);
+			const int tileNum = e & 0x3FF;
+			const int palNum = (e >> 12) & 0xF;
+			if (!((tileDirty[tileNum >> 5] >> (tileNum & 31)) & 1) && !((sliceDirty >> palNum) & 1) &&
+			    !(rowDirty && gxDsBHostBytesDirty(mh, 2)))
+				continue;
+			const u8 *const tile = (const u8 *)MMU_gpu_map(tileBase + ((u32)tileNum << 6));
+			const u8 *const slice = extPal + (u32)palNum * 512;
+			gxDsBRecVram(mh, 2);
+			gxDsBRecVram(tile, 64);
+			gxDsBRecVram(slice, 512);
+			const bool hflip = ((e >> 10) & 1) != 0;
+			const bool vflip = ((e >> 11) & 1) != 0;
+			bool anyOpaque = false;
+			for (int sy = 0; sy < 8; ++sy) {
+				const u8 *row = tile + (vflip ? 7 - sy : sy) * 8;
+				const u32 y = (u32)(ty * 8 + sy + border);
+				for (int sx = 0; sx < 8; ++sx) {
+					const int idx = row[hflip ? 7 - sx : sx];
+					const u32 x = (u32)(tx * 8 + sx + border);
+					const u32 o = (((y >> 2) * (bufW >> 2) + (x >> 2)) << 4) + ((y & 3) << 2) + (x & 3);
+					dst[o] = idx ? gxDsBOpaqueTexel(T1ReadWord((void *)slice, (u32)idx * 2)) : kDsBTransparentTexel;
+					if (o < wLo) wLo = o;
+					if (o + 1 > wHi) wHi = o + 1;
+					anyOpaque |= (idx != 0);
+				}
+			}
+			if (anyOpaque) usedPal |= 1u << palNum;
+		}
+	}
+	if (wLo < wHi) DCFlushRange(dst + wLo, (wHi - wLo) * sizeof(u16));
+	pc.usedPal = usedPal;
+	return true;
 }
 
 // Task gxfast-engb-ph: rows [*lo, *hi) (4-aligned) of non-wrapping affine BG `bg` that this
@@ -4408,7 +4510,8 @@ static void gxDsBEnsureBgPlane(int bg, GxDsBBgPlaneCache &pc, int fadeMode, int 
 		gxDsBDepsDirtySplit(pc.deps, &vramDirty, &palDirty);
 		if (vramDirty) {
 			needBake = true;
-			partialBake = pc.ci && !affine;
+			// (task kn-perf: an affine plane takes gxDsBBakeAffineBgPlanePartial where it applies)
+			partialBake = affine ? (!palDirty && rowLo < 0) : pc.ci;
 		} else if (palDirty) {
 			if (pc.ci) {
 #ifdef DSB_STATS
@@ -4461,7 +4564,7 @@ static void gxDsBEnsureBgPlane(int bg, GxDsBBgPlaneCache &pc, int fadeMode, int 
 #endif
 	PZ_SUB_SCOPE(GXDS_CORE == 0 ? PZ_2DA_BAKE_BG : PZ_2DB_BAKE_BG);
 	if (rowLo >= 0) gxDsBBakeDirectBitmapRows(bg, pc, rowLo, rowHi);
-	else if (affine) gxDsBBakeAffineBgPlane(bg, pc);
+	else if (affine) { if (!partialBake || !gxDsBBakeAffineBgPlanePartial(bg, pc)) gxDsBBakeAffineBgPlane(bg, pc); }
 	else gxDsBBakeBgPlane(bg, pc, partialBake);
 #ifdef DSB_STATS
 	s_dsbBakeTicks += gettime() - t0;
@@ -5572,6 +5675,7 @@ static bool gxDsBRenderFrameImpl()
 	// VBlank -- accumulate into the next frame's trace, which is exactly
 	// where they belong.
 	GXDS_PLAN.vram.clear();
+	memset(s_vramChunk, 0, sizeof(s_vramChunk));
 	GXDS_PLAN.palette.clear();
 	GXDS_PLAN.oam.clear();
 #ifdef DSB_STATS
