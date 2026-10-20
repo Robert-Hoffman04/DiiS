@@ -74,6 +74,11 @@
 //      0 window sprite with opaque texels (non-empty OBJ window: GX bails objwin);  1 the same sprite on all-zero
 //      tiles (empty: GX handles, WINOUT everywhere outside WIN0);  2 as 1, h-flipped and WIN0 off (WINOUT on the
 //      whole screen);  3 OBJ window off.
+//  31  A+B: OBJ mosaic (task 44). Every sprite has its OAM Mosaic bit set. GPU.cpp mosaics sprites with the MOSAIC
+//      register's BG sizes (bits 0-7), so GX handles a frame only while those are 0 on every line. Per frame (f % 4):
+//      0 MOSAIC = 0 (GX handles);  1 MOSAIC = 0x3300, OBJ sizes only (no effect in GPU.cpp: GX handles);
+//      2 MOSAIC = 0x0033 (sprites in 4x4 blocks: GX bails objmosaic);  3 MOSAIC = 0 until line 100, then 0x0033
+//      (mid-frame MOSAIC write: flush, bail).
 
 #include <nds.h>
 #include <stdio.h>
@@ -257,6 +262,8 @@ static void hb(void)
 	if ((ff % 5) == 1) { if (L == 59) A_DISPCNT |= (1u << 13); else if (L == 119) A_DISPCNT &= ~(1u << 13); }
 #elif LZ_CASE == 3
 	if ((ff % 5) == 1) { if (L == 79) A_DISPCNT |= (1u << 15); else if (L == 149) A_DISPCNT &= ~(1u << 15); }
+#elif LZ_CASE == 31
+	if ((ff & 3) == 3 && L == 99) { A_MOSAIC = 0x0033; B_MOSAIC = 0x0033; }   // (reset in vblank by main)
 #elif LZ_CASE == 4
 	if ((ff & 3) == 0 && L == 95) A_DISPCAPCNT = (1u << 31) | (0u << 29) | (3u << 20) | (0u << 18) | (3u << 16) | 16;
 #elif LZ_CASE == 5
@@ -423,6 +430,10 @@ int main(void)
 #if LZ_CASE == 20
 	// extended BG palettes on bank E as main BG ext palette? bank E is LCD here: keep the bit toggle meaningful with an empty slot
 #endif
+#if LZ_CASE == 31
+	for (int i = 0; i < 4; i++) oamMain.oamMemory[i].isMosaic = true;
+	for (int i = 0; i < 2; i++) oamSub.oamMemory[i].isMosaic = true;
+#endif
 #if LZ_CASE == 30
 	gfxBz = oamAllocateGfx(&oamSub, SpriteSize_32x32, SpriteColorFormat_16Color);
 	for (int i = 0; i < 32 * 32 / 4; i++) gfxBz[i] = 0;
@@ -472,6 +483,12 @@ int main(void)
 			B_DISPCNT = d;
 			oamSet(&oamSub, 2, 70, 50, 0, 0, SpriteSize_32x32, SpriteColorFormat_16Color, ph == 0 ? gfxB : gfxBz, -1, false, false, ph == 2, false, false);
 			oamSub.oamMemory[2].blendMode = OBJMODE_WINDOWED;
+		}
+#endif
+#if LZ_CASE == 31
+		{
+			static const u16 mos[4] = { 0x0000, 0x3300, 0x0033, 0x0000 };
+			A_MOSAIC = mos[f & 3]; B_MOSAIC = mos[f & 3];
 		}
 #endif
 #if LZ_CASE == 27

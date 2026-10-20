@@ -127,7 +127,8 @@
        wave effects) exceeds the band budget and bails.
      - Every drawn sprite is a regular OBJ or (task 8) an affine one
        (OAM RotScale 1 = normal box, 3 = double-size box), both in Mode 0.
-     - No mosaic on any enabled BG or any drawn sprite, no forced blank, no OBJ
+     - No mosaic on any enabled BG or (task 44: while the MOSAIC BG sizes are
+       non-zero on some line) any drawn sprite, no forced blank, no OBJ
        window (DISPCNT WinOBJ_Enable). (Extended BG palettes ARE handled since
        task 8: 256-colour text BGs and the 256x16 extended-affine flavour, nothing
        else -- see "Extended BG palettes" below; extended OBJ palettes since task
@@ -244,7 +245,7 @@
        windows fades by the region's effect bit alone (renderline_checkWindows
        overwrites the BG0 1st-target seed), also reproduced.
        -DDSB_MUTATE_WINFADE restores the old "winfade" bail.
-     - Still bails: OBJ window; mosaic (BG and OBJ; unchanged); two bands
+     - Still bails: OBJ window; mosaic (BG and OBJ; OBJ narrowed by task 44); two bands
        needing different (mode, EVY) fade variants ("fadekeys").
      - Two big-endian bugs in the CPU reference's backdrop were fixed on the way
        (GPU.cpp GPU_RenderLine_layer): the brighten/darken backdrop fill indexed

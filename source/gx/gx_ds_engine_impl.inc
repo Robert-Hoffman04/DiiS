@@ -91,6 +91,7 @@ static int s_abMn, s_abMp;
 static u16 s_abCpu[256 * 192];
 #endif
 static u32 s_dsbCapGx;   // Task gxfast-capture: frames whose capture ran on the GX composite (Engine A)
+static u16 s_dsbMosaicOr;      // task 44: OR of every MOSAIC value seen on a traced line (emitted as `mos=`)
 static char s_dsbNote[192];   // free-form detail for the last bail (blendunder: the layer/target sets)
 static u32 s_dsb3dOk = 0, s_dsb3dEnabled = 0;   // engaged frames drawing the 3D layer / frames with BG0_3D+BG0 enabled (any outcome)
 static bool s_dsbFr3d, s_dsb3dSeen;
@@ -240,6 +241,11 @@ static bool s_frameExtBgPalKnown = false;
 // Task kn-perf: DISPCNT.WinOBJ_Enable was set on some visible line of this frame. In scope only
 // while the OBJ window is provably empty (gxDsBCollectVisibleObj); reset at every line 0.
 static bool s_frameObjWin = false;
+// Task 44: OR of the MOSAIC register's BG H/V size byte over this frame's lines; reset at every
+// line 0. GPU.cpp's sprite mosaic (mosaicSpriteLine) uses those BG sizes, not the OBJ ones
+// (bits 8-15, read by nothing), and returns before touching any pixel or mosaicColors.obj when
+// both are 0, so an OAM Mosaic bit only needs the CPU on a frame where this is non-zero.
+static u8 s_frameMosaicBg = 0;
 // Task 2d-bails-1: BGxCNT of each BG as first seen enabled this frame (bit n of s_frameBgCntKnown),
 // minus the priority (band-tracked) and mosaic (own check) bits: the planes are baked from the
 // frame-final value, so a mid-frame change of anything else (char / screen base, size, colour
@@ -1279,6 +1285,7 @@ static void gxDsBScanlineTrace(int line)
 		s_affPred[0].valid = s_affPred[1].valid = false;
 		s_frameExtBgPalKnown = false;
 		s_frameObjWin = false;
+		s_frameMosaicBg = 0;
 		s_frameOffsetKnown = false;
 		s_frameBgCntKnown = 0;
 #if GXDS_CORE == 0
@@ -1317,6 +1324,11 @@ static void gxDsBScanlineTrace(int line)
 		                    !(GXDS_CORE == 0 && (gpu->dispCapCnt.enabled || line == 0 || line == 191));
 		if (!mbSkip) s_b1Run = gxDsBLineEndBlend1(gpu, s_b1Run);
 	}
+
+	s_frameMosaicBg |= (u8)T1ReadWord((u8 *)&gpu->dispx_st->dispx_MISC.MOSAIC, 0);   // what GPU_RenderLine(line) reads
+#ifdef DSB_STATS
+	s_dsbMosaicOr |= T1ReadWord((u8 *)&gpu->dispx_st->dispx_MISC.MOSAIC, 0);
+#endif
 
 	if (gxDsBScanlineOutOfScope(gpu)) {
 		s_frameOutOfScope = true;
@@ -2921,7 +2933,13 @@ static bool gxDsBCollectVisibleObj()
 			if (affine) { DSB_WHY("objbmpaff"); return false; }
 			if (((a2 >> 12) & 0xF) != 15) { DSB_WHY("objbmpalpha"); return false; }
 		}
-		if ((a0 >> 12) & 1) { DSB_WHY("objmosaic"); return false; }
+		// Task 44: a Mosaic sprite draws unchanged while the MOSAIC BG sizes stay 0 on every line
+		// (s_frameMosaicBg; GPU.cpp applies those to sprites). Non-zero sizes have no GX model.
+#ifdef DSB_MUTATE_OBJMOSAIC
+		(void)0;   // mutation: draw every Mosaic sprite unmosaicked (lz_c31's non-zero phase must then differ)
+#else
+		if (((a0 >> 12) & 1) && s_frameMosaicBg) { DSB_WHY("objmosaic"); return false; }
+#endif
 
 		GxDsBObjDraw &d = s_objDraws[s_objDrawCount++];
 		d.x = (s16)sprX;
@@ -5685,7 +5703,7 @@ static bool gxDsBRenderFrameImpl()
 					char h[192]; int hn = 0;
 					for (int i = 0; i < 24 && s_dsbWhyHist[i].why && hn < 150; ++i)
 						hn += snprintf(h + hn, sizeof(h) - hn, "%s=%u ", s_dsbWhyHist[i].why, (unsigned)s_dsbWhyHist[i].n);
-					harness_profile_emitf(GXDS_TAG "w n=%u capgx=%u %s", (unsigned)(s_dsbOk + s_dsbBail), (unsigned)s_dsbCapGx, h);
+					harness_profile_emitf(GXDS_TAG "w n=%u capgx=%u mos=%04x %s", (unsigned)(s_dsbOk + s_dsbBail), (unsigned)s_dsbCapGx, (unsigned)s_dsbMosaicOr, h);
 				}
 #ifdef DSB_ABCMP
 				harness_profile_emitf(GXDS_TAG "ab n=%u exact=%u alpha=%u bad=%u firstbad=%u mn=%d mp=%d", (unsigned)(s_dsbOk + s_dsbBail),
