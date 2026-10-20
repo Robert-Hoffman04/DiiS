@@ -69,6 +69,11 @@
 //      4 B: 8-bit write of DISPCNT byte 1 (BG0 off; DeSmuME re-derives nothing) at 50, display mode 0 at 90 (out of
 //        scope: the pending lines are flushed with their segments), palette at 60;
 //      5 A: same-value DISPCNT at 40 (GX), BG2 off at 70, WIN0 on at 100, palette at 150.
+//  30  B: OBJ window (task kn-perf: in scope only while empty). A 32x32 window sprite at (70,50), WINOBJ = BG1,
+//      WINOUT = BG0|OBJ, WIN0 (150..230 x 100..170) = BG1|OBJ. Per frame (f % 4):
+//      0 window sprite with opaque texels (non-empty OBJ window: GX bails objwin);  1 the same sprite on all-zero
+//      tiles (empty: GX handles, WINOUT everywhere outside WIN0);  2 as 1, h-flipped and WIN0 off (WINOUT on the
+//      whole screen);  3 OBJ window off.
 
 #include <nds.h>
 #include <stdio.h>
@@ -232,6 +237,9 @@ static void setupObjs(void)
 		oamSet(&oamSub, i, 20 + i * 90, 30 + i * 40, i & 1, i & 7, SpriteSize_32x32, SpriteColorFormat_16Color, gfxB, -1, false, false, false, false, false);
 	for (int i = 2; i < 128; i++) oamSub.oamMemory[i].isHidden = true;
 }
+#if LZ_CASE == 30
+static u16 *gfxBz;   // all-zero (transparent) 32x32 16-colour tiles for the empty window sprite
+#endif
 
 // ---- per-case hblank handler: writes at fixed lines (the write lands for the NEXT line) ----
 static int vc(void) { return REG_VCOUNT; }
@@ -415,6 +423,10 @@ int main(void)
 #if LZ_CASE == 20
 	// extended BG palettes on bank E as main BG ext palette? bank E is LCD here: keep the bit toggle meaningful with an empty slot
 #endif
+#if LZ_CASE == 30
+	gfxBz = oamAllocateGfx(&oamSub, SpriteSize_32x32, SpriteColorFormat_16Color);
+	for (int i = 0; i < 32 * 32 / 4; i++) gfxBz[i] = 0;
+#endif
 	irqSet(IRQ_HBLANK, hb);
 	irqEnable(IRQ_HBLANK);
 	for (;;) {
@@ -448,6 +460,19 @@ int main(void)
 		A_WIN0H = (40 << 8) | 200; A_WIN0V = (20 << 8) | 170; A_WININ = L_BG0 | L_OBJ; A_WINOUT = L_BG1 | L_BG3;
 		for (int i = 1; i < 16; i++) BG_PALETTE_SUB[i] = RGB15((i * 3 + 5) & 31, (i * 9 + 14) & 31, (i * 5 + 2) & 31);
 		for (int i = 1; i < 16; i++) BG_PALETTE[i] = RGB15((i * 5 + 9) & 31, (i * 11 + 4) & 31, (i * 7 + 17) & 31);
+#endif
+#if LZ_CASE == 30
+		{
+			const int ph = f % 4;
+			B_WIN0H = (150 << 8) | 230; B_WIN0V = (100 << 8) | 170;
+			B_WININ = L_BG1 | L_OBJ; B_WINOUT = (u16)((L_BG1 << 8) | L_BG0 | L_OBJ);
+			u32 d = B_DISPCNT & ~((1u << 13) | (1u << 15));
+			if (ph != 2) d |= (1u << 13);
+			if (ph != 3) d |= (1u << 15);
+			B_DISPCNT = d;
+			oamSet(&oamSub, 2, 70, 50, 0, 0, SpriteSize_32x32, SpriteColorFormat_16Color, ph == 0 ? gfxB : gfxBz, -1, false, false, ph == 2, false, false);
+			oamSub.oamMemory[2].blendMode = OBJMODE_WINDOWED;
+		}
 #endif
 #if LZ_CASE == 27
 		B_BG1CNT = BG_32x32 | BG_COLOR_16 | BG_MAP_BASE(25) | BG_TILE_BASE(1) | BG_PRIORITY(2);

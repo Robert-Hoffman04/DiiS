@@ -492,7 +492,7 @@ struct GxDsBBandRegs {
 	// frame-region with no window at all, so an unused register being rewritten
 	// does not spawn a needless band boundary.
 	u16 bldcnt;       // BLDCNT & 0x3FFF (effect field, 1st-target bits 0-5, 2nd-target bits 8-13)
-	u8  winEn;        // bit0 WIN0 enabled, bit1 WIN1 enabled (OBJ window bails)
+	u8  winEn;        // bit0 WIN0 enabled, bit1 WIN1 enabled, bit2 OBJ window enabled (only an empty one is in scope)
 	u8  win0h0, win0h1, win0v0, win0v1;   // WIN0 X1/X2/Y1/Y2 as GPU.cpp stores them (0 if disabled)
 	u8  win1h0, win1h1, win1v0, win1v1;
 	u8  winIn0, winIn1, winOut;           // 5-bit layer-enable masks (BG0-3, OBJ)

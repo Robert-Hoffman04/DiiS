@@ -237,6 +237,9 @@ static GxDsBBandRegs s_lastBandRegs;
 static u8 s_frameExtBgPal = 0;
 static u8 s_frameExtObjPal = 0;   // task 11: same, for DISPCNT.ExOBJPalette_Enable
 static bool s_frameExtBgPalKnown = false;
+// Task kn-perf: DISPCNT.WinOBJ_Enable was set on some visible line of this frame. In scope only
+// while the OBJ window is provably empty (gxDsBCollectVisibleObj); reset at every line 0.
+static bool s_frameObjWin = false;
 // Task 2d-bails-1: BGxCNT of each BG as first seen enabled this frame (bit n of s_frameBgCntKnown),
 // minus the priority (band-tracked) and mosaic (own check) bits: the planes are baked from the
 // frame-final value, so a mid-frame change of anything else (char / screen base, size, colour
@@ -1042,6 +1045,7 @@ static void gxDsBSnapshotBandRegs(GPU *gpu, GxDsBBandRegs *r, int line, bool *af
 			r->winEn |= 2;
 			r->win1h0 = gpu->WIN1H0; r->win1h1 = gpu->WIN1H1; r->win1v0 = gpu->WIN1V0; r->win1v1 = gpu->WIN1V1;
 		}
+		if (gpu->WINOBJ_ENABLED) r->winEn |= 4;   // task kn-perf: an (empty) OBJ window still selects WINOUT
 		if (r->winEn) {
 			r->winIn0 = gpu->WININ0 & 0x1F; r->winIn1 = gpu->WININ1 & 0x1F; r->winOut = gpu->WINOUT & 0x1F;
 			r->winSp = (u8)((gpu->WININ0_SPECIAL ? 1 : 0) | (gpu->WININ1_SPECIAL ? 2 : 0) | (gpu->WINOUT_SPECIAL ? 4 : 0));
@@ -1145,12 +1149,16 @@ static bool gxDsBScanlineOutOfScope(GPU *gpu)
 	s_frameExtObjPal = d.ExOBJPalette_Enable;
 	s_frameExtBgPalKnown = true;
 	// Task 9: WIN0/WIN1, BLDCNT effects, semi-transparent OBJ and MASTER_BRIGHT are
-	// now in scope. Still out: the OBJ window (a sprite-shaped mask). A window
+	// now in scope. Still out: a non-empty OBJ window (a sprite-shaped mask). A window
 	// combined with brighten/darken is in scope since task winfade: GPU.cpp's
 	// WINDOWED backdrop path tests `blend1 && windowEffect` where `blend1` is stale
 	// state left by whichever layer the PREVIOUS line composited last (not the
 	// backdrop's own BLDCNT bit); Stage 0 models it per line (s_bdB1).
-	if (gpu->WINOBJ_ENABLED) { DSB_WHY("objwin"); return true; }
+	// Task kn-perf: an enabled OBJ window whose window sprites have no opaque texel (Kirby
+	// Canvas Curse keeps one transparent 8x16 window sprite up) is exact without the mask:
+	// GPU.cpp's sprWin[] stays 0, so renderline_checkWindows only ever reaches WIN0 / WIN1 /
+	// WINOUT. Its region is never drawn; the frame-end sprite scan bails if a texel is set.
+	if (gpu->WINOBJ_ENABLED) s_frameObjWin = true;
 #ifdef DSB_MUTATE_WINFADE   // mutation: the pre-task-winfade bail
 	if ((gpu->WIN0_ENABLED || gpu->WIN1_ENABLED) && (((gpu->BLDCNT >> 6) & 3) >= 2)) { DSB_WHY("winfade"); return true; }
 #endif
@@ -1238,6 +1246,7 @@ static void gxDsBScanlineTrace(int line)
 		s_frameOutOfScope = false;
 		s_affPred[0].valid = s_affPred[1].valid = false;
 		s_frameExtBgPalKnown = false;
+		s_frameObjWin = false;
 		s_frameOffsetKnown = false;
 		s_frameBgCntKnown = 0;
 #if GXDS_CORE == 0
@@ -2666,6 +2675,25 @@ struct GxDsBObjDraw {
 };
 static GxDsBObjDraw s_objDraws[128];
 static int s_objDrawCount;
+static int gxDsBObjIndexAt(const GxDsBObjDraw &d, int sx, int sy);
+
+// Task kn-perf: true when a plain OBJ-window (Mode 2) sprite has no opaque texel, i.e. GPU.cpp's
+// render_sprite_Win never sets sprWin[] for it (same addressing as an ordinary sprite).
+static bool gxDsBObjWinSpriteEmpty(u16 a0, u16 a2, int w, int h)
+{
+#ifdef DSB_MUTATE_OBJWINEMPTY   // mutation: every window sprite counts as empty
+	return true;
+#endif
+	GxDsBObjDraw d;
+	memset(&d, 0, sizeof(d));
+	d.w = (u16)w; d.h = (u16)h;
+	d.depth = ((a0 >> 13) & 1) != 0;
+	d.tileIndex = (u16)(a2 & 0x3FF);
+	for (int y = 0; y < h; ++y)
+		for (int x = 0; x < w; ++x)
+			if (gxDsBObjIndexAt(d, x, y)) return false;
+	return true;
+}
 
 // Scans Engine B's OAM (MMU.ARM9_OAM + 0x400) for this frame's drawable,
 // in-scope sprites. Mirrors GPU.cpp's _spriteRender()/compute_sprite_vars()
@@ -2737,7 +2765,12 @@ static bool gxDsBCollectVisibleObj()
 		// (An AFFINE Mode-2 sprite is different: GPU.cpp's rot/scale branch
 		// has no Mode-2 special case and draws its texels as ordinary pixels
 		// tagged type 2, a path this file has no model for -> bail.)
-		if (mode == 2 && !affine) continue;
+		if (mode == 2 && !affine) {
+			// Task kn-perf: ... unless the OBJ window is on (s_frameObjWin), where only an empty one
+			// is in scope (see gxDsBScanlineOutOfScope).
+			if (s_frameObjWin && !gxDsBObjWinSpriteEmpty(a0, a2, w, h)) { DSB_WHY("objwin"); return false; }
+			continue;
+		}
 		// Mode 1 (semi-transparent) blends against the layer beneath
 		// whenever BLDCNT's 2nd-target bits select it, INDEPENDENTLY of
 		// BLDCNT's effect field (GPU.cpp's _master_setFinalOBJColor tests
@@ -3385,7 +3418,11 @@ static void gxDsBBuildRegions(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandP
 	int vy[2][2][2], hx[2][2][2], nvy[2] = { 0, 0 }, nhx[2] = { 0, 0 };
 	if (en[0]) { nvy[0] = gxDsBWinIv(r.win0v0, r.win0v1, vy[0]); nhx[0] = gxDsBWinIv(r.win0h0, r.win0h1, hx[0]); }
 	if (en[1]) { nvy[1] = gxDsBWinIv(r.win1v0, r.win1v1, vy[1]); nhx[1] = gxDsBWinIv(r.win1h0, r.win1h1, hx[1]); }
+#ifndef DSB_MUTATE_OBJWINOUT   // mutation: an OBJ window alone does not select WINOUT (lz_c30 must then differ)
+	p.windows = en[0] || en[1] || (r.winEn & 4);   // an empty OBJ window: WINOUT everywhere outside WIN0/WIN1
+#else
 	p.windows = en[0] || en[1];
+#endif
 	if (!p.windows) {
 		p.cfg[0].mask = 0x1F; p.cfg[0].effect = 1;
 	} else {
