@@ -442,6 +442,9 @@ static bool s_3dLinearLazy;
 // docs/3d-alpha-gx.md step 6 (mode gpu): s_3d's texels are the GPU's straight copy and nothing has
 // waited for it; the fence that covers it, waited on before the CPU reads them (gxDsA3dLinearFromTex).
 static u16 s_3dTexFence;
+// Mode gpu: s_3dFx is faded on the GPU from those unsynced texels instead (gxDsA3dGpuFade, issued
+// under vidmutex before the bands); set by gxDsA3dEnsureTex, cleared when issued or by the next frame.
+static struct { bool pending; u8 mode, lvl; } s_3dFxGpu;
 static u16 *s_3dScratch;
 static u8  s_3dLineTrans[192];     // line has a texel with alpha 1..30
 static u8  s_3dLineHole[192];      // line has a texel with alpha 0 (the 3D layer does not cover the whole line)
@@ -3396,8 +3399,24 @@ static void gxDsA3dEnsureTex(GxDsA3dTex &t, int fadeMode, int fadeLvl)
 		return;
 	t.valid = false;
 	const u32 needed = (u32)k3dW * k3dTexH * sizeof(u16);
+	const u32 cap0 = t.texDataCap;
 	if (!gxDsBEnsureCap(&t.texData, &t.texDataCap, needed))
 		return;
+#ifndef DSA_A3DGPUFX_OFF
+	if (&t == &s_3dFx && s_3dTexFence && fadeMode && s_3dScratch) {
+		// Mode gpu: s_3d's texels are an unsynced GPU copy, so the fade is done on the GPU
+		// (gxDsA3dGpuFade) rather than waiting for them; valid once that is issued.
+		if (cap0 < needed) {
+			u8 *const pad = (u8 *)t.texData + (u32)k3dW * k3dH * sizeof(u16);
+			memset(pad, 0, (u32)k3dW * (k3dTexH - k3dH) * sizeof(u16));   // padding rows: transparent (never copied into)
+			DCFlushRange(pad, (u32)k3dW * (k3dTexH - k3dH) * sizeof(u16));
+		}
+		s_3dFxGpu.pending = true; s_3dFxGpu.mode = (u8)fadeMode; s_3dFxGpu.lvl = (u8)fadeLvl;
+		return;
+	}
+#else
+	(void)cap0;
+#endif
 	if (!s_3dScratch) s_3dScratch = (u16 *)memalign(32, needed);   // 32-aligned: also gxDsA3dRenderGeomTex's copy target
 	if (!s_3dScratch) return;
 	memset(s_3dScratch + (size_t)k3dW * k3dH, 0, (size_t)k3dW * (k3dTexH - k3dH) * sizeof(u16));   // padding rows: transparent
@@ -4942,6 +4961,137 @@ static void gxDsA3dEnsureGeomTexFx(int fadeMode, int fadeLvl)
 }
 #endif
 
+// Mode gpu (docs/3d-alpha-gx.md §5.3): the s_3dFx gxDsA3dEnsureTex queued (s_3dFxGpu), made on the
+// GPU from s_3d's unsynced copy, so a fade frame no longer waits for it (gxDsA3dLinearFromTex).
+// Under vidmutex, before the bands (the EFB corner is dead until they repaint it, as for
+// gxDsA3dRenderGeomTex). Same scheme as the master-brightness present (gxDsPresentMasterBright):
+// s_3d is drawn into the RGBA6 EFB (alpha 255 / 0 at a texel / hole), each colour channel is
+// copied out as R8 / G8 / B8, and a three-stage TEV draw samples them as CI8 through a TLUT
+// holding the fade table and routes each to its own channel (KONST 255 per channel: exact), with
+// the EFB alpha left alone; the RGB5A3 copy of that is s_3dFx. Exact: an index's top 5 bits are
+// the s_3d texel's channel (5 -> 8 -> 6 -> 8 bits keeps them), its TLUT entry is that channel's
+// s_fadeUp / s_fadeDown value expanded to 8 bits, and the copy keeps the top 5 again: the CPU
+// bake's opaque texel bit for bit, and a hole stays alpha 0 (colour unused). Buffers: R8 / G8 in
+// s_3dScratch (free in mode gpu: the readback copied straight into s_3d), B8 in s_3dFx's own
+// rows 0..95, which the final copy overwrites only after the draw that read them. The TLUT is
+// rewritten per call; its last load is behind the compositor's entry wait on s_fenceTok.
+// -DDSA_A3DGPUFX_OFF: the old CPU bake (waits); -DDSA_A3DGPUFX_VERIFY: GX_DrawDone and every
+// texel against that bake; -DDSA_A3DGPUFX_MUTATE_LVL: one fade level less (must be caught).
+static u16 s_3dFxTlutData[256] ATTRIBUTE_ALIGN(32);
+static GXTlutObj s_3dFxTlut;
+static const u8 k3dFxTlutSlot = GX_TLUT3;   // one of the 3D path's GX_TLUT0..5
+static void gxDsA3dGpuFade()
+{
+	s_3dFxGpu.pending = false;
+	GxDsA3dTex &t = s_3dFx;
+	const int mode = s_3dFxGpu.mode;
+	int lvl = s_3dFxGpu.lvl;
+#ifdef DSA_A3DGPUFX_MUTATE_LVL
+	if (lvl > 0) --lvl;
+#endif
+	const u32 cb8 = (u32)k3dW * k3dH, cb16 = cb8 * sizeof(u16);
+	u8 *const ch[3] = { (u8 *)s_3dScratch, (u8 *)s_3dScratch + cb8, (u8 *)t.texData };
+	const u8 *ft = (mode == 2) ? s_fadeUp[lvl] : s_fadeDown[lvl];
+	for (int i = 0; i < 256; ++i) {
+		const u16 f = ft[i >> 3];
+		s_3dFxTlutData[i] = (u16)(0x8000 | (f << 10) | (f << 5) | f);   // grey opaque RGB5A3
+	}
+	DCFlushRange(s_3dFxTlutData, sizeof(s_3dFxTlutData));
+	GX_InitTlutObj(&s_3dFxTlut, s_3dFxTlutData, GX_TL_RGB5A3, 256);
+
+	GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
+	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
+	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
+	GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+	GX_SetTevOp(GX_TEVSTAGE0, GX_REPLACE);
+	gxDsBDrawQuad(&s_3d.texObj, 0, 0, (f32)k3dW, (f32)k3dH, 0.0f, 0.0f, 1.0f, (f32)k3dH / (f32)k3dTexH);
+	static const u32 kCopyFmt[3] = { GX_CTF_R8, GX_CTF_G8, GX_CTF_B8 };
+	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
+	GX_SetTexCopySrc(0, 0, k3dW, k3dH);
+	GXTexObj tc[3];
+	for (int c = 0; c < 3; ++c) {
+		GX_SetTexCopyDst(k3dW, k3dH, kCopyFmt[c], GX_FALSE);
+		DCFlushRange(ch[c], cb8);   // no dirty line may be written back over the copy
+		GX_CopyTex(ch[c], GX_FALSE);
+		GX_InitTexObjCI(&tc[c], ch[c], k3dW, k3dH, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, k3dFxTlutSlot);
+		GX_InitTexObjFilterMode(&tc[c], GX_NEAR, GX_NEAR);
+	}
+	GX_PixModeSync();
+	GX_InvalidateTexAll();
+	GX_LoadTlut(&s_3dFxTlut, k3dFxTlutSlot);
+	s_tlutOwner[k3dFxTlutSlot] = &s_3dFxTlut;
+
+	GX_SetNumTevStages(3);
+	GX_SetTevKColor(GX_KCOLOR0, (GXColor){ 255, 0, 0, 255 });
+	GX_SetTevKColor(GX_KCOLOR1, (GXColor){ 0, 255, 0, 255 });
+	GX_SetTevKColor(GX_KCOLOR2, (GXColor){ 0, 0, 255, 255 });
+	for (int c = 0; c < 3; ++c) {
+		const u8 st = (u8)(GX_TEVSTAGE0 + c);
+		GX_SetTevOrder(st, GX_TEXCOORD0, (u32)(GX_TEXMAP0 + c), GX_COLORNULL);
+		GX_SetTevKColorSel(st, (u8)(GX_TEV_KCSEL_K0 + c));
+		GX_SetTevColorIn(st, GX_CC_ZERO, GX_CC_TEXC, GX_CC_KONST, c ? GX_CC_CPREV : GX_CC_ZERO);
+		GX_SetTevColorOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+		GX_SetTevAlphaIn(st, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO);
+		GX_SetTevAlphaOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+		if (c) GX_LoadTexObj(&tc[c], (u8)(GX_TEXMAP0 + c));
+	}
+	GX_SetAlphaUpdate(GX_FALSE);   // keeps the s_3d draw's 255 / 0
+	gxDsBDrawQuad(&tc[0], 0, 0, (f32)k3dW, (f32)k3dH, 0.0f, 0.0f, 1.0f, 1.0f);
+	GX_SetAlphaUpdate(GX_TRUE);
+	GX_SetTexCopyDst(k3dW, k3dH, GX_TF_RGB5A3, GX_FALSE);
+	DCFlushRange(t.texData, cb16);
+	GX_CopyTex(t.texData, GX_FALSE);   // the bands' backdrop quads repaint every pixel
+	GX_PixModeSync();
+
+	// Back to gxDsBSetup2DState()'s single-stage REPLACE / blend baseline.
+	GX_SetNumTevStages(1);
+	GX_SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLORNULL);
+	GX_SetTevOp(GX_TEVSTAGE0, GX_REPLACE);
+	GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
+	s_tevK = -2;
+	GX_SetPixelFmt(rmode->aa ? GX_PF_RGB565_Z16 : GX_PF_RGB8_Z24, GX_ZC_LINEAR);   // main.cpp InitVideo's choice
+	GX_InvalidateTexAll();
+	// Any later CPU writer of these buffers waits for this (a bail's readback, the next frame's bakes).
+	s_fenceTok = g_gxFence3d = gxFenceIssue();
+	gxDsA3dStampPad(t.texData, sizeof(u16));
+	GX_InitTexObj(&t.texObj, t.texData, k3dW, k3dTexH, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	GX_InitTexObjFilterMode(&t.texObj, GX_NEAR, GX_NEAR);
+	t.seq = s_3dScanSeq;
+	t.cfgFx = (u16)((s_3dFxGpu.mode << 8) | s_3dFxGpu.lvl);
+	t.valid = true;
+	++s_3dBakeGen;
+#ifdef DSA_RASTERSKIP_STATS
+	++g_gxDs3dAlphaStats.gfxN;
+#endif
+#ifdef DSA_A3DGPUFX_VERIFY
+	// Every texel against gxDsA3dEnsureTex's CPU bake of the same fade (from s_3d's texels).
+	{
+		static u32 s_vN, s_vBadN, s_vBad, s_vMax;
+		GX_DrawDone();
+		DCInvalidateRange(s_3d.texData, cb16);
+		DCInvalidateRange(t.texData, cb16);
+		const u16 *src = (const u16 *)s_3d.texData, *dst = (const u16 *)t.texData;
+		const u8 *rt = (s_3dFxGpu.mode == 2) ? s_fadeUp[s_3dFxGpu.lvl] : s_fadeDown[s_3dFxGpu.lvl];
+		u32 bad = 0, mx = 0;
+		for (u32 i = 0; i < cb8; ++i) {
+			const u16 g = src[i], d = dst[i];
+			if (!(g & 0x8000)) { if (d & 0xF000) { ++bad; mx = 31; } continue; }
+			const u16 e = (u16)(0x8000 | (rt[(g >> 10) & 31] << 10) | (rt[(g >> 5) & 31] << 5) | rt[g & 31]);
+			if (d == e) continue;
+			++bad;
+			if (!(d & 0x8000)) { mx = 31; continue; }
+			for (int s = 0; s < 15; s += 5) {
+				const int dd = (int)((d >> s) & 31) - (int)((e >> s) & 31);
+				if ((u32)(dd < 0 ? -dd : dd) > mx) mx = (u32)(dd < 0 ? -dd : dd);
+			}
+		}
+		++s_vN; s_vBadN += bad != 0; s_vBad += bad; if (mx > s_vMax) s_vMax = mx;
+		if (bad) harness_profile_emitf("a3dgpufxv bad frame texels=%u maxerr=%u mode=%d lvl=%d", (unsigned)bad, (unsigned)mx, mode, lvl);
+		harness_profile_emitf("a3dgpufxv n=%u badframes=%u badtexels=%u maxerr=%u", (unsigned)s_vN, (unsigned)s_vBadN, (unsigned)s_vBad, (unsigned)s_vMax);
+	}
+#endif
+}
+
 // Task scan-feed: gxDsA3dScan + gxDsA3dEnsureTex(s_3d, 0, 0) done by the readback that resolves
 // the scan's raster, one 4x4 block at a time right after it lands in gfx3d_convertedScreen (still
 // in the cache), writing the texture in its tiled layout instead of through s_3dScratch and
@@ -5792,6 +5942,7 @@ static bool gxDsBRenderFrameImpl()
 #if GXDS_CORE == 0
 	// Task 13: the 3D layer's textures (see gxDsA3dEnsureTex). Not dirty-gated against 2D VRAM
 	// (it reads none); a stale variant (unused this frame) is simply re-keyed on its next use.
+	s_3dFxGpu.pending = false;   // (a frame that bailed after queueing it drew nothing with it)
 	if (any3dBand) {
 		PZ_SUB_SCOPE(PZ_2DA_3DTEX);
 		gxDsA3dEnsureTex(s_3d, 0, 0);
@@ -5854,6 +6005,7 @@ static bool gxDsBRenderFrameImpl()
 #if !defined(DSA_GXTEX_DIRECTCOPY) && !defined(DSA_GXTEX_MUTATE_NOFADE)
 	if (s_3dTexMode && fade3dAny) { PZ_SUB_SCOPE(PZ_2DA_3DTEX); gxDsA3dEnsureGeomTexFx(fadeMode, fadeLvl); }
 #endif
+	if (s_3dFxGpu.pending) { PZ_SUB_SCOPE(PZ_2DA_3DTEX); gxDsA3dGpuFade(); }   // mode gpu: s_3dFx (gxDsA3dEnsureTex)
 #endif
 	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
 	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
