@@ -4882,6 +4882,9 @@ static void gxDs3dFogCopyZ(u16 w, u16 h)
 	}
 	if (!s_fogZTexData) return;
 
+	// 1:1 copy: without a tag/shadow prepass the filter in force is the display copy's
+	// (GxRestorePresentState, or gxMaskEnd before the geometry overlay).
+	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
 	GX_SetTexCopySrc(0, 0, w, h);
 	GX_SetTexCopyDst(w, h, GX_TF_Z8, GX_FALSE);
 	GX_CopyTex(s_fogZTexData, GX_FALSE);

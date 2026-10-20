@@ -2250,6 +2250,9 @@ bool gxGbaRenderFrame()
 	}
 
 	GX_DrawDone();
+	// 1:1 copy: the filter in force is the display copy's (GxRestorePresentState), whose
+	// vertical deflicker taps would blend each row with its neighbours.
+	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
 	GX_SetTexCopyDst(GBA_SCREEN_W, GBA_SCREEN_H, GX_TF_RGB5A3, GX_FALSE);
 	// clear=GX_TRUE: wipe the 240x160 EFB corner this pass just drew into
 	// (using InitVideo()'s GX_SetCopyClear colour) after the readback. The
