@@ -51,11 +51,12 @@
        narrower and more precisely bounded than task 1's original
        blanket bail, but still a real remaining gap, not a convenience
        shortcut.
-     - alpha blend specifically (BLDCNT effect field == 1, including
-       semi-transparent OBJ's forced-1st-target case) when this frame's
-       blend configuration doesn't satisfy the precondition documented
-       below under "Blend". Brighten/darken (effect == 2/3) never bails on
-       this account -- they're always exactly reproducible natively.
+     - alpha blend (BLDCNT effect field == 1) with more than one active
+       1st-target layer in a band (semi-transparent sprites count OBJ as
+       one) when the single-pass precondition under "Blend" fails; with
+       one such layer the frame takes the exact compose (see "Blend").
+       Brighten/darken (effect == 2/3) never bails on this account --
+       they're always exactly reproducible natively.
 
     ### Windows (WIN0/WIN1)
 
@@ -122,6 +123,19 @@
     and others wrong). Semi-transparent OBJ's forced-alpha-blend case is
     covered by the same precondition check, treating each such sprite as
     an implicit extra 1st-target layer for that computation.
+
+    Exact compose (a frame whose precondition fails, e.g. Minish Cap's
+    title: EVA+EVB = 18 and BG2/OBJ/backdrop not 2nd targets under the
+    BG0 light rays): the frame is drawn in four passes, each EFB-copied
+    (s_pass in the .cpp): the plain stack with no alpha effect (the CPU's
+    top layer per pixel), the stack minus the band's one 1st-target layer
+    L (its 2nd layer), and two flat-colour masks (TEV C0 with the texture's
+    alpha), "top is L with the window effect bit on" and "the under-stack
+    layer is a 2nd target". The CPU then applies gba_ppu.cpp's blendAlpha
+    wherever both masks are set and writes the result into GBA_screen and
+    the direct-present copy. Exact (A/B equal to the CPU on every frame);
+    a band with two or more active 1st-target layers bails. Every
+    effect-1 band of such a frame composes, so it is uniform per frame.
 
     ### Native CI4/CI8
 

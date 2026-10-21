@@ -230,6 +230,36 @@ static GxWindowPlan gxBuildWindowPlan(const GxGbaBandRegs &r, int bandY0, int ba
 	return p;
 }
 
+// Exact alpha-blend compose (see gx_gba_render.h's "Blend" section): a frame whose alpha blend the
+// single SRCALPHA pass cannot reproduce is drawn four times, each pass copied out of the EFB:
+//   kPassTop     the plain painter's stack, no alpha effect (= the CPU's top layer per pixel);
+//   kPassUnder   the same stack minus the band's one 1st-target layer (= its 2nd layer per pixel);
+//   kPassTopMask flat white where the top pixel is that 1st-target layer with the window effect bit set;
+//   kPassUnderMask kPassUnder's stack, flat white where the layer there is a BLDCNT 2nd target.
+// The CPU then blends top/under with the GBATEK formula wherever both masks are set. The mask passes
+// recolour every draw through TEV C0 (texture alpha kept, so transparent texels still drop out).
+enum { kPassTop = 0, kPassUnder = 1, kPassTopMask = 2, kPassUnderMask = 3 };
+static int s_pass = kPassTop;
+static int s_passLayer;      // layer bit of the draw in flight (BG0-3, 4 OBJ, 5 backdrop)
+static bool s_passFx;        // window effect bit of the region being drawn
+static bool s_passObjSemi;   // the sprite being drawn is semi-transparent
+static int s_passL;          // this band's 1st-target layer, -1 none
+static bool s_passObjAll;    // L == OBJ through BLDCNT (every sprite), not only semi-transparent ones
+static int s_passT2;         // this band's BLDCNT 2nd-target bits
+
+static inline void gxPassColor()
+{
+	if (s_pass < kPassTopMask)
+		return;
+	bool white;
+	if (s_pass == kPassTopMask)
+		white = s_passFx && s_passLayer == s_passL && (s_passLayer != 4 || s_passObjAll || s_passObjSemi);
+	else
+		white = (s_passT2 >> s_passLayer) & 1;
+	const u8 v = white ? 255 : 0;
+	GX_SetTevColor(GX_TEVREG0, (GXColor){ v, v, v, 255 });
+}
+
 // Invokes `fn(effectEnabled)` once per plan region whose mask enables the
 // layer (`enabled(mask)`), with the scissor set to that region.
 template <class EnableFn, class DrawFn>
@@ -239,6 +269,7 @@ static inline void gxForWindowRegions(const GxWindowPlan &wp, EnableFn enabled, 
 		const GxWinRegion &g = wp.reg[i];
 		if (!enabled(g.m)) continue;
 		GX_SetScissor(g.x0, g.y0, g.x1 - g.x0, g.y1 - g.y0);
+		s_passFx = g.m.effect;
 		draw(g.m.effect);
 	}
 }
@@ -511,6 +542,9 @@ static inline u8 gxAffineBgTlutSlot(int which) { return (u8)(GX_TLUT6 + which); 
 // RGB5A3->GBA-BGR555 conversion pass writes into GBA_screen.
 static void *s_copyBackBuf;
 static u16 *s_copyBackLinear;
+// Exact alpha compose copy targets (see s_pass), allocated on the first frame that needs them.
+static void *s_cmpUnder, *s_cmpTopMask, *s_cmpUnderMask;
+static u32 s_cmpSz16, s_cmpSz8;
 
 // true only while s_copyBackBuf holds *this*
 // frame's real GX_CopyTex output (the actual draw+copy path just below,
@@ -629,6 +663,9 @@ void gxGbaRenderShutdown()
 	free(s_backdropTexData); s_backdropTexData = nullptr;
 	free(s_copyBackBuf); s_copyBackBuf = nullptr;
 	free(s_copyBackLinear); s_copyBackLinear = nullptr;
+	free(s_cmpUnder); s_cmpUnder = nullptr;
+	free(s_cmpTopMask); s_cmpTopMask = nullptr;
+	free(s_cmpUnderMask); s_cmpUnderMask = nullptr;
 	free(s_effectTex.texData); s_effectTex.texData = nullptr; s_effectTex.cap = 0;
 	s_initDone = false;
 }
@@ -680,6 +717,7 @@ static void gxSetup2DState()
 
 static void gxDrawQuad(GXTexObj *tex, f32 x0, f32 y0, f32 x1, f32 y1, f32 s0, f32 t0, f32 s1, f32 t1)
 {
+	gxPassColor();
 	GX_LoadTexObj(tex, GX_TEXMAP0);
 	GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 		GX_Position2f32(x0, y0); GX_TexCoord2f32(s0, t0);
@@ -698,6 +736,7 @@ static void gxDrawQuad(GXTexObj *tex, f32 x0, f32 y0, f32 x1, f32 y1, f32 s0, f3
 static void gxDrawQuadFree(GXTexObj *tex, f32 x0, f32 y0, f32 x1, f32 y1,
                            f32 u0, f32 v0, f32 u1, f32 v1, f32 u2, f32 v2, f32 u3, f32 v3)
 {
+	gxPassColor();
 	GX_LoadTexObj(tex, GX_TEXMAP0);
 	GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 		GX_Position2f32(x0, y0); GX_TexCoord2f32(u0, v0);
@@ -1825,9 +1864,15 @@ static void gxDrawAffineBgQuad(int which, const GxGbaBandRegs &r, int y0, int y1
 struct GxBandBlendPlan {
 	int effect;            // BLDCNT bits 6-7: 0 none, 1 alpha, 2 brighten, 3 darken
 	int target1, target2;  // BLDCNT bits 0-5 / 8-13
-	int eva, evy;           // BLDALPHA EVA (evb is never needed -- see header), BLDY EVY, 16ths, clamped 0-16
+	int eva, evb, evy;      // BLDALPHA EVA/EVB (EVB only for the exact compose), BLDY EVY, 16ths, clamped 0-16
 	bool alphaNativeOk;     // precondition holds for effect==1 this band (see header); irrelevant for effect!=1
+	int activeMask;         // effect==1 only: active layer bits this band (BG0-3, OBJ, backdrop)
+	bool anySemi;           // effect==1 only: a visible semi-transparent sprite exists this frame
 };
+
+#ifdef GBA_GX_STATS
+static u32 g_gbaStLastBld[4];   // -DGBA_GX_STATS: the last alpha band's BLDCNT/BLDALPHA/active mask/DISPCNT
+#endif
 
 // `mode`/`dispcnt` are the frame-global values (DISPCNT's mode field and
 // enable bits are treated as frame-static everywhere else in this file --
@@ -1845,6 +1890,9 @@ static GxBandBlendPlan gxComputeBandBlendPlan(int mode, u16 dispcnt, const GxGba
 	int eva = r.bldalpha & 0x1F; if (eva > 16) eva = 16;
 	int evb = (r.bldalpha >> 8) & 0x1F; if (evb > 16) evb = 16;
 	p.eva = eva;
+	p.evb = evb;
+	p.activeMask = 0;
+	p.anySemi = false;
 	p.evy = r.bldy & 0x1F; if (p.evy > 16) p.evy = 16;
 	p.alphaNativeOk = true;
 	if (p.effect != 1)
@@ -1868,6 +1916,8 @@ static GxBandBlendPlan gxComputeBandBlendPlan(int mode, u16 dispcnt, const GxGba
 	}
 	if (((r.dispcnt >> 12) & 1) && s_objDrawCount > 0) activeMask |= (1 << 4);
 	activeMask |= (1 << 5); // backdrop is always present as the bottom layer
+	p.activeMask = activeMask;
+	p.anySemi = anySemiTransparent;
 
 	bool anyTarget1Active = (p.target1 & activeMask) != 0;
 	if (!anyTarget1Active && !anySemiTransparent)
@@ -1878,6 +1928,9 @@ static GxBandBlendPlan gxComputeBandBlendPlan(int mode, u16 dispcnt, const GxGba
 	// when EVB == 16-EVA (the standard translucency case); independent,
 	// non-complementary coefficients are a real but rare, out-of-scope
 	// GBA usage (see header).
+#ifdef GBA_GX_STATS
+	g_gbaStLastBld[0] = r.bldcnt; g_gbaStLastBld[1] = r.bldalpha; g_gbaStLastBld[2] = (u32)activeMask | (anySemiTransparent ? 0x100 : 0); g_gbaStLastBld[3] = r.dispcnt;
+#endif
 	if (eva + evb != 16) { p.alphaNativeOk = false; return p; }
 
 	// Conservative-but-safe precondition (see header's "Blend" section):
@@ -1976,13 +2029,16 @@ static void gxDrawBitmapLayerWindowed(int mode, const GxWindowPlan &wp, GXTexObj
 // combination that this isn't cached).
 static void gxDrawObjLayerWindowed(int prio, int y0, int y1, const GxWindowPlan &wp, const GxBandBlendPlan &bp, u16 dispcnt)
 {
-	for (int i = 0; i < s_objDrawCount; ++i) {
+	// Highest OAM index first: within a priority tier the lowest index is in front (renderObjLine
+	// keeps the first opaque sprite unless a later one has a strictly better priority).
+	for (int i = s_objDrawCount - 1; i >= 0; --i) {
 		const GxObjDraw &d = s_objDraws[i];
 		if (d.priority != prio) continue;
 		if (d.y >= y1 || d.y + d.boxH <= y0) continue;
 
 		bool blends = gxObjSpriteBlends(d, bp);
 		GxObjTexSlot &slot = s_objTex[d.oamIndex];
+		s_passObjSemi = d.semiTransparent;
 		auto drawWith = [&](bool useEffect) {
 			if (useEffect && blends) {
 				GxTexelEffectParams fx = { GXTEXEFFECT_ALPHA, bp.eva, 0 };
@@ -2009,6 +2065,60 @@ static void gxDrawObjLayerWindowed(int prio, int y0, int y1, const GxWindowPlan 
 		GX_SetScissor(0, y0, GBA_SCREEN_W, y1 - y0);
 }
 
+static bool gxComposeAlloc()
+{
+	if (s_cmpUnderMask)
+		return true;
+	s_cmpSz16 = GX_GetTexBufferSize(GBA_SCREEN_W, GBA_SCREEN_H, GX_TF_RGB5A3, GX_FALSE, 0);
+	s_cmpSz8 = GX_GetTexBufferSize(GBA_SCREEN_W, GBA_SCREEN_H, GX_TF_I8, GX_FALSE, 0);
+	if (!s_cmpUnder) s_cmpUnder = memalign(32, s_cmpSz16);
+	if (!s_cmpTopMask) s_cmpTopMask = memalign(32, s_cmpSz8);
+	if (s_cmpUnder && s_cmpTopMask) s_cmpUnderMask = memalign(32, s_cmpSz8);
+	return s_cmpUnderMask != nullptr;
+}
+
+// gba_ppu.cpp's blendAlpha (GBATEK "I = MIN(31, I1st*EVA + I2nd*EVB)"), duplicated like the other
+// CPU-reference helpers above.
+static inline u16 gxBlendAlpha(u16 c1, u16 c2, int eva, int evb)
+{
+	int r = ((c1 & 0x1F) * eva + (c2 & 0x1F) * evb) / 16; if (r > 31) r = 31;
+	int g = (((c1 >> 5) & 0x1F) * eva + ((c2 >> 5) & 0x1F) * evb) / 16; if (g > 31) g = 31;
+	int b = (((c1 >> 10) & 0x1F) * eva + ((c2 >> 10) & 0x1F) * evb) / 16; if (b > 31) b = 31;
+	return (u16)((b << 10) | (g << 5) | r);
+}
+
+// CPU half of the compose: GBA_screen holds the top pass; wherever both masks are set the top
+// pixel is the band's 1st-target layer over a 2nd target, so it becomes the GBATEK blend of the
+// two (composePixel's effect-1 branch). The blended pixels are written back into s_copyBackBuf too,
+// which the direct present shows. Reads the copies in their tiled layouts (RGB5A3 4x4, R8 8x4).
+static void gxComposeAlpha(const GxBandBlendPlan *bp, const s8 *L, int bands, const int *y0s, const int *y1s)
+{
+	u16 *top = (u16 *)s_copyBackBuf;
+	const u16 *under = (const u16 *)s_cmpUnder;
+	const u8 *mt = (const u8 *)s_cmpTopMask, *mb = (const u8 *)s_cmpUnderMask;
+	for (int b = 0; b < bands; ++b) {
+		if (L[b] < 0)
+			continue;
+		const int eva = bp[b].eva, evb = bp[b].evb;
+		for (int y = y0s[b]; y < y1s[b]; ++y) {
+			const u8 *mtRow = mt + (y >> 2) * (GBA_SCREEN_W / 8) * 32 + (y & 3) * 8;
+			const u8 *mbRow = mb + (y >> 2) * (GBA_SCREEN_W / 8) * 32 + (y & 3) * 8;
+			const int row16 = (y >> 2) * (GBA_SCREEN_W / 4) * 16 + (y & 3) * 4;
+			u16 *dst = GBA_screen + y * GBA_SCREEN_W;
+			for (int x = 0; x < GBA_SCREEN_W; ++x) {
+				const int i8 = (x >> 3) * 32 + (x & 7);
+				if (!(mtRow[i8] & mbRow[i8] & 0x80))
+					continue;
+				const int i16 = row16 + (x >> 2) * 16 + (x & 3);
+				const u16 c = gxBlendAlpha(dst[x], gxRgb5a3ToGbaBgr555(under[i16]), eva, evb);
+				dst[x] = c;
+				top[i16] = gxOpaqueTexel(c);
+			}
+		}
+	}
+	DCFlushRange(s_copyBackBuf, s_cmpSz16);
+}
+
 bool gxGbaRenderReady()
 {
 #if defined(GBA_FORCE_CPU) && !defined(DSLZ_FORCE_LAZY)
@@ -2017,6 +2127,27 @@ bool gxGbaRenderReady()
 	return s_initDone && vidmutex != LWP_MUTEX_NULL;
 #endif
 }
+
+#ifdef GBA_GX_STATS
+#include "../harness/harness_profile.h"
+// -DGBA_GX_STATS: per-frame outcome counters (bail reason / handled / composed), emitted every 60 frames
+static u32 s_gbaStBail[12], s_gbaStFrames;
+static const char *const kGbaStName[12] = { "sw", "lazy", "objwin", "mosaic", "mode", "affsz", "alpha", "handled", "fblank", "init", "alpha2l", "composed" };
+static bool gxGbaStat(int k, bool r)
+{
+	++s_gbaStBail[k];
+	if ((++s_gbaStFrames % 60) == 0) {
+		char buf[256]; int n = 0;
+		for (int i = 0; i < 12; ++i) n += snprintf(buf + n, sizeof(buf) - n, " %s=%u", kGbaStName[i], (unsigned)s_gbaStBail[i]);
+		harness_profile_emitf("gbagx n=%u%s bld=%04x alpha=%04x act=%03x dc=%04x objs=%d", (unsigned)s_gbaStFrames, buf,
+		                      (unsigned)g_gbaStLastBld[0], (unsigned)g_gbaStLastBld[1], (unsigned)g_gbaStLastBld[2], (unsigned)g_gbaStLastBld[3], s_objDrawCount);
+	}
+	return r;
+}
+#define GBA_ST(k, r) return gxGbaStat(k, r)
+#else
+#define GBA_ST(k, r) return r
+#endif
 
 bool gxGbaRenderFrame()
 {
@@ -2027,7 +2158,7 @@ bool gxGbaRenderFrame()
 	s_lastFrameNative = false;
 
 	if (!s_initDone)
-		return false;
+		GBA_ST(9, false);
 
 	// Queue item 21: must precede every bail / early return below, since the
 	// dirty bitmaps are cleared next frame whether or not this one rendered.
@@ -2046,11 +2177,11 @@ bool gxGbaRenderFrame()
 	// bails before any GX work, uniformly, same effect as GBA_FORCE_CPU above but
 	// selectable at runtime. Must precede everything below -- no GX state may be touched.
 	if (gxRenderModeIsSoftware())
-		return false;
+		GBA_ST(0, false);
 	// Queue item 13j: an exactness bail latched by gba_ppu.cpp's per-line hook (out-of-scope state
 	// seen mid-frame, or a VRAM / palette / OAM write while the frame was in flight).
 	if (gbaPpuLazyForceBail())
-		return false;
+		GBA_ST(1, false);
 
 	// OBJ window and mosaic remain permanent bails -- narrower than task
 	// 1's original blanket "any window/mosaic/blend" bail, but still real,
@@ -2061,18 +2192,20 @@ bool gxGbaRenderFrame()
 	// GXHOT_BLEND no longer forces an unconditional bail here -- the
 	// per-band alpha-blend precondition check below decides that case by
 	// case, per frame.
-	if (g_gbaFramePlan.isHot(GXHOT_OBJWIN) || g_gbaFramePlan.isHot(GXHOT_MOSAIC))
-		return false;
+	if (g_gbaFramePlan.isHot(GXHOT_OBJWIN))
+		GBA_ST(2, false);
+	if (g_gbaFramePlan.isHot(GXHOT_MOSAIC))
+		GBA_ST(3, false);
 
 	u16 dispcnt = T1ReadWord(MMU.GBA_IOREG, IO_DISPCNT);
 	int mode = dispcnt & 7;
 	if (mode > 5)
-		return false; // prohibited DISPCNT mode value; shouldn't occur on real ROMs
+		GBA_ST(4, false); // prohibited DISPCNT mode value; shouldn't occur on real ROMs
 
 	if ((dispcnt >> 7) & 1) { // forced blank: no GX needed at all
 		for (int i = 0; i < GBA_SCREEN_W * GBA_SCREEN_H; ++i)
 			GBA_screen[i] = 0x7FFF;
-		return true;
+		GBA_ST(8, true);
 	}
 
 	if (!gxCollectVisibleObj(dispcnt))
@@ -2098,6 +2231,7 @@ bool gxGbaRenderFrame()
 	// end of this function), so an early return here is always safe,
 	// never a partially-drawn frame.
 	GxBandBlendPlan blendPlan[GxBandTracker::kMaxBands];
+	bool compose = false;
 	int blendBandCount = tiled ? bandCount : 1;
 	for (int b = 0; b < blendBandCount; ++b) {
 		const GxGbaBandRegs &r = tiled ? g_gbaBandRegs[b] : g_gbaBandRegs[0];
@@ -2105,11 +2239,39 @@ bool gxGbaRenderFrame()
 		// Task 19: non-wrapping 1024px affine map cannot fit a pow2 bordered
 		// texture in GX's 1024 limit -> CPU fallback (see kAffineBgPlaneMaxPx).
 		if (mode == 1 || mode == 2) {
-			if ((dispcnt & (1 << 10)) && gxAffinePlaneUnsupported(r.bgcnt[2])) return false;
-			if (mode == 2 && (dispcnt & (1 << 11)) && gxAffinePlaneUnsupported(r.bgcnt[3])) return false;
+			if ((dispcnt & (1 << 10)) && gxAffinePlaneUnsupported(r.bgcnt[2])) GBA_ST(5, false);
+			if (mode == 2 && (dispcnt & (1 << 11)) && gxAffinePlaneUnsupported(r.bgcnt[3])) GBA_ST(5, false);
 		}
 		if (blendPlan[b].effect == 1 && !blendPlan[b].alphaNativeOk)
-			return false;
+			compose = true;
+	}
+
+	// Exact alpha compose (see s_pass): taken when some band's alpha blend fails the single-pass
+	// precondition. Every effect==1 band then composes on the CPU (alphaNativeOk forced off, so the
+	// top pass draws no SRCALPHA effect anywhere). Needs at most ONE active 1st-target layer per band:
+	// the backdrop never blends as a 1st target (nothing lies under it), a semi-transparent sprite
+	// makes OBJ one. Two such layers would need one under-pass each: CPU fallback.
+	s8 composeL[GxBandTracker::kMaxBands];
+	bool composeObjAll[GxBandTracker::kMaxBands];
+	if (compose) {
+		if (!gxComposeAlloc())
+			GBA_ST(6, false);
+		for (int b = 0; b < blendBandCount; ++b) {
+			GxBandBlendPlan &bp = blendPlan[b];
+			composeL[b] = -1;
+			composeObjAll[b] = false;
+			if (bp.effect != 1)
+				continue;
+			bp.alphaNativeOk = false;
+			int t1 = bp.target1 & bp.activeMask & 0x1F;
+			if (bp.anySemi && (bp.activeMask & 0x10))
+				t1 |= 0x10;
+			if (t1 & (t1 - 1))
+				GBA_ST(10, false);
+			if (t1)
+				composeL[b] = (s8)__builtin_ctz(t1);
+			composeObjAll[b] = (bp.target1 >> 4) & 1;
+		}
 	}
 
 	// `dirty`: still used below to gate bitmap-mode (DISPCNT mode 3/4/5)
@@ -2142,7 +2304,6 @@ bool gxGbaRenderFrame()
 
 	if (gxBackdropNeedsRebake())
 		gxBakeBackdrop();
-	gxDrawQuad(&s_backdropTexObj, 0, 0, GBA_SCREEN_W, GBA_SCREEN_H, 0, 0, 1, 1);
 
 	// Task 4: per-sprite re-bake gate, deliberately
 	// NOT gated by the coarse `dirty` aggregate above -- a sprite is
@@ -2159,6 +2320,7 @@ bool gxGbaRenderFrame()
 			gxBakeObjTexture(dispcnt, d);
 	}
 
+	const bool bmpOn = (dispcnt >> 10) & 1;
 	if (tiled) {
 		// per-BG-plane re-bake gate, replacing
 		// the old `if (dirty) { bake all 4 enabled planes }` block -- each
@@ -2184,83 +2346,138 @@ bool gxGbaRenderFrame()
 					gxBakeBgPlane(bg);
 			}
 		}
-		for (int b = 0; b < bandCount; ++b) {
-			const GxGbaBandRegs &r = g_gbaBandRegs[b];
-			const GxBandBlendPlan &bp = blendPlan[b];
-			GxWindowPlan wp = gxBuildWindowPlan(r, outStarts[b], outEnds[b]);
-			GX_SetScissor(0, outStarts[b], GBA_SCREEN_W, outEnds[b] - outStarts[b]);
-			for (int prio = 3; prio >= 0; --prio) {
-				for (int bg = 3; bg >= 0; --bg) {
-					if (!((r.dispcnt >> (8 + bg)) & 1)) continue;
-					if (mode == 1 && bg == 3) continue;
-					if (mode == 2 && (bg == 0 || bg == 1)) continue;
-					if ((r.bgcnt[bg] & 3) != prio) continue;
-					bool affineCapable = (mode == 2) ? (bg == 2 || bg == 3) : (mode == 1 ? bg == 2 : false);
-
-					GxTexelEffectParams fx = gxResolveLayerEffect(bg, bp);
-					GXTexObj *effTex = nullptr;
-					if (fx.mode != GXTEXEFFECT_NONE) {
-						if (affineCapable) gxBakeAffineBgPlane(bg - 2, r.bgcnt[bg], fx, true);
-						else gxBakeBgPlane(bg, fx, true);
-						effTex = &s_effectTex.texObj;
-					}
-					if (affineCapable)
-						gxDrawAffineBgLayerWindowed(bg - 2, bg, r, outStarts[b], outEnds[b], wp, effTex);
-					else
-						gxDrawBgLayerWindowed(bg, r, outStarts[b], outEnds[b], wp, effTex);
-				}
-				if ((r.dispcnt >> 12) & 1)
-					gxDrawObjLayerWindowed(prio, outStarts[b], outEnds[b], wp, bp, dispcnt);
-			}
-		}
 	} else {
 		// Item 21: a bitmap layer is only drawn (and baked) while DISPCNT
 		// BG2 is enabled (the CPU's sampler gates on bit10 the same way).
 		// Re-bake when there is no cache for THIS mode/page (a dirty write
 		// while another mode / BG2-off dropped it, or a mode/page switch
 		// with no VRAM write) or on any dirty write.
-		const bool bmpOn = (dispcnt >> 10) & 1;
 		const bool bmpPage = (mode == 3) ? false : (((dispcnt >> 4) & 1) != 0);
 		const bool bmpHave = (mode == 4 ? s_bmpValidCI : s_bmpValid) && s_bmpCfgMode == mode && s_bmpCfgPage == bmpPage;
 		if (bmpOn && (dirty || !bmpHave))
 			gxBakeBitmapMode(mode, dispcnt);
-
-		const GxGbaBandRegs &r = g_gbaBandRegs[0];
-		const GxBandBlendPlan &bp = blendPlan[0];
-		GxWindowPlan wp = gxBuildWindowPlan(r, 0, GBA_SCREEN_H);
-		GX_SetScissor(0, 0, GBA_SCREEN_W, GBA_SCREEN_H);
-
-		if (bmpOn && (s_bmpValid || s_bmpValidCI)) {
-			GxTexelEffectParams fx = gxResolveLayerEffect(2, bp); // bitmap BG2 == layer bit 2
-			GXTexObj *effTex = nullptr;
-			if (fx.mode != GXTEXEFFECT_NONE) {
-				gxBakeBitmapMode(mode, dispcnt, fx, true);
-				effTex = &s_effectTex.texObj;
-			}
-			// mode 4's CI8 texture object
-			// (s_bmpTexObjCI) already has its TLUT permanently dedicated
-			// (kBmpTlutSlot, reloaded only when gxBakeBitmapMode() actually
-			// rebakes it) -- no per-draw GX_LoadTlut needed here, unlike OBJ.
-			GXTexObj *baseTex = (mode == 4 && s_bmpValidCI) ? &s_bmpTexObjCI : &s_bmpTexObj;
-			gxDrawBitmapLayerWindowed(mode, wp, baseTex, effTex);
-		}
-		if ((dispcnt >> 12) & 1)
-			for (int prio = 3; prio >= 0; --prio)
-				gxDrawObjLayerWindowed(prio, 0, GBA_SCREEN_H, wp, bp, dispcnt);
 	}
 
-	GX_DrawDone();
 	// 1:1 copy: the filter in force is the display copy's (GxRestorePresentState), whose
 	// vertical deflicker taps would blend each row with its neighbours.
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
-	GX_SetTexCopyDst(GBA_SCREEN_W, GBA_SCREEN_H, GX_TF_RGB5A3, GX_FALSE);
-	// clear=GX_TRUE: wipe the 240x160 EFB corner this pass just drew into
-	// (using InitVideo()'s GX_SetCopyClear colour) after the readback. The
-	// EFB is otherwise never cleared between this pass and draw_thread's
-	// present, so without it the raw GBA image ghosts in the EFB's top-left
-	// corner underneath the presented screens (seen in the live window).
-	GX_CopyTex(s_copyBackBuf, GX_TRUE);
-	GX_PixModeSync();
+
+	// One pass normally; the four compose passes (see s_pass) otherwise. Bakes stay above: only the
+	// top pass needs an effect texture (the under/mask passes are only read where the band blends
+	// alpha, whose layers draw no effect, and an effect bake keeps the base texture's alpha).
+	const int passCount = compose ? 4 : 1;
+	for (int pass = 0; pass < passCount; ++pass) {
+		s_pass = pass;
+		const bool underStack = pass == kPassUnder || pass == kPassUnderMask;
+		if (pass == kPassTopMask) {
+			GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_C0);
+			GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA);
+			GX_SetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+			GX_SetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+		}
+		GX_SetScissor(0, 0, GBA_SCREEN_W, GBA_SCREEN_H);
+		s_passLayer = 5; s_passFx = true; s_passL = -1; s_passT2 = compose ? blendPlan[0].target2 : 0;
+		gxDrawQuad(&s_backdropTexObj, 0, 0, GBA_SCREEN_W, GBA_SCREEN_H, 0, 0, 1, 1);
+
+		if (tiled) {
+			for (int b = 0; b < bandCount; ++b) {
+				const GxGbaBandRegs &r = g_gbaBandRegs[b];
+				const GxBandBlendPlan &bp = blendPlan[b];
+				const int L = compose ? composeL[b] : -1;
+				s_passL = L; s_passObjAll = compose && composeObjAll[b]; s_passT2 = bp.target2; s_passFx = true;
+				GxWindowPlan wp = gxBuildWindowPlan(r, outStarts[b], outEnds[b]);
+				GX_SetScissor(0, outStarts[b], GBA_SCREEN_W, outEnds[b] - outStarts[b]);
+				if (pass == kPassUnderMask) {   // the backdrop's 2nd-target bit is per band
+					s_passLayer = 5;
+					gxDrawQuad(&s_backdropTexObj, 0, 0, GBA_SCREEN_W, GBA_SCREEN_H, 0, 0, 1, 1);
+				}
+				for (int prio = 3; prio >= 0; --prio) {
+					for (int bg = 3; bg >= 0; --bg) {
+						if (!((r.dispcnt >> (8 + bg)) & 1)) continue;
+						if (mode == 1 && bg == 3) continue;
+						if (mode == 2 && (bg == 0 || bg == 1)) continue;
+						if ((r.bgcnt[bg] & 3) != prio) continue;
+						if (underStack && bg == L) continue;
+						bool affineCapable = (mode == 2) ? (bg == 2 || bg == 3) : (mode == 1 ? bg == 2 : false);
+
+						GxTexelEffectParams fx = gxResolveLayerEffect(bg, bp);
+						GXTexObj *effTex = nullptr;
+						if (fx.mode != GXTEXEFFECT_NONE && pass == kPassTop) {
+							if (affineCapable) gxBakeAffineBgPlane(bg - 2, r.bgcnt[bg], fx, true);
+							else gxBakeBgPlane(bg, fx, true);
+							effTex = &s_effectTex.texObj;
+						}
+						s_passLayer = bg;
+						if (affineCapable)
+							gxDrawAffineBgLayerWindowed(bg - 2, bg, r, outStarts[b], outEnds[b], wp, effTex);
+						else
+							gxDrawBgLayerWindowed(bg, r, outStarts[b], outEnds[b], wp, effTex);
+					}
+					if (((r.dispcnt >> 12) & 1) && !(underStack && L == 4)) {
+						s_passLayer = 4;
+						gxDrawObjLayerWindowed(prio, outStarts[b], outEnds[b], wp, bp, dispcnt);
+					}
+				}
+			}
+		} else {
+			const GxGbaBandRegs &r = g_gbaBandRegs[0];
+			const GxBandBlendPlan &bp = blendPlan[0];
+			const int L = compose ? composeL[0] : -1;
+			s_passL = L; s_passObjAll = compose && composeObjAll[0]; s_passT2 = bp.target2; s_passFx = true;
+			GxWindowPlan wp = gxBuildWindowPlan(r, 0, GBA_SCREEN_H);
+			GX_SetScissor(0, 0, GBA_SCREEN_W, GBA_SCREEN_H);
+
+			if (bmpOn && (s_bmpValid || s_bmpValidCI) && !(underStack && L == 2)) {
+				GxTexelEffectParams fx = gxResolveLayerEffect(2, bp); // bitmap BG2 == layer bit 2
+				GXTexObj *effTex = nullptr;
+				if (fx.mode != GXTEXEFFECT_NONE && pass == kPassTop) {
+					gxBakeBitmapMode(mode, dispcnt, fx, true);
+					effTex = &s_effectTex.texObj;
+				}
+				// mode 4's CI8 texture object
+				// (s_bmpTexObjCI) already has its TLUT permanently dedicated
+				// (kBmpTlutSlot, reloaded only when gxBakeBitmapMode() actually
+				// rebakes it) -- no per-draw GX_LoadTlut needed here, unlike OBJ.
+				GXTexObj *baseTex = (mode == 4 && s_bmpValidCI) ? &s_bmpTexObjCI : &s_bmpTexObj;
+				s_passLayer = 2;
+				gxDrawBitmapLayerWindowed(mode, wp, baseTex, effTex);
+			}
+			if (((dispcnt >> 12) & 1) && !(underStack && L == 4)) {
+				s_passLayer = 4;
+				for (int prio = 3; prio >= 0; --prio)
+					gxDrawObjLayerWindowed(prio, 0, GBA_SCREEN_H, wp, bp, dispcnt);
+			}
+		}
+
+		if (compose) {
+			// Each pass leaves the EFB for the next; the last one clears it (see below).
+			const bool mask = pass >= kPassTopMask;
+			GX_SetTexCopyDst(GBA_SCREEN_W, GBA_SCREEN_H, mask ? GX_CTF_R8 : GX_TF_RGB5A3, GX_FALSE);
+			void *dst = pass == kPassTop ? s_copyBackBuf : pass == kPassUnder ? s_cmpUnder : pass == kPassTopMask ? s_cmpTopMask : s_cmpUnderMask;
+			GX_CopyTex(dst, pass == passCount - 1 ? GX_TRUE : GX_FALSE);
+			GX_PixModeSync();
+		}
+	}
+	s_pass = kPassTop;
+
+	if (compose) {
+		GX_SetTevOp(GX_TEVSTAGE0, GX_REPLACE);
+		GX_DrawDone();   // the copies must land before the CPU compose reads them
+		DCInvalidateRange(s_copyBackBuf, s_cmpSz16);
+		DCInvalidateRange(s_cmpUnder, s_cmpSz16);
+		DCInvalidateRange(s_cmpTopMask, s_cmpSz8);
+		DCInvalidateRange(s_cmpUnderMask, s_cmpSz8);
+	} else {
+		GX_DrawDone();
+		GX_SetTexCopyDst(GBA_SCREEN_W, GBA_SCREEN_H, GX_TF_RGB5A3, GX_FALSE);
+		// clear=GX_TRUE: wipe the 240x160 EFB corner this pass just drew into
+		// (using InitVideo()'s GX_SetCopyClear colour) after the readback. The
+		// EFB is otherwise never cleared between this pass and draw_thread's
+		// present, so without it the raw GBA image ghosts in the EFB's top-left
+		// corner underneath the presented screens (seen in the live window).
+		GX_CopyTex(s_copyBackBuf, GX_TRUE);
+		GX_PixModeSync();
+	}
 	GX_InvalidateTexAll();
 
 	// Undo gxSetup2DState() + the copy src/dst above before draw_thread's
@@ -2272,6 +2489,8 @@ bool gxGbaRenderFrame()
 	gxUnswizzle16bpp((const u16 *)s_copyBackBuf, s_copyBackLinear, blk.texelsWide, blk.texelsTall, GBA_SCREEN_W, GBA_SCREEN_H);
 	for (int i = 0; i < GBA_SCREEN_W * GBA_SCREEN_H; ++i)
 		GBA_screen[i] = gxRgb5a3ToGbaBgr555(s_copyBackLinear[i]);
+	if (compose)
+		gxComposeAlpha(blendPlan, composeL, tiled ? bandCount : 1, outStarts, outEnds);
 
 	// s_copyBackBuf (still RGB5A3-swizzled, pre-unswizzle) stays valid for
 	// gxGbaBlitNativeTop() until the next gxGbaRenderFrame() call overwrites
@@ -2280,7 +2499,7 @@ bool gxGbaRenderFrame()
 	// happens, so there's no lifetime hazard here.
 	s_lastFrameNative = true;
 
-	return true;
+	GBA_ST(compose ? 11 : 7, true);
 }
 
 bool gxGbaBlitNativeTop(void *dst256x192Rgb5a3)
