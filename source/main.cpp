@@ -174,6 +174,9 @@ static GXTexObj TopTex;
 static GXTexObj BottomTex;
 static GXTexObj CursorTex, CursorShadowTex;
 static GXTexObj GbaTopTex;
+// GBA mode's CPU-rendered frames: TopScreen (Draw()'s GPU_screen conversion) sampled GX_NEAR for the
+// 2x present below; TopTex itself keeps the DS screens' filtering.
+static GXTexObj GbaCpuTopTex;
 
 // Set by Draw() (under vidmutex) each frame that GBA mode's GX path
 // rendered natively this frame -- i.e. GbaTopScreen (not TopScreen) holds
@@ -691,6 +694,9 @@ void init(){
 	GX_InitTexObj(&CursorShadowTex, CursorShadowData, CURSOR_TEX_W, CURSOR_TEX_H, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObjLOD(&CursorShadowTex, GX_NEAR, GX_NEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);
 	GX_InitTexObj(&GbaTopTex, GbaTopScreen, 256, 192, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	GX_InitTexObjLOD(&GbaTopTex, GX_NEAR, GX_NEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);   // exact 2x blocks
+	GX_InitTexObj(&GbaCpuTopTex, TopScreen, 256, 192, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	GX_InitTexObjLOD(&GbaCpuTopTex, GX_NEAR, GX_NEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);
 
 	memset(TopScreen, 0, 256*192*sizeof(*TopScreen));
 	memset(BottomScreen, 0, 256*192*sizeof(*BottomScreen));
@@ -839,7 +845,7 @@ static void Draw(void) {
 		DCFlushRange(TopScreen, 256*192*2);
 	}
 
-	if (!DsUseDirectTex[1]) {
+	if (!DsUseDirectTex[1] && !gameInfo.isGBA) {   // GBA mode presents no bottom screen
 	for (int y = 0; y < 48; y++) {
 		for (int h = 0; h < 4; h++) {
 			for (int x = 0; x < 64; x++) {
@@ -1008,8 +1014,32 @@ static void *draw_thread(void*){
 
 		GXDBG_MAIN("draw_thread: matrix set up");
 
+		// GBA mode: the 240x160 frame (the top-left of GbaTopTex or TopScreen) as one flat integer
+		// 2x nearest-neighbour image, 480x320 centred on the 640x480 canvas, which the XFB copy keeps
+		// 1:1 in every video mode (efbHeight == xfbHeight == 480, PAL included: init()). No DS screen
+		// layout, scale, rotation, bottom screen or touch cursor. The quad's edges sit on whole pixels
+		// and each output pixel centre samples a texel at 1/4 or 3/4, so every GBA pixel is exactly
+		// 2x2 output pixels; x = 80 (+ XFB_PAD) is even, so each YUYV pair holds one GBA pixel.
+		const bool gbaPresent = gameInfo.isGBA;
+		if (gbaPresent) {
+			const f32 gx0 = (640 - 2 * 240) / 2, gy0 = (480 - 2 * 160) / 2;
+			const f32 gs1 = 240.0f / 256.0f, gt1 = 160.0f / 192.0f;
+			GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
+			GX_LoadTexObj(GbaUseDirectTopTex ? &GbaTopTex : &GbaCpuTopTex, GX_TEXMAP0);
+			GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
+				GX_Position2f32(gx0, gy0);
+				GX_TexCoord2f32(0, 0);
+				GX_Position2f32(gx0, gy0 + 2 * 160);
+				GX_TexCoord2f32(0, gt1);
+				GX_Position2f32(gx0 + 2 * 240, gy0 + 2 * 160);
+				GX_TexCoord2f32(gs1, gt1);
+				GX_Position2f32(gx0 + 2 * 240, gy0);
+				GX_TexCoord2f32(gs1, 0);
+			GX_End();
+		}
+
 		// TOP SCREEN
-		if ((screen_layout != SCREEN_SUB_NORMAL) && (screen_layout != SCREEN_SUB_STRETCH)){
+		if (!gbaPresent && (screen_layout != SCREEN_SUB_NORMAL) && (screen_layout != SCREEN_SUB_STRETCH)){
 			GXDBG_MAIN("draw_thread: top screen quad start");
 			// GbaUseDirectTopTex was set by
 			// Draw() under this same vidmutex critical section, strictly
@@ -1030,7 +1060,7 @@ static void *draw_thread(void*){
 			GXDBG_MAIN("draw_thread: top screen quad end");
 		}
 		// BOTTOM SCREEN
-		if (screen_layout != SCREEN_MAIN_NORMAL && (screen_layout != SCREEN_MAIN_STRETCH)){
+		if (!gbaPresent && screen_layout != SCREEN_MAIN_NORMAL && (screen_layout != SCREEN_MAIN_STRETCH)){
 			GXDBG_MAIN("draw_thread: bottom screen quad start");
 			GX_LoadTexObj(DsUseDirectTex[1] ? &DsDirectTex[1] : &BottomTex, GX_TEXMAP0);
 			GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
@@ -1093,7 +1123,13 @@ static void *draw_thread(void*){
 		}
 
 		GX_SetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);   // GxRestorePresentState's; Z update on so this clear resets Z too
+		// GBA: no vertical (deflicker) filter on the display copy, which would blur the 2x rows in
+		// the interlaced modes; the DS copy keeps rmode's.
+		if (gbaPresent)
+			GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_FALSE, rmode->vfilter);
 		GX_CopyDisp(xfbCopyDst(currfb),GX_TRUE);
+		if (gbaPresent)
+			GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_TRUE, rmode->vfilter);
 		GXDBG_MAIN("draw_thread: GX_CopyDisp done");
 		const u16 presentTok = g_gxFencePresent = gxFenceIssue();
 
