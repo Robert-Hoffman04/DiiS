@@ -781,10 +781,9 @@ static void ge_zeroFreshReset(bool disable){
 // savestate saves it. A frame that needed it at VBlank end disarms the lane for GE_LANE_BACKOFF
 // lists. Not exact against the full path only where a list's POLYMTX pool fills (the lane slots
 // take entries too) and for a primitive left open across SWAP_BUFFERS.
-// Opt-in while unfinished (tools/benchmark/results/ge-lane/HANDOFF.md): -DGE_LANE_ON compiles it
-// in; -DGE_NOLANE (or no GE_LANE_ON): compiled out, the full path as before. -DGE_LANE_TESTMAT=1: every flushed list is materialized at VBlank end
+// On by default; -DGE_NOLANE compiles it out (the full path as before). -DGE_LANE_TESTMAT=1: every flushed list is materialized at VBlank end
 // (must match the full path's frames exactly), =2 also the list being built at every 5th lane BEGIN.
-#if defined(GE_LANE_ON) && !defined(GE_NOLANE)
+#if !defined(GE_NOLANE)
 #define GE_LANE 1
 #ifndef GE_LANE_VCAP
 #define GE_LANE_VCAP 12288    // vertices a list's lane holds (MKDS ~7500 opaque a frame), 20 B each

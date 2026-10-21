@@ -2099,8 +2099,8 @@ GXTexObj *gxDs3dClearImageTex()
 // Task ge-lane: the GxFast stream lane (gfx3d.cpp's stream lane section). A lane run's polygons
 // are opaque modulate ones with a full-screen viewport, never stored as POLYs: the run is drawn
 // from its recorded object-space vertices (s16, exact) with GX's own transform, clipper and
-// cull (gxDs3dLaneDraw), as one GX primitive (DS strips as GX strips, a quad strip as a triangle
-// strip) and per-vertex matrix indices for the run's matrices (PNMTX2-9), before the stored
+// cull (gxDs3dLaneDraw), as one GX primitive (a triangle strip as a GX strip, a quad strip as GX
+// quads) and per-vertex matrix indices for the run's matrices (PNMTX2-9), before the stored
 // polygons. What it changes against the stored path:
 //  - clipping: GX's (homogeneous, float) instead of GFX3D_Clipper's N-gon, so a clipped edge's
 //    pixels and its interpolated colour / texcoord can differ slightly;
@@ -2109,7 +2109,7 @@ GXTexObj *gxDs3dClearImageTex()
 //  - order: the lane runs are drawn first, in submission order, not y-sorted among the stored
 //    opaque polygons, so the winner of an exact depth tie can differ;
 //  - a skinned polygon's vertices each keep their own matrix (the stored path re-derives them,
-//    gxDs3dMixedObj), and a quad strip's quads are split along the other diagonal.
+//    gxDs3dMixedObj).
 // W-buffer frames: GX's clip in z must also be the DS's near and far planes, which for a
 // projection with depth affine in w are w = n and w = f. The lane runs must share one such
 // projection (else the frame's lane is materialized: kGateLane), and the frame's depth mapping
@@ -4462,10 +4462,14 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 		}
 		const GeLaneVtx *const v = lv + r.v0;
 		const bool whole = r.slotHi - r.slotLo < 8;
+		static const u8 kQsOff[4] = { 0, 1, 3, 2 };   // (quad strip quad k: 2k + these, gxDs3dLanePolyVerts)
 		const int np = whole ? 1 : r.npolys;   // (more than 8 slots: a polygon at a time)
 		for (int i = 0; i < np; ++i) {
 			int vi[4];
-			const int nv = whole ? gxDs3dLaneVertCount(r) : gxDs3dLanePolyVerts(r.fmt, i, vi);
+			// (a whole quad strip goes as GX_QUADS, 4 vertices per quad in gxDs3dLanePolyVerts' order:
+			// GX splits each along the stored path's diagonal, which a triangle strip would not)
+			const bool qs = whole && r.fmt == 3;
+			const int nv = qs ? 4 * r.npolys : whole ? gxDs3dLaneVertCount(r) : gxDs3dLanePolyVerts(r.fmt, i, vi);
 			int lo = r.slotLo, hi = r.slotHi;
 			if (!whole) {
 				lo = 0xFFFF; hi = 0;
@@ -4479,10 +4483,10 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 				GX_LoadPosMtxImm(x.pos, (u32)(3 * (2 + (sl & 7))));
 				pn[sl & 7] = sl;
 			}
-			const u8 prim = whole ? (r.fmt == 0 ? GX_TRIANGLES : r.fmt == 1 ? GX_QUADS : GX_TRIANGLESTRIP) : (nv == 4 ? GX_QUADS : GX_TRIANGLES);
+			const u8 prim = whole ? (r.fmt == 0 ? GX_TRIANGLES : r.fmt == 2 ? GX_TRIANGLESTRIP : GX_QUADS) : (nv == 4 ? GX_QUADS : GX_TRIANGLES);
 			GX_Begin(prim, GX_VTXFMT2, (u16)nv);
 			for (int j = 0; j < nv; ++j) {
-				const GeLaneVtx &e = v[whole ? j : vi[j]];
+				const GeLaneVtx &e = v[qs ? (j >> 2) * 2 + kQsOff[j & 3] : whole ? j : vi[j]];
 				GX_MatrixIndex1x8((u8)(3 * (2 + (e.slot & 7))));
 				GX_Position3s16((s16)e.x, (s16)e.y, (s16)e.z);
 				GX_Color1u32(((u32)k8[e.rgb[0]] << 24) | ((u32)k8[e.rgb[1]] << 16) | ((u32)k8[e.rgb[2]] << 8) | 0xFF);
