@@ -715,6 +715,40 @@ static GE_NOINLINE void ge_polyFace(POLY &p, int a, int b, int c, int d, int n){
 #define GE_POLYFACE(a, b, c, d, n) (polylist->list[polylist->count].face = 0)
 #endif
 
+// Task ge-reject: GxFast only, a completed polygon that can draw no pixel is not stored (its
+// vertices are: strips share them), so gfx3d_doFlush, the gate (g3prep) and the record (g3rec)
+// never visit it. Exactly the polygons the gate would mark kVisCull from the outcodes / POLY::face,
+// for which rasterize.cpp draws nothing either: all vertices outside the first clip plane any is
+// outside of (the clipper's plane order), or every vertex inside, none at the eye, and POLY::face
+// known (the CPU's facing sign with margin) and hidden by POLYGON_ATTR's render-front/back bits
+// (rasterize.cpp's PolyAttr::isVisible). Shadow polygons (mode 3: isVisible's own back-face rule,
+// the shadow plan's mask/draw groups) and polygon alpha 0 (wireframe: the gate's full path) are
+// always stored. Dropped polygons still count in RAM_COUNT and against POLYLIST_SIZE
+// (POLYLIST::dropped), so the game sees what Software reports. Not exact against HEAD only where a
+// list's size matters: SOFTRAST_MAX_CLIPPED_POLYS / POLYMTX_SIZE are reached later, and a frame
+// whose rendermode changes to Accurate mid-list renders that list without the dropped (invisible)
+// polygons. POLYLIST::dropped is not in the savestate (a GxFast state saved mid-list under-reports
+// RAM_COUNT until the next SWAP_BUFFERS). POLYLIST::dropMinW keeps the W-buffer depth scale
+// (gxDs3dWSetup: without it GX depth / fog moved by 1 LSB on MKDS and SM64DS).
+// -DGE_NOREJECT: every polygon stored, as before; -DGE_MUTATE_REJECT: the facing test inverted.
+#if !defined(DSA_GXGEOM_NOCLIPCODES) && !defined(GE_NOREJECT)
+#define GE_REJECT 1
+static FORCEINLINE bool ge_polyRejected(const POLY &p){
+	const u32 a = polyAttr;   // (what the completion below stores in p.polyAttr)
+	if (!(p.clipOr & 0x80) || ((a >> 4) & 3) == 3 || !(a & 0x1F0000) || !gxRenderModeIsFast()) return false;
+	const u32 o = p.clipOr & 0x3F;
+	if (o) return (p.clipAnd >> __builtin_ctz(o)) & 1;
+	if (!(p.face & 0x80)) return false;   // (only set when clipOr == 0x80)
+	const u32 cull = (a >> 6) & 3;
+#ifndef GE_MUTATE_REJECT
+	const bool back = p.face & 1;
+#else
+	const bool back = !(p.face & 1);   // mutation: the visible side dropped, must fail the frame CRC A/B
+#endif
+	return cull == 0 || (cull == 1 && !back) || (cull == 2 && back);
+}
+#endif
+
 static void ge_zeroFreshReset(bool disable){
 	s_vLim = ge_lineDown(vertlist->list + VERTLIST_SIZE);
 	s_pLim = ge_lineDown(polylist->list + POLYLIST_SIZE);
@@ -734,6 +768,8 @@ static void twiddleLists() {
 	polylist = &polylists[listTwiddle];
 	vertlist = &vertlists[listTwiddle];
 	polylist->count = 0;
+	polylist->dropped = 0;
+	polylist->dropMinW = 0;
 	vertlist->count = 0;
 	polylist->mtxCount = 0;
 	polylist->mtxOverflow = false;
@@ -960,7 +996,8 @@ static void SetVertex(){
 	//refuse to do anything if we have too many verts or polys
 	polygonListCompleted = 0;
 	// (+4: one vertex can finish a quad/strip step that indexes up to count+3.)
-	if((vertlist->count + 4 > VERTLIST_SIZE) || (polylist->count >= POLYLIST_SIZE)) 
+	// (Task ge-reject: the dropped polygons count, so the list stops where it always did.)
+	if((vertlist->count + 4 > VERTLIST_SIZE) || (polylist->count + polylist->dropped >= POLYLIST_SIZE)) 
 		return;
 	
 	//TODO - think about keeping the clip matrix concatenated,
@@ -1134,6 +1171,25 @@ static void SetVertex(){
 				return;
 		}
 
+#ifdef GE_REJECT
+		if (polygonListCompleted == 1 && ge_polyRejected(polylist->list[polylist->count])) {
+			const POLY &q = polylist->list[polylist->count];
+			++polylist->dropped;
+			// gx_ds_3d_render.cpp's gxDs3dWSetup (W-buffer depth scale: the list's smallest vertex
+			// w) took every vertex w of a polygon no vertex of which has z < -w or w <= 0, and
+			// nothing from the others (all outside one plane: the clipper leaves no vertex). Such
+			// a w is > 0 and not NaN (a NaN vertex has outcode 0, so its polygon isn't dropped).
+			if (!(q.clipOr & 0x50)) {
+				float m = polylist->dropMinW;
+				for (int j = 0; j < q.type; ++j) {
+					const float w = vertlist->list[q.vertIndexes[j]].coord[3];
+					if (m == 0 || w < m) m = w;
+				}
+				polylist->dropMinW = m;
+			}
+			return;
+		}
+#endif
 		if(polygonListCompleted == 1){
 			GE_PS(7);
 			POLY &poly = polylist->list[polylist->count];
@@ -2148,7 +2204,8 @@ void gfx3d_glSwapScreen(u32 screen){
 
 int gfx3d_GetNumPolys(){
 	//so is this in the currently-displayed or currently-built list?
-	return (polylists[listTwiddle].count);
+	// (Task ge-reject: with the polygons GxFast did not store, as the other modes count them)
+	return (polylists[listTwiddle].count + polylists[listTwiddle].dropped);
 }
 
 int gfx3d_GetNumVertex(){
@@ -3220,6 +3277,8 @@ bool gfx3d_loadstate(EMUFILE* is, int size){
 	gfx3d.vertlist = &vertlists[listTwiddle^1];
 	gfx3d.polylist->count=0;
 	gfx3d.vertlist->count=0;
+	polylist->dropped = gfx3d.polylist->dropped = 0;   // (not in the state: see ge_polyRejected)
+	polylist->dropMinW = gfx3d.polylist->dropMinW = 0;
 	polylist->mtxCount = 0;
 	polylist->mtxOverflow = false;
 	s_polyMtxDirty = true;

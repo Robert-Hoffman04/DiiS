@@ -221,6 +221,8 @@ struct POLYMTX {
 struct POLYLIST {
 	POLY list[POLYLIST_SIZE];
 	int count;
+	int dropped;   // Task ge-reject: polygons SetVertex() completed but did not store (GxFast, see there)
+	float dropMinW;   // the smallest vertex w the W-buffer setup would have taken from them, 0 = none
 	POLYMTX mtx[POLYMTX_SIZE];
 	int mtxCount;
 	bool mtxOverflow;

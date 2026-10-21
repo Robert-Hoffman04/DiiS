@@ -2971,8 +2971,9 @@ static void gxDs3dWSetup()
 	// wbuffer branch), so the pass over every polygon (with a full clip for each one the near plane
 	// cuts) is skipped otherwise.
 	if (!gfx3d.wbuffer) return;
-	float k = 0;
-	bool any = false;
+	// (Task ge-reject: with the vertex w of the polygons the geometry engine didn't store)
+	float k = gfx3d.polylist->dropMinW;
+	bool any = k > 0.0f;
 	const int polycount = gfx3d.polylist->count;
 	for (int i = 0; i < polycount; ++i) {
 		POLY &p = gfx3d.polylist->list[i];
