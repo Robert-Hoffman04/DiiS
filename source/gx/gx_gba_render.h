@@ -321,6 +321,13 @@
        fingerprint (backdrop, s_bgPlane[], s_affBgPlane[], s_objTex[],
        bitmap) and clears `valid` on those whose bytes were written; the
        existing gates then re-bake lazily only when the layer is next drawn.
+       Exception: a text BG plane that DISPCNT enables as text with an
+       unchanged config is patched in place instead (gxPatchBgPlane: only
+       the map entries whose entry or tile bytes were written are
+       re-decoded into the CI8 texture; a BG palette write only marks the
+       TLUT for rebuild), since animated tiles rewrite a few pages of a
+       256x256+ plane most frames (Minish Cap gameplay: 2.0 -> 0.3 ms).
+       Fixture: tools/gba-refcheck/bgpatch.s (-DGBA_MUTATE_BGPATCH fails it).
        Skipped entirely on a frame with no VRAM/palette write. Same rule as
        DS Engine B's GX_DSB_DROP_IF_STALE. The bitmap layer additionally
        carries a mode/page fingerprint (a mode 3/4/5 or DISPCNT page switch

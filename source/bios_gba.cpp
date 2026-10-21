@@ -131,6 +131,7 @@ static u32 gba_RegisterRamReset()
 	if (flags & 0x04) memset(MMU.GBA_PALETTE, 0, sizeof(MMU.GBA_PALETTE));
 	if (flags & 0x08) memset(MMU.GBA_VRAM,    0, sizeof(MMU.GBA_VRAM));
 	if (flags & 0x10) memset(MMU.GBA_OAM,     0, sizeof(MMU.GBA_OAM));
+	if (flags & 0x1C) gbaPpuMarkAllDirty();   // the GX caches only see MMU-path writes
 	// Bits 5-7 (SIO/Sound/other I/O registers): no-op -- the GBA I/O bank
 	// isn't mapped yet (§12.3 step 7), so there's nothing to clear there.
 

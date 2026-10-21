@@ -331,6 +331,14 @@ void gbaPpuReset()
 	g_gbaFramePlan.beginFrame();
 
 	gxGbaRenderInit();
+	gbaPpuMarkAllDirty();
+}
+
+void gbaPpuMarkAllDirty()
+{
+	g_gbaFramePlan.vram.markRange(0, sizeof(MMU.GBA_VRAM));
+	g_gbaFramePlan.palette.markRange(0, sizeof(MMU.GBA_PALETTE));
+	g_gbaFramePlan.oam.markRange(0, sizeof(MMU.GBA_OAM));
 }
 
 // ---------------------------------------------------------------------
@@ -1203,6 +1211,7 @@ void gbaPpuSaveState(EMUFILE* os)
 bool gbaPpuLoadState(EMUFILE* is, int size)
 {
 	gbaLzReset();   // item 13j: a loaded state abandons any deferred lines
+	gbaPpuMarkAllDirty();   // the GVRM/GPAL/GOAM chunks were copied in untracked
 	u32 version;
 	if (!read32le(&version, is)) return false;
 	if (version != 1) return false;

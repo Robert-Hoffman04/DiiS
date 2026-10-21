@@ -96,6 +96,10 @@ extern GxFramePlan g_gbaFramePlan;
 extern u16 GBA_screen[GBA_SCREEN_W * GBA_SCREEN_H];
 
 void gbaPpuReset();
+// Marks all of VRAM / palette / OAM written, for bulk changes that bypass the MMU write path
+// (reset, a savestate load, the BIOS RegisterRamReset): the GX caches (gx_gba_render.cpp) patch or
+// drop every texture from the dirty bitmaps, so an untracked change would otherwise stay stale.
+void gbaPpuMarkAllDirty();
 
 // Queue item 13j: DEFERRED CPU scanline compositing (see gba_ppu.cpp's block comment). A visible
 // line's renderScanline() is not run at its HDraw end; it is rendered later, on the CPU, only if
