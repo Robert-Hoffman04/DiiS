@@ -973,6 +973,53 @@ static u8 s_polyVis[POLYLIST_SIZE];
 static struct { const void *list; int count; u32 seq; bool valid; } s_visKey;
 #endif
 
+// Task gx3d-prefetch: the per-polygon walks read POLY / VERT / POLYMTX entries the CPU geometry
+// engine wrote during the frame, cold in the L1 (real Wii: load-miss stalls are 49-62% of g3prep's
+// cycles, 39-43% of g3rec's). A walk touches (dcbt) the POLY entry 2*DSA_GX3D_PFDIST polygons ahead
+// and, DSA_GX3D_PFDIST ahead (that POLY line has arrived by then), the vertices / matrix entry it
+// names. dcbt never faults and changes no data, so the output is the same. 0: off.
+#ifndef DSA_GX3D_PFDIST
+#define DSA_GX3D_PFDIST 4
+#endif
+static const int kPfDist = DSA_GX3D_PFDIST;
+enum { kPfPoly = 0, kPfVerts = 1, kPfMtx = 2 };
+// every 32-byte line of [p, p + bytes): touches at most 32 bytes apart, from its first byte to its
+// last (bytes is a constant, so it unrolls to straight-line dcbt: no loop, no alignment test)
+static inline void gxDs3dPfRange(const void *p, u32 bytes)
+{
+	const char *const c = (const char *)p;
+	for (u32 o = 0; o + 32 < bytes; o += 32) __builtin_prefetch(c + o);
+	__builtin_prefetch(c + bytes - 1);
+}
+static const float *s_pfMtx;   // the POLYMTX entry last touched (runs of polygons share one)
+static inline void gxDs3dPfData(const POLY &p, int what)
+{
+	if (what & kPfVerts)
+		for (int j = 0; j < p.type; ++j) gxDs3dPfRange(&gfx3d.vertlist->list[p.vertIndexes[j]], sizeof(VERT));
+	if ((what & kPfMtx) && p.projMatrix != s_pfMtx) {
+		s_pfMtx = p.projMatrix;   // proj is the entry's first member, mv follows it
+		gxDs3dPfRange(p.projMatrix, sizeof(POLYMTX));
+	}
+}
+// Step n of a walk over gfx3d.indexlist[.. end). vis (the gate's s_polyVis, or NULL): polygons
+// the walk skips without a load are left out, those the main loop skips (kVisCull and not
+// kVisSpecial) and, with need, those without all of need's bits.
+static inline void gxDs3dPfIdx(int n, int end, int what, const u8 *vis = NULL, u8 need = 0)
+{
+#if DSA_GX3D_PFDIST > 0
+	if (n + 2 * kPfDist < end) {
+		const int k = gfx3d.indexlist[n + 2 * kPfDist];
+		if (!vis || ((vis[k] & (kVisCull | kVisSpecial)) != kVisCull && (vis[k] & need) == need))
+			gxDs3dPfRange(&gfx3d.polylist->list[k], sizeof(POLY));
+	}
+	if (what && n + kPfDist < end) {
+		const int k = gfx3d.indexlist[n + kPfDist];
+		if (!vis || ((vis[k] & (kVisCull | kVisSpecial)) != kVisCull && (vis[k] & need) == need))
+			gxDs3dPfData(gfx3d.polylist->list[k], what);
+	}
+#endif
+}
+
 // A polygon's screen outline for the polygon-ID check and GxFast culling: rasterize.cpp's
 // divide + viewport + clamp (gxDs3dScreenXY) of the vertices it draws (gxDs3dPolyVerts) and
 // 28.4 truncation (as gxDs3dDrawSpansAccurate), in 1/16 px units. False if it draws nothing:
@@ -1245,6 +1292,7 @@ static int gxDs3dTransIdPlan()
 		POLY *pp = NULL;
 		GxDs3dTransShape *sh = NULL;
 		if (n < polycount) {
+			gxDs3dPfIdx(n, polycount, kPfVerts);   // (translucent from nStart: gxDs3dPolyVerts below)
 			const int i = gfx3d.indexlist[n];
 			POLY &p = gfx3d.polylist->list[i];
 			s_tagRun[i] = 0;
@@ -1621,6 +1669,7 @@ static bool gxDs3dShadowPlan()
 	}
 #endif
 	for (int n = nStart; n < polycount; ++n) {
+		gxDs3dPfIdx(n, polycount, kPfPoly);   // (only shadow polygons read vertices)
 		const int i = gfx3d.indexlist[n];
 		POLY &p = gfx3d.polylist->list[i];
 		const bool trans = p.isTranslucent();
@@ -2142,6 +2191,15 @@ static int gxDs3dFrameGate(bool requireTex)
 	const POLY *lastP = NULL;   // last polygon whose matrices passed fastproj
 #endif
 	for (int i = 0; i < polycount; ++i) {
+#if DSA_GX3D_PFDIST > 0
+		// (Task gx3d-prefetch) the vertices only where the walk below reads them: GxAccurate,
+		// outcodes not known, or unclipped with the facing not known
+		if (i + 2 * kPfDist < polycount) gxDs3dPfRange(&gfx3d.polylist->list[i + 2 * kPfDist], sizeof(POLY));
+		if (i + kPfDist < polycount) {
+			const POLY &q = gfx3d.polylist->list[i + kPfDist];
+			if (!fast || !(q.clipOr & 0x80) || (!(q.clipOr & 0x7F) && !(q.face & 0x80))) gxDs3dPfData(q, kPfVerts);
+		}
+#endif
 		POLY &p = gfx3d.polylist->list[i];   // isTranslucent() is non-const in POLY
 		if (!p.isTranslucent()) {
 			const u32 id = (u32)gxDs3dPolyId(p);
@@ -3253,6 +3311,7 @@ void gxDs3dRenderAccurate()
 	harness_profile_emitf("gxds3dACC enter polycount=%d", polycount);
 #endif
 	for (int n = 0; n < polycount; ++n) {
+		gxDs3dPfIdx(n, polycount, kPfVerts);   // (drawn from the clip-space vertices, no matrices)
 		const int i = gfx3d.indexlist[n];   // rasterize.cpp's order (gfx3d_doFlush)
 		const POLY &p = gfx3d.polylist->list[i];
 		VIEWPORT vp;
@@ -4394,6 +4453,7 @@ static void gxDs3dFogRedrawMask(GxDs3dFastCtx &c)
 	GX_SetZMode(GX_TRUE, GX_EQUAL, GX_FALSE);
 	GX_SetAlphaCompare(GX_GREATER, 0, GX_AOP_AND, GX_ALWAYS, 0);
 	for (int n = 0; n < gfx3d.polylist->count; ++n) {
+		gxDs3dPfIdx(n, gfx3d.polylist->count, kPfVerts | kPfMtx, c.vis, kVisFogRedraw);
 		const int i = gfx3d.indexlist[n];
 		if (c.vis) {
 			if (!(c.vis[i] & kVisFogRedraw)) continue;
@@ -4530,6 +4590,7 @@ static void gxDs3dRenderFastDraw()
 	for (int n = 0; n < polycount; ++n) {
 		// gfx3d.indexlist: opaque polygons first, then the translucent ones in the order
 		// rasterize.cpp draws them (see the translucent section).
+		gxDs3dPfIdx(n, polycount, kPfVerts | kPfMtx, c.vis);
 		const int i = gfx3d.indexlist[n];
 		GXDS3D_PS(kPsMain);
 		if (c.vis && (c.vis[i] & (kVisCull | kVisSpecial)) == kVisCull) {
@@ -4588,6 +4649,7 @@ static void gxDs3dRenderFastDraw()
 			c.first = true; c.haveLast = false; c.curMtx = -1; c.tagMode = -1; c.blendOn = false;
 			c.zEqBase = true;
 			for (int n = 0; n < polycount; ++n) {
+				gxDs3dPfIdx(n, polycount, kPfVerts | kPfMtx, c.vis, kVisFogRedraw);
 				const int i = gfx3d.indexlist[n];
 				if (c.vis) {
 					if (!(c.vis[i] & kVisFogRedraw)) continue;
