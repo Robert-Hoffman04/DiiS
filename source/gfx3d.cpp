@@ -2922,8 +2922,11 @@ static void ge_sortList(POLYLIST *const pl, const VERTLIST *const vl){
 static void ge_laneMaterialize(int which, bool building){
 	GeLane &L = s_lanes[which];
 	const bool openRun = building && s_laneRun;
-	if (building) s_laneRun = false;   // (the rest of an open run takes the full path)
-	if (L.nr == 0) return;
+	if (L.nr == 0) { if (building) s_laneRun = false; return; }
+	// (the rest of an open run takes the full path; a flushed list's replay must not record into
+	// the built list's open run either, which goes on recording after it)
+	const bool laneRun = s_laneRun;
+	s_laneRun = false;
 	POLYLIST *const pl = &polylists[which];
 	VERTLIST *const vl = &vertlists[which];
 	struct {
@@ -3036,6 +3039,7 @@ static void ge_laneMaterialize(int which, bool building){
 	s_keyCap = sv.keyCap;
 #endif
 	if (!building) {
+		s_laneRun = laneRun;
 		s_vHw = sv.vHw; s_pHw = sv.pHw; s_mHw = sv.mHw;
 		s_polyMtx = sv.pm; s_polyMtxDirty = sv.pmDirty;
 		ge_sortList(pl, vl);
