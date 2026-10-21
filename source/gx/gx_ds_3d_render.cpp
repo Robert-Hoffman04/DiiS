@@ -11,7 +11,7 @@
 #include <malloc.h>
 #include <math.h>
 #include <string.h>
-#if defined(DSA_GXGEOM_DEBUGWHY) || defined(DSA_GXGEOM_TEXSTATS) || defined(DSA_GXGEOM_TAGPROF) || defined(DSA_GXGEOM_POLYSTATS) || defined(DSA_GXGEOM_VISCHECK)
+#if defined(DSA_GXGEOM_DEBUGWHY) || defined(DSA_GXGEOM_TEXSTATS) || defined(DSA_GXGEOM_TAGPROF) || defined(DSA_GXGEOM_POLYSTATS) || defined(DSA_GXGEOM_VISCHECK) || defined(GE_LANESTATS)
 #include "../harness/harness.h"
 #include "../harness/harness_profile.h"
 #endif
@@ -106,6 +106,11 @@ struct GxDs3dFastXform {
 	u8 projType;
 };
 
+// Task ge-lane: W-buffer depth is s_wC * (1 - K/w) (gxDs3dWDepthInv); s_wC = 1 except in a frame
+// with lane runs, where it puts GX's far clip on the lane projection's far plane (gxDs3dWSetup).
+static float s_wC = 1.0f;
+static bool s_wLane = false;   // this frame's W mapping is the lane's (gxDs3dWSetup)
+
 // DS matrices are column-major: element (row r, col c) = m[4*c + r].
 static inline float gxDs3dM(const float *m, int r, int c) { return m[4 * c + r]; }
 
@@ -144,7 +149,14 @@ static bool gxDs3dFastXformBuild(const POLY &p, GxDs3dFastXform &x, bool wbuf, f
 		}
 		x.proj[0][0] = 1; x.proj[1][1] = 1;
 		x.proj[2][2] = 0.5f; x.proj[2][3] = -0.5f;
-		if (wbuf) { x.proj[2][2] = 0; x.proj[2][3] = -wK / w; }
+		if (wbuf) {
+			x.proj[2][2] = 0; x.proj[2][3] = s_wC == 1.0f ? -wK / w : (s_wC - 1.0f) - s_wC * wK / w;
+			// Task ge-lane: K is the perspective lane runs' near plane, which an orthographic
+			// polygon's w need not reach: its depth is clamped to [0, 1] instead of clipped (it
+			// stays nearer / farther than everything the perspective ones draw; ties among such
+			// polygons are lost). Without the lane K is below every w, as before.
+			if (s_wLane) x.proj[2][3] = x.proj[2][3] < -1.0f ? -1.0f : x.proj[2][3] > 0.0f ? 0.0f : x.proj[2][3];
+		}
 		x.proj[3][3] = 1;
 		x.projType = GX_ORTHOGRAPHIC;
 	} else if (wbuf) {
@@ -155,6 +167,7 @@ static bool gxDs3dFastXformBuild(const POLY &p, GxDs3dFastXform &x, bool wbuf, f
 		}
 		x.proj[0][0] = 1; x.proj[1][1] = 1;
 		x.proj[2][3] = -wK;
+		if (s_wC != 1.0f) { x.proj[2][2] = 1.0f - s_wC; x.proj[2][3] = -s_wC * wK; }
 #ifdef DSA_GXGEOM_MUTATE_WREV
 		x.proj[2][2] = 1; x.proj[2][3] = wK;   // mutation: depth K/w, far wins
 #endif
@@ -216,6 +229,7 @@ static void gxDs3dFastXformVerts(const POLY &p, GxDs3dFastXform &x, bool wbuf, f
 	x.proj[0][0] = 1; x.proj[1][1] = 1;
 	if (wbuf) {
 		x.proj[2][3] = -wK;
+		if (s_wC != 1.0f) { x.proj[2][2] = 1.0f - s_wC; x.proj[2][3] = -s_wC * wK; }
 		x.proj[3][2] = -1;
 		x.projType = GX_PERSPECTIVE;
 		return;
@@ -500,6 +514,14 @@ bool gxDs3dPrepareTextures()
 		const POLY &p = gfx3d.polylist->list[i];
 		if (gxDs3dTexFormat(p) == 0) continue;
 		if (!gxDs3dPrepareTex(p.texParam, p.texPalette, gxDs3dTexAMode(p), seq)) return false;
+	}
+	{
+		// Task ge-lane: the lane runs' (opaque formats, mode 0)
+		const GeLaneRun *lr;
+		const GeLaneVtx *lv;
+		const int nlr = gfx3d_laneRuns(gfx3d.polylist, &lr, &lv);
+		for (int k = 0; k < nlr; ++k)
+			if (((lr[k].texParam >> 26) & 7) && !gxDs3dPrepareTex(lr[k].texParam, lr[k].texPalette, 0, seq)) return false;
 	}
 	s_texPrepSeq = seq;
 	return true;
@@ -914,12 +936,13 @@ static inline u8 gxDs3dF6To8(float f)
 enum {
 	kGateOk = 0, kGateNoList, kGateEmpty, kGateWbuffer, kGateClearImage, kGateEdge, kGateFog,
 	kGateTranslucent, kGatePolyMode, kGateTexNotReady, kGateTexColor, kGateType, kGateW, kGateClipColor,
-	kGateFastProj, kGateDepthEqual, kGateTransClear, kGateTransBlend, kGateTransId, kGateQuadColor, kGatePolyMtx, kGateToon, kGateShadow, kGateCount
+	kGateFastProj, kGateDepthEqual, kGateTransClear, kGateTransBlend, kGateTransId, kGateQuadColor, kGatePolyMtx, kGateToon, kGateShadow,
+	kGateLane, kGateCount
 };
 static const char *const kGateNames[kGateCount] = {
 	"OK", "nolist", "empty", "wbuffer", "clearimage", "edge", "fog", "translucent", "polymode",
 	"texnotready", "texcolor", "type", "w<=0", "clipcolor", "fastproj", "depthequal", "transclear",
-	"transblend", "transid", "quadcolor", "polymtx", "toon", "shadow"
+	"transblend", "transid", "quadcolor", "polymtx", "toon", "shadow", "lane"
 };
 
 // Set by the last gxDs3dFrameGate: the frame has translucent polygons that will be drawn.
@@ -951,6 +974,10 @@ static u32 s_fogTableGen = 0;          // bumped by every fog table rebuild (gxD
 static inline u32 gxDs3dFogAt(u32 depth24);
 // Task gxfast-toon: the frame has mode-2 polygons (GxFast draws them through the toon LUT).
 static bool s_gateToon = false;
+// Task ge-lane (gxDs3dLaneGate): W-buffer frame, the lane projection's near / far plane (as w;
+// 0 without one); the lane runs' polygon IDs (drawn before any other polygon).
+static float s_lnNear = 0, s_lnFar = 0;
+static u64 s_lnIds = 0;
 
 // Task 3d-percost: what the GxFast gate found per polylist index, so gxDs3dFastPoly and the record
 // loops skip a polygon that draws nothing without loading its POLY or VERT lines again (on Phantom
@@ -1648,7 +1675,7 @@ static bool gxDs3dShadowPlan()
 	if (s_shMarkRuns > 1) { GXDS3D_SHWHY(12); return false; }   // mutation: the pre-change rule, for A/B
 #endif
 	if (s_shMarkRuns > kShMarkMax) { GXDS3D_SHWHY(12); return false; }
-	u64 opIds = 1ull << ((gfx3d_rasterClearColor() >> 24) & 0x3F);   // IDs an opaque write has left so far
+	u64 opIds = (1ull << ((gfx3d_rasterClearColor() >> 24) & 0x3F)) | s_lnIds;   // IDs an opaque write has left so far (Task ge-lane: the lane runs come first)
 	// Task shadow-cases: opaque-list draws of alpha 31 write their ID where they shade; a later
 	// draw of that ID needs the ID pass only where its outline overlaps one of an earlier group
 	// (y-sorting scatters one volume's faces over several groups; a group's own draws are disjoint)
@@ -2068,15 +2095,175 @@ GXTexObj *gxDs3dClearImageTex()
 	return &s_ciTexObj;
 }
 
+// ---------------------------------------------------------------------------------
+// Task ge-lane: the GxFast stream lane (gfx3d.cpp's stream lane section). A lane run's polygons
+// are opaque modulate ones with a full-screen viewport, never stored as POLYs: the run is drawn
+// from its recorded object-space vertices (s16, exact) with GX's own transform, clipper and
+// cull (gxDs3dLaneDraw), as one GX primitive (DS strips as GX strips, a quad strip as a triangle
+// strip) and per-vertex matrix indices for the run's matrices (PNMTX2-9), before the stored
+// polygons. What it changes against the stored path:
+//  - clipping: GX's (homogeneous, float) instead of GFX3D_Clipper's N-gon, so a clipped edge's
+//    pixels and its interpolated colour / texcoord can differ slightly;
+//  - culling: GX's, per triangle (POLYGON_ATTR bit 6 alone = GX_CULL_BACK: GX's facing is the
+//    DS's mirrored), not the DS's per polygon (a non-planar quad's two halves can differ);
+//  - order: the lane runs are drawn first, in submission order, not y-sorted among the stored
+//    opaque polygons, so the winner of an exact depth tie can differ;
+//  - a skinned polygon's vertices each keep their own matrix (the stored path re-derives them,
+//    gxDs3dMixedObj), and a quad strip's quads are split along the other diagonal.
+// W-buffer frames: GX's clip in z must also be the DS's near and far planes, which for a
+// projection with depth affine in w are w = n and w = f. The lane runs must share one such
+// projection (else the frame's lane is materialized: kGateLane), and the frame's depth mapping
+// becomes C (1 - K/w) with K = n and C putting w = f at depth 1 (gxDs3dWSetup; the stored
+// polygons' vertices widen [K, f] if they reach past it).
+// Frames the pass can't draw this way are refused here (kGateLane: not GxFast, a matrix the
+// fold can't take, mixed projections in a run, a W frame without one near/far pair or with an
+// orthographic lane run), and gfx3d_VBlankEndSignal then materializes the lane into the list.
+// ---------------------------------------------------------------------------------
+
+// Polygon i of a lane run: its vertices (run-relative), in the DS's order (gfx3d.cpp SetVertex).
+static inline int gxDs3dLanePolyVerts(int fmt, int i, int *v)
+{
+	switch (fmt) {
+		case 0: v[0] = 3 * i; v[1] = 3 * i + 1; v[2] = 3 * i + 2; return 3;
+		case 1: v[0] = 4 * i; v[1] = 4 * i + 1; v[2] = 4 * i + 2; v[3] = 4 * i + 3; return 4;
+		case 2: v[0] = (i & 1) ? i + 1 : i; v[1] = (i & 1) ? i : i + 1; v[2] = i + 2; return 3;
+		default: v[0] = 2 * i; v[1] = 2 * i + 1; v[2] = 2 * i + 3; v[3] = 2 * i + 2; return 4;
+	}
+}
+// The vertices a run's completed polygons use (a trailing incomplete one's are left out).
+static inline int gxDs3dLaneVertCount(const GeLaneRun &r)
+{
+	const int n = r.npolys;
+	switch (r.fmt) {
+		case 0: return 3 * n;
+		case 1: return 4 * n;
+		case 2: return n ? n + 2 : 0;
+		default: return n ? 2 * n + 2 : 0;
+	}
+}
+// The projection's depth row as z = alpha w + beta (perspective x affine, gxDs3dFastXformBuild's
+// Z-buffer test); false for an orthographic or any other one.
+static bool gxDs3dDepthAffine(const float *P, float &alpha, float &beta)
+{
+	const float eps = 1e-4f;
+	if (fabsf(gxDs3dM(P, 3, 0)) <= eps && fabsf(gxDs3dM(P, 3, 1)) <= eps && fabsf(gxDs3dM(P, 3, 2)) <= eps) return false;
+	int k = 0;
+	for (int c = 1; c < 3; ++c)
+		if (fabsf(gxDs3dM(P, 3, c)) > fabsf(gxDs3dM(P, 3, k))) k = c;
+	alpha = gxDs3dM(P, 2, k) / gxDs3dM(P, 3, k);
+	float scale = 0;
+	for (int c = 0; c < 3; ++c) { const float a = fabsf(gxDs3dM(P, 2, c)); scale = a > scale ? a : scale; }
+	for (int c = 0; c < 3; ++c)
+		if (fabsf(gxDs3dM(P, 2, c) - alpha * gxDs3dM(P, 3, c)) > eps * (scale > 1.0f ? scale : 1.0f))
+			return false;
+	beta = gxDs3dM(P, 2, 3) - alpha * gxDs3dM(P, 3, 3);
+	return true;
+}
+
+// The gate's part for the lane runs (see above): their textures (s_texUse / requireTex as the
+// polygon walk), IDs, fog redraw, and whether the pass can draw each one's matrices.
+#ifdef GE_LANESTATS
+static int s_lnWhy;   // which gxDs3dLaneGate refusal (1-based, in source order)
+#define GXDS3D_LNWHY(k) (s_lnWhy = (k), kGateLane)
+#else
+#define GXDS3D_LNWHY(k) kGateLane
+#endif
+static int gxDs3dLaneGate(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, bool requireTex, int &texUseN, u64 &ids)
+{
+	const bool wbuf = gfx3d.wbuffer != 0;
+	const POLYMTX *const mtx = gfx3d.polylist->mtx;
+	int lastSlot = -1;
+	u32 lastKey[7] = { 0 };
+	bool haveNF = false;
+	float n0 = 0, f0 = 0;
+	for (int k = 0; k < nlr; ++k) {
+		const GeLaneRun &r = lr[k];
+		if (!r.npolys || !((r.polyAttr >> 6) & 3)) continue;   // draws nothing
+		ids |= 1ull << ((r.polyAttr >> 24) & 0x3F);
+		if (s_gateFogPass && !(r.polyAttr & 0x8000)) s_gateFogRedraw = true;
+		POLY p;
+		memset(&p, 0, sizeof(p));
+		p.polyAttr = r.polyAttr; p.texParam = r.texParam; p.texPalette = r.texPalette; p.viewport = r.viewport;
+		if (gxDs3dTexFormat(p) != 0) {
+			if (requireTex) {
+				const int t = gxDs3dTexFind(gxDs3dTexKey(p.texParam), p.texPalette, 0);
+				if (s_texPrepSeq != g_gfx3dRenderSeq || t < 0 || s_texK[t].seq != s_texPrepSeq)
+					return kGateTexNotReady;
+			}
+			if (texUseN <= kTexUseCap) {   // (as the polygon walk; amode 0: opaque formats only)
+				const GxDs3dTexUse *const u = texUseN ? &s_texUse[texUseN - 1] : NULL;
+				if (!u || gxDs3dTexKey(u->texParam) != gxDs3dTexKey(p.texParam) || u->pal != p.texPalette || u->amode != 0) {
+					if (texUseN < kTexUseCap) { GxDs3dTexUse &e = s_texUse[texUseN]; e.texParam = p.texParam; e.pal = p.texPalette; e.amode = 0; }
+					++texUseN;
+				}
+			}
+		}
+		u32 runKey[7];
+		for (int sl = r.slotLo; sl <= r.slotHi; ++sl) {
+			if (sl != lastSlot) {
+				p.projMatrix = mtx[sl].proj; p.mvMatrix = mtx[sl].mv;
+				GxDs3dFastXform x;
+				if (!gxDs3dFastXformBuild(p, x, wbuf, 1.0f)) return GXDS3D_LNWHY(1);
+				if (wbuf && x.projType != GX_ORTHOGRAPHIC) {
+					// (an orthographic one has no near / far plane in w: its depth is clamped, see gxDs3dWSetup)
+					float a, b;
+					if (!gxDs3dDepthAffine(p.projMatrix, a, b)) return GXDS3D_LNWHY(2);
+					const float nn = -b / (1.0f + a);
+					float ff = b / (1.0f - a);
+					if (!(nn > 0.0f)) return GXDS3D_LNWHY(3);
+					if (!(ff > nn) || !(ff < 1e30f)) ff = INFINITY;   // no far plane in front (SM64DS: alpha 1)
+					if (!haveNF) { n0 = nn; f0 = ff; haveNF = true; }
+					else if (fabsf(nn - n0) > 1e-5f * n0 || (ff == INFINITY) != (f0 == INFINITY) ||
+					         (ff != INFINITY && fabsf(ff - f0) > 1e-5f * f0)) return GXDS3D_LNWHY(4);
+				}
+				{
+					const int o = x.projType == GX_ORTHOGRAPHIC ? 3 : 2;
+					const float pv[6] = { x.proj[0][0], x.proj[0][o], x.proj[1][1], x.proj[1][o], x.proj[2][2], x.proj[2][3] };
+					memcpy(lastKey, pv, sizeof(pv));
+					lastKey[6] = x.projType;
+				}
+				lastSlot = sl;
+			}
+			// the run's slots must share their projection (W: the canonical one, or one orthographic depth)
+			{
+				if (sl == r.slotLo) memcpy(runKey, lastKey, sizeof(runKey));
+				else if (memcmp(runKey, lastKey, sizeof(runKey))) return GXDS3D_LNWHY(5);
+			}
+		}
+		if (r.slotHi - r.slotLo >= 8) {
+			// drawn a polygon at a time (gxDs3dLaneDraw): each one's slots must fit PNMTX2-9
+			for (int i = 0; i < r.npolys; ++i) {
+				int v[4];
+				const int n = gxDs3dLanePolyVerts(r.fmt, i, v);
+				int lo = 0xFFFF, hi = 0;
+				for (int j = 0; j < n; ++j) {
+					const int sl = lv[r.v0 + v[j]].slot;
+					lo = sl < lo ? sl : lo; hi = sl > hi ? sl : hi;
+				}
+				if (hi - lo >= 8) return GXDS3D_LNWHY(6);
+			}
+		}
+	}
+	if (wbuf) {
+		s_lnNear = n0; s_lnFar = f0;
+		if (!haveNF) s_lnNear = s_lnFar = 0;   // (nothing drawn: gxDs3dWSetup keeps the stored polygons' K)
+	}
+	return kGateOk;
+}
+
 // requireTex: textured polygons need a texture prepared for this frame (false only
 // for the VBlank-end call that decides whether to prepare them).
 static int gxDs3dFrameGate(bool requireTex)
 {
 	if (!gfx3d.polylist || !gfx3d.vertlist) return kGateNoList;
 	const int polycount = gfx3d.polylist->count;
-	if (polycount <= 0) return kGateEmpty;
+	const GeLaneRun *lr;
+	const GeLaneVtx *lv;
+	const int nlr = gfx3d_laneRuns(gfx3d.polylist, &lr, &lv);   // Task ge-lane (see its section)
+	if (polycount <= 0 && !nlr) return kGateEmpty;
 	if (gfx3d.polylist->mtxOverflow) return kGatePolyMtx;   // POLYMTX pool full: zero matrices (gfx3d.h)
 	const bool fast = gxRenderModeIsFast();
+	if (nlr && !fast) return kGateLane;
 	// W-buffer mode: GxFast only, drawn with the depth mapping of gxDs3dWDepthInv()
 	// (see s_wK). GX's 24-bit D = 1 - K/w buckets w differently from the CPU's
 	// floor(4096*w), so near-ties can resolve differently: not exact, GxAccurate bails.
@@ -2412,6 +2599,11 @@ static int gxDs3dFrameGate(bool requireTex)
 #endif
 	}
 
+	s_lnIds = 0;
+	if (nlr) {
+		const int lg = gxDs3dLaneGate(lr, nlr, lv, requireTex, texUseN, s_lnIds);
+		if (lg != kGateOk) return lg;
+	}
 	s_gateNOpq = nOpq;
 	s_gateOpIds[0] = opIds0; s_gateOpIds[1] = opIds1;
 	s_gateOpShadow = opShadow;
@@ -2606,6 +2798,13 @@ bool gxDs3dGeomFramePrepare()
 	GXDS3D_TP_BEGIN(tp0);
 	const int g = gxDs3dFrameGate(false);
 	GXDS3D_TP_END(kTpPrep, tp0);
+#ifdef GE_LANESTATS
+	{
+		const GeLaneRun *lr;
+		const GeLaneVtx *lv;
+		if (g != kGateOk && gfx3d_laneRuns(gfx3d.polylist, &lr, &lv)) harness_profile_emitf("gelanegate %s why=%d wbuf=%d", kGateNames[g], g == kGateLane ? s_lnWhy : 0, (int)gfx3d.wbuffer);
+	}
+#endif
 #ifdef DSA_RASTERSKIP_STATS
 	{
 		// a3dalpha= gate-ok 3D frames / gxDs3dGeomFrameNeedsAlpha ones; trans= gxDs3dGeomFrameTransAlpha
@@ -2818,17 +3017,19 @@ struct GxDs3dTexState {
 	bool textured;
 	bool toonLut;   // GxFast toon LUT coordinate (GX_VA_TEX1) in the vertex format
 	bool decal;     // stage 0 is the decal lerp (gxDs3dDecalTex), not GX_MODULATE
+	bool lane;      // Task ge-lane: the lane format (GX_VTXFMT2, per-vertex matrix index; gxDs3dLaneDraw)
 	u32 texParam, texPal, amode;
 	u16 mtxW, mtxH;   // Task rec-prep-opt: the texture size GX_TEXMTX0's scale was loaded for (0: none)
 };
 
-static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, bool first, bool toonLut = false)
+static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, bool first, bool toonLut = false, bool lane = false)
 {
 	const bool textured = gxDs3dTexFormat(p) != 0;
 	const bool decal = !accurate && gxDs3dDecalTex(p);
-	if (first || textured != st.textured || toonLut != st.toonLut || decal != st.decal) {
+	if (first || textured != st.textured || toonLut != st.toonLut || decal != st.decal || lane != st.lane) {
 		GXDS3D_PS(kPsDesc);
 		GX_ClearVtxDesc();
+		if (lane) GX_SetVtxDesc(GX_VA_PTNMTXIDX, GX_DIRECT);
 		GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
 		if (textured && accurate) GX_SetVtxDesc(GX_VA_NRM, GX_DIRECT);
 		GX_SetVtxDesc(GX_VA_CLR0, GX_DIRECT);
@@ -2856,6 +3057,7 @@ static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, boo
 		st.textured = textured;
 		st.toonLut = toonLut;
 		st.decal = decal;
+		st.lane = lane;
 		st.texParam = 0xFFFFFFFF;
 	}
 	const u32 amode = gxDs3dTexAMode(p);
@@ -2970,7 +3172,50 @@ static void gxDs3dWSetup()
 	// s_wK is read only by W-buffer frames (gxDs3dFastXformBuild's wbuf branches, gxDs3dClearDepth's
 	// wbuffer branch), so the pass over every polygon (with a full clip for each one the near plane
 	// cuts) is skipped otherwise.
+	s_wC = 1.0f;
+	s_wLane = false;
 	if (!gfx3d.wbuffer) return;
+	{
+		// Task ge-lane: GX clips the lane runs in w at [K, K C / (C - 1)] (D = C (1 - K/w) in
+		// [0, 1]), which is their near and far planes when no stored polygon (each clipped at its
+		// own planes) reaches past them. The 1e-4 margins: GX's float transform of a vertex on a
+		// plane (gxDs3dWSetup's 1% below).
+		const GeLaneRun *lr;
+		const GeLaneVtx *lv;
+		if (gfx3d_laneRuns(gfx3d.polylist, &lr, &lv)) {
+			// (hi: infinite without a far plane; no perspective lane run: the stored polygons' range)
+			float lo = s_lnNear > 0.0f ? s_lnNear : INFINITY, hi = s_lnNear > 0.0f ? s_lnFar : 0.0f;
+			const int polycount = gfx3d.polylist->count;
+			for (int i = 0; i < polycount; ++i) {
+				POLY &p = gfx3d.polylist->list[i];
+				const float *P = p.projMatrix;   // (an orthographic one's depth is clamped: gxDs3dFastXformBuild)
+				if (P[3] == 0.0f && P[7] == 0.0f && P[11] == 0.0f) continue;
+				// (its drawn vertices: the clipper's when one is outside, as the outcodes tell)
+				bool cut = (p.clipOr & 0x7F) != 0;
+				if (!(p.clipOr & 0x80))
+					for (int j = 0; j < p.type; ++j) {
+						const VERT &v = gfx3d.vertlist->list[p.vertIndexes[j]];
+						cut |= gxDs3dVertOutside(v) || v.coord[3] <= 0.0f;
+					}
+				const VERT *cv[MAX_CLIPPED_VERTS];
+				bool clipped = false;
+				int n = p.type;
+				if (cut) n = gxDs3dPolyVerts(p, cv, clipped);
+				else for (int j = 0; j < n; ++j) cv[j] = &gfx3d.vertlist->list[p.vertIndexes[j]];
+				for (int j = 0; j < (n >= 3 ? n : 0); ++j) {
+					const float w = cv[j]->coord[3];
+					if (w > 0.0f) { lo = w < lo ? w : lo; hi = w > hi ? w : hi; }
+				}
+			}
+			s_wK = lo != INFINITY ? lo * (1.0f - 1e-4f) : 1.0f;
+			if (hi != INFINITY && hi > lo) {
+				const float f = hi * (1.0f + 1e-4f);
+				s_wC = f / (f - s_wK);
+			}
+			s_wLane = true;
+			return;
+		}
+	}
 	// (Task ge-reject: with the vertex w of the polygons the geometry engine didn't store)
 	float k = gfx3d.polylist->dropMinW;
 	bool any = k > 0.0f;
@@ -3009,7 +3254,7 @@ static void gxDs3dWSetup()
 // mutation: W depth order reversed (far wins), must fail a3_c32/a3_c33
 static inline float gxDs3dWDepthInv(float invw) { return invw > 0.0f ? s_wK * invw : 1.0f; }
 #else
-static inline float gxDs3dWDepthInv(float invw) { return 1.0f - s_wK * invw; }
+static inline float gxDs3dWDepthInv(float invw) { return s_wC * (1.0f - s_wK * invw); }
 #endif
 
 // Seeds the EFB's Z with the DS CLEAR_DEPTH value (the CPU rasterizer's
@@ -3026,7 +3271,7 @@ static float gxDs3dClearZ()
 #else
 		const float d = cd ? gxDs3dWDepthInv(4096.0f / (float)cd) : 0.0f;
 #endif
-		z = -(d < 0.0f ? 0.0f : d);
+		z = -(d < 0.0f ? 0.0f : d > 1.0f ? 1.0f : d);   // (> 1: past a lane frame's far clip, gxDs3dWSetup)
 	}
 	return z;
 }
@@ -4143,6 +4388,113 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 	GXDS3D_TP_END(kTpEmit, tpe);
 }
 
+// Task ge-lane: the lane runs (see its section, gxDs3dLaneGate) in one pass of the frame:
+// kLaneMain the main pass (before the stored polygons), kLaneId the shadow opaque-ID pass (tag
+// = ID + 1, reverse order: the earliest drawn wins a depth tie there, as gxDs3dShadowIdPass's
+// reverse walk), kLaneFogMask the fog pass's unfogged mask (tag 1) and kLaneFogRedraw its
+// redraw fallback (both: POLYGON_ATTR bit 15 clear only). The caller has set the pass's Z mode
+// and alpha compare. Leaves c forcing a full rebind (descriptor, matrices, projection, viewport).
+enum { kLaneMain = 0, kLaneId, kLaneFogMask, kLaneFogRedraw };
+static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
+{
+	const GeLaneRun *lr;
+	const GeLaneVtx *lv;
+	const int nlr = gfx3d_laneRuns(gfx3d.polylist, &lr, &lv);
+	if (!nlr) return;
+	static u8 k8[256];   // a COLOR byte as SetVertex stores it (VERT::color), then as gxDs3dSendColor sends it
+	if (!k8[31]) for (int i = 0; i < 256; ++i) k8[i] = gxDs3d6To8((u8)(((i & 0x7F) << 1) | (i != 0)));
+	const POLYMTX *const mtx = gfx3d.polylist->mtx;
+	GX_SetVtxAttrFmt(GX_VTXFMT2, GX_VA_POS, GX_POS_XYZ, GX_S16, 12);   // (VTX_* 4.12: exact)
+	GX_SetVtxAttrFmt(GX_VTXFMT2, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+	GX_SetVtxAttrFmt(GX_VTXFMT2, GX_VA_TEX0, GX_TEX_ST, GX_F32, 0);
+	GX_SetViewport(0, 0, (f32)kScreenW, (f32)kScreenH, 0, 1);   // (lane runs: full-screen viewport only)
+	const float dx = 2.0f * kGxDs3dSampleOffset / (float)kScreenW, dy = 2.0f * kGxDs3dSampleOffset / (float)kScreenH;
+	int pn[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };   // the slot in PNMTX2 + i
+	u32 projKey[7];
+	bool haveProj = false;
+	POLY p;
+	memset(&p, 0, sizeof(p));
+	p.type = 3;
+	p.viewport = 0xBFFF0000u;
+	for (int kk = 0; kk < nlr; ++kk) {
+		const GeLaneRun &r = lr[kind == kLaneId ? nlr - 1 - kk : kk];
+		const u32 cm = (r.polyAttr >> 6) & 3;
+		if (!r.npolys || !cm) continue;   // (render neither side: nothing)
+		if ((kind == kLaneFogMask || kind == kLaneFogRedraw) && (r.polyAttr & 0x8000)) continue;
+		p.polyAttr = r.polyAttr; p.texParam = r.texParam; p.texPalette = r.texPalette;
+		const bool textured = gxDs3dTexFormat(p) != 0;
+		const bool rebound = c.first || textured != c.st.textured || c.st.toonLut || c.st.decal || !c.st.lane;
+		gxDs3dBindPoly(p, false, c.st, c.first, false, true);
+		c.first = false;
+		const int mode = (kind == kLaneId || kind == kLaneFogMask) ? 1 : 0;
+		if (rebound || mode != c.tagMode || (mode && textured != c.tagTextured) || c.toonKey) {
+			gxDs3dTagTev(mode, textured, false);
+			c.tagMode = mode;
+			c.tagTextured = textured;
+			c.toonKey = 0;
+		}
+		if (mode) {
+			const int t = kind == kLaneId ? (int)((r.polyAttr >> 24) & 0x3F) + 1 : 1;   // (as gxDs3dFastPoly's tag write)
+			const GXColor k0 = { (u8)(t & 255), 0, (u8)(t >> 8), (u8)(t & 255) };
+			const GXColor k1 = { 0, 0, 0, (u8)(t >> 8) };
+			GX_SetTevKColor(GX_KCOLOR0, k0);
+			GX_SetTevKColor(GX_KCOLOR1, k1);
+		}
+		GX_SetCullMode(cm == 3 ? GX_CULL_NONE : cm == 1 ? GX_CULL_BACK : GX_CULL_FRONT);
+		// The run's projection (its slots share it, gxDs3dLaneGate), with the +0.5 px sample
+		// offset in clip space as gxDs3dFastPoly's.
+		{
+			p.projMatrix = mtx[r.slotLo].proj; p.mvMatrix = mtx[r.slotLo].mv;
+			GxDs3dFastXform x;
+			gxDs3dFastXformBuild(p, x, c.wbuf, s_wK);
+			if (x.projType == GX_ORTHOGRAPHIC) { x.proj[0][3] += dx; x.proj[1][3] -= dy; }
+			else                               { x.proj[0][2] -= dx; x.proj[1][2] += dy; }
+			const int o = x.projType == GX_ORTHOGRAPHIC ? 3 : 2;
+			const float pv[6] = { x.proj[0][0], x.proj[0][o], x.proj[1][1], x.proj[1][o], x.proj[2][2], x.proj[2][3] };
+			u32 pk[7];
+			memcpy(pk, pv, sizeof(pv));
+			pk[6] = x.projType;
+			if (!haveProj || memcmp(pk, projKey, sizeof(pk))) {
+				GX_LoadProjectionMtx(x.proj, x.projType);
+				memcpy(projKey, pk, sizeof(pk));
+				haveProj = true;
+			}
+		}
+		const GeLaneVtx *const v = lv + r.v0;
+		const bool whole = r.slotHi - r.slotLo < 8;
+		const int np = whole ? 1 : r.npolys;   // (more than 8 slots: a polygon at a time)
+		for (int i = 0; i < np; ++i) {
+			int vi[4];
+			const int nv = whole ? gxDs3dLaneVertCount(r) : gxDs3dLanePolyVerts(r.fmt, i, vi);
+			int lo = r.slotLo, hi = r.slotHi;
+			if (!whole) {
+				lo = 0xFFFF; hi = 0;
+				for (int j = 0; j < nv; ++j) { const int sl = v[vi[j]].slot; lo = sl < lo ? sl : lo; hi = sl > hi ? sl : hi; }
+			}
+			for (int sl = lo; sl <= hi; ++sl) {
+				if (pn[sl & 7] == sl) continue;
+				p.projMatrix = mtx[sl].proj; p.mvMatrix = mtx[sl].mv;
+				GxDs3dFastXform x;
+				gxDs3dFastXformBuild(p, x, c.wbuf, s_wK);
+				GX_LoadPosMtxImm(x.pos, (u32)(3 * (2 + (sl & 7))));
+				pn[sl & 7] = sl;
+			}
+			const u8 prim = whole ? (r.fmt == 0 ? GX_TRIANGLES : r.fmt == 1 ? GX_QUADS : GX_TRIANGLESTRIP) : (nv == 4 ? GX_QUADS : GX_TRIANGLES);
+			GX_Begin(prim, GX_VTXFMT2, (u16)nv);
+			for (int j = 0; j < nv; ++j) {
+				const GeLaneVtx &e = v[whole ? j : vi[j]];
+				GX_MatrixIndex1x8((u8)(3 * (2 + (e.slot & 7))));
+				GX_Position3s16((s16)e.x, (s16)e.y, (s16)e.z);
+				GX_Color1u32(((u32)k8[e.rgb[0]] << 24) | ((u32)k8[e.rgb[1]] << 16) | ((u32)k8[e.rgb[2]] << 8) | 0xFF);
+				if (textured) GX_TexCoord2f32(e.s, e.t);
+			}
+			GX_End();
+		}
+	}
+	GX_SetCullMode(GX_CULL_NONE);
+	c.first = true; c.haveLast = false; c.curMtx = -1;
+}
+
 // Task trans-blendclear, s_transPrefill (see the translucent section): before the first
 // translucent polygon (indexlist position n0), every translucent polygon in REVERSE order, colour
 // only, Z test without write, no ID rule, blended INVDSTALPHA / DSTALPHA: the EFB alpha is 0 or
@@ -4402,6 +4754,8 @@ static void gxDs3dShadowIdPass(GxDs3dFastCtx &c)
 		if (!trans) GX_SetAlphaCompare(GX_GREATER, 0, GX_AOP_AND, GX_ALWAYS, 0);   // after a translucent one's
 		gxDs3dFastPoly(c, p, -(gxDs3dPolyId(p) + 1));
 	}
+	GX_SetAlphaCompare(GX_GREATER, 0, GX_AOP_AND, GX_ALWAYS, 0);
+	gxDs3dLaneDraw(c, kLaneId);   // Task ge-lane: drawn first in the main pass, so last here
 	c.shIdPass = false;
 #ifndef DSA_GXGEOM_MUTATE_SHBOX
 	s_shRec = false;   // (Task rec-prep-opt: nothing reads a later polygon's entry)
@@ -4466,6 +4820,7 @@ static void gxDs3dFogRedrawMask(GxDs3dFastCtx &c)
 		if ((p.polyAttr & 0x8000) || p.isTranslucent() || gxDs3dPolyMode(p) == 3) continue;
 		gxDs3dFastPoly(c, p, -1);
 	}
+	gxDs3dLaneDraw(c, kLaneFogMask);   // Task ge-lane
 	c.zEqBase = false;
 	gxDs3dTagCopy(s_fogRBuf, GX_CTF_R8);
 	GX_PixModeSync();
@@ -4587,6 +4942,7 @@ static void gxDs3dRenderFastDraw()
 #else
 	bool fogMask = s_gateFogPass && s_gateFogRedraw && CommonSettings.GFX3D_Fog;
 #endif
+	gxDs3dLaneDraw(c, kLaneMain);   // Task ge-lane: before the stored polygons (see its section)
 	const int polycount = gfx3d.polylist->count;
 	for (int n = 0; n < polycount; ++n) {
 		// gfx3d.indexlist: opaque polygons first, then the translucent ones in the order
@@ -4662,6 +5018,7 @@ static void gxDs3dRenderFastDraw()
 				if ((p.polyAttr & 0x8000) || p.isTranslucent() || gxDs3dPolyMode(p) == 3) continue;
 				gxDs3dFastPoly(c, p, 0);
 			}
+			gxDs3dLaneDraw(c, kLaneFogRedraw);   // Task ge-lane
 			GX_SetZMode(GX_TRUE, GX_LESS, GX_TRUE);
 			if (c.tagMode > 0) GX_SetNumTevStages(1);
 		}
@@ -4884,7 +5241,7 @@ static bool s_fogLutValid = false;
 static u8 s_fogKey[32 + 4 + 4];        // the density table inputs (s_fogTable)
 static bool s_fogTableValid = false;
 static u32 s_fogLutTableGen = 0;       // the table the LUTs were built from
-static float s_fogLutWK = -1.0f;      // the depth mapping the LUT was built for
+static float s_fogLutWK = -1.0f, s_fogLutWC = 1.0f;   // the depth mapping the LUT was built for
 static bool s_fogLutWbuf = false;
 static u32 s_fogLutA = 0xFF;           // the fog alpha the alpha LUT was built for
 
@@ -4931,7 +5288,7 @@ static void gxDs3dFogEnsureLut()
 	// The LUT maps a GX depth byte to a DS depth, so in W mode it also depends on s_wK
 	// (gxDs3dWSetup, per frame); Z mode's mapping is fixed.
 	if (s_fogLutValid && s_fogLutTableGen == s_fogTableGen && wbuf == s_fogLutWbuf &&
-	    (!wbuf || s_wK == s_fogLutWK) && fogA == s_fogLutA)
+	    (!wbuf || (s_wK == s_fogLutWK && s_wC == s_fogLutWC)) && fogA == s_fogLutA)
 		return;
 
 	// Texel k = the GX depth bucket D in [k/256, (k+1)/256) (the Z8 copy's top byte),
@@ -4942,7 +5299,7 @@ static void gxDs3dFogEnsureLut()
 		const float d = ((float)k + 0.5f) / 256.0f;
 		u32 idx;
 		if (wbuf) {
-			const float w = s_wK / (1.0f - d);
+			const float w = s_wK / (1.0f - d / s_wC);
 			const float depth = 4096.0f * w;
 			idx = depth >= 16777215.0f ? 32767u : ((u32)depth >> 9);
 		} else {
@@ -4961,6 +5318,7 @@ static void gxDs3dFogEnsureLut()
 	s_fogLutTableGen = s_fogTableGen;
 	s_fogLutWbuf = wbuf;
 	s_fogLutWK = s_wK;
+	s_fogLutWC = s_wC;
 	s_fogLutA = fogA;
 	s_fogLutValid = s_fogLutTexData && s_fogALutTexData;
 }

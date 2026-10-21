@@ -762,6 +762,67 @@ static void ge_zeroFreshReset(bool disable){
 #endif
 }
 
+// Task ge-lane: the GxFast stream lane. A BEGIN_VTXS whose polygons are opaque modulate ones the
+// GX pass can transform, clip and cull itself (alpha 31, mode 0, not depth-equal, no A3I5/A5I3
+// texture, full-screen viewport) is a lane run: SetVertex records each vertex's inputs
+// (GeLaneVtx, gfx3d.h) instead of the clip transform, outcodes, sort keys, facing and the
+// POLY / VERT stores. The list's bookkeeping stays exact: vertex indices and VERTLIST::count
+// advance as for a stored polygon (the slots are reserved, not written), and each completed
+// polygon counts in POLYLIST::dropped, so RAM_COUNT and the list limits are what the other modes
+// see. Matrices: a lane POLYMTX entry ("slot") per matrix change, so a skinned strip's vertices
+// keep their own (gx_ds_3d_render.cpp draws it with GX per-vertex matrix indices).
+// Anything that needs the polygons as CPU geometry materializes the list (ge_laneMaterialize):
+// the recorded vertices are fed through SetVertex as they were (into their reserved slots), and
+// the polygons merged into the stored ones at each run's place, so the list (and the flush's
+// sort) is the one the full path builds. That runs for the flushed list when its GX pass can't
+// draw it (the gate refuses, not GxFast any more, or the CPU raster runs: gfx3d_VBlankEndSignal,
+// gfx3d_ensureRendered), and for the list being built when a run can't go on recording (arena or
+// POLYMTX pool full, TEXIMAGE / PLTT / VIEWPORT changed inside it, a vertex after END_VTXS) or a
+// savestate saves it. A frame that needed it at VBlank end disarms the lane for GE_LANE_BACKOFF
+// lists. Not exact against the full path only where a list's POLYMTX pool fills (the lane slots
+// take entries too) and for a primitive left open across SWAP_BUFFERS.
+// Opt-in while unfinished (tools/benchmark/results/ge-lane/HANDOFF.md): -DGE_LANE_ON compiles it
+// in; -DGE_NOLANE (or no GE_LANE_ON): compiled out, the full path as before. -DGE_LANE_TESTMAT=1: every flushed list is materialized at VBlank end
+// (must match the full path's frames exactly), =2 also the list being built at every 5th lane BEGIN.
+#if defined(GE_LANE_ON) && !defined(GE_NOLANE)
+#define GE_LANE 1
+#ifndef GE_LANE_VCAP
+#define GE_LANE_VCAP 12288    // vertices a list's lane holds (MKDS ~7500 opaque a frame), 20 B each
+#endif
+#define GE_LANE_RCAP 2048     // runs (BEGIN_VTXS) a list's lane holds
+#define GE_LANE_BACKOFF 30
+struct GeLane {
+	GeLaneVtx *vtx;
+	GeLaneRun *run;
+	int nv, nr, polys;
+	bool armed;               // this list records lane runs (GxFast when it was started)
+};
+static GeLane s_lanes[2];                 // per polylists[] entry
+static GeLane *s_lane = &s_lanes[0];      // the list being built's
+static bool s_laneOk = false;             // the arenas are allocated
+static bool s_laneRun = false;            // a lane BEGIN is open: SetVertex records into s_laneCur
+static GeLaneRun *s_laneCur;
+static int s_laneSlot = -1;               // the POLYMTX entry holding the current matrices
+static bool s_laneMtxDirty = true;        // a position / projection matrix command ran since (GE_MTX_CMD)
+static int s_laneBackoff = 0;             // lists left before the lane arms again
+static void ge_laneMaterialize(int which, bool building);
+#ifdef GE_LANESTATS
+static u32 s_lsMat[4];                    // materialized: VBlank end, CPU raster, built list, savestate
+#endif
+static void ge_laneAlloc(){
+	static bool s_tried = false;   // (once: a failed allocation leaves the lane off)
+	if (s_tried) return;
+	s_tried = true;
+	for (int i = 0; i < 2; ++i) {
+		s_lanes[i].vtx = (GeLaneVtx *)memalign(32, GE_LANE_VCAP * sizeof(GeLaneVtx));
+		s_lanes[i].run = (GeLaneRun *)memalign(32, GE_LANE_RCAP * sizeof(GeLaneRun));
+		if (!s_lanes[i].vtx || !s_lanes[i].run) return;
+	}
+	s_laneOk = true;
+}
+static inline void ge_laneReset(GeLane &L){ L.nv = L.nr = L.polys = 0; }
+#endif
+
 static void twiddleLists() {
 	listTwiddle++;
 	listTwiddle &= 1;
@@ -778,6 +839,16 @@ static void twiddleLists() {
 	s_keyOpq = s_keyTr = 0;
 #endif
 	ge_zeroFreshReset(false);
+#ifdef GE_LANE
+	s_lane = &s_lanes[listTwiddle];
+	ge_laneReset(*s_lane);
+	s_laneRun = false;
+	s_laneSlot = -1;
+	const bool fast = gxRenderModeIsFast();
+	if (fast && !s_laneOk) ge_laneAlloc();
+	s_lane->armed = fast && s_laneOk && s_laneBackoff == 0;
+	if (s_laneBackoff > 0) --s_laneBackoff;
+#endif
 }
 
 static BOOL flushPending = FALSE;
@@ -855,6 +926,12 @@ void gfx3d_reset(){
 	flushPending = FALSE;
 	memset(polylists, 0, sizeof(polylists));
 	memset(vertlists, 0, sizeof(vertlists));
+#ifdef GE_LANE
+	ge_laneReset(s_lanes[0]);
+	ge_laneReset(s_lanes[1]);
+	s_laneBackoff = 0;
+	s_laneMtxDirty = true;
+#endif
 	listTwiddle = 1;
 	twiddleLists();
 	gfx3d.polylist = polylist;
@@ -966,6 +1043,93 @@ u32 g_gePs[8];   // Task 3d-percost (measurement): see gx_ds_3d_render.cpp's gxd
 #else
 #define GE_PS(k) do {} while (0)
 #endif
+#ifdef GE_LANE
+// Task ge-lane: a lane slot for the current matrices (see the stream lane section); false when
+// the list's POLYMTX pool is full.
+static bool ge_laneSlotNew(){
+	if (polylist->mtxCount >= POLYMTX_SIZE) return false;
+	POLYMTX &m = polylist->mtx[polylist->mtxCount];
+	GE_ZEROFRESH_TO(s_mHw, &m + 1, s_mLim);
+	MatrixCopy(m.proj, mtxCurrent[0]);
+	MatrixCopy(m.mv, mtxCurrent[1]);
+	s_laneSlot = polylist->mtxCount++;
+	s_laneMtxDirty = false;
+	return true;
+}
+static FORCEINLINE void ge_lanePolyDone(GeLaneRun &r){
+	++polylist->dropped;   // (RAM_COUNT and the list limit count it, as a stored one)
+	++r.npolys;
+	++s_lane->polys;
+#ifdef GE_ZEROFRESH
+	// the reserved vertex slots are dead bytes (never written unless materialized, which
+	// writes them with zeroing off), so the zero-fresh mark skips them instead of zeroing them
+	char *const h = ge_lineDown(vertlist->list + vertlist->count);
+	if (h > s_vHw && h <= s_vLim) s_vHw = h;
+#endif
+}
+// SetVertex for a vertex of an open lane run: its inputs into the arena and the list's index
+// bookkeeping exactly as below, without the transform or any VERT / POLY store. False: the run
+// can't go on (a vertex after END_VTXS, which DeSmuME restarts over the strip's last two vertex
+// slots; the arena or POLYMTX pool full): the list is materialized and the vertex takes the
+// full path, as does the rest of the run.
+static GE_NOINLINE bool ge_laneVertex(){
+	GeLane &L = *s_lane;
+	GeLaneRun &r = *s_laneCur;
+	if (!inBegin || L.nv >= GE_LANE_VCAP || (s_laneMtxDirty && !ge_laneSlotNew())) {
+		ge_laneMaterialize(listTwiddle, true);
+#ifdef GE_LANESTATS
+		++s_lsMat[2];
+#endif
+		return false;
+	}
+	GeLaneVtx &v = L.vtx[L.nv++];
+	v.x = u16coord[0]; v.y = u16coord[1]; v.z = u16coord[2];
+	v.slot = (u16)s_laneSlot;
+	memcpy(v.rgb, colorRGB, 4);   // (colorRGB[3] into pad)
+	v.s = lastTexCoord.s; v.t = lastTexCoord.t;
+	++r.nv;
+	if (r.slotLo > r.slotHi) r.slotLo = (u16)s_laneSlot;
+	r.slotHi = (u16)s_laneSlot;
+
+	const int continuation = ((vtxFormat & 2) && !tempVertInfo.first) ? 2 : 0;   // (strips, as SetVertex)
+	tempVertInfo.map[tempVertInfo.count] = vertlist->count + tempVertInfo.count - continuation;
+	tempVertInfo.count++;
+	switch (vtxFormat) {
+		case 0:
+			if (tempVertInfo.count != 3) break;
+			vertlist->count += 3;
+			tempVertInfo.count = 0;
+			ge_lanePolyDone(r);
+			break;
+		case 1:
+			if (tempVertInfo.count != 4) break;
+			vertlist->count += 4;
+			tempVertInfo.count = 0;
+			ge_lanePolyDone(r);
+			break;
+		case 2:
+			if (tempVertInfo.count != 3) break;
+			if (triStripToggle) tempVertInfo.map[1] = vertlist->count + 2 - continuation;
+			else tempVertInfo.map[0] = vertlist->count + 2 - continuation;
+			vertlist->count += tempVertInfo.first ? 3 : 1;
+			triStripToggle ^= 1;
+			tempVertInfo.first = false;
+			tempVertInfo.count = 2;
+			ge_lanePolyDone(r);
+			break;
+		case 3:
+			if (tempVertInfo.count != 4) break;
+			tempVertInfo.map[0] = vertlist->count + 2 - continuation;
+			tempVertInfo.map[1] = vertlist->count + 3 - continuation;
+			vertlist->count += tempVertInfo.first ? 4 : 2;
+			tempVertInfo.first = false;
+			tempVertInfo.count = 2;
+			ge_lanePolyDone(r);
+			break;
+	}
+	return true;
+}
+#endif
 static void SetVertex(){
 	GE_PS(1);
 	// Task gedma: a local (it was the file-scope global of the same name, stored to and
@@ -997,9 +1161,12 @@ static void SetVertex(){
 	polygonListCompleted = 0;
 	// (+4: one vertex can finish a quad/strip step that indexes up to count+3.)
 	// (Task ge-reject: the dropped polygons count, so the list stops where it always did.)
-	if((vertlist->count + 4 > VERTLIST_SIZE) || (polylist->count + polylist->dropped >= POLYLIST_SIZE)) 
+	if((vertlist->count + 4 > VERTLIST_SIZE) || (polylist->count + polylist->dropped >= POLYLIST_SIZE))
 		return;
-	
+#ifdef GE_LANE
+	if (s_laneRun && ge_laneVertex()) return;
+#endif
+
 	//TODO - think about keeping the clip matrix concatenated,
 	//so that we only have to multiply one matrix here
 	//(we could lazy cache the concatenated clip matrix and only generate it
@@ -1902,14 +2069,62 @@ static void gfx3d_glPolygonAttrib (u32 val){
 	GFX_DELAY(1);
 }
 
+#ifdef GE_LANE
+// Task ge-lane: whether a BEGIN_VTXS with the current POLYGON_ATTR / TEXIMAGE_PARAM / VIEWPORT
+// is a lane run (see the stream lane section), and opening it.
+static FORCEINLINE bool ge_laneAttrOk(){
+	const u32 a = polyAttr, fmt = (textureFormat >> 26) & 7;
+	return ((a >> 16) & 0x1F) == 31 && ((a >> 4) & 3) == 0 && !(a & (1 << 14)) && fmt != 1 && fmt != 6 &&
+	       viewport == 0xBFFF0000u;
+}
+static void ge_laneBegin(){
+	s_laneRun = false;
+	GeLane &L = *s_lane;
+	if (!L.armed || L.nr >= GE_LANE_RCAP || L.nv >= GE_LANE_VCAP || !gxRenderModeIsFast() || !ge_laneAttrOk()) return;
+#if GE_LANE_TESTMAT == 2
+	if (L.nr && (L.nr % 5) == 0) ge_laneMaterialize(listTwiddle, true);
+#endif
+	GeLaneRun &r = L.run[L.nr++];
+	r.polyAttr = polyAttr; r.texParam = textureFormat; r.texPalette = texturePalette; r.viewport = viewport;
+	r.v0 = (u32)L.nv; r.nv = 0;
+	r.ins = polylist->count; r.vstart = vertlist->count; r.npolys = 0;
+	r.slotLo = 0xFFFF; r.slotHi = 0;
+	r.fmt = (u8)vtxFormat; r.ended = false;
+	s_laneCur = &r;
+	s_laneRun = true;
+	// (a run's slots are contiguous: a fresh one unless the current one is the pool's newest)
+	if (s_laneSlot != polylist->mtxCount - 1) s_laneMtxDirty = true;
+}
+// TEXIMAGE_PARAM / PLTT_BASE / VIEWPORT inside a lane run's BEGIN / END: the polygons recorded
+// so far keep the old value (materialized now); before any vertex, the run is decided again with
+// the new one. (After END_VTXS nothing of the run is drawn with it; a vertex there materializes.)
+#define GE_LANE_PRECHANGE(changed) do { if (s_laneRun && inBegin && (changed) && s_laneCur->nv) { \
+	ge_laneMaterialize(listTwiddle, true); GE_LANE_STAT(2); } } while (0)
+#define GE_LANE_POSTCHANGE(changed) do { if (s_laneRun && inBegin && (changed)) { --s_lane->nr; ge_laneBegin(); } } while (0)
+#ifdef GE_LANESTATS
+#define GE_LANE_STAT(k) (++s_lsMat[k])
+#else
+#define GE_LANE_STAT(k) do {} while (0)
+#endif
+#else
+#define GE_LANE_PRECHANGE(changed) do {} while (0)
+#define GE_LANE_POSTCHANGE(changed) do {} while (0)
+#endif
+
 static void gfx3d_glTexImage(u32 val){
+	const bool changed = val != textureFormat;
+	GE_LANE_PRECHANGE(changed);
 	textureFormat = val;
 	gfx3d_glTexImage_cache();
+	GE_LANE_POSTCHANGE(changed);
 	GFX_DELAY(1);
 }
 
 static void gfx3d_glTexPalette(u32 val){
+	const bool changed = val != texturePalette;
+	GE_LANE_PRECHANGE(changed);
 	texturePalette = val;
+	GE_LANE_POSTCHANGE(changed);
 	GFX_DELAY(1);
 }
 
@@ -1991,12 +2206,18 @@ static GE_NOINLINE void gfx3d_glBegin(u32 v){
 #endif
 	polyAttr = polyAttrPending;
 	gfx3d_glPolygonAttrib_cache();
+#ifdef GE_LANE
+	ge_laneBegin();
+#endif
 	GFX_DELAY(1);
 }
 
 static GE_NOINLINE void gfx3d_glEnd(){
 	inBegin = FALSE;
 	tempVertInfo.count = 0;
+#ifdef GE_LANE
+	if (s_laneRun) s_laneCur->ended = true;   // (open until the next BEGIN: see ge_laneVertex)
+#endif
 #ifndef DSA_GXGEOM_NOCLIPCODES
 	s_vtxCodeOk = true;
 #endif
@@ -2006,7 +2227,10 @@ static GE_NOINLINE void gfx3d_glEnd(){
 // swap buffers - skipped
 
 static GE_NOINLINE void gfx3d_glViewPort(u32 v){
+	const bool changed = v != viewport;
+	GE_LANE_PRECHANGE(changed);
 	viewport = v;
+	GE_LANE_POSTCHANGE(changed);
 	GFX_DELAY(1);
 }
 
@@ -2264,10 +2488,15 @@ static void gfx3d_execute(u8 cmd, u32 param){
 	if (cmd >= 0x18 && cmd <= 0x1C) ++g_gePs[5];
 	if (cmd == 0x40) ++g_gePs[6];
 #endif
-#ifndef GE_MUTATE_NRMEPOCH
-#define GE_MTX_CMD() do { s_polyMtxDirty = true; if (mode != 3) ++s_mtxEpoch; if (mode - 1 <= 1u) s_dirMtxCheck = true; } while (0)
+#ifdef GE_LANE
+#define GE_LANE_MTXDIRTY() (s_laneMtxDirty = true)   // Task ge-lane: the next lane vertex takes a new slot
 #else
-#define GE_MTX_CMD() do { s_polyMtxDirty = true; if (mode != 3) ++s_mtxEpoch; if (mode - 1 <= 1u) gfx3d_normEpochBump(); } while (0)
+#define GE_LANE_MTXDIRTY() ((void)0)
+#endif
+#ifndef GE_MUTATE_NRMEPOCH
+#define GE_MTX_CMD() do { s_polyMtxDirty = true; if (mode != 3) { ++s_mtxEpoch; GE_LANE_MTXDIRTY(); } if (mode - 1 <= 1u) s_dirMtxCheck = true; } while (0)
+#else
+#define GE_MTX_CMD() do { s_polyMtxDirty = true; if (mode != 3) { ++s_mtxEpoch; GE_LANE_MTXDIRTY(); } if (mode - 1 <= 1u) gfx3d_normEpochBump(); } while (0)
 #endif
 
 	switch (cmd)
@@ -2615,54 +2844,15 @@ static void gfx3d_ysortRange(int *idx, int n, const POLY *list){
 	for (int i = 0; i < n; i++) idx[i] = keys[i].idx;
 }
 
-static void gfx3d_doFlush(){
-	// The lists/state below are the deferred raster's inputs: resolve it first (see gfx3d_VBlankEndSignal).
-	gfx3d_resolveDeferredRender(s_flushFromVBlank);
-
-	//the renderer will get the lists we just built
-	gfx3d.polylist = polylist;
-	gfx3d.vertlist = vertlist;
-	
-	//and also our current render state
-	if(BIT1(control)) gfx3d.shading = GFX3D::HIGHLIGHT;
-	else gfx3d.shading = GFX3D::TOON;
-	gfx3d.enableTexturing = BIT0(control);
-	gfx3d.enableAlphaTest = BIT2(control);
-	gfx3d.enableAlphaBlending = BIT3(control);
-	gfx3d.enableAntialiasing = BIT4(control);
-	gfx3d.enableEdgeMarking = BIT5(control);
-	gfx3d.enableFogAlphaOnly = BIT6(control);
-	gfx3d.enableFog = BIT7(control);
-	gfx3d.enableClearImage = BIT14(control);
-	gfx3d.fogShift = (control>>8)&0xF;
-	gfx3d.sortmode = BIT0(gfx3d.activeFlushCommand);
-	gfx3d.wbuffer = BIT1(gfx3d.activeFlushCommand);
-
-	gfx3d.activeFlushCommand = gfx3d.pendingFlushCommand;
-
-	int polycount = polylist->count;
-#ifdef GE_FLUSHKEYS
-	// Task ge-opt: the partition and the sort keys were made per polygon (s_polyKeys); the
-	// same two std::sort calls run on the same key sequences as below.
-	if (s_keyOpq + s_keyTr == polycount) {
-		int *const idxlist = gfx3d.indexlist;
-		YSortKey *const ko = s_polyKeys;
-		YSortKey *const kt = s_polyKeys + s_keyCap - s_keyTr;
-		std::reverse(kt, kt + s_keyTr);   // (filled from the back: now in submission order)
-		std::sort(ko, ko + s_keyOpq, YSortKeyCompare());
-		if (!gfx3d.sortmode)
-			std::sort(kt, kt + s_keyTr, YSortKeyCompare());
-		for (int i = 0; i < s_keyOpq; i++) idxlist[i] = ko[i].idx;
-		for (int i = 0; i < s_keyTr; i++) idxlist[s_keyOpq + i] = kt[i].idx;
-		twiddleLists();
-		drawPending = TRUE;
-		return;
-	}
-#endif
+// gfx3d_doFlush's sort of a list without its sort keys (gfx3d.indexlist: the opaque polygons
+// y-sorted, then the translucent ones in submission order or y-sorted). Task ge-lane: also
+// re-sorts a flushed list its lane was materialized into.
+static void ge_sortList(POLYLIST *const pl, const VERTLIST *const vl){
+	const int polycount = pl->count;
 	// Task gedma: the list bases in locals (the float / int stores below may alias the
 	// polylist / vertlist / gfx3d.indexlist pointers, so they were re-read on every iteration).
-	POLY *const plist = polylist->list;
-	const VERT *const vlist = vertlist->list;
+	POLY *const plist = pl->list;
+	const VERT *const vlist = vl->list;
 	int *const idxlist = gfx3d.indexlist;
 	
 	//we need to sort the poly list with alpha polys last
@@ -2716,7 +2906,237 @@ static void gfx3d_doFlush(){
 		//TODO - this is unverified behavior. need a test case
 		gfx3d_ysortRange(idxlist + opaqueCount, polycount - opaqueCount, plist);
 	}
+}
 
+#ifdef GE_LANE
+// Task ge-lane: makes the lane polygons of polylists[which] ordinary ones (see the stream lane
+// section): every run's vertices go through SetVertex as they were recorded (its vertex slots,
+// matrices, POLYGON_ATTR, texture and viewport), the polygons it stores are written past the
+// list's end and then merged in at their runs' places (GeLaneRun::ins), so the list is the one
+// the full path would have built: the same POLY records in the same order, the same VERTs in the
+// same slots (only POLYMTX entries and pointers differ). Flushed list (building false): sorted
+// again (gfx3d.indexlist) and every other state put back. List being built: its sort keys are
+// dropped (its flush sorts from the list), and when a lane BEGIN is open, the strip state the
+// replay of that run leaves is kept, so its later vertices take the full path from where they are.
+// (SetVertex reads the vertex coordinates through GQR7: ge_setGqr.)
+static void ge_laneMaterialize(int which, bool building){
+	GeLane &L = s_lanes[which];
+	const bool openRun = building && s_laneRun;
+	if (building) s_laneRun = false;   // (the rest of an open run takes the full path)
+	if (L.nr == 0) return;
+	POLYLIST *const pl = &polylists[which];
+	VERTLIST *const vl = &vertlists[which];
+	struct {
+		POLYLIST *pl; VERTLIST *vl; tmpVertInfo tvi; int toggle; u32 fmt, attr, tex, pal, vp; BOOL inBegin;
+		u8 rgb[4]; Texcoordinate tc; u16 coord[4]; int tct; float m0[16], m1[16]; u8 epoch;
+		const POLYMTX *pm; bool pmDirty;
+		char *vHw, *vLim, *pHw, *pLim, *mHw, *mLim;
+#ifndef DSA_GXGEOM_NOCLIPCODES
+		u8 code[4]; bool codeOk;
+#endif
+#ifdef GE_FLUSHKEYS
+		float sortY[4]; int keyCap;
+#endif
+#ifdef GE_FACING
+		float scrX[4];
+#endif
+	} sv;
+	sv.pl = polylist; sv.vl = vertlist; sv.tvi = tempVertInfo; sv.toggle = triStripToggle; sv.fmt = vtxFormat;
+	sv.attr = polyAttr; sv.tex = textureFormat; sv.pal = texturePalette; sv.vp = viewport; sv.inBegin = inBegin;
+	memcpy(sv.rgb, colorRGB, 4); sv.tc = lastTexCoord; memcpy(sv.coord, u16coord, sizeof(sv.coord));
+	sv.tct = texCoordinateTransform; MatrixCopy(sv.m0, mtxCurrent[0]); MatrixCopy(sv.m1, mtxCurrent[1]);
+	sv.epoch = s_mtxEpoch; sv.pm = s_polyMtx; sv.pmDirty = s_polyMtxDirty;
+	sv.vHw = s_vHw; sv.vLim = s_vLim; sv.pHw = s_pHw; sv.pLim = s_pLim; sv.mHw = s_mHw; sv.mLim = s_mLim;
+#ifndef DSA_GXGEOM_NOCLIPCODES
+	memcpy(sv.code, s_vtxCode, 4); sv.codeOk = s_vtxCodeOk;
+#endif
+#ifdef GE_FLUSHKEYS
+	memcpy(sv.sortY, s_vtxSortY, sizeof(sv.sortY)); sv.keyCap = s_keyCap;
+	s_keyCap = 0;   // (no sort keys: the flushed list is sorted below, the built one at its flush)
+#endif
+#ifdef GE_FACING
+	memcpy(sv.scrX, s_vtxScrX, sizeof(sv.scrX));
+#endif
+
+	polylist = pl; vertlist = vl;
+	// no zero-fresh lines: the replay writes into the middle of a list
+	s_vHw = s_vLim = ge_lineDown(vl->list + VERTLIST_SIZE);
+	s_pHw = s_pLim = ge_lineDown(pl->list + POLYLIST_SIZE);
+	s_mHw = s_mLim = ge_lineDown(pl->mtx + POLYMTX_SIZE);
+	texCoordinateTransform = 0;   // (the recorded texcoords are final)
+	ge_setGqr();
+	const int n = pl->count, vcount = vl->count, drop0 = pl->dropped - L.polys;
+	// The stored polygons go to [R, R + S) first (S <= L.polys) and are merged down from there,
+	// which needs n + S <= R; R + L.polys < POLYLIST_SIZE keeps every SetVertex list-limit check
+	// (count + dropped, dropped 0 here) passing as it did when the vertices were recorded.
+	// A list too full for that (never seen) appends at n and rotates each run into place.
+	const bool high = n + 2 * L.polys + 1 <= POLYLIST_SIZE;
+	const int R = high ? POLYLIST_SIZE - L.polys - 1 : n;
+	static int s_stored[GE_LANE_RCAP];
+	pl->count = R;
+	pl->dropped = 0;
+	for (int k = 0; k < L.nr; ++k) {
+		const GeLaneRun &r = L.run[k];
+		vtxFormat = r.fmt; polyAttr = r.polyAttr; textureFormat = r.texParam; texturePalette = r.texPalette; viewport = r.viewport;
+		triStripToggle = 0; tempVertInfo.count = 0; tempVertInfo.first = true;   // gfx3d_glBegin
+		inBegin = TRUE;
+#ifndef DSA_GXGEOM_NOCLIPCODES
+		s_vtxCodeOk = true;
+#endif
+		vl->count = r.vstart;
+		const int c0 = pl->count;
+		int slot = -1;
+		for (u32 j = 0; j < r.nv; ++j) {
+			const GeLaneVtx &v = L.vtx[r.v0 + j];
+			if (v.slot != slot) {
+				slot = v.slot;
+				MatrixCopy(mtxCurrent[0], pl->mtx[slot].proj);
+				MatrixCopy(mtxCurrent[1], pl->mtx[slot].mv);
+				s_polyMtxDirty = true;
+			}
+			s_mtxEpoch = (u8)slot;   // (vertices of one polygon differ iff a matrix command came between)
+			u16coord[0] = v.x; u16coord[1] = v.y; u16coord[2] = v.z;
+			colorRGB[0] = v.rgb[0]; colorRGB[1] = v.rgb[1]; colorRGB[2] = v.rgb[2];
+			lastTexCoord.s = v.s; lastTexCoord.t = v.t;
+			SetVertex();
+		}
+		if (r.ended) { inBegin = FALSE; tempVertInfo.count = 0; }   // gfx3d_glEnd
+		s_stored[k] = pl->count - c0;
+	}
+	const int S = pl->count - R;
+	if (high) {
+		// backwards: each run's stored polygons go below the stored ones that came after it
+		int d = n + S, hi = n, src = R + S;
+		for (int k = L.nr - 1; k >= 0; --k) {
+			const int ins = L.run[k].ins, sk = s_stored[k], m = hi - ins;
+			if (m > 0) { memmove(&pl->list[d - m], &pl->list[ins], m * sizeof(POLY)); d -= m; hi = ins; }
+			src -= sk; d -= sk;
+			if (sk) memcpy(&pl->list[d], &pl->list[src], sk * sizeof(POLY));   // (src >= R >= n + S > d + sk - 1)
+		}
+	} else {
+		int off = 0;
+		for (int k = 0; k < L.nr; ++k) {
+			const int sk = s_stored[k];
+			std::rotate(&pl->list[L.run[k].ins + off], &pl->list[n + off], &pl->list[n + off + sk]);
+			off += sk;
+		}
+	}
+	pl->count = n + S;
+	pl->dropped += drop0;   // (+ the replay's own GxFast rejects)
+	vl->count = vcount;
+	ge_laneReset(L);
+
+	polylist = sv.pl; vertlist = sv.vl; vtxFormat = sv.fmt;
+	polyAttr = sv.attr; textureFormat = sv.tex; texturePalette = sv.pal; viewport = sv.vp; inBegin = sv.inBegin;
+	memcpy(colorRGB, sv.rgb, 4); lastTexCoord = sv.tc; memcpy(u16coord, sv.coord, sizeof(sv.coord));
+	texCoordinateTransform = sv.tct; MatrixCopy(mtxCurrent[0], sv.m0); MatrixCopy(mtxCurrent[1], sv.m1);
+	s_mtxEpoch = sv.epoch;
+	s_vLim = sv.vLim; s_pLim = sv.pLim; s_mLim = sv.mLim;
+#ifdef GE_FLUSHKEYS
+	s_keyCap = sv.keyCap;
+#endif
+	if (!building) {
+		s_vHw = sv.vHw; s_pHw = sv.pHw; s_mHw = sv.mHw;
+		s_polyMtx = sv.pm; s_polyMtxDirty = sv.pmDirty;
+		ge_sortList(pl, vl);
+	} else {
+		// lines with live data now may lie above the marks: raise them past it
+		char *h;
+		h = ge_lineUp(vl->list + vcount + 4); s_vHw = h > s_vLim ? s_vLim : (h > sv.vHw ? h : sv.vHw);
+		h = ge_lineUp(pl->list + pl->count); s_pHw = h > s_pLim ? s_pLim : (h > sv.pHw ? h : sv.pHw);
+		h = ge_lineUp(pl->mtx + pl->mtxCount); s_mHw = h > s_mLim ? s_mLim : (h > sv.mHw ? h : sv.mHw);
+		s_polyMtxDirty = true;   // (the next polygon takes the current matrices)
+#ifdef GE_FLUSHKEYS
+		s_keyOpq = s_keyTr = 0;   // (indices moved: opq + tr != count, so the flush sorts from the list)
+#endif
+	}
+	if (!openRun) {
+		tempVertInfo = sv.tvi; triStripToggle = sv.toggle;
+#ifndef DSA_GXGEOM_NOCLIPCODES
+		memcpy(s_vtxCode, sv.code, 4); s_vtxCodeOk = sv.codeOk;
+#endif
+#ifdef GE_FLUSHKEYS
+		memcpy(s_vtxSortY, sv.sortY, sizeof(sv.sortY));
+#endif
+#ifdef GE_FACING
+		memcpy(s_vtxScrX, sv.scrX, sizeof(sv.scrX));
+#endif
+	}
+}
+
+// The flushed list's lane, when it has to be CPU geometry (see the stream lane section).
+static void ge_laneMaterializeFlushed(){
+	if (!gfx3d.polylist || !s_lanes[gfx3d.polylist == &polylists[1]].nr) return;
+	ge_laneMaterialize(gfx3d.polylist == &polylists[1], gfx3d.polylist == polylist);
+}
+#endif
+
+int gfx3d_laneRuns(const POLYLIST *pl, const GeLaneRun **runs, const GeLaneVtx **vtx){
+#ifdef GE_LANE
+	const GeLane &L = s_lanes[pl == &polylists[1]];
+	if (L.nr) { *runs = L.run; *vtx = L.vtx; return L.nr; }
+#endif
+	*runs = NULL; *vtx = NULL;
+	return 0;
+}
+
+static void gfx3d_doFlush(){
+	// The lists/state below are the deferred raster's inputs: resolve it first (see gfx3d_VBlankEndSignal).
+	gfx3d_resolveDeferredRender(s_flushFromVBlank);
+#ifdef GE_LANESTATS
+	{
+		// gelane: per 64 flushes, lists with lane runs, their runs / vertices / polygons, the stored
+		// polygons, and the materializations (VBlank end, CPU raster, list being built, savestate)
+		static u32 fr, lfr, runs, vtx, lp, sp;
+		++fr; lfr += s_lane->nr > 0; runs += s_lane->nr; vtx += s_lane->nv; lp += s_lane->polys; sp += polylist->count;
+		if ((fr & 63) == 0)
+			harness_profile_emitf("gelane fr=%u lanefr=%u runs=%u vtx=%u lanepolys=%u stored=%u mat=%u,%u,%u,%u", (unsigned)fr, (unsigned)lfr,
+			                      (unsigned)runs, (unsigned)vtx, (unsigned)lp, (unsigned)sp, (unsigned)s_lsMat[0], (unsigned)s_lsMat[1],
+			                      (unsigned)s_lsMat[2], (unsigned)s_lsMat[3]);
+	}
+#endif
+
+	//the renderer will get the lists we just built
+	gfx3d.polylist = polylist;
+	gfx3d.vertlist = vertlist;
+	
+	//and also our current render state
+	if(BIT1(control)) gfx3d.shading = GFX3D::HIGHLIGHT;
+	else gfx3d.shading = GFX3D::TOON;
+	gfx3d.enableTexturing = BIT0(control);
+	gfx3d.enableAlphaTest = BIT2(control);
+	gfx3d.enableAlphaBlending = BIT3(control);
+	gfx3d.enableAntialiasing = BIT4(control);
+	gfx3d.enableEdgeMarking = BIT5(control);
+	gfx3d.enableFogAlphaOnly = BIT6(control);
+	gfx3d.enableFog = BIT7(control);
+	gfx3d.enableClearImage = BIT14(control);
+	gfx3d.fogShift = (control>>8)&0xF;
+	gfx3d.sortmode = BIT0(gfx3d.activeFlushCommand);
+	gfx3d.wbuffer = BIT1(gfx3d.activeFlushCommand);
+
+	gfx3d.activeFlushCommand = gfx3d.pendingFlushCommand;
+
+	int polycount = polylist->count;
+#ifdef GE_FLUSHKEYS
+	// Task ge-opt: the partition and the sort keys were made per polygon (s_polyKeys); the
+	// same two std::sort calls run on the same key sequences as below.
+	if (s_keyOpq + s_keyTr == polycount) {
+		int *const idxlist = gfx3d.indexlist;
+		YSortKey *const ko = s_polyKeys;
+		YSortKey *const kt = s_polyKeys + s_keyCap - s_keyTr;
+		std::reverse(kt, kt + s_keyTr);   // (filled from the back: now in submission order)
+		std::sort(ko, ko + s_keyOpq, YSortKeyCompare());
+		if (!gfx3d.sortmode)
+			std::sort(kt, kt + s_keyTr, YSortKeyCompare());
+		for (int i = 0; i < s_keyOpq; i++) idxlist[i] = ko[i].idx;
+		for (int i = 0; i < s_keyTr; i++) idxlist[s_keyOpq + i] = kt[i].idx;
+		twiddleLists();
+		drawPending = TRUE;
+		return;
+	}
+#endif
+	ge_sortList(polylist, vertlist);
 	//switch to the new lists
 	twiddleLists();
 
@@ -2829,6 +3249,9 @@ void gfx3d_ensureRendered(){
 		if (gx) { s_rasterGx = true; return; }
 	}
 #endif
+#ifdef GE_LANE
+	if (gfx3d.polylist && s_lanes[gfx3d.polylist == &polylists[1]].nr) { GE_LANE_STAT(1); ge_laneMaterializeFlushed(); }
+#endif
 	gfx3d_rasterLatchSwap();   // the values the eager raster would have read at VBlank end
 	{ PZ_SCOPE(PZ_GPU_RENDER); PZ_SUB_CLS(4); gpu3D->NDS_3D_Render(); }
 	gfx3d_rasterLatchSwap();   // and back to the live registers
@@ -2889,7 +3312,20 @@ void gfx3d_VBlankEndSignal(bool skipFrame){
 
 	// Textured polygons: the GX geometry pass snapshots its textures now, when the raster
 	// samples texture VRAM (gxDs3dGeomFramePrepare), so both see the same texels.
-	const bool geomPass = !gxRenderModeIsSoftware() && gxDs3dGeomFramePrepare();
+#if defined(GE_LANE) && GE_LANE_TESTMAT >= 1
+	ge_laneMaterializeFlushed();
+#endif
+	bool geomPass = !gxRenderModeIsSoftware() && gxDs3dGeomFramePrepare();
+#ifdef GE_LANE
+	// Task ge-lane: a list with lane runs the GX pass can't draw (or not GxFast any more) is CPU
+	// geometry again, gated again; the lane stays off for a while (it would only cost here).
+	if (!geomPass && gfx3d.polylist && s_lanes[gfx3d.polylist == &polylists[1]].nr) {
+		GE_LANE_STAT(0);
+		ge_laneMaterializeFlushed();
+		s_laneBackoff = GE_LANE_BACKOFF;
+		geomPass = !gxRenderModeIsSoftware() && gxDs3dGeomFramePrepare();
+	}
+#endif
 
 	// GxFast only: see gxDsA3dScan() for the bounded edge-pixel inexactness this carries.
 	if (gxRenderModeIsFast() && geomPass) {
@@ -3167,6 +3603,10 @@ void gfx3d_preloadstate()
 }
 
 void gfx3d_savestate(EMUFILE* os){
+#ifdef GE_LANE
+	// Task ge-lane: the state holds the list being built as CPU geometry
+	if (s_lane->nr) { GE_LANE_STAT(3); ge_laneMaterialize(listTwiddle, true); }
+#endif
 	//version
 	write32le(4,os);
 
@@ -3214,6 +3654,16 @@ bool gfx3d_loadstate(EMUFILE* is, int size){
 	listTwiddle = 0;
 	polylist = &polylists[listTwiddle];
 	vertlist = &vertlists[listTwiddle];
+#ifdef GE_LANE
+	// Task ge-lane: no lane runs in either list; the loaded one records none (armed again at its flush)
+	ge_laneReset(s_lanes[0]);
+	ge_laneReset(s_lanes[1]);
+	s_lane = &s_lanes[listTwiddle];
+	s_lane->armed = false;
+	s_laneRun = false;
+	s_laneSlot = -1;
+	s_laneMtxDirty = true;
+#endif
 
 	if(version>=1){
 		OSREAD(vertlist->count);

@@ -228,6 +228,28 @@ struct POLYLIST {
 	bool mtxOverflow;
 };
 
+// Task ge-lane (GxFast stream lane, gfx3d.cpp "stream lane" section): an opaque BEGIN_VTXS run
+// whose polygons GX transforms, clips and culls itself. SetVertex records each vertex's inputs
+// here instead of transforming and assembling it; the polygons are counted (POLYLIST::dropped)
+// and their vertex slots reserved (VERTLIST::count), but not stored. GeLaneVtx: the raw object
+// position (VTX_* s16, 1/4096), the POLYMTX entry of the list its matrices are in, the 5-bit
+// vertex colour (COLOR / lighting result) and the final texcoord.
+struct GeLaneVtx {
+	u16 x, y, z, slot;
+	u8 rgb[3], pad;
+	float s, t;
+};
+struct GeLaneRun {
+	u32 polyAttr, texParam, texPalette, viewport;
+	u32 v0, nv;            // its vertices: the lane's vtx[v0 .. v0 + nv)
+	int ins;               // POLYLIST::count at its BEGIN (its place among the stored polygons)
+	int vstart;            // VERTLIST::count at its BEGIN (the first reserved vertex slot)
+	int npolys;            // polygons completed
+	u16 slotLo, slotHi;    // the POLYMTX entries its vertices use, contiguous (lo > hi: none)
+	u8 fmt;                // BEGIN_VTXS primitive type (0 tris, 1 quads, 2 tri strip, 3 quad strip)
+	bool ended;            // END_VTXS seen
+};
+
 struct VERT {
 	union {
 		float coord[4];
@@ -480,6 +502,9 @@ void gfx3d_vramRemapBarrier();
 // are not CPU-writable, captures need LCDC) or a savestate load/reset; this counter moves on
 // each, so content snapshot from texture VRAM (the GX rear-plane clear image) can key on it.
 u32 gfx3d_texVramGen();
+// Task ge-lane: the stream-lane runs recorded with `pl` (GxFast; gfx3d.cpp's stream lane
+// section) and their vertices; 0 (and NULLs) when it has none or the lane is compiled out.
+int gfx3d_laneRuns(const POLYLIST *pl, const GeLaneRun **runs, const GeLaneVtx **vtx);
 void gfx3d_Control(u32 v);
 void gfx3d_execute3D();
 void gfx3d_sendCommandToFIFO(u32 val);
