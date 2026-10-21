@@ -4712,6 +4712,13 @@ static bool gbaEepromRegionHit(const GBADecodedAddr& d, u32 adr)
 	return d.region == GBA_REGION_CART_ROM && gbaEepromAddrHit(adr);
 }
 
+// The 16/32-bit accessors force-align the address (the bus ignores the low
+// bits), as the interpreter's READ16/READ32/WRITE* macros already do before
+// calling in. The ARM7 JIT's slowRead/slowWrite pass the raw EA and apply the
+// unaligned-LDR rotate themselves; without the mask an LDR at EA&3 != 0 read
+// the 4 bytes *at* EA (unaligned host load) and then rotated them, e.g. Minish
+// Cap's IWRAM entity loop `ldr r0,[r5,#0x3B]` -- a wrong value that sent the
+// JIT'd game into a hang after a few dialogue boxes.
 u8 FASTCALL _MMU_ARM7GBA_read08(u32 adr)
 {
 	GBADecodedAddr d = gbaDecodeAddr(adr);
@@ -4726,6 +4733,7 @@ u8 FASTCALL _MMU_ARM7GBA_read08(u32 adr)
 
 u16 FASTCALL _MMU_ARM7GBA_read16(u32 adr)
 {
+	adr &= ~1u; // see _MMU_ARM7GBA_read08
 	GBADecodedAddr d = gbaDecodeAddr(adr);
 	if (d.region == GBA_REGION_BIOS) return T1ReadWord_guaranteedAligned(MMU.GBA_BIOS, d.offset);
 	if (gbaEepromRegionHit(d, adr)) return 1;
@@ -4738,6 +4746,7 @@ u16 FASTCALL _MMU_ARM7GBA_read16(u32 adr)
 
 u32 FASTCALL _MMU_ARM7GBA_read32(u32 adr)
 {
+	adr &= ~3u; // see _MMU_ARM7GBA_read08
 	GBADecodedAddr d = gbaDecodeAddr(adr);
 	if (d.region == GBA_REGION_BIOS) return T1ReadLong_guaranteedAligned(MMU.GBA_BIOS, d.offset);
 	if (gbaEepromRegionHit(d, adr)) return 0;
@@ -4769,6 +4778,7 @@ void FASTCALL _MMU_ARM7GBA_write08(u32 adr, u8 val)
 
 void FASTCALL _MMU_ARM7GBA_write16(u32 adr, u16 val)
 {
+	adr &= ~1u; // see _MMU_ARM7GBA_read08
 	GBADecodedAddr d = gbaDecodeAddr(adr);
 	if (d.region == GBA_REGION_IO) { gbaIoWrite16(d.offset, val); return; }
 	if (gbaEepromRegionHit(d, adr)) return;   // see gbaEepromRegionHit's comment
@@ -4782,6 +4792,7 @@ void FASTCALL _MMU_ARM7GBA_write16(u32 adr, u16 val)
 
 void FASTCALL _MMU_ARM7GBA_write32(u32 adr, u32 val)
 {
+	adr &= ~3u; // see _MMU_ARM7GBA_read08
 	GBADecodedAddr d = gbaDecodeAddr(adr);
 	if (d.region == GBA_REGION_IO) { gbaIoWrite32(d.offset, val); return; }
 	if (gbaEepromRegionHit(d, adr)) return;
