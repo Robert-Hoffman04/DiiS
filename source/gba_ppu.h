@@ -109,9 +109,12 @@ void gbaPpuMarkAllDirty();
 // point is advanced by gbaPpuHDrawEnd independently). MMU.cpp calls the barrier BEFORE a
 // VRAM / palette / OAM write lands, and gbaPpuIoWrite*() before a video register write.
 extern bool g_gbaLazyPend;   // some lines are deferred and not yet rendered
-extern bool g_gbaLazyOn;     // the current frame defers its lines (data writes then force a GX bail)
+extern bool g_gbaLazyOn;     // the current frame defers its lines (data writes then split the frame)
 void gbaPpuLazyBarrier(int data);
 bool gbaPpuLazyForceBail();  // gx_gba_render.cpp: this frame's GX pass must not run (exactness)
+// gx_gba_render.cpp: GBA_screen rows [0, n) are final CPU output (rendered before the frame's last
+// VRAM / palette / OAM write); GX must only produce rows n..159.
+int gbaPpuLazyCpuRows();
 #define GBA_LAZY_IO_BARRIER() do { if (g_gbaLazyPend) gbaPpuLazyBarrier(0); } while (0)
 #define GBA_LAZY_DATA_BARRIER() do { if (g_gbaLazyOn) gbaPpuLazyBarrier(1); } while (0)
 

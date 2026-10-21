@@ -404,12 +404,17 @@
     frame's -- into THIS frame, one frame early relative to the CPU compositor
     (the bgcache "1px scroll phase" fixture caveat). The dirty bitmaps are
     consequently cleared at the end of gxGbaRenderFrame() instead of
-    gbaPpuBeginFrame(). A VRAM/palette/OAM write while a lazy frame is in
-    flight, or an out-of-scope line, makes gxGbaRenderFrame() bail
-    (gbaPpuLazyForceBail()) so the CPU result -- exact -- stands; before, GX
-    engaged with frame-final data / frame-end hot flags. Test hooks:
+    gbaPpuBeginFrame(). An out-of-scope line makes gxGbaRenderFrame() bail
+    (gbaPpuLazyForceBail()) so the CPU result -- exact -- stands. A
+    VRAM/palette/OAM write while a lazy frame is in flight splits it: the
+    write's barrier has CPU-rendered every line before it with the pre-write
+    data, so rows [0, gbaPpuLazyCpuRows()) are kept and GX (frame-final data)
+    only produces the rows after the frame's LAST such write (a write before
+    line 0's hook keeps the whole frame on GX; a split leaving GX fewer than
+    32 rows bails). Test hooks:
     -DGBA_FORCE_CPU (always bail), -DGBA_NOLAZY, -DDSLZ_FORCE_LAZY (with
-    GBA_FORCE_CPU: always defer + flush), -DDSLZ_STATS, -DDSLZ_FRAMECRC.
+    GBA_FORCE_CPU: always defer + flush), -DDSLZ_STATS, -DDSLZ_FRAMECRC,
+    -DGBA_MUTATE_LZROWS (ignore the split: GX overwrites the CPU rows).
 
     Present-state hygiene: gxGbaRenderFrame()
     holds vidmutex (non-recursive; never called with it held) across its whole

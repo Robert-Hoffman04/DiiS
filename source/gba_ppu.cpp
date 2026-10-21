@@ -101,9 +101,11 @@ static s32 s_affYHistory[GBA_SCREEN_H][2];
 // If GX handles the frame the pending lines are dropped. renderScanline() has no state outside
 // GBA_screen (the affine reference point advances in gbaPpuHDrawEnd, and the per-line history
 // s_affXHistory is captured there for every line, so a late render swaps it in).
-// A VRAM / palette / OAM write while a lazy frame is in flight also forces the frame's GX pass to
-// bail: GX bakes frame-final data whereas the eager compositor saw each write only from the next
-// line on (the "mid-frame VRAM write" limitation); the CPU result is the exact one.
+// A VRAM / palette / OAM write while a lazy frame is in flight splits the frame: GX bakes frame-final
+// data whereas the eager compositor saw each write only from the next line on, so the lines before
+// the LAST such write (already rendered by the CPU, since the write was a barrier) are kept and GX
+// draws only the lines from there on (gbaPpuLazyCpuRows). A write before line 0's hook (a VBlank
+// routine running a little past the frame start) is seen by every line and keeps the frame whole.
 #ifdef GBA_NOLAZY
 #define GBA_LAZY_COMPILED 0
 #else
@@ -111,13 +113,14 @@ static s32 s_affYHistory[GBA_SCREEN_H][2];
 #endif
 bool g_gbaLazyPend = false;
 bool g_gbaLazyOn = false;
-static bool s_lzOn = false, s_lzOos = false, s_lzFlushing = false, s_lzDataHit = false;
+static bool s_lzOn = false, s_lzOos = false, s_lzFlushing = false;
 static int s_lzRendered = 0, s_lzSeen = 0;
+static int s_lzDataRows = 0;   // lines [0, s_lzDataRows) were CPU-rendered before the frame's last data write
 static int s_lzMode = -1;
 static u16 s_lzDc0 = 0;   // DISPCNT as seen on the frame's first hooked line
 static void gbaLzReset();
 #ifdef DSLZ_STATS
-static u32 s_lzStFrames, s_lzStDeferred, s_lzStEager, s_lzStDiscard, s_lzStFlushReg, s_lzStFlushData, s_lzStFlushBail, s_lzStBarrIo, s_lzStBarrData, s_lzStDataBail, s_lzStOos, s_lzStHandled;
+static u32 s_lzStFrames, s_lzStDeferred, s_lzStEager, s_lzStDiscard, s_lzStFlushReg, s_lzStFlushData, s_lzStFlushBail, s_lzStBarrIo, s_lzStBarrData, s_lzStDataSplit, s_lzStOos, s_lzStHandled;
 #endif
 
 static void setDispstatFlags(bool vblank, bool hblank)
@@ -981,11 +984,12 @@ void gbaPpuLazyBarrier(int data)
 #ifdef DSLZ_STATS
 	if (s_lzSeen > s_lzRendered) { if (data) ++s_lzStBarrData; else ++s_lzStBarrIo; }
 #endif
-#ifndef DSLZ_NODATABAIL
-	if (data && s_lzOn)
-		s_lzDataHit = true;
-#endif
 	gbaLzFlush(data ? 1 : 0);
+#ifndef DSLZ_NODATABAIL
+	// after the flush: every line seen so far is rendered with the pre-write data
+	if (data && s_lzOn)
+		s_lzDataRows = s_lzSeen;
+#endif
 #else
 	(void)data;
 #endif
@@ -994,16 +998,25 @@ void gbaPpuLazyBarrier(int data)
 bool gbaPpuLazyForceBail()
 {
 #if GBA_LAZY_COMPILED
-	return s_lzOos || s_lzDataHit;
+	return s_lzOos;
 #else
 	return false;
 #endif
 }
 
+int gbaPpuLazyCpuRows()
+{
+#if GBA_LAZY_COMPILED && !defined(GBA_MUTATE_LZROWS)
+	return s_lzDataRows;
+#else
+	return 0;
+#endif
+}
+
 static void gbaLzReset()
 {
-	s_lzOn = false; s_lzOos = false; s_lzFlushing = false; s_lzDataHit = false;
-	s_lzRendered = 0; s_lzSeen = 0; s_lzMode = -1;
+	s_lzOn = false; s_lzOos = false; s_lzFlushing = false;
+	s_lzRendered = 0; s_lzSeen = 0; s_lzMode = -1; s_lzDataRows = 0;
 	g_gbaLazyPend = false; g_gbaLazyOn = false;
 }
 
@@ -1082,7 +1095,7 @@ static void gbaPpuFrameDecision()
 	// Item 13j: GX handled the frame -> the deferred lines are dropped; it bailed -> render them now.
 #ifdef DSLZ_STATS
 	if (s_lzOos) ++s_lzStOos;
-	if (s_lzDataHit) ++s_lzStDataBail;
+	if (s_lzDataRows) ++s_lzStDataSplit;
 	if (handled && s_lzSeen > s_lzRendered) ++s_lzStDiscard;
 #endif
 	if (!handled)
@@ -1090,10 +1103,10 @@ static void gbaPpuFrameDecision()
 #ifdef DSLZ_STATS
 	++s_lzStFrames;
 	if ((s_lzStFrames % 30) == 0)
-		harness_profile_emitf("gbalz n=%u handled=%u defer=%u eager=%u disc=%u flushreg=%u flushdata=%u flushbail=%u barrio=%u barrdata=%u databail=%u oos=%u",
+		harness_profile_emitf("gbalz n=%u handled=%u defer=%u eager=%u disc=%u flushreg=%u flushdata=%u flushbail=%u barrio=%u barrdata=%u datasplit=%u oos=%u",
 		                      (unsigned)s_lzStFrames, (unsigned)s_lzStHandled, (unsigned)s_lzStDeferred, (unsigned)s_lzStEager, (unsigned)s_lzStDiscard,
 		                      (unsigned)s_lzStFlushReg, (unsigned)s_lzStFlushData, (unsigned)s_lzStFlushBail,
-		                      (unsigned)s_lzStBarrIo, (unsigned)s_lzStBarrData, (unsigned)s_lzStDataBail, (unsigned)s_lzStOos);
+		                      (unsigned)s_lzStBarrIo, (unsigned)s_lzStBarrData, (unsigned)s_lzStDataSplit, (unsigned)s_lzStOos);
 #endif
 	gbaLzReset();
 #else
