@@ -27,7 +27,7 @@
        specifically DISPCNT's WINOBJ enable bit, not "any window feature"
        -- see gba_ppu.cpp's gxUpdateHotFlags()). OBJ window's mask is
        sprite-shaped, not a rectangle, so it isn't expressible as a GX
-       scissor the way WIN0/WIN1 are; reproducing it natively would need a
+       per-line rectangle the way WIN0/WIN1 are; reproducing it natively would need a
        stencil-style sprite-mask render pass, a materially bigger and
        separately-scoped piece of work than the rectangular-window case.
        Narrow, permanent bail -- not started by this change.
@@ -49,22 +49,24 @@
 
     ### Windows (WIN0/WIN1)
 
-    Implemented as GX scissor-rectangle decomposition, not a stencil
-    buffer: WININ/WINOUT's BG0-3/OBJ/effect enable bits and the WIN0 > WIN1
-    > outside precedence (gxGbaRenderFrame()'s window helpers,
-    GxWindowPlan/gxBuildWindowPlan) are static per band (WIN0H/V, WIN1H/V,
-    WININ, WINOUT are all layout registers -- gxIsLayoutRegister -- so a
-    write to any of them already forces a new GxGbaBandRegs snapshot, same
-    as BGxCNT/scroll), so each band is decomposed once (task 16) into
-    DISJOINT rectangles (y-slabs x x-runs, same pattern as Engine B's
-    gxDsBBuildRegions), each tagged with the winning region's layer/effect
-    masks under WIN0 > WIN1 > outside precedence (X2>240 / X1>X2 garbage
-    values clamp to 240 per Task 1; empty windows are dropped). Every layer
-    is drawn, scissored, only into the rectangles whose mask enables it, so
-    a layer that is enabled in WINOUT but disabled in WIN0/WIN1 is never
-    painted inside the window (the earlier "full band for WINOUT, then
-    overdraw WIN1/WIN0" scheme could not erase it). Exact for WIN0/WIN1
-    (genuinely axis-aligned rectangles in GBATEK), unlike OBJ window.
+    Drawn through a per-line window texture, not scissor rectangles: the
+    window registers are sampled per visible line (GxGbaWinLine, see
+    gba_ppu.cpp's gxIsWindowRegister), so an HBlank-DMA window shape
+    (spotlights, wipes) neither splits bands nor makes the CPU render a
+    line. gxWinPrepare writes each line's winning WININ/WINOUT byte (bits
+    0-5: BG0-3, OBJ, effect; WIN0 > WIN1 > outside, GBATEK's X2>240 /
+    X1>X2 clamp; 0x3F where no window is enabled) into a 256x256 CI8
+    texture, rebuilt only when the per-line table changed. A second TEV
+    stage samples it 1:1 through a screen-position texgen and multiplies
+    the layer's alpha by its TLUT entry (0 or 255): one of 15 static
+    256-entry tables per (layer bit, effect selector), selector = any /
+    effect bit set / effect bit clear. A masked-off texel is therefore
+    exactly a transparent one. A layer with an effect texture (or the
+    compose's top-mask pass, whose colour depends on the effect bit) is
+    drawn twice, once per effect state; draws whose table enables no
+    window byte present on the band's lines are skipped. Frames without
+    any enabled window keep the single-stage path. Exact for WIN0/WIN1
+    (genuinely axis-aligned per line in GBATEK), unlike OBJ window.
     Texture sampling (task 19): EVERY texture this file bakes (text BG,
     affine BG, OBJ, bitmap, effect scratch, backdrop) is GX_NEAR. GX_LINEAR
     had bled neighbouring texels into every tile edge (Dolphin samples ~1/16
@@ -437,8 +439,6 @@
 struct GxGbaBandRegs {
 	u16 dispcnt;
 	u16 bgcnt[4];
-	u16 hofs[4];
-	u16 vofs[4];
 	// Affine BG2/BG3 state (modes 1/2 only), index 0=BG2, 1=BG3. affX/affY
 	// are gba_ppu.cpp's already-accumulated internal reference point
 	// (s_affX/s_affY, 20.8 fixed point) at this band's starting scanline --
@@ -447,18 +447,31 @@ struct GxGbaBandRegs {
 	// mid-frame BGxX/Y write.
 	s32 affX[2], affY[2];
 	s16 affPA[2], affPB[2], affPC[2], affPD[2];
-	// Window/blend registers, snapshotted for the same reason as the rest
-	// of this struct (Stage 4 runs at end-of-frame, after every register
-	// already holds its final value) -- WIN0H/WIN1H/WIN0V/WIN1V/WININ/
-	// WINOUT/BLDCNT/BLDALPHA/BLDY are all layout registers
-	// (gxIsLayoutRegister, gba_ppu.cpp) so a write to any of them already
-	// forces a new band boundary/snapshot, same as BGxCNT or scroll.
-	u16 win0h, win1h, win0v, win1v, winIn, winOut;
+	// Blend registers, snapshotted for the same reason as the rest of this
+	// struct (Stage 4 runs at end-of-frame, after every register already
+	// holds its final value). The window registers are not here: they are
+	// per line (GxGbaWinLine).
 	u16 bldcnt, bldalpha, bldy;
 	u16 mosaic;   // MOSAIC (BG H/V sizes drive the text-BG mosaic texture, gxBuildMosaicTex)
 };
 static const int GX_GBA_MAX_BAND_REGS = GxBandTracker::kMaxBands;
 extern GxGbaBandRegs g_gbaBandRegs[GX_GBA_MAX_BAND_REGS];
+
+// One visible line's window and scroll state, sampled by gba_ppu.cpp at that line's HDraw-end hook
+// (the values an on-time render of the line reads). Window and scroll writes do not split bands
+// (HBlank DMA rewrites them every line for spotlights, wipes and wavy BGs), so GX draws from these
+// per-line tables instead (gxWinPrepare, gxDrawBgQuad), and the deferred CPU lines swap them back in
+// (gbaLzFlush).
+struct GxGbaWinLine {
+	u16 winEn;   // DISPCNT & 0x6000 (WIN0/WIN1 enables)
+	u16 win0h, win1h, win0v, win1v, winIn, winOut;
+};
+struct GxGbaScrollLine {
+	u16 hofs[4], vofs[4];   // raw BG0-3 HOFS/VOFS (9 bits used)
+};
+static const int GX_GBA_LINES = 160;
+extern GxGbaWinLine g_gbaWinLines[GX_GBA_LINES];
+extern GxGbaScrollLine g_gbaScrollLines[GX_GBA_LINES];
 
 bool gxGbaRenderInit();
 void gxGbaRenderShutdown();

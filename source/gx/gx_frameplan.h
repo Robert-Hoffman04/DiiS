@@ -72,8 +72,9 @@ public:
 	// changes how a later scanline in this same frame must be drawn
 	// differently from this one). Boundaries at line 0 are redundant (the
 	// frame start is always the first band's start) and are ignored.
-	// Silently drops boundaries past kMaxBoundaries - see the .cpp comment
-	// for why that's a safe degrade, not a correctness bug.
+	// Boundaries past kMaxBoundaries are dropped and latch overflowed():
+	// the frame's band list is then incomplete and a consumer must not draw
+	// from it (exact-or-bail).
 	void recordChangeAtLine(int line);
 
 	// Builds the [start,end) scanline ranges for a `totalLines`-line
@@ -83,10 +84,12 @@ public:
 	int finalize(int totalLines, int outStarts[], int outEnds[]) const;
 
 	int boundaryCount() const { return m_count; }
+	bool overflowed() const { return m_overflow; }
 
 private:
 	int m_boundaries[kMaxBoundaries] = {};
 	int m_count = 0;
+	bool m_overflow = false;
 };
 
 // ---------------------------------------------------------------------

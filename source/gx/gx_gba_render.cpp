@@ -19,6 +19,8 @@ extern void GxRestorePresentState(void);
 extern mutex_t vidmutex;
 
 GxGbaBandRegs g_gbaBandRegs[GX_GBA_MAX_BAND_REGS];
+GxGbaWinLine g_gbaWinLines[GX_GBA_LINES];
+GxGbaScrollLine g_gbaScrollLines[GX_GBA_LINES];
 
 // ---------------------------------------------------------------------
 // Small local duplicates of gba_ppu.cpp's private VRAM/palette helpers.
@@ -120,13 +122,11 @@ static inline u16 gxTexel(u16 ndsColor, bool opaque, const GxTexelEffectParams &
 
 // ---------------------------------------------------------------------
 // Windows (WIN0/WIN1): see gx_gba_render.h's "Windows" section. Local
-// ports of gba_ppu.cpp's windowXRange/windowYRange/decodeWinByte (same
-// GBATEK rules -- garbage X2>240/Y2>160 or X1>X2/Y1>Y2 clamps to 240/160,
-// WININ/WINOUT bit layout), not shared via a header for the same reason
-// as this file's other CPU-reference duplicates.
+// ports of gba_ppu.cpp's windowXRange/windowYRange (same GBATEK rules --
+// garbage X2>240/Y2>160 or X1>X2/Y1>Y2 clamps to 240/160), not shared via
+// a header for the same reason as this file's other CPU-reference
+// duplicates.
 // ---------------------------------------------------------------------
-struct GxWinMasks { bool bg[4]; bool obj; bool effect; };
-
 static inline void gxWindowXRange(u16 winH, int &x1, int &x2)
 {
 	x1 = (winH >> 8) & 0xFF;
@@ -139,95 +139,146 @@ static inline void gxWindowYRange(u16 winV, int &y1, int &y2)
 	y2 = winV & 0xFF;
 	if (y2 > GBA_SCREEN_H || y1 > y2) y2 = GBA_SCREEN_H;
 }
-static inline GxWinMasks gxDecodeWinByte(u16 v, int shift)
+
+// The per-line window texture: texel (x, y) = the WININ/WINOUT byte (bits 0-5) that wins pixel
+// (x, y), 0x3F on a line with no window enabled. CI8 256x256 (pow2, rows [0, 160) used), sampled
+// through one of s_winTlut's IA8 tables: table layerBit * 3 + sel gives 255 where that layer is
+// enabled and the effect bit matches sel (kWinAny: either), else 0; table kWinAll (the backdrop,
+// which no window removes) is 255 everywhere.
+enum { kWinAny = 0, kWinFx = 1, kWinNoFx = 2, kWinAll = 15, kWinTluts = 16 };
+static const int kWinTexW = 256, kWinTexH = 256;
+static const u8 kWinTlutSlot = GX_TLUT8;
+static u8 *s_winTex;
+static GXTexObj s_winTexObj;
+static u16 *s_winTlut;                    // kWinTluts x 256 entries
+static GXTlutObj s_winTlutObj[kWinTluts];
+static u64 s_winAllow[kWinTluts];         // bit b: window byte b passes table k
+static GxGbaWinLine s_winBuilt[GX_GBA_LINES];
+static bool s_winBuiltValid = false;
+static u64 s_winLineSet[GX_GBA_LINES];    // bit b: window byte b occurs on that line
+static bool s_winOn = false;              // this frame draws through the window texture
+static u64 s_winBandSet = 0;              // window bytes on the lines of the band being drawn
+static int s_winTlutLoaded = -1;
+
+// Allocates the window texture and builds the static tables (once).
+static bool gxWinAlloc()
 {
-	u8 b = (u8)(v >> shift);
-	GxWinMasks m;
-	for (int i = 0; i < 4; i++) m.bg[i] = (b >> i) & 1;
-	m.obj = (b >> 4) & 1;
-	m.effect = (b >> 5) & 1;
-	return m;
+	if (s_winTex)
+		return true;
+	s_winTex = (u8 *)memalign(32, kWinTexW * kWinTexH);
+	s_winTlut = (u16 *)memalign(32, kWinTluts * 256 * sizeof(u16));
+	if (!s_winTex || !s_winTlut) {
+		free(s_winTex); free(s_winTlut); s_winTex = nullptr; s_winTlut = nullptr;
+		return false;
+	}
+	memset(s_winTex, 0, kWinTexW * kWinTexH);
+	DCFlushRange(s_winTex, kWinTexW * kWinTexH);
+	for (int k = 0; k < kWinTluts; ++k) {
+		const int bit = k / 3, sel = k % 3;
+		s_winAllow[k] = 0;
+		for (int e = 0; e < 256; ++e) {
+			const bool fx = (e >> 5) & 1;
+			const bool on = k == kWinAll || (e < 64 && ((e >> bit) & 1) && (sel == kWinAny || fx == (sel == kWinFx)));
+			s_winTlut[k * 256 + e] = on ? 0xFFFF : 0x0000;
+			if (on && e < 64) s_winAllow[k] |= 1ull << e;
+		}
+		GX_InitTlutObj(&s_winTlutObj[k], s_winTlut + k * 256, GX_TL_IA8, 256);
+	}
+	DCFlushRange(s_winTlut, kWinTluts * 256 * sizeof(u16));
+	GX_InitTexObjCI(&s_winTexObj, s_winTex, kWinTexW, kWinTexH, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, kWinTlutSlot);
+	GX_InitTexObjFilterMode(&s_winTexObj, GX_NEAR, GX_NEAR);
+	s_winBuiltValid = false;
+	return true;
 }
 
-// Precomputed per-band window decomposition:
-// the band is split into DISJOINT rectangles (y-slabs x x-runs), each
-// tagged with the winning region's layer/effect masks under WIN0 > WIN1 >
-// outside precedence. A layer is drawn only into the rectangles whose mask
-// enables it, so a layer enabled outside but disabled inside a window is
-// never painted there (the previous "draw full band for WINOUT, then
-// overdraw scissored windows" scheme could not erase it). Same pattern as
-// Engine B's gxDsBBuildRegions. `active` is false whenever neither WIN0 nor
-// WIN1 is enabled this band, in which case callers must skip this
-// machinery entirely and draw once, unclipped, with effect always enabled
-// (matching gba_ppu.cpp's `!windowsActive` branch exactly).
-struct GxWinRegion { int x0, y0, x1, y1; GxWinMasks m; };
-static const int kMaxWinRegions = 32; // <=5 y-slabs x <=5 x-runs
-struct GxWindowPlan {
-	bool active;
-	int count;
-	GxWinRegion reg[kMaxWinRegions];
-};
-
-static GxWindowPlan gxBuildWindowPlan(const GxGbaBandRegs &r, int bandY0, int bandY1)
+// Builds this frame's window texture from g_gbaWinLines (skipped when the table is unchanged).
+// s_winOn = some line has WIN0 or WIN1 enabled. False only if the texture cannot be allocated.
+static bool gxWinPrepare()
 {
-	GxWindowPlan p;
-	p.count = 0;
-	bool win0Dc = (r.dispcnt >> 13) & 1, win1Dc = (r.dispcnt >> 14) & 1;
-	p.active = win0Dc || win1Dc;
-	if (!p.active)
-		return p;
-
-	// Window rects (empty ones dropped), clamped to the band in Y.
-	struct Rect { bool on; int x0, x1, y0, y1; GxWinMasks m; } w[2]; // [0]=WIN0 [1]=WIN1
-	const bool dc[2] = { win0Dc, win1Dc };
-	const u16 hh[2] = { r.win0h, r.win1h }, vv[2] = { r.win0v, r.win1v };
-	for (int k = 0; k < 2; k++) {
-		w[k].on = false;
-		if (!dc[k]) continue;
-		int y1, y2;
-		gxWindowYRange(vv[k], y1, y2);
-		w[k].y0 = y1 > bandY0 ? y1 : bandY0;
-		w[k].y1 = y2 < bandY1 ? y2 : bandY1;
-		gxWindowXRange(hh[k], w[k].x0, w[k].x1);
-		w[k].m = gxDecodeWinByte(r.winIn, k ? 8 : 0);
-		w[k].on = w[k].y1 > w[k].y0 && w[k].x1 > w[k].x0;
-	}
-	const GxWinMasks outM = gxDecodeWinByte(r.winOut, 0);
-
-	int ys[6], ny = 0, xs[6], nx = 0;
-	ys[ny++] = bandY0; ys[ny++] = bandY1;
-	xs[nx++] = 0; xs[nx++] = GBA_SCREEN_W;
-	for (int k = 0; k < 2; k++) if (w[k].on) {
-		ys[ny++] = w[k].y0; ys[ny++] = w[k].y1;
-		xs[nx++] = w[k].x0; xs[nx++] = w[k].x1;
-	}
-	for (int a = 1; a < ny; a++) for (int b = a; b > 0 && ys[b] < ys[b-1]; b--) { int t = ys[b]; ys[b] = ys[b-1]; ys[b-1] = t; }
-	for (int a = 1; a < nx; a++) for (int b = a; b > 0 && xs[b] < xs[b-1]; b--) { int t = xs[b]; xs[b] = xs[b-1]; xs[b-1] = t; }
-
-	for (int a = 0; a + 1 < ny; a++) {
-		int ya = ys[a], yb = ys[a + 1];
-		if (yb <= ya) continue;
-		int slabStart = p.count;
-		for (int c = 0; c + 1 < nx; c++) {
-			int xa = xs[c], xb = xs[c + 1];
-			if (xb <= xa) continue;
-			int id = -1; // -1 outside, 0 WIN0, 1 WIN1 (WIN0 wins overlaps)
-			for (int k = 0; k < 2; k++) {
-				if (w[k].on && ya >= w[k].y0 && yb <= w[k].y1 && xa >= w[k].x0 && xb <= w[k].x1) { id = k; break; }
-			}
-			const GxWinMasks &m = id < 0 ? outM : w[id].m;
-			// merge with the previous run in this slab if it has the same mask
-			if (p.count > slabStart) {
-				GxWinRegion &pr = p.reg[p.count - 1];
-				if (pr.x1 == xa && !memcmp(&pr.m, &m, sizeof(m))) { pr.x1 = xb; continue; }
-			}
-			if (p.count < kMaxWinRegions) {
-				GxWinRegion &rg = p.reg[p.count++];
-				rg.x0 = xa; rg.x1 = xb; rg.y0 = ya; rg.y1 = yb; rg.m = m;
+	s_winOn = false;
+	for (int y = 0; y < GBA_SCREEN_H; ++y)
+		if (g_gbaWinLines[y].winEn) { s_winOn = true; break; }
+	if (!s_winOn)
+		return true;
+	if (!gxWinAlloc())
+		return false;
+	if (s_winBuiltValid && !memcmp(s_winBuilt, g_gbaWinLines, sizeof(s_winBuilt)))
+		return true;
+	memcpy(s_winBuilt, g_gbaWinLines, sizeof(s_winBuilt));
+	s_winBuiltValid = true;
+	for (int y = 0; y < GBA_SCREEN_H; ++y) {
+#ifndef GBA_MUTATE_WINLINE   // mutation: every line uses line 0's window state (winhdma must then differ)
+		const GxGbaWinLine &w = g_gbaWinLines[y];
+#else
+		const GxGbaWinLine &w = g_gbaWinLines[0];
+#endif
+		u8 line[GBA_SCREEN_W];
+		u64 set;
+		if (!w.winEn) {
+			memset(line, 0x3F, GBA_SCREEN_W);
+			set = 1ull << 0x3F;
+		} else {
+			const u8 out = w.winOut & 0x3F;
+			memset(line, out, GBA_SCREEN_W);
+			set = 1ull << out;
+			for (int k = 1; k >= 0; --k) {   // WIN1 first: WIN0 overwrites it where they overlap
+				if (!(w.winEn & (k ? 0x4000 : 0x2000))) continue;
+				int y1, y2, x1, x2;
+				gxWindowYRange(k ? w.win1v : w.win0v, y1, y2);
+				if (y < y1 || y >= y2) continue;
+				gxWindowXRange(k ? w.win1h : w.win0h, x1, x2);
+				if (x2 <= x1) continue;
+				const u8 b = (u8)(w.winIn >> (k ? 8 : 0)) & 0x3F;
+				memset(line + x1, b, x2 - x1);
+				set |= 1ull << b;
 			}
 		}
+		s_winLineSet[y] = set;
+		u8 *trow = s_winTex + (y >> 2) * (kWinTexW / 8) * 32 + (y & 3) * 8;   // CI8: 8x4 tiles
+		for (int tx = 0; tx < GBA_SCREEN_W / 8; ++tx)
+			memcpy(trow + tx * 32, line + tx * 8, 8);
 	}
-	return p;
+	DCFlushRange(s_winTex, kWinTexW * GBA_SCREEN_H);
+	return true;
+}
+
+// TEV stage 1 (frames with s_winOn): alpha *= the window texture's table entry (0 or 255, exact),
+// colour passes through, so a masked-off texel is a transparent one under SRCALPHA blending.
+static void gxWinStageOn()
+{
+	static const Mtx kScreenToUv = { { 1.0f / kWinTexW, 0, 0, 0 }, { 0, 1.0f / kWinTexH, 0, 0 }, { 0, 0, 1, 0 } };
+	GX_LoadTexMtxImm(const_cast<f32 (*)[4]>(kScreenToUv), GX_TEXMTX9, GX_MTX2x4);
+	GX_SetNumTexGens(2);
+	GX_SetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_POS, GX_TEXMTX9);
+	// a TLUT before the texture: GX_LoadTexObj takes the CI texture's TLUT format/offset from the
+	// slot's last GX_LoadTlut (without one, the first window frame drew nothing)
+	GX_LoadTlut(&s_winTlutObj[kWinAll], kWinTlutSlot);
+	s_winTlutLoaded = kWinAll;
+	GX_LoadTexObj(&s_winTexObj, GX_TEXMAP1);
+	GX_SetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD1, GX_TEXMAP1, GX_COLORNULL);
+	GX_SetTevColorIn(GX_TEVSTAGE1, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_CPREV);
+	GX_SetTevColorOp(GX_TEVSTAGE1, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	GX_SetTevAlphaIn(GX_TEVSTAGE1, GX_CA_ZERO, GX_CA_APREV, GX_CA_TEXA, GX_CA_ZERO);
+	GX_SetTevAlphaOp(GX_TEVSTAGE1, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	GX_SetNumTevStages(2);
+}
+
+// Loads window table k (frames with s_winOn).
+static inline void gxWinTlut(int k)
+{
+	if (s_winOn && s_winTlutLoaded != k) {
+		GX_LoadTlut(&s_winTlutObj[k], kWinTlutSlot);
+		s_winTlutLoaded = k;
+	}
+}
+
+// The window bytes present on lines [y0, y1) (the band about to be drawn).
+static inline void gxWinBand(int y0, int y1)
+{
+	u64 set = 0;
+	if (s_winOn)
+		for (int y = y0; y < y1; ++y) set |= s_winLineSet[y];
+	s_winBandSet = set;
 }
 
 // Exact alpha-blend compose (see gx_gba_render.h's "Blend" section): a frame whose alpha blend the
@@ -260,17 +311,28 @@ static inline void gxPassColor()
 	GX_SetTevColor(GX_TEVREG0, (GXColor){ v, v, v, 255 });
 }
 
-// Invokes `fn(effectEnabled)` once per plan region whose mask enables the
-// layer (`enabled(mask)`), with the scissor set to that region.
-template <class EnableFn, class DrawFn>
-static inline void gxForWindowRegions(const GxWindowPlan &wp, EnableFn enabled, DrawFn draw)
+// Invokes `draw(effectEnabled)` for one layer slice of the current band (layer bit `layerBit`):
+// once unmasked (effect on) when the frame has no window, else once per window table that lets
+// the layer through somewhere on the band, with that table loaded. `split` (the layer has an
+// effect texture) draws the effect-on and effect-off pixels separately; so does the compose's
+// top-mask pass, whose colour depends on the effect bit (gxPassColor).
+template <class DrawFn>
+static inline void gxForWindowSel(int layerBit, bool split, DrawFn draw)
 {
-	for (int i = 0; i < wp.count; i++) {
-		const GxWinRegion &g = wp.reg[i];
-		if (!enabled(g.m)) continue;
-		GX_SetScissor(g.x0, g.y0, g.x1 - g.x0, g.y1 - g.y0);
-		s_passFx = g.m.effect;
-		draw(g.m.effect);
+	if (!s_winOn) {
+		s_passFx = true;
+		draw(true);
+		return;
+	}
+	if (s_pass == kPassTopMask)
+		split = true;
+	const int sel0 = split ? kWinFx : kWinAny, sel1 = split ? kWinNoFx : kWinAny;
+	for (int sel = sel0; sel <= sel1; ++sel) {
+		const int k = layerBit * 3 + sel;
+		if (!(s_winBandSet & s_winAllow[k])) continue;
+		gxWinTlut(k);
+		s_passFx = sel != kWinNoFx;
+		draw(sel != kWinNoFx);
 	}
 }
 
@@ -1921,11 +1983,12 @@ static void gxBuildMosaicTex(int bg, int bandCount, const int *y0s, const int *y
 #else
 			const int sline = y;
 #endif
-			const int py = (sline + r.vofs[bg]) & (pc.mapHpx - 1);
+			const GxGbaScrollLine &sc = g_gbaScrollLines[y];   // the line's own scroll, as sampleTextBg
+			const int py = (sline + sc.vofs[bg]) & (pc.mapHpx - 1);
 			const u8 *srow = src + (py >> 2) * srcBlocksPerRow * 32 + (py & 3) * 8;
 			u8 *drow = lin + y * kMosTexW;
 			for (int i = 0, sx = 0; sx < GBA_SCREEN_W; ++i, sx += h) {
-				const int px = (sx + r.hofs[bg]) & (pc.mapWpx - 1);
+				const int px = (sx + sc.hofs[bg]) & (pc.mapWpx - 1);
 				drow[i] = srow[(px >> 3) * 32 + (px & 7)];
 			}
 		}
@@ -1947,11 +2010,35 @@ static void gxDrawBgQuad(int bg, const GxGbaBandRegs &r, int y0, int y1, GXTexOb
 		           0, (f32)y0 / kMosTexH, (f32)GBA_SCREEN_W / (h * kMosTexW), (f32)y1 / kMosTexH);
 		return;
 	}
-	f32 s0 = (f32)r.hofs[bg] / pc.mapWpx;
-	f32 s1 = s0 + (f32)GBA_SCREEN_W / pc.mapWpx;
-	f32 t0 = (f32)(r.vofs[bg] + y0) / pc.mapHpx;
-	f32 t1 = (f32)(r.vofs[bg] + y1) / pc.mapHpx;
-	gxDrawQuad(texOverride ? texOverride : &pc.texObj, 0, (f32)y0, GBA_SCREEN_W, (f32)y1, s0, t0, s1, t1);
+	// One quad per run of lines with the same scroll (per line, g_gbaScrollLines), all in one draw.
+	int ys[GBA_SCREEN_H + 1], n = 0;
+	for (int y = y0; y < y1; ++y) {
+		const GxGbaScrollLine &a = g_gbaScrollLines[y];
+#ifndef GBA_MUTATE_SCROLLLINE   // mutation: one quad per band at its first line's scroll (scrollhdma must then differ)
+		if (y == y0 || ((a.hofs[bg] ^ g_gbaScrollLines[y - 1].hofs[bg]) | (a.vofs[bg] ^ g_gbaScrollLines[y - 1].vofs[bg])) & 0x1FF)
+#else
+		(void)a;
+		if (y == y0)
+#endif
+			ys[n++] = y;
+	}
+	ys[n] = y1;
+	gxPassColor();
+	GX_LoadTexObj(texOverride ? texOverride : &pc.texObj, GX_TEXMAP0);
+	GX_Begin(GX_QUADS, GX_VTXFMT0, (u16)(4 * n));
+	for (int i = 0; i < n; ++i) {
+		const GxGbaScrollLine &sc = g_gbaScrollLines[ys[i]];
+		const f32 qy0 = (f32)ys[i], qy1 = (f32)ys[i + 1];
+		const f32 s0 = (f32)(sc.hofs[bg] & 0x1FF) / pc.mapWpx;
+		const f32 s1 = s0 + (f32)GBA_SCREEN_W / pc.mapWpx;
+		const f32 t0 = (f32)((sc.vofs[bg] & 0x1FF) + ys[i]) / pc.mapHpx;
+		const f32 t1 = (f32)((sc.vofs[bg] & 0x1FF) + ys[i + 1]) / pc.mapHpx;
+		GX_Position2f32(0, qy0);             GX_TexCoord2f32(s0, t0);
+		GX_Position2f32(GBA_SCREEN_W, qy0);  GX_TexCoord2f32(s1, t0);
+		GX_Position2f32(GBA_SCREEN_W, qy1);  GX_TexCoord2f32(s1, t1);
+		GX_Position2f32(0, qy1);             GX_TexCoord2f32(s0, t1);
+	}
+	GX_End();
 }
 
 // which: 0=BG2, 1=BG3. Band's screen rect (0,y0)-(GBA_SCREEN_W,y1) maps
@@ -2109,54 +2196,32 @@ static inline bool gxObjSpriteBlends(const GxObjDraw &d, const GxBandBlendPlan &
 }
 
 // ---------------------------------------------------------------------
-// Windows (WIN0/WIN1): draws one layer's slice of one band, decomposed
-// into up to 3 scissor-rect passes in WIN0 > WIN1 > outside precedence --
-// see gx_gba_render.h's "Windows" section for why this is exact for
-// rectangular windows and gx_gba_render.h's "Blend" section for why each
-// pass independently picks the plain or bake-time-effected texture based
-// on that specific window region's effect-enable bit. `drawFull`/`drawBg`/
-// `drawWin1`/`drawWin0` are avoided as a single functor parameter (no
-// std::function in this GX-only, allocation-averse file) -- callers
-// instead get a small dedicated wrapper per layer kind below.
+// Windows (WIN0/WIN1): draws one layer's slice of one band through the
+// per-line window texture (gxForWindowSel) -- see gx_gba_render.h's
+// "Windows" section; with an effect texture the window-effect-on pixels
+// draw from it and the rest from the plain texture ("Blend" section).
 // ---------------------------------------------------------------------
-static void gxDrawBgLayerWindowed(int bg, const GxGbaBandRegs &r, int y0, int y1,
-                                   const GxWindowPlan &wp, GXTexObj *effTex)
+static void gxDrawBgLayerWindowed(int bg, const GxGbaBandRegs &r, int y0, int y1, GXTexObj *effTex)
 {
-	if (!wp.active) {
-		gxDrawBgQuad(bg, r, y0, y1, effTex);
-		return;
-	}
-	gxForWindowRegions(wp, [&](const GxWinMasks &m) { return m.bg[bg]; },
-	                   [&](bool fx) { gxDrawBgQuad(bg, r, y0, y1, fx ? effTex : nullptr); });
-	GX_SetScissor(0, y0, GBA_SCREEN_W, y1 - y0); // restore band scissor for later draws
+	gxForWindowSel(bg, effTex != nullptr, [&](bool fx) { gxDrawBgQuad(bg, r, y0, y1, fx ? effTex : nullptr); });
 }
 
-static void gxDrawAffineBgLayerWindowed(int which, int bgBit, const GxGbaBandRegs &r, int y0, int y1,
-                                         const GxWindowPlan &wp, GXTexObj *effTex)
+static void gxDrawAffineBgLayerWindowed(int which, int bgBit, const GxGbaBandRegs &r, int y0, int y1, GXTexObj *effTex)
 {
-	if (!wp.active) {
-		gxDrawAffineBgQuad(which, r, y0, y1, effTex);
-		return;
-	}
-	gxForWindowRegions(wp, [&](const GxWinMasks &m) { return m.bg[bgBit]; },
-	                   [&](bool fx) { gxDrawAffineBgQuad(which, r, y0, y1, fx ? effTex : nullptr); });
-	GX_SetScissor(0, y0, GBA_SCREEN_W, y1 - y0);
+	gxForWindowSel(bgBit, effTex != nullptr, [&](bool fx) { gxDrawAffineBgQuad(which, r, y0, y1, fx ? effTex : nullptr); });
 }
 
-// Bitmap-mode (3/4/5) BG2 layer -- same 3-pass precedence, but drawing the
-// single full-screen bitmap quad (clipped to 160x128 for mode 5) instead
-// of a tile-plane quad.
-static void gxDrawBitmapLayerWindowed(int mode, const GxWindowPlan &wp, GXTexObj *baseTex, GXTexObj *effTex)
+// Bitmap-mode (3/4/5) BG2 layer: the single full-screen bitmap quad
+// (clipped to 160x128 for mode 5) instead of a tile-plane quad.
+static void gxDrawBitmapLayerWindowed(int mode, GXTexObj *baseTex, GXTexObj *effTex)
 {
 	int h = (mode == 5) ? 128 : GBA_SCREEN_H;
 	int w = (mode == 5) ? 160 : GBA_SCREEN_W;
 	f32 s1 = (f32)w / GBA_SCREEN_W, t1 = (f32)h / GBA_SCREEN_H;
-	auto draw = [&](GXTexObj *tex) { gxDrawQuad(tex, 0, 0, (f32)w, (f32)h, 0, 0, s1, t1); };
 	const int bgBit = 2; // bitmap-mode content is always "BG2" for BLDCNT/window purposes
-	if (!wp.active) { draw(effTex ? effTex : baseTex); return; }
-	gxForWindowRegions(wp, [&](const GxWinMasks &m) { return m.bg[bgBit]; },
-	                   [&](bool fx) { draw(fx && effTex ? effTex : baseTex); });
-	GX_SetScissor(0, 0, GBA_SCREEN_W, GBA_SCREEN_H);
+	gxForWindowSel(bgBit, effTex != nullptr, [&](bool fx) {
+		gxDrawQuad(fx && effTex ? effTex : baseTex, 0, 0, (f32)w, (f32)h, 0, 0, s1, t1);
+	});
 }
 
 // OBJ layer for one priority tier of one band. Unlike BG, the blend
@@ -2165,7 +2230,7 @@ static void gxDrawBitmapLayerWindowed(int mode, const GxWindowPlan &wp, GXTexObj
 // BLDCNT's OBJ bit; a sprite that needs the effected texture gets one
 // freshly baked right before its draw (see gx_gba_render.h -- rare enough
 // combination that this isn't cached).
-static void gxDrawObjLayerWindowed(int prio, int y0, int y1, const GxWindowPlan &wp, const GxBandBlendPlan &bp, u16 dispcnt)
+static void gxDrawObjLayerWindowed(int prio, int y0, int y1, const GxBandBlendPlan &bp, u16 dispcnt)
 {
 	// Highest OAM index first: within a priority tier the lowest index is in front (renderObjLine
 	// keeps the first opaque sprite unless a later one has a strictly better priority).
@@ -2177,7 +2242,7 @@ static void gxDrawObjLayerWindowed(int prio, int y0, int y1, const GxWindowPlan 
 		bool blends = gxObjSpriteBlends(d, bp);
 		GxObjTexSlot &slot = s_objTex[d.oamIndex];
 		s_passObjSemi = d.semiTransparent;
-		auto drawWith = [&](bool useEffect) {
+		gxForWindowSel(4, blends, [&](bool useEffect) {
 			if (useEffect && blends) {
 				GxTexelEffectParams fx = { GXTEXEFFECT_ALPHA, bp.eva, 0 };
 				gxBakeObjTexture(dispcnt, d, fx, true);
@@ -2193,14 +2258,8 @@ static void gxDrawObjLayerWindowed(int prio, int y0, int y1, const GxWindowPlan 
 				GX_LoadTlut(&slot.tlutObj, kObjTlutSlot);
 				gxDrawOneObj(d, &slot.texObj, (f32)slot.bufW, (f32)slot.bufH);
 			}
-		};
-
-		if (!wp.active) { drawWith(true); continue; }
-		gxForWindowRegions(wp, [&](const GxWinMasks &m) { return m.obj; },
-		                   [&](bool fx) { drawWith(fx); });
+		});
 	}
-	if (wp.active)
-		GX_SetScissor(0, y0, GBA_SCREEN_W, y1 - y0);
 }
 
 static bool gxComposeAlloc()
@@ -2291,6 +2350,29 @@ static void gxComposeAlpha(const GxBandBlendPlan *bp, const s8 *L, int bands, co
 	DCFlushRange(s_copyBackBuf, s_cmpSz16);
 }
 
+// GBA_screen rows [cpuRows, 160) from the unswizzled copy. Two opaque texels per 32-bit word (the
+// normal case, see gxRgb5a3ToGbaBgr555: only the R/B fields swap); anything else per texel. Kept out
+// of line with its own word loop: inlined into gxGbaRenderFrame, the per-texel loop's codegen swung
+// by ~0.6 ms/frame (Dolphin, Minish) with unrelated edits to that function.
+static void __attribute__((noinline)) gxCopyBackToScreen(int cpuRows)
+{
+	const int i0 = cpuRows * GBA_SCREEN_W, n = GBA_SCREEN_W * GBA_SCREEN_H;
+	if ((((uintptr_t)GBA_screen | (uintptr_t)s_copyBackLinear) & 3) == 0) {   // i0 is even (240 per row)
+		const u32 *src = (const u32 *)(s_copyBackLinear + i0);
+		u32 *dst = (u32 *)(GBA_screen + i0);
+		for (int k = 0; k < (n - i0) / 2; ++k) {
+			const u32 v = src[k];
+			if ((v & 0x80008000u) == 0x80008000u)
+				dst[k] = ((v & 0x001F001Fu) << 10) | (v & 0x03E003E0u) | ((v >> 10) & 0x001F001Fu);
+			else
+				dst[k] = ((u32)gxRgb5a3ToGbaBgr555((u16)(v >> 16)) << 16) | gxRgb5a3ToGbaBgr555((u16)v);   // big-endian: high half = lower index
+		}
+		return;
+	}
+	for (int i = i0; i < n; ++i)
+		GBA_screen[i] = gxRgb5a3ToGbaBgr555(s_copyBackLinear[i]);
+}
+
 bool gxGbaRenderReady()
 {
 #if defined(GBA_FORCE_CPU) && !defined(DSLZ_FORCE_LAZY)
@@ -2303,14 +2385,14 @@ bool gxGbaRenderReady()
 #ifdef GBA_GX_STATS
 #include "../harness/harness_profile.h"
 // -DGBA_GX_STATS: per-frame outcome counters (bail reason / handled / composed), emitted every 60 frames
-static u32 s_gbaStBail[12], s_gbaStFrames;
-static const char *const kGbaStName[12] = { "sw", "lazy", "objwin", "mosaic", "mode", "affsz", "alpha", "handled", "fblank", "init", "alpha2l", "composed" };
+static u32 s_gbaStBail[13], s_gbaStFrames;
+static const char *const kGbaStName[13] = { "sw", "lazy", "objwin", "mosaic", "mode", "affsz", "alpha", "handled", "fblank", "init", "alpha2l", "composed", "bandovf" };
 static bool gxGbaStat(int k, bool r)
 {
 	++s_gbaStBail[k];
 	if ((++s_gbaStFrames % 60) == 0) {
 		char buf[256]; int n = 0;
-		for (int i = 0; i < 12; ++i) n += snprintf(buf + n, sizeof(buf) - n, " %s=%u", kGbaStName[i], (unsigned)s_gbaStBail[i]);
+		for (int i = 0; i < 13; ++i) n += snprintf(buf + n, sizeof(buf) - n, " %s=%u", kGbaStName[i], (unsigned)s_gbaStBail[i]);
 		harness_profile_emitf("gbagx n=%u%s bld=%04x alpha=%04x act=%03x dc=%04x objs=%d", (unsigned)s_gbaStFrames, buf,
 		                      (unsigned)g_gbaStLastBld[0], (unsigned)g_gbaStLastBld[1], (unsigned)g_gbaStLastBld[2], (unsigned)g_gbaStLastBld[3], s_objDrawCount);
 	}
@@ -2388,6 +2470,14 @@ bool gxGbaRenderFrame()
 		return false;
 
 	bool tiled = (mode == 0 || mode == 1 || mode == 2);
+
+	// More layout-register changes than the band list holds (per-line scroll by HBlank DMA, ...):
+	// the bands no longer describe the frame.
+	if (g_gbaFramePlan.bands.overflowed())
+		GBA_ST(12, false);
+	// Windows (per line, see gxWinPrepare)
+	if (!gxWinPrepare())
+		GBA_ST(9, false);
 
 	int outStarts[GxBandTracker::kMaxBands], outEnds[GxBandTracker::kMaxBands];
 	int bandCount;
@@ -2479,6 +2569,8 @@ bool gxGbaRenderFrame()
 	LWP_MutexLock(vidmutex);
 
 	gxSetup2DState();
+	if (s_winOn)
+		gxWinStageOn();
 	GX_SetViewport(0, 0, GBA_SCREEN_W, GBA_SCREEN_H, 0, 1);
 	GX_SetScissor(0, 0, GBA_SCREEN_W, GBA_SCREEN_H);
 	GX_SetTexCopySrc(0, 0, GBA_SCREEN_W, GBA_SCREEN_H);
@@ -2562,6 +2654,7 @@ bool gxGbaRenderFrame()
 		}
 		GX_SetScissor(0, 0, GBA_SCREEN_W, GBA_SCREEN_H);
 		s_passLayer = 5; s_passFx = true; s_passL = -1; s_passT2 = compose ? blendPlan[0].target2 : 0;
+		gxWinTlut(kWinAll);
 		gxDrawQuad(&s_backdropTexObj, 0, 0, GBA_SCREEN_W, GBA_SCREEN_H, 0, 0, 1, 1);
 
 		if (tiled) {
@@ -2570,10 +2663,11 @@ bool gxGbaRenderFrame()
 				const GxBandBlendPlan &bp = blendPlan[b];
 				const int L = compose ? composeL[b] : -1;
 				s_passL = L; s_passObjAll = compose && composeObjAll[b]; s_passT2 = bp.target2; s_passFx = true;
-				GxWindowPlan wp = gxBuildWindowPlan(r, outStarts[b], outEnds[b]);
+				gxWinBand(outStarts[b], outEnds[b]);
 				GX_SetScissor(0, outStarts[b], GBA_SCREEN_W, outEnds[b] - outStarts[b]);
 				if (pass == kPassUnderMask) {   // the backdrop's 2nd-target bit is per band
 					s_passLayer = 5;
+					gxWinTlut(kWinAll);
 					gxDrawQuad(&s_backdropTexObj, 0, 0, GBA_SCREEN_W, GBA_SCREEN_H, 0, 0, 1, 1);
 				}
 				for (int prio = 3; prio >= 0; --prio) {
@@ -2594,22 +2688,21 @@ bool gxGbaRenderFrame()
 						}
 						s_passLayer = bg;
 						if (affineCapable)
-							gxDrawAffineBgLayerWindowed(bg - 2, bg, r, outStarts[b], outEnds[b], wp, effTex);
+							gxDrawAffineBgLayerWindowed(bg - 2, bg, r, outStarts[b], outEnds[b], effTex);
 						else
-							gxDrawBgLayerWindowed(bg, r, outStarts[b], outEnds[b], wp, effTex);
+							gxDrawBgLayerWindowed(bg, r, outStarts[b], outEnds[b], effTex);
 					}
 					if (((r.dispcnt >> 12) & 1) && !(underStack && L == 4)) {
 						s_passLayer = 4;
-						gxDrawObjLayerWindowed(prio, outStarts[b], outEnds[b], wp, bp, dispcnt);
+						gxDrawObjLayerWindowed(prio, outStarts[b], outEnds[b], bp, dispcnt);
 					}
 				}
 			}
 		} else {
-			const GxGbaBandRegs &r = g_gbaBandRegs[0];
 			const GxBandBlendPlan &bp = blendPlan[0];
 			const int L = compose ? composeL[0] : -1;
 			s_passL = L; s_passObjAll = compose && composeObjAll[0]; s_passT2 = bp.target2; s_passFx = true;
-			GxWindowPlan wp = gxBuildWindowPlan(r, 0, GBA_SCREEN_H);
+			gxWinBand(0, GBA_SCREEN_H);
 			GX_SetScissor(0, 0, GBA_SCREEN_W, GBA_SCREEN_H);
 
 			if (bmpOn && (s_bmpValid || s_bmpValidCI) && !(underStack && L == 2)) {
@@ -2625,12 +2718,12 @@ bool gxGbaRenderFrame()
 				// rebakes it) -- no per-draw GX_LoadTlut needed here, unlike OBJ.
 				GXTexObj *baseTex = (mode == 4 && s_bmpValidCI) ? &s_bmpTexObjCI : &s_bmpTexObj;
 				s_passLayer = 2;
-				gxDrawBitmapLayerWindowed(mode, wp, baseTex, effTex);
+				gxDrawBitmapLayerWindowed(mode, baseTex, effTex);
 			}
 			if (((dispcnt >> 12) & 1) && !(underStack && L == 4)) {
 				s_passLayer = 4;
 				for (int prio = 3; prio >= 0; --prio)
-					gxDrawObjLayerWindowed(prio, 0, GBA_SCREEN_H, wp, bp, dispcnt);
+					gxDrawObjLayerWindowed(prio, 0, GBA_SCREEN_H, bp, dispcnt);
 			}
 		}
 
@@ -2672,8 +2765,7 @@ bool gxGbaRenderFrame()
 
 	GXBlockShape blk = gxBlockShape(GXTEXFMT_RGB5A3);
 	gxUnswizzle16bpp((const u16 *)s_copyBackBuf, s_copyBackLinear, blk.texelsWide, blk.texelsTall, GBA_SCREEN_W, GBA_SCREEN_H);
-	for (int i = cpuRows * GBA_SCREEN_W; i < GBA_SCREEN_W * GBA_SCREEN_H; ++i)
-		GBA_screen[i] = gxRgb5a3ToGbaBgr555(s_copyBackLinear[i]);
+	gxCopyBackToScreen(cpuRows);
 	if (compose)
 		gxComposeAlpha(blendPlan, composeL, tiled ? bandCount : 1, outStarts, outEnds, cpuRows);
 	if (cpuRows > 0) {

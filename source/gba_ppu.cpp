@@ -151,12 +151,23 @@ static bool gxIsLayoutRegister(u32 offset)
 	return false;
 }
 
+// BG0-3 HOFS/VOFS and WIN0H/WIN1H/WIN0V/WIN1V/WININ/WINOUT are kept PER LINE (g_gbaScrollLines /
+// g_gbaWinLines, sampled at each visible line's hook) rather than in the band list: a write to one
+// is neither a band boundary nor a lazy barrier (the deferred-line flush swaps each line's own values
+// back in, gbaLzFlush), so a window shape or a scroll rewritten every line by HBlank DMA (spotlights,
+// wipes, wavy / parallax BGs) stays one band and costs no CPU lines.
+static inline bool gxIsLineRegister(u32 offset)
+{
+	return (offset >= 0x010 && offset <= 0x01F) || (offset >= 0x040 && offset <= 0x04B);
+}
+static inline bool gxIsBarrierRegister(u32 offset) { return gxIsLayoutRegister(offset) && !gxIsLineRegister(offset); }
+
 // GXHOT_OBJWIN now means specifically "OBJ window (DISPCNT's WINOBJ enable
 // bit) is active this frame", not "any window feature" as it did before
 // WIN0/WIN1 are implemented natively in
-// gx_gba_render.cpp now (rectangular GX scissor decomposition, exact), so
+// gx_gba_render.cpp now (a per-line window texture, exact), so
 // they no longer need to force a CPU-bail; OBJ window's sprite-shaped mask
-// still does, since it isn't expressible as a GX scissor rect -- see that
+// still does, since it isn't a per-line rectangle -- see that
 // file's header comment. GXHOT_MOSAIC and GXHOT_BLEND keep their original
 // "any use of this register group" meaning, but gx_gba_render.cpp no longer
 // bails on either flag: it decides mosaic per band from the MOSAIC snapshot
@@ -184,8 +195,6 @@ static void gxSnapshotBandRegs(GxGbaBandRegs *r)
 	r->dispcnt = io16(IO_DISPCNT);
 	for (int i = 0; i < 4; ++i) {
 		r->bgcnt[i] = io16(IO_BG0CNT + i * 2);
-		r->hofs[i] = io16(IO_BG0HOFS + i * 4) & 0x1FF;
-		r->vofs[i] = io16(IO_BG0HOFS + i * 4 + 2) & 0x1FF;
 	}
 	for (int w = 0; w < 2; ++w) {
 		r->affX[w] = s_affX[w];
@@ -196,12 +205,6 @@ static void gxSnapshotBandRegs(GxGbaBandRegs *r)
 		r->affPC[w] = (s16)io16(base + 4);
 		r->affPD[w] = (s16)io16(base + 6);
 	}
-	r->win0h = io16(IO_WIN0H);
-	r->win1h = io16(IO_WIN1H);
-	r->win0v = io16(IO_WIN0V);
-	r->win1v = io16(IO_WIN1V);
-	r->winIn = io16(IO_WININ);
-	r->winOut = io16(IO_WINOUT);
 	r->bldcnt = io16(IO_BLDCNT);
 	r->bldalpha = io16(IO_BLDALPHA);
 	r->bldy = io16(IO_BLDY);
@@ -214,8 +217,8 @@ static bool s_inHblank = false;   // between gbaPpuHDrawEnd(L) and gbaPpuHBlankE
 
 static void gxOnRegisterWritten(u32 offset)
 {
-	if (!gxIsLayoutRegister(offset))
-		return;
+	if (!gxIsBarrierRegister(offset))
+		return;   // scroll / window registers: per line (gxIsLineRegister), not banded
 	// Item 13j (exactness of the GX path against the CPU compositor): the first line a write can
 	// affect is s_vcount while the line is still in HDraw, but s_vcount + 1 once its HDraw end has
 	// rendered it (a write in HBlank -- HBlank DMA / IRQ raster effects -- applies from the NEXT line;
@@ -231,7 +234,7 @@ static void gxOnRegisterWritten(u32 offset)
 	g_gbaFramePlan.bands.recordChangeAtLine(line);
 	gxUpdateHotFlags();
 	int bc = g_gbaFramePlan.bands.boundaryCount();
-	if (bc > 0 && bc < GX_GBA_MAX_BAND_REGS)
+	if (bc > 0 && bc < GX_GBA_MAX_BAND_REGS && !g_gbaFramePlan.bands.overflowed())
 		gxSnapshotBandRegs(&g_gbaBandRegs[bc]);
 }
 
@@ -255,7 +258,7 @@ void gbaPpuIoWrite8(u32 offset, u8 val)
 		io16w(IO_IF, (u16)(cur & ~bit)); // write-1-to-clear, see gbaPpuIoWrite16
 		return;
 	}
-	if (gxIsLayoutRegister(offset)) GBA_LAZY_IO_BARRIER();   // item 13j: flush deferred lines before the write lands
+	if (gxIsBarrierRegister(offset)) GBA_LAZY_IO_BARRIER();   // item 13j: flush deferred lines before the write lands
 	T1WriteByte(MMU.GBA_IOREG, offset, val);
 	gxOnRegisterWritten(offset);
 }
@@ -283,7 +286,7 @@ void gbaPpuIoWrite16(u32 offset, u16 val)
 		io16w(IO_IF, (u16)(io16(IO_IF) & ~val));
 		return;
 	}
-	if (gxIsLayoutRegister(offset)) GBA_LAZY_IO_BARRIER();   // item 13j
+	if (gxIsBarrierRegister(offset)) GBA_LAZY_IO_BARRIER();   // item 13j
 	io16w(offset, val);
 	gxOnRegisterWritten(offset);
 }
@@ -307,7 +310,7 @@ void gbaPpuIoWrite32(u32 offset, u32 val)
 		gbaPpuIoWrite16(IO_IF, (u16)(val >> 16));
 		return;
 	}
-	if (gxIsLayoutRegister(offset) || gxIsLayoutRegister(offset + 2)) GBA_LAZY_IO_BARRIER();   // item 13j
+	if (gxIsBarrierRegister(offset) || gxIsBarrierRegister(offset + 2)) GBA_LAZY_IO_BARRIER();   // item 13j
 	T1WriteLong(MMU.GBA_IOREG, offset, val);
 	gxOnRegisterWritten(offset);
 	gxOnRegisterWritten(offset + 2); // a 32-bit store spans two 16-bit registers
@@ -964,14 +967,25 @@ static void gbaLzFlush(int why /*0 reg, 1 data, 2 bail, 3 oos*/)
 #endif
 		(void)why;
 		const s32 sx0 = s_affX[0], sx1 = s_affX[1], sy0 = s_affY[0], sy1 = s_affY[1];
+		// the live scroll and WIN0H..WINOUT (gxIsLineRegister: not barriers, each line gets its own back)
+		u16 ofs[8], win[6];
+		for (int i = 0; i < 8; ++i) ofs[i] = io16(IO_BG0HOFS + i * 2);
+		for (int i = 0; i < 6; ++i) win[i] = io16(IO_WIN0H + i * 2);
 		while (s_lzRendered < s_lzSeen) {
 			const int l = s_lzRendered++;
 			// the reference point in effect for that line (captured in gbaPpuHDrawEnd before its render)
 			s_affX[0] = s_affXHistory[l][0]; s_affX[1] = s_affXHistory[l][1];
 			s_affY[0] = s_affYHistory[l][0]; s_affY[1] = s_affYHistory[l][1];
+			const GxGbaWinLine &w = g_gbaWinLines[l];
+			io16w(IO_WIN0H, w.win0h); io16w(IO_WIN1H, w.win1h); io16w(IO_WIN0V, w.win0v);
+			io16w(IO_WIN1V, w.win1v); io16w(IO_WININ, w.winIn); io16w(IO_WINOUT, w.winOut);
+			const GxGbaScrollLine &sc = g_gbaScrollLines[l];
+			for (int i = 0; i < 4; ++i) { io16w(IO_BG0HOFS + i * 4, sc.hofs[i]); io16w(IO_BG0HOFS + i * 4 + 2, sc.vofs[i]); }
 			renderScanline(l);
 		}
 		s_affX[0] = sx0; s_affX[1] = sx1; s_affY[0] = sy0; s_affY[1] = sy1;
+		for (int i = 0; i < 8; ++i) io16w(IO_BG0HOFS + i * 2, ofs[i]);
+		for (int i = 0; i < 6; ++i) io16w(IO_WIN0H + i * 2, win[i]);
 	}
 	g_gbaLazyPend = false;
 	s_lzFlushing = false;
@@ -1134,6 +1148,13 @@ void gbaPpuHDrawEnd(int line)
 	if (line >= 0 && line < GBA_SCREEN_H) {
 		s_affXHistory[line][0] = s_affX[0]; s_affXHistory[line][1] = s_affX[1];
 		s_affYHistory[line][0] = s_affY[0]; s_affYHistory[line][1] = s_affY[1];
+		// this line's scroll and window state (see gxIsLineRegister): what an on-time render of it reads
+		GxGbaScrollLine &sc = g_gbaScrollLines[line];
+		for (int i = 0; i < 4; ++i) { sc.hofs[i] = io16(IO_BG0HOFS + i * 4); sc.vofs[i] = io16(IO_BG0HOFS + i * 4 + 2); }
+		GxGbaWinLine &w = g_gbaWinLines[line];
+		w.winEn = io16(IO_DISPCNT) & 0x6000;
+		w.win0h = io16(IO_WIN0H); w.win1h = io16(IO_WIN1H); w.win0v = io16(IO_WIN0V);
+		w.win1v = io16(IO_WIN1V); w.winIn = io16(IO_WININ); w.winOut = io16(IO_WINOUT);
 	}
 #if GBA_LAZY_COMPILED
 	if (line >= 0 && line < GBA_SCREEN_H) {

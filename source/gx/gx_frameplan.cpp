@@ -40,6 +40,7 @@ bool GxDirtyBitmap::isPageDirty(u32 pageIndex) const
 void GxBandTracker::beginFrame()
 {
 	m_count = 0;
+	m_overflow = false;
 }
 
 void GxBandTracker::recordChangeAtLine(int line)
@@ -53,10 +54,10 @@ void GxBandTracker::recordChangeAtLine(int line)
 	// band boundary).
 	if (m_count > 0 && m_boundaries[m_count - 1] == line)
 		return;
-	if (m_count >= kMaxBoundaries)
-		return; // degrade: an extremely effects-heavy frame just merges
-		        // its excess boundaries into the last recorded band rather
-		        // than overrunning the array - see finalize()'s cap note.
+	if (m_count >= kMaxBoundaries) {
+		m_overflow = true; // the band list no longer describes the frame
+		return;
+	}
 	m_boundaries[m_count++] = line;
 }
 
