@@ -106,9 +106,13 @@
     independent, non-complementary EVA/EVB coefficients is a rare, real,
     but out-of-scope case -- and bails the whole frame to the CPU
     compositor if it doesn't hold (rather than rendering some layers right
-    and others wrong). Semi-transparent OBJ's forced-alpha-blend case is
-    covered by the same precondition check, treating each such sprite as
-    an implicit extra 1st-target layer for that computation.
+    and others wrong). It also needs exactly one active 1st-target layer,
+    a BG (semi-transparent sprites count OBJ as one): a 1st-target layer
+    under it (another BG, or a sprite under a blending sprite) would
+    already be blended in the EFB. This single pass is GxFast only: its
+    error on alphax.gba is up to 3 of 31 per channel (3-bit alpha, 4-bit
+    RGB, GX blend rounding vs. GBATEK's floor). GxAccurate composes every
+    band that blends (below).
 
     The backdrop as a brighten/darken 1st target (BLDCNT bit 5, the usual
     fade to black/white): each band draws a 4x4 effect slot of the faded
@@ -129,6 +133,9 @@
     the direct-present copy. Exact (A/B equal to the CPU on every frame);
     a band with two or more active 1st-target layers bails. Every
     effect-1 band of such a frame composes, so it is uniform per frame.
+    GxAccurate takes this path for every frame with an alpha band that
+    blends something; GxFast only where the single pass's precondition
+    fails.
 
     ### Native CI4/CI8
 

@@ -111,7 +111,7 @@ static inline u16 gxTexel(u16 ndsColor, bool opaque, const GxTexelEffectParams &
 		// 4 bits/channel of color (see gx_color.h) -- EVA/16 (17 possible
 		// levels) is rounded to the nearest of 8 representable levels,
 		// and color loses its LSB of precision. Documented near-match,
-		// not a bug: see gx_gba_render.h's "Blend" section.
+		// GxFast only: see gx_gba_render.h's "Blend" section.
 		u8 a3 = (u8)((fx.eva * 7 + 8) / 16);
 		return gxPackRGB5A3AlphaFull(a3, ndsColor);
 	}
@@ -714,6 +714,7 @@ static u32 s_effectBytes;  // sum of the slots' caps
 static GXTexObj *s_effectBaked;   // what the last gxUploadEffectTex produced (nullptr: allocation failed)
 #ifdef GBA_GX_STATS
 static u32 s_gbaStFxBake, s_gbaStFxDrain;   // effect textures baked / mid-frame pool drains
+static u32 s_gbaStA1p;   // handled frames that drew an alpha effect in the single SRCALPHA pass (GxFast only)
 #define GBA_ST_FX(c) (++(c))
 #else
 #define GBA_ST_FX(c) ((void)0)
@@ -2406,6 +2407,11 @@ static GxBandBlendPlan gxComputeBandBlendPlan(int mode, u16 dispcnt, const GxGba
 #ifdef GBA_GX_STATS
 	g_gbaStLastBld[0] = r.bldcnt; g_gbaStLastBld[1] = r.bldalpha; g_gbaStLastBld[2] = (u32)activeMask | (anySemiTransparent ? 0x100 : 0); g_gbaStLastBld[3] = r.dispcnt;
 #endif
+	// The single pass is inexact (RGB5A3 3-bit alpha, 4-bit RGB, GX blend rounding vs. GBATEK's
+	// floor): GxFast only. GxAccurate takes the exact compose for every band that blends.
+#ifndef GBA_MUTATE_A1P
+	if (!gxRenderModeIsFast()) { p.alphaNativeOk = false; return p; }
+#endif
 	if (eva + evb != 16) { p.alphaNativeOk = false; return p; }
 
 	// Conservative-but-safe precondition (see header's "Blend" section):
@@ -2414,6 +2420,14 @@ static GxBandBlendPlan gxComputeBandBlendPlan(int mode, u16 dispcnt, const GxGba
 	// make hardware blending conditional on which specific layer produced
 	// the destination pixel a target-1 draw blends against.
 	if ((activeMask & ~p.target2) != 0)
+		p.alphaNativeOk = false;
+	// ... and exactly one 1st-target layer, a BG: a 1st-target layer under it (another BG, or a sprite
+	// under a blending sprite) is already blended in the EFB, where the CPU blends against it plain
+	// (alphax phase 2: up to 31/31 off). Such bands compose (or bail alpha2l) in GxFast too.
+	int t1 = p.target1 & activeMask & 0x1F;
+	if (anySemiTransparent && (activeMask & 0x10))
+		t1 |= 0x10;
+	if ((t1 & (t1 - 1)) || (t1 & 0x10))
 		p.alphaNativeOk = false;
 	return p;
 }
@@ -2742,7 +2756,7 @@ static bool gxGbaStat(int k, bool r)
 	if ((++s_gbaStFrames % 60) == 0) {
 		char buf[256]; int n = 0;
 		for (int i = 0; i < 14; ++i) n += snprintf(buf + n, sizeof(buf) - n, " %s=%u", kGbaStName[i], (unsigned)s_gbaStBail[i]);
-		harness_profile_emitf("gbagx n=%u%s bld=%04x alpha=%04x act=%03x dc=%04x objs=%d fxbake=%u fxdrain=%u", (unsigned)s_gbaStFrames, buf,
+		harness_profile_emitf("gbagx n=%u%s a1p=%u bld=%04x alpha=%04x act=%03x dc=%04x objs=%d fxbake=%u fxdrain=%u", (unsigned)s_gbaStFrames, buf, (unsigned)s_gbaStA1p,
 		                      (unsigned)g_gbaStLastBld[0], (unsigned)g_gbaStLastBld[1], (unsigned)g_gbaStLastBld[2], (unsigned)g_gbaStLastBld[3], s_objDrawCount,
 		                      (unsigned)s_gbaStFxBake, (unsigned)s_gbaStFxDrain);
 	}
@@ -2854,6 +2868,12 @@ bool gxGbaRenderFrame()
 		if (blendPlan[b].effect == 1 && !blendPlan[b].alphaNativeOk)
 			compose = true;
 	}
+#ifdef GBA_GX_STATS
+	bool stA1p = false;
+	for (int b = 0; b < blendBandCount && !compose; ++b)
+		if (blendPlan[b].effect == 1 && ((blendPlan[b].target1 & blendPlan[b].activeMask) || blendPlan[b].anySemi))
+			stA1p = true;
+#endif
 
 	// Exact alpha compose (see s_pass): taken when some band's alpha blend fails the single-pass
 	// precondition. Every effect==1 band then composes on the CPU (alphaNativeOk forced off, so the
@@ -3147,6 +3167,9 @@ bool gxGbaRenderFrame()
 	// happens, so there's no lifetime hazard here.
 	s_lastFrameNative = true;
 
+#ifdef GBA_GX_STATS
+	if (stA1p) ++s_gbaStA1p;
+#endif
 	GBA_ST(compose ? 11 : 7, true);
 }
 
