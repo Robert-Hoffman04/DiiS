@@ -683,35 +683,108 @@ static void *s_backdropTexData;
 static bool s_backdropValid; // false until first bake
 
 // ---------------------------------------------------------------------
-// Shared scratch texture for the bake-time blend effect's "effected"
-// variant of whichever single layer currently needs one -- see
-// gx_gba_render.h's "Blend" section. A layer's ordinary (unblended) bake
-// stays in its own persistent cache above (s_bgPlane/s_affBgPlane/
-// s_objTex/s_bmpTexObj) exactly as before this task; this one extra slot
-// is re-baked transiently, immediately before whichever draw call needs
-// the blended version, and never cached across draws or frames. Sized for
-// the largest layer kind this file bakes (affine BG plane, up to
-// kAffineBgPlaneMaxPx^2); grown on demand like s_affBgPlane's cache.
+// Effect textures: the bake-time blend effect's "effected" variant of a
+// layer (see gx_gba_render.h's "Blend" section). A layer's ordinary
+// (unblended) bake stays in its own persistent cache (s_bgPlane/
+// s_affBgPlane/s_objTex/s_bmpTexObj); each effect variant gets its own
+// slot of this per-frame pool, keyed by (layer, effect, coefficient,
+// layout), so a key baked once is reused by every band/pass/sprite draw
+// of the frame that needs it.
+//
+// GPU hazard rule: a slot's memory is written at most once between two
+// GPU drains (GX_DrawDone + GX_InvalidateTexAll), since an earlier queued
+// draw may still read it (or TMEM may still hold it) on hardware. Every
+// GBA frame ends with both (gxGbaRenderFrame), so the pool restarts empty
+// each frame (gxEffectFrameBegin); when it runs out of slots or of its
+// byte budget mid-frame, gxEffectTexLookup / gxUploadEffectTex drain the
+// GPU themselves and reuse the slots from the start. Mid-frame drains are
+// counted as `fxdrain` under -DGBA_GX_STATS.
 // ---------------------------------------------------------------------
-struct GxEffectScratch { GXTexObj texObj; void *texData; u32 cap; };
-static GxEffectScratch s_effectTex;
+struct GxEffectSlot { GXTexObj texObj; void *texData; u32 cap; u64 key; };
+static const int kEffectSlots = 16;
+static const u32 kEffectPoolBudget = 4u << 20;   // bytes kept across frames before mid-frame drains reuse slots
+static GxEffectSlot s_effectTex[kEffectSlots];
+static int s_effectUsed;   // slots written since the last GPU drain (keys valid below this)
+static int s_effectCur;    // slot gxUploadEffectTex writes next (set by gxEffectTexLookup)
+static u32 s_effectBytes;  // sum of the slots' caps
+static GXTexObj *s_effectBaked;   // what the last gxUploadEffectTex produced (nullptr: allocation failed)
+#ifdef GBA_GX_STATS
+static u32 s_gbaStFxBake, s_gbaStFxDrain;   // effect textures baked / mid-frame pool drains
+#define GBA_ST_FX(c) (++(c))
+#else
+#define GBA_ST_FX(c) ((void)0)
+#endif
+
+static inline u64 gxEffectKey(u32 layer, u32 cfg, const GxTexelEffectParams &fx)
+{
+	return ((u64)layer << 40) | ((u64)(cfg & 0xFFFFFF) << 16) | ((u64)(fx.mode & 0xF) << 12) | ((u64)(fx.evy & 63) << 6) | (u64)(fx.eva & 63);
+}
+
+static void gxEffectFrameBegin()
+{
+	s_effectUsed = 0;
+}
+
+// The baked texture for `key` if this frame (since the last drain) already
+// has it, else nullptr and the next gxUploadEffectTex writes a fresh slot.
+static GXTexObj *gxEffectTexLookup(u64 key)
+{
+#ifndef GBA_MUTATE_FXSHARED   // mutation: one shared slot, rebaked per draw with no drain (effx must then differ)
+	for (int i = 0; i < s_effectUsed; ++i)
+		if (s_effectTex[i].key == key) return &s_effectTex[i].texObj;
+	if (s_effectUsed == kEffectSlots) {
+		GBA_ST_FX(s_gbaStFxDrain);
+		GX_DrawDone();
+		GX_InvalidateTexAll();
+		s_effectUsed = 0;
+	}
+	s_effectCur = s_effectUsed;
+#else
+	s_effectCur = 0;
+#endif
+	s_effectTex[s_effectCur].key = key;
+	return nullptr;
+}
 
 // Swizzles `linear` (w x h RGB5A3 texels, w/h already multiples of 4) into
-// s_effectTex and initializes its GXTexObj with the given wrap mode.
+// slot s_effectCur and initializes its GXTexObj with the given wrap mode
+// (result in s_effectBaked).
 static void gxUploadEffectTex(const u16 *linear, int w, int h, u8 wrapMode)
 {
 	u32 needed = (u32)w * h * sizeof(u16);
-	if (needed > s_effectTex.cap) {
-		if (s_effectTex.texData) free(s_effectTex.texData);
-		s_effectTex.texData = memalign(32, needed);
-		s_effectTex.cap = s_effectTex.texData ? needed : 0;
+	GxEffectSlot *sl = &s_effectTex[s_effectCur];
+	if (needed > sl->cap) {
+		if (s_effectUsed > 0 && s_effectBytes - sl->cap + needed > kEffectPoolBudget) {
+			// over budget: drain and restart at slot 0, dropping every cached key
+			GBA_ST_FX(s_gbaStFxDrain);
+			GX_DrawDone();
+			GX_InvalidateTexAll();
+			u64 key = sl->key;
+			s_effectUsed = 0;
+			s_effectCur = 0;
+			sl = &s_effectTex[0];
+			sl->key = key;
+		}
+		if (needed > sl->cap) {
+			s_effectBytes -= sl->cap;
+			free(sl->texData);
+			sl->texData = memalign(32, needed);
+			sl->cap = sl->texData ? needed : 0;
+			s_effectBytes += sl->cap;
+		}
 	}
-	if (!s_effectTex.texData) return;
+	s_effectBaked = nullptr;
+	if (!sl->texData) return;
+	GBA_ST_FX(s_gbaStFxBake);
 	GXBlockShape blk = gxBlockShape(GXTEXFMT_RGB5A3);
-	gxSwizzle16bpp(linear, (u16 *)s_effectTex.texData, blk.texelsWide, blk.texelsTall, w, h);
-	DCFlushRange(s_effectTex.texData, needed);
-	GX_InitTexObj(&s_effectTex.texObj, s_effectTex.texData, w, h, GX_TF_RGB5A3, wrapMode, wrapMode, GX_FALSE);
-	GX_InitTexObjFilterMode(&s_effectTex.texObj, GX_NEAR, GX_NEAR); // task 19: GX_LINEAR bleeds (see kGbaGxSamplePoint)
+	gxSwizzle16bpp(linear, (u16 *)sl->texData, blk.texelsWide, blk.texelsTall, w, h);
+	DCFlushRange(sl->texData, needed);
+	GX_InitTexObj(&sl->texObj, sl->texData, w, h, GX_TF_RGB5A3, wrapMode, wrapMode, GX_FALSE);
+	GX_InitTexObjFilterMode(&sl->texObj, GX_NEAR, GX_NEAR); // task 19: GX_LINEAR bleeds (see kGbaGxSamplePoint)
+#ifndef GBA_MUTATE_FXSHARED
+	if (s_effectCur == s_effectUsed) ++s_effectUsed;
+#endif
+	s_effectBaked = &sl->texObj;
 }
 
 // ---------------------------------------------------------------------
@@ -833,8 +906,9 @@ bool gxGbaRenderInit()
 	s_copyBackLinear = (u16 *)malloc(GBA_SCREEN_W * GBA_SCREEN_H * sizeof(u16));
 	if (!s_copyBackLinear) return false;
 
-	s_effectTex.texData = nullptr;
-	s_effectTex.cap = 0;
+	for (int i = 0; i < kEffectSlots; ++i) { s_effectTex[i].texData = nullptr; s_effectTex[i].cap = 0; }
+	s_effectBytes = 0;
+	s_effectUsed = 0;
 
 	s_initDone = true;
 	return true;
@@ -863,7 +937,8 @@ void gxGbaRenderShutdown()
 	free(s_cmpUnder); s_cmpUnder = nullptr;
 	free(s_cmpTopMask); s_cmpTopMask = nullptr;
 	free(s_cmpUnderMask); s_cmpUnderMask = nullptr;
-	free(s_effectTex.texData); s_effectTex.texData = nullptr; s_effectTex.cap = 0;
+	for (int i = 0; i < kEffectSlots; ++i) { free(s_effectTex[i].texData); s_effectTex[i].texData = nullptr; s_effectTex[i].cap = 0; }
+	s_effectBytes = 0;
 	for (int i = 0; i < 4; ++i) { free(s_mosTex[i].texData); s_mosTex[i].texData = nullptr; }
 	s_initDone = false;
 }
@@ -1005,7 +1080,7 @@ static inline void gxDecodeBgTile(u32 charBase, bool colorMode, u16 entry, u8 *o
 // `fx`/`toEffectScratch`: see gx_gba_render.h's "Blend" section. The
 // ordinary (unblended, GXTEXEFFECT_NONE) call sites behave exactly as
 // before this task; `toEffectScratch` bakes this BG's blended variant
-// into the shared transient s_effectTex scratch instead of its own
+// into a per-frame effect slot (gxEffectTexLookup) instead of its own
 // persistent cache, for use alongside a plain-cache draw of the same BG
 // within the same band (see gxDrawBgLayerWindowed).
 static void gxBakeBgPlane(int bg, const GxTexelEffectParams &fx = kTexelEffectNone, bool toEffectScratch = false)
@@ -2040,7 +2115,7 @@ static void gxAffineObjTexCorner(const GxObjDraw &d, s32 col, s32 row, f32 *tx, 
 
 // Single-sprite draw, shared by the windowed OBJ path (gxDrawObjLayerWindowed)
 // with an explicit texture (the sprite's own persistent CI4/CI8 cache, or
-// the shared s_effectTex RGB5A3 blend variant) and that texture's actual
+// its per-frame RGB5A3 effect slot) and that texture's actual
 // buffer size -- these now differ (bufW/bufH
 // passed in, not always texW/texH+4) since the persistent cache uses a
 // wider CI4/CI8 block-alignment pad (+8) than the effect-scratch RGB5A3
@@ -2382,8 +2457,8 @@ static void gxDrawBitmapLayerWindowed(int mode, GXTexObj *baseTex, GXTexObj *eff
 // effect choice is per-sprite (gxObjSpriteBlends), not per-layer, since
 // semi-transparent OBJ forces it for an individual sprite regardless of
 // BLDCNT's OBJ bit; a sprite that needs the effected texture gets one
-// freshly baked right before its draw (see gx_gba_render.h -- rare enough
-// combination that this isn't cached).
+// baked into a per-frame effect slot keyed by OAM index and EVA, reused by
+// the sprite's later bands.
 static void gxDrawObjLayerWindowed(int prio, int y0, int y1, const GxBandBlendPlan &bp, u16 dispcnt)
 {
 	// Highest OAM index first: within a priority tier the lowest index is in front (renderObjLine
@@ -2399,8 +2474,13 @@ static void gxDrawObjLayerWindowed(int prio, int y0, int y1, const GxBandBlendPl
 		gxForWindowSel(4, blends, [&](bool useEffect) {
 			if (useEffect && blends) {
 				GxTexelEffectParams fx = { GXTEXEFFECT_ALPHA, bp.eva, 0 };
-				gxBakeObjTexture(dispcnt, d, fx, true);
-				gxDrawOneObj(d, &s_effectTex.texObj, (f32)gxObjBufDim(d.texW), (f32)gxObjBufDim(d.texH));
+				GXTexObj *effTex = gxEffectTexLookup(gxEffectKey(8 + d.oamIndex, dispcnt & 0x40, fx));
+				if (!effTex) {
+					gxBakeObjTexture(dispcnt, d, fx, true);
+					effTex = s_effectBaked;
+				}
+				if (effTex)
+					gxDrawOneObj(d, effTex, (f32)gxObjBufDim(d.texW), (f32)gxObjBufDim(d.texH));
 			} else {
 				// reload the shared OBJ TLUT
 				// slot from this sprite's own tlutData immediately before
@@ -2547,8 +2627,9 @@ static bool gxGbaStat(int k, bool r)
 	if ((++s_gbaStFrames % 60) == 0) {
 		char buf[256]; int n = 0;
 		for (int i = 0; i < 13; ++i) n += snprintf(buf + n, sizeof(buf) - n, " %s=%u", kGbaStName[i], (unsigned)s_gbaStBail[i]);
-		harness_profile_emitf("gbagx n=%u%s bld=%04x alpha=%04x act=%03x dc=%04x objs=%d", (unsigned)s_gbaStFrames, buf,
-		                      (unsigned)g_gbaStLastBld[0], (unsigned)g_gbaStLastBld[1], (unsigned)g_gbaStLastBld[2], (unsigned)g_gbaStLastBld[3], s_objDrawCount);
+		harness_profile_emitf("gbagx n=%u%s bld=%04x alpha=%04x act=%03x dc=%04x objs=%d fxbake=%u fxdrain=%u", (unsigned)s_gbaStFrames, buf,
+		                      (unsigned)g_gbaStLastBld[0], (unsigned)g_gbaStLastBld[1], (unsigned)g_gbaStLastBld[2], (unsigned)g_gbaStLastBld[3], s_objDrawCount,
+		                      (unsigned)s_gbaStFxBake, (unsigned)s_gbaStFxDrain);
 	}
 	return r;
 }
@@ -2716,6 +2797,7 @@ bool gxGbaRenderFrame()
 	LWP_MutexLock(vidmutex);
 
 	gxSetup2DState();
+	gxEffectFrameBegin();   // the previous frame drained the GPU (GX_DrawDone + GX_InvalidateTexAll below)
 	if (s_winOn)
 		gxWinStageOn();
 	GX_SetViewport(0, 0, GBA_SCREEN_W, GBA_SCREEN_H, 0, 1);
@@ -2829,9 +2911,14 @@ bool gxGbaRenderFrame()
 						GxTexelEffectParams fx = gxResolveLayerEffect(bg, bp);
 						GXTexObj *effTex = nullptr;
 						if (fx.mode != GXTEXEFFECT_NONE && pass == kPassTop) {
-							if (affineCapable) gxBakeAffineBgPlane(bg - 2, r.bgcnt[bg], fx, true);
-							else gxBakeBgPlane(bg, fx, true);
-							effTex = &s_effectTex.texObj;
+							// text BGs bake from the live BGxCNT (gxBakeBgPlane), affine from the band's
+							const u16 fxCnt = affineCapable ? r.bgcnt[bg] : T1ReadWord(MMU.GBA_IOREG, IO_BG0CNT + bg * 2);
+							effTex = gxEffectTexLookup(gxEffectKey(bg, fxCnt, fx));
+							if (!effTex) {
+								if (affineCapable) gxBakeAffineBgPlane(bg - 2, r.bgcnt[bg], fx, true);
+								else gxBakeBgPlane(bg, fx, true);
+								effTex = s_effectBaked;
+							}
 						}
 						s_passLayer = bg;
 						if (affineCapable)
@@ -2856,8 +2943,11 @@ bool gxGbaRenderFrame()
 				GxTexelEffectParams fx = gxResolveLayerEffect(2, bp); // bitmap BG2 == layer bit 2
 				GXTexObj *effTex = nullptr;
 				if (fx.mode != GXTEXEFFECT_NONE && pass == kPassTop) {
-					gxBakeBitmapMode(mode, dispcnt, fx, true);
-					effTex = &s_effectTex.texObj;
+					effTex = gxEffectTexLookup(gxEffectKey(4, dispcnt, fx));
+					if (!effTex) {
+						gxBakeBitmapMode(mode, dispcnt, fx, true);
+						effTex = s_effectBaked;
+					}
 				}
 				// mode 4's CI8 texture object
 				// (s_bmpTexObjCI) already has its TLUT permanently dedicated
