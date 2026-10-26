@@ -31,26 +31,15 @@
        stencil-style sprite-mask render pass, a materially bigger and
        separately-scoped piece of work than the rectangular-window case.
        Narrow, permanent bail -- not started by this change.
-     - mosaic (g_gbaFramePlan.isHot(GXHOT_MOSAIC)), for all layer kinds
-       (text BG, affine BG, bitmap BG2, OBJ). Mosaic snaps the *screen*
-       sample coordinate to a coarser grid before the normal per-pixel
-       sample, which (unlike window/blend) changes what texture content a
-       layer even needs baked, not just how already-baked content is
-       composited -- and affine BG mosaic on top of that needs the
-       historical per-line reference-point substitution gba_ppu.cpp's
-       sampleAffineBg() implements (s_affXHistory/s_affYHistory, internal
-       to that file), while OBJ mosaic has its own documented sprite-edge
-       judgment call (see that file's renderObjLine()). A native GX
-       technique exists in principle (bake each mosaic'd band at reduced
-       resolution, matching CPU's block-start-snap sampling exactly, then
-       upsample with GX_NEAR/point-filtered magnification instead of
-       linear interpolation) but combining it correctly with the affine
-       history lookup and OBJ edge handling, on top of the window/blend
-       work already landed this task, was judged a separately-scoped
-       follow-up rather than something to force into this change --
-       narrower and more precisely bounded than task 1's original
-       blanket bail, but still a real remaining gap, not a convenience
-       shortcut.
+     - mosaic on an affine BG, the bitmap BG2 or a visible sprite with
+       the OBJ mosaic bit (while the MOSAIC OBJ size is nonzero), and a
+       mosaic'd text BG that needs a texel effect (brighten/darken, or the
+       single-pass alpha). Text-BG mosaic itself is drawn natively from a
+       per-line texture gathered out of the baked CI8 plane, one texel per
+       mosaic block (gxBuildMosaicTex); MOSAIC is part of the band snapshot.
+       Affine BG mosaic would also need gba_ppu.cpp's per-line reference-point
+       history (s_affXHistory), and OBJ mosaic its sprite-edge clamp
+       (renderObjLine).
      - alpha blend (BLDCNT effect field == 1) with more than one active
        1st-target layer in a band (semi-transparent sprites count OBJ as
        one) when the single-pass precondition under "Blend" fails; with
@@ -466,6 +455,7 @@ struct GxGbaBandRegs {
 	// forces a new band boundary/snapshot, same as BGxCNT or scroll.
 	u16 win0h, win1h, win0v, win1v, winIn, winOut;
 	u16 bldcnt, bldalpha, bldy;
+	u16 mosaic;   // MOSAIC (BG H/V sizes drive the text-BG mosaic texture, gxBuildMosaicTex)
 };
 static const int GX_GBA_MAX_BAND_REGS = GxBandTracker::kMaxBands;
 extern GxGbaBandRegs g_gbaBandRegs[GX_GBA_MAX_BAND_REGS];

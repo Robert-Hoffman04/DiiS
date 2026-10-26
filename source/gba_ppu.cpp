@@ -93,7 +93,7 @@ static s32 s_affYHistory[GBA_SCREEN_H][2];
 //    palette, OAM: see MMU.cpp / gbaPpuIoWrite*) flushes the pending lines BEFORE it lands, so they
 //    are rendered with the state they would have had at their own HDraw end. Between two barriers
 //    the state is constant, so a late render is byte-identical to an on-time one;
-//  - an out-of-scope line (mosaic / OBJ window / prohibited mode / forced blank / a DISPCNT mode
+//  - an out-of-scope line (OBJ window / prohibited mode / forced blank / a DISPCNT mode
 //    change mid-frame, or any DISPCNT bit other than the BG / WIN enables changing): the frame can no longer be GX's, the rest renders eagerly and gxGbaRenderFrame
 //    is forced to bail (this also closes an inherited hole: hot flags were frame-end state, so a
 //    mid-frame toggle could engage GX on a frame the CPU renders differently);
@@ -158,10 +158,10 @@ static bool gxIsLayoutRegister(u32 offset)
 // they no longer need to force a CPU-bail; OBJ window's sprite-shaped mask
 // still does, since it isn't expressible as a GX scissor rect -- see that
 // file's header comment. GXHOT_MOSAIC and GXHOT_BLEND keep their original
-// "any use of this register group" meaning: gx_gba_render.cpp still bails
-// the whole frame on any mosaic use (narrower reasoning documented in its
-// header), and refines blend down to a real per-frame precondition check
-// of its own (gxBlendPlanForFrame) rather than an unconditional bail.
+// "any use of this register group" meaning, but gx_gba_render.cpp no longer
+// bails on either flag: it decides mosaic per band from the MOSAIC snapshot
+// (text BGs drawn natively, the rest bails) and refines blend down to a real
+// per-frame precondition check of its own (gxBlendPlanForFrame).
 static void gxUpdateHotFlags()
 {
 	u16 dispcnt = io16(IO_DISPCNT);
@@ -205,6 +205,7 @@ static void gxSnapshotBandRegs(GxGbaBandRegs *r)
 	r->bldcnt = io16(IO_BLDCNT);
 	r->bldalpha = io16(IO_BLDALPHA);
 	r->bldy = io16(IO_BLDY);
+	r->mosaic = io16(IO_MOSAIC);
 }
 
 // Called from every generic (non DISPSTAT/VCOUNT/IF) register write below,
@@ -1153,7 +1154,8 @@ void gbaPpuHDrawEnd(int line)
 			// GX path; every other DISPCNT bit (mode, frame select, OBJ mapping, OBJ enable, forced blank,
 			// OBJ window) is read once from the frame-final value, so a mid-frame change of any of them
 			// cannot be reproduced.
-			if (md > 5 || ((dc ^ s_lzDc0) & 0x90FF) || ((dc >> 15) & 1) || ((dc >> 7) & 1) || io16(IO_MOSAIC) != 0)
+			// MOSAIC is a layout register (barrier + band snapshot), so mosaic is decided per band by GX.
+			if (md > 5 || ((dc ^ s_lzDc0) & 0x90FF) || ((dc >> 15) & 1) || ((dc >> 7) & 1))
 				s_lzOos = true;
 			defer = !s_lzOos;
 #ifdef DSLZ_MUTATE_IGNOREOOS
