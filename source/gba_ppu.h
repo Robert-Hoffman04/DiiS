@@ -103,7 +103,8 @@ void gbaPpuMarkAllDirty();
 
 // Queue item 13j: DEFERRED CPU scanline compositing (see gba_ppu.cpp's block comment). A visible
 // line's renderScanline() is not run at its HDraw end; it is rendered later, on the CPU, only if
-// a barrier (a write to a compositor register, VRAM, palette or OAM), an out-of-scope line, or a
+// a barrier (a VRAM, palette or OAM write; a compositor register write only keeps the pre-write
+// registers for the pending lines), an out-of-scope line, or a
 // frame-end GX bail needs it. When gxGbaRenderFrame() handles the frame the pending lines are
 // simply dropped (renderScanline has no side effect outside GBA_screen; the affine reference
 // point is advanced by gbaPpuHDrawEnd independently). MMU.cpp calls the barrier BEFORE a

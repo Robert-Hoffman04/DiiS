@@ -92,7 +92,9 @@ static s32 s_affYHistory[GBA_SCREEN_H][2];
 //  - a BARRIER: any write that can change what a pending line renders (a video register, VRAM,
 //    palette, OAM: see MMU.cpp / gbaPpuIoWrite*) flushes the pending lines BEFORE it lands, so they
 //    are rendered with the state they would have had at their own HDraw end. Between two barriers
-//    the state is constant, so a late render is byte-identical to an on-time one;
+//    the state is constant, so a late render is byte-identical to an on-time one. A video register
+//    write does not flush: it keeps the pre-write IO block as a register epoch for the pending
+//    lines (s_lzEpRegs), which the flush swaps back in;
 //  - an out-of-scope line (OBJ window / prohibited mode / forced blank / a DISPCNT mode
 //    change mid-frame, or any DISPCNT bit other than the BG / WIN enables changing): the frame can no longer be GX's, the rest renders eagerly and gxGbaRenderFrame
 //    is forced to bail (this also closes an inherited hole: hot flags were frame-end state, so a
@@ -118,6 +120,19 @@ static int s_lzRendered = 0, s_lzSeen = 0;
 static int s_lzDataRows = 0;   // lines [0, s_lzDataRows) were CPU-rendered before the frame's last data write
 static int s_lzMode = -1;
 static u16 s_lzDc0 = 0;   // DISPCNT as seen on the frame's first hooked line
+// Register epochs: a write to a barrier register (gxIsBarrierRegister) no longer flushes the pending
+// lines. Instead the IO block 0x00-0x55 as it stood before the write is kept as epoch e, which holds
+// for the pending lines [end of epoch e-1, s_lzEpEnd[e]); gbaLzFlush swaps each line's epoch back in
+// (then the per-line scroll / window values on top). Lines past the last epoch use the live registers.
+// So mid-frame BGxCNT / BLDCNT / DISPCNT / MOSAIC / affine writes only split GX bands and cost no CPU
+// lines unless the frame bails. Copy-on-write: nothing is copied on frames without such a write. A
+// frame with more than GBA_LZ_MAX_EPOCHS of them falls back to flushing at the write (exact; it will
+// have overflowed the band tracker and bails anyway).
+#define GBA_LZ_IOBLOCK 0x56
+#define GBA_LZ_MAX_EPOCHS 64
+static u8 s_lzEpRegs[GBA_LZ_MAX_EPOCHS][GBA_LZ_IOBLOCK];
+static int s_lzEpEnd[GBA_LZ_MAX_EPOCHS];
+static int s_lzEpCount = 0, s_lzEpCur = 0;
 static void gbaLzReset();
 #ifdef DSLZ_STATS
 static u32 s_lzStFrames, s_lzStDeferred, s_lzStEager, s_lzStDiscard, s_lzStFlushReg, s_lzStFlushData, s_lzStFlushBail, s_lzStBarrIo, s_lzStBarrData, s_lzStDataSplit, s_lzStOos, s_lzStHandled;
@@ -966,12 +981,19 @@ static void gbaLzFlush(int why /*0 reg, 1 data, 2 bail, 3 oos*/)
 #endif
 		(void)why;
 		const s32 sx0 = s_affX[0], sx1 = s_affX[1], sy0 = s_affY[0], sy1 = s_affY[1];
-		// the live scroll and WIN0H..WINOUT (gxIsLineRegister: not barriers, each line gets its own back)
-		u16 ofs[8], win[6];
-		for (int i = 0; i < 8; ++i) ofs[i] = io16(IO_BG0HOFS + i * 2);
-		for (int i = 0; i < 6; ++i) win[i] = io16(IO_WIN0H + i * 2);
+		// the live IO block: the per-line scroll / window values and the register epochs are swapped over it
+		u8 live[GBA_LZ_IOBLOCK];
+		memcpy(live, MMU.GBA_IOREG, GBA_LZ_IOBLOCK);
+		int ep = -2;   // epoch currently swapped in (-1 = the live block)
 		while (s_lzRendered < s_lzSeen) {
 			const int l = s_lzRendered++;
+			// the register epoch this line was seen in (see s_lzEpRegs)
+			while (s_lzEpCur < s_lzEpCount && s_lzEpEnd[s_lzEpCur] <= l) ++s_lzEpCur;
+			int e = s_lzEpCur < s_lzEpCount ? s_lzEpCur : -1;
+#ifdef GBA_MUTATE_REGEPOCH
+			e = -1;
+#endif
+			if (e != ep) { memcpy(MMU.GBA_IOREG, e < 0 ? live : s_lzEpRegs[e], GBA_LZ_IOBLOCK); ep = e; }
 			// the reference point in effect for that line (captured in gbaPpuHDrawEnd before its render)
 			s_affX[0] = s_affXHistory[l][0]; s_affX[1] = s_affXHistory[l][1];
 			s_affY[0] = s_affYHistory[l][0]; s_affY[1] = s_affYHistory[l][1];
@@ -983,8 +1005,7 @@ static void gbaLzFlush(int why /*0 reg, 1 data, 2 bail, 3 oos*/)
 			renderScanline(l);
 		}
 		s_affX[0] = sx0; s_affX[1] = sx1; s_affY[0] = sy0; s_affY[1] = sy1;
-		for (int i = 0; i < 8; ++i) io16w(IO_BG0HOFS + i * 2, ofs[i]);
-		for (int i = 0; i < 6; ++i) io16w(IO_WIN0H + i * 2, win[i]);
+		memcpy(MMU.GBA_IOREG, live, GBA_LZ_IOBLOCK);
 	}
 	g_gbaLazyPend = false;
 	s_lzFlushing = false;
@@ -998,6 +1019,17 @@ void gbaPpuLazyBarrier(int data)
 #ifdef DSLZ_STATS
 	if (s_lzSeen > s_lzRendered) { if (data) ++s_lzStBarrData; else ++s_lzStBarrIo; }
 #endif
+	if (!data) {
+		// a register write: keep the pre-write IO block for the pending lines not yet in an epoch
+		const int from = s_lzEpCount ? s_lzEpEnd[s_lzEpCount - 1] : 0;
+		if (s_lzSeen <= from || s_lzSeen <= s_lzRendered)
+			return;   // every pending line already has its epoch
+		if (s_lzEpCount < GBA_LZ_MAX_EPOCHS) {
+			memcpy(s_lzEpRegs[s_lzEpCount], MMU.GBA_IOREG, GBA_LZ_IOBLOCK);
+			s_lzEpEnd[s_lzEpCount++] = s_lzSeen;
+			return;
+		}
+	}
 	gbaLzFlush(data ? 1 : 0);
 #ifndef DSLZ_NODATABAIL
 	// after the flush: every line seen so far is rendered with the pre-write data
@@ -1031,6 +1063,7 @@ static void gbaLzReset()
 {
 	s_lzOn = false; s_lzOos = false; s_lzFlushing = false;
 	s_lzRendered = 0; s_lzSeen = 0; s_lzMode = -1; s_lzDataRows = 0;
+	s_lzEpCount = 0; s_lzEpCur = 0;
 	g_gbaLazyPend = false; g_gbaLazyOn = false;
 }
 
