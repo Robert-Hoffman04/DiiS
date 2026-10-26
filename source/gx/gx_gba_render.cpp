@@ -21,6 +21,7 @@ extern mutex_t vidmutex;
 GxGbaBandRegs g_gbaBandRegs[GX_GBA_MAX_BAND_REGS];
 GxGbaWinLine g_gbaWinLines[GX_GBA_LINES];
 GxGbaScrollLine g_gbaScrollLines[GX_GBA_LINES];
+GxGbaAffLine g_gbaAffLines[GX_GBA_LINES];
 
 // ---------------------------------------------------------------------
 // Small local duplicates of gba_ppu.cpp's private VRAM/palette helpers.
@@ -2167,43 +2168,70 @@ static void gxDrawBgQuad(int bg, const GxGbaBandRegs &r, int y0, int y1, GXTexOb
 	GX_End();
 }
 
-// which: 0=BG2, 1=BG3. Band's screen rect (0,y0)-(GBA_SCREEN_W,y1) maps
-// through the affine transform (anchored at r.affX/affY, the accumulated
-// reference point valid at scanline y0 -- see GxGbaBandRegs) to a
-// parallelogram in texture space; computing that mapping at the 4 rect
-// corners and letting GX interpolate reproduces sampleAffineBg()'s
-// per-pixel formula (gba_ppu.cpp) exactly, since it's linear in (x, y-y0).
-static void gxDrawAffineBgQuad(int which, const GxGbaBandRegs &r, int y0, int y1, GXTexObj *texOverride = nullptr)
+// which: 0=BG2, 1=BG3. The band's lines [y0,y1) are drawn as one quad per run of lines with the same
+// matrix whose reference point advanced by exactly PB/PD (g_gbaAffLines; a Mode-7 floor is one quad per
+// line, a static rotation one per band). A run's screen rect (0,ya)-(GBA_SCREEN_W,yb) maps through the
+// affine transform anchored at line ya's reference point to a parallelogram in texture space;
+// computing that mapping at the 4 rect corners and letting GX interpolate reproduces
+// sampleAffineBg()'s per-pixel formula (gba_ppu.cpp) exactly, since it's linear in (x, y-ya).
+static void gxDrawAffineBgQuad(int which, int y0, int y1, GXTexObj *texOverride = nullptr)
 {
 	GxAffineBgPlaneCache &pc = s_affBgPlane[which];
 	if (!pc.valid) return;
 
-	s32 pa = r.affPA[which], pb = r.affPB[which];
-	s32 pcMat = r.affPC[which], pd = r.affPD[which];
-	s32 X0 = r.affX[which], Y0 = r.affY[which];
-	int W = GBA_SCREEN_W, H = y1 - y0;
-
-	// Corner numerators exactly as sampleAffineBg (gba_ppu.cpp) accumulates
-	// them; compensated for GX's sample point (see gxGbaAffineCorner).
-	f32 tx0 = gxGbaAffineCorner(X0, pa, pb),                       ty0 = gxGbaAffineCorner(Y0, pcMat, pd);
-	f32 tx1 = gxGbaAffineCorner(X0 + W * pa, pa, pb),              ty1 = gxGbaAffineCorner(Y0 + W * pcMat, pcMat, pd);
-	f32 tx2 = gxGbaAffineCorner(X0 + W * pa + H * pb, pa, pb),     ty2 = gxGbaAffineCorner(Y0 + W * pcMat + H * pd, pcMat, pd);
-	f32 tx3 = gxGbaAffineCorner(X0 + H * pb, pa, pb),              ty3 = gxGbaAffineCorner(Y0 + H * pd, pcMat, pd);
-
-	f32 norm = (f32)pc.bufPx;
-	f32 off = pc.wrap ? 0.0f : 1.0f;
-	f32 uu[4] = { (tx0 + off) / norm, (tx1 + off) / norm, (tx2 + off) / norm, (tx3 + off) / norm };
-	f32 vv[4] = { (ty0 + off) / norm, (ty1 + off) / norm, (ty2 + off) / norm, (ty3 + off) / norm };
-	if (pc.wrap) {
-		// Task 25: the host GPU samples negative GX_REPEAT texcoords inexactly (see the DS twin,
-		// gxDsBDrawAffineBgQuad). Lift by whole periods so every corner is >= 0: exact when wrapping.
-		f32 mu = uu[0], mv = vv[0];
-		for (int k = 1; k < 4; ++k) { if (uu[k] < mu) mu = uu[k]; if (vv[k] < mv) mv = vv[k]; }
-		const f32 su = mu < 0.0f ? ceilf(-mu) : 0.0f, sv = mv < 0.0f ? ceilf(-mv) : 0.0f;
-		for (int k = 0; k < 4; ++k) { uu[k] += su; vv[k] += sv; }
+	int ys[GBA_SCREEN_H + 1], n = 0;
+	for (int y = y0; y < y1; ++y) {
+#ifndef GBA_MUTATE_AFFLINE   // mutation: one quad per band from its first line's parameters (affhdma must then differ)
+		const GxGbaAffLine &a = g_gbaAffLines[y], &p = g_gbaAffLines[y > 0 ? y - 1 : 0];
+		if (y == y0 || a.pa[which] != p.pa[which] || a.pb[which] != p.pb[which] || a.pc[which] != p.pc[which] ||
+		    a.pd[which] != p.pd[which] || a.x[which] != p.x[which] + p.pb[which] || a.y[which] != p.y[which] + p.pd[which])
+#else
+		if (y == y0)
+#endif
+			ys[n++] = y;
 	}
-	gxDrawQuadFree(texOverride ? texOverride : &pc.texObj, 0, (f32)y0, GBA_SCREEN_W, (f32)y1,
-	               uu[0], vv[0], uu[1], vv[1], uu[2], vv[2], uu[3], vv[3]);
+	ys[n] = y1;
+
+	const f32 norm = (f32)pc.bufPx;
+	const f32 off = pc.wrap ? 0.0f : 1.0f;
+	const s32 period = (s32)pc.mapPx << 8;
+	gxPassColor();
+	GX_LoadTexObj(texOverride ? texOverride : &pc.texObj, GX_TEXMAP0);
+	GX_Begin(GX_QUADS, GX_VTXFMT0, (u16)(4 * n));
+	for (int i = 0; i < n; ++i) {
+		const GxGbaAffLine &a = g_gbaAffLines[ys[i]];
+		const s32 pa = a.pa[which], pb = a.pb[which], pcMat = a.pc[which], pd = a.pd[which];
+		s32 X0 = a.x[which], Y0 = a.y[which];
+		if (pc.wrap) {   // whole periods: keeps the corners small (f32 precision on far-out Mode-7 reference points)
+			X0 %= period; if (X0 < 0) X0 += period;
+			Y0 %= period; if (Y0 < 0) Y0 += period;
+		}
+		const s32 W = GBA_SCREEN_W, H = ys[i + 1] - ys[i];
+
+		// Corner numerators exactly as sampleAffineBg (gba_ppu.cpp) accumulates
+		// them; compensated for GX's sample point (see gxGbaAffineCorner).
+		f32 tx0 = gxGbaAffineCorner(X0, pa, pb),                       ty0 = gxGbaAffineCorner(Y0, pcMat, pd);
+		f32 tx1 = gxGbaAffineCorner(X0 + W * pa, pa, pb),              ty1 = gxGbaAffineCorner(Y0 + W * pcMat, pcMat, pd);
+		f32 tx2 = gxGbaAffineCorner(X0 + W * pa + H * pb, pa, pb),     ty2 = gxGbaAffineCorner(Y0 + W * pcMat + H * pd, pcMat, pd);
+		f32 tx3 = gxGbaAffineCorner(X0 + H * pb, pa, pb),              ty3 = gxGbaAffineCorner(Y0 + H * pd, pcMat, pd);
+
+		f32 uu[4] = { (tx0 + off) / norm, (tx1 + off) / norm, (tx2 + off) / norm, (tx3 + off) / norm };
+		f32 vv[4] = { (ty0 + off) / norm, (ty1 + off) / norm, (ty2 + off) / norm, (ty3 + off) / norm };
+		if (pc.wrap) {
+			// Task 25: the host GPU samples negative GX_REPEAT texcoords inexactly (see the DS twin,
+			// gxDsBDrawAffineBgQuad). Lift by whole periods so every corner is >= 0: exact when wrapping.
+			f32 mu = uu[0], mv = vv[0];
+			for (int k = 1; k < 4; ++k) { if (uu[k] < mu) mu = uu[k]; if (vv[k] < mv) mv = vv[k]; }
+			const f32 su = mu < 0.0f ? ceilf(-mu) : 0.0f, sv = mv < 0.0f ? ceilf(-mv) : 0.0f;
+			for (int k = 0; k < 4; ++k) { uu[k] += su; vv[k] += sv; }
+		}
+		const f32 qy0 = (f32)ys[i], qy1 = (f32)ys[i + 1];
+		GX_Position2f32(0, qy0);             GX_TexCoord2f32(uu[0], vv[0]);
+		GX_Position2f32(GBA_SCREEN_W, qy0);  GX_TexCoord2f32(uu[1], vv[1]);
+		GX_Position2f32(GBA_SCREEN_W, qy1);  GX_TexCoord2f32(uu[2], vv[2]);
+		GX_Position2f32(0, qy1);             GX_TexCoord2f32(uu[3], vv[3]);
+	}
+	GX_End();
 }
 
 // ---------------------------------------------------------------------
@@ -2332,9 +2360,9 @@ static void gxDrawBgLayerWindowed(int bg, const GxGbaBandRegs &r, int y0, int y1
 	gxForWindowSel(bg, effTex != nullptr, [&](bool fx) { gxDrawBgQuad(bg, r, y0, y1, fx ? effTex : nullptr); });
 }
 
-static void gxDrawAffineBgLayerWindowed(int which, int bgBit, const GxGbaBandRegs &r, int y0, int y1, GXTexObj *effTex)
+static void gxDrawAffineBgLayerWindowed(int which, int bgBit, int y0, int y1, GXTexObj *effTex)
 {
-	gxForWindowSel(bgBit, effTex != nullptr, [&](bool fx) { gxDrawAffineBgQuad(which, r, y0, y1, fx ? effTex : nullptr); });
+	gxForWindowSel(bgBit, effTex != nullptr, [&](bool fx) { gxDrawAffineBgQuad(which, y0, y1, fx ? effTex : nullptr); });
 }
 
 // Bitmap-mode (3/4/5) BG2 layer: the single full-screen bitmap quad
@@ -2807,7 +2835,7 @@ bool gxGbaRenderFrame()
 						}
 						s_passLayer = bg;
 						if (affineCapable)
-							gxDrawAffineBgLayerWindowed(bg - 2, bg, r, outStarts[b], outEnds[b], effTex);
+							gxDrawAffineBgLayerWindowed(bg - 2, bg, outStarts[b], outEnds[b], effTex);
 						else
 							gxDrawBgLayerWindowed(bg, r, outStarts[b], outEnds[b], effTex);
 					}

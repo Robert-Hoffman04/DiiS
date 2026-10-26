@@ -63,24 +63,22 @@ static inline void io16w(u32 off, u16 v) { T1WriteWord(MMU.GBA_IOREG, off, v); }
 // ---------------------------------------------------------------------
 static u16 s_vcount = 0;
 
-// Affine BG (modes 1/2) reference-point accumulator -- declared here (ahead
-// of its home comment/functions near sampleAffineBg below) purely so
-// gxSnapshotBandRegs can read it; see that later comment for the
-// latch/advance semantics and the mid-frame-reload simplification this
-// implies for gx_gba_render.cpp's affine BG path too.
+// Affine BG (modes 1/2) internal reference-point accumulator -- declared here
+// (ahead of its home comment/functions near sampleAffineBg below) so the
+// register write funnel can reload it; see that later comment for the
+// latch/advance semantics.
 static s32 s_affX[2], s_affY[2]; // index 0 = BG2, 1 = BG3, 20.8 fixed point
+static void latchAffineX(int which);
+static void latchAffineY(int which);
 
-// Per-scanline history of the above, captured (gbaPpuHDrawEnd) just before
-// that line renders -- i.e. the exact reference-point value in effect for
-// that line, before advanceAffine()'s post-render PB/PD step. Needed only
-// for affine BG mosaic's V-snap (sampleAffineBg below): mosaic replaces the
-// current line's reference point with whatever was in effect at the
-// mosaic-block-aligned line above it, which (unlike text-mode mosaic's
-// plain coordinate snap) can't be recovered from the current line's
-// accumulator value alone since it's an iterative per-line accumulation,
-// not a pure function of the line number.
-static s32 s_affXHistory[GBA_SCREEN_H][2];
-static s32 s_affYHistory[GBA_SCREEN_H][2];
+// The per-line history of the above plus the line's PA-PD (g_gbaAffLines,
+// gx_gba_render.h) is captured in gbaPpuHDrawEnd just before that line
+// renders, i.e. the exact reference point in effect for that line, before
+// advanceAffine()'s post-render PB/PD step. GX draws affine BGs from it, a
+// late CPU render swaps it in, and affine BG mosaic's V-snap (sampleAffineBg)
+// reads the mosaic-block-aligned line's entry: unlike text-mode mosaic's
+// plain coordinate snap, that can't be recovered from the current line's
+// accumulator since it's an iterative per-line accumulation.
 
 // ---------------------------------------------------------------------
 // Queue item 13j: DEFERRED CPU scanline compositing.
@@ -102,7 +100,7 @@ static s32 s_affYHistory[GBA_SCREEN_H][2];
 //  - the frame-end GX pass bails: flush (frame-end state == pending-range state).
 // If GX handles the frame the pending lines are dropped. renderScanline() has no state outside
 // GBA_screen (the affine reference point advances in gbaPpuHDrawEnd, and the per-line history
-// s_affXHistory is captured there for every line, so a late render swaps it in).
+// g_gbaAffLines is captured there for every line, so a late render swaps it in).
 // A VRAM / palette / OAM write while a lazy frame is in flight splits the frame: GX bakes frame-final
 // data whereas the eager compositor saw each write only from the next line on, so the lines before
 // the LAST such write (already rendered by the CPU, since the write was a barrier) are kept and GX
@@ -123,8 +121,8 @@ static u16 s_lzDc0 = 0;   // DISPCNT as seen on the frame's first hooked line
 // Register epochs: a write to a barrier register (gxIsBarrierRegister) no longer flushes the pending
 // lines. Instead the IO block 0x00-0x55 as it stood before the write is kept as epoch e, which holds
 // for the pending lines [end of epoch e-1, s_lzEpEnd[e]); gbaLzFlush swaps each line's epoch back in
-// (then the per-line scroll / window values on top). Lines past the last epoch use the live registers.
-// So mid-frame BGxCNT / BLDCNT / DISPCNT / MOSAIC / affine writes only split GX bands and cost no CPU
+// (then the per-line scroll / affine / window values on top). Lines past the last epoch use the live registers.
+// So mid-frame BGxCNT / BLDCNT / DISPCNT / MOSAIC writes only split GX bands and cost no CPU
 // lines unless the frame bails. Copy-on-write: nothing is copied on frames without such a write. A
 // frame with more than GBA_LZ_MAX_EPOCHS of them falls back to flushing at the write (exact; it will
 // have overflowed the band tracker and bails anyway).
@@ -166,14 +164,23 @@ static bool gxIsLayoutRegister(u32 offset)
 	return false;
 }
 
-// BG0-3 HOFS/VOFS and WIN0H/WIN1H/WIN0V/WIN1V/WININ/WINOUT are kept PER LINE (g_gbaScrollLines /
-// g_gbaWinLines, sampled at each visible line's hook) rather than in the band list: a write to one
-// is neither a band boundary nor a lazy barrier (the deferred-line flush swaps each line's own values
-// back in, gbaLzFlush), so a window shape or a scroll rewritten every line by HBlank DMA (spotlights,
-// wipes, wavy / parallax BGs) stays one band and costs no CPU lines.
+// BG0-3 HOFS/VOFS, BG2/BG3 PA-PD and X/Y, and WIN0H/WIN1H/WIN0V/WIN1V/WININ/WINOUT are kept PER LINE
+// (g_gbaScrollLines / g_gbaAffLines / g_gbaWinLines, sampled at each visible line's hook) rather than
+// in the band list: a write to one is neither a band boundary nor a lazy barrier (the deferred-line
+// flush swaps each line's own values back in, gbaLzFlush), so a window shape, a scroll or a Mode-7
+// matrix rewritten every line by HBlank DMA (spotlights, wipes, wavy / parallax BGs, perspective
+// floors) stays one band and costs no CPU lines.
 static inline bool gxIsLineRegister(u32 offset)
 {
-	return (offset >= 0x010 && offset <= 0x01F) || (offset >= 0x040 && offset <= 0x04B);
+	return (offset >= 0x010 && offset <= 0x03F) || (offset >= 0x040 && offset <= 0x04B);
+}
+
+// GBATEK: a write to BGxX / BGxY (either half) reloads that internal reference point at once; the
+// next line renders from the written value instead of the PB/PD-advanced one.
+static inline void gbaAffineRefWritten(u32 offset)
+{
+	if (offset >= 0x028 && offset <= 0x02F) { if (offset < 0x02C) latchAffineX(0); else latchAffineY(0); }
+	else if (offset >= 0x038 && offset <= 0x03F) { if (offset < 0x03C) latchAffineX(1); else latchAffineY(1); }
 }
 static inline bool gxIsBarrierRegister(u32 offset) { return gxIsLayoutRegister(offset) && !gxIsLineRegister(offset); }
 
@@ -210,15 +217,6 @@ static void gxSnapshotBandRegs(GxGbaBandRegs *r)
 	for (int i = 0; i < 4; ++i) {
 		r->bgcnt[i] = io16(IO_BG0CNT + i * 2);
 	}
-	for (int w = 0; w < 2; ++w) {
-		r->affX[w] = s_affX[w];
-		r->affY[w] = s_affY[w];
-		u32 base = w ? IO_BG3PA : IO_BG2PA;
-		r->affPA[w] = (s16)io16(base);
-		r->affPB[w] = (s16)io16(base + 2);
-		r->affPC[w] = (s16)io16(base + 4);
-		r->affPD[w] = (s16)io16(base + 6);
-	}
 	r->bldcnt = io16(IO_BLDCNT);
 	r->bldalpha = io16(IO_BLDALPHA);
 	r->bldy = io16(IO_BLDY);
@@ -231,6 +229,7 @@ static bool s_inHblank = false;   // between gbaPpuHDrawEnd(L) and gbaPpuHBlankE
 
 static void gxOnRegisterWritten(u32 offset)
 {
+	gbaAffineRefWritten(offset);
 	if (!gxIsBarrierRegister(offset))
 		return;   // scroll / window registers: per line (gxIsLineRegister), not banded
 	// Item 13j (exactness of the GX path against the CPU compositor): the first line a write can
@@ -458,24 +457,22 @@ static Pixel sampleTextBg(int bg, int line, int x)
 }
 
 // ---------------------------------------------------------------------
-// Affine background (BG2/BG3 in modes 1/2). Per-scanline reference point
-// is latched at frame start and advanced by PB/PD each line by the
-// caller (see s_affX/s_affY below) -- a documented simplification: real
-// hardware re-latches immediately on a mid-frame BGxX/Y write, which this
-// pass does not special-case.
+// Affine background (BG2/BG3 in modes 1/2). The internal reference point
+// (s_affX/s_affY) is latched at frame start and reloaded on every BGxX/Y
+// write (gbaAffineRefWritten), and advanced by PB/PD after each line
+// (gbaPpuHDrawEnd), as on hardware.
 // ---------------------------------------------------------------------
-static void latchAffine(int which /*0=BG2,1=BG3*/)
+static inline s32 gbaAffineRefReg(u32 base)
 {
-	u32 base = which ? IO_BG3X : IO_BG2X;
-	u32 lo = io16(base), hi = io16(base + 2);
-	s32 v = (s32)(((u32)hi << 16) | lo);
-	v = (v << 4) >> 4; // sign-extend from 28 bits
-	s_affX[which] = v;
-	base = which ? IO_BG3Y : IO_BG2Y;
-	lo = io16(base); hi = io16(base + 2);
-	v = (s32)(((u32)hi << 16) | lo);
-	v = (v << 4) >> 4;
-	s_affY[which] = v;
+	s32 v = (s32)(((u32)io16(base + 2) << 16) | io16(base));
+	return (v << 4) >> 4; // sign-extend from 28 bits
+}
+static void latchAffineX(int which /*0=BG2,1=BG3*/) { s_affX[which] = gbaAffineRefReg(which ? IO_BG3X : IO_BG2X); }
+static void latchAffineY(int which) { s_affY[which] = gbaAffineRefReg(which ? IO_BG3Y : IO_BG2Y); }
+static void latchAffine(int which)
+{
+	latchAffineX(which);
+	latchAffineY(which);
 }
 
 static void advanceAffine(int which)
@@ -507,7 +504,7 @@ static Pixel sampleAffineBg(int bg /*2 or 3*/, int line, int x)
 	// Mosaic (BGxCNT bit6): H-snap is a plain coordinate snap of the
 	// screen column fed into the affine formula; V-snap has to substitute
 	// the reference-point value that was actually in effect at the
-	// mosaic-aligned line above this one (see s_affXHistory's comment) --
+	// mosaic-aligned line above this one (see g_gbaAffLines' comment) --
 	// unlike text-mode BGs, the affine reference point is an iterative
 	// per-line accumulator, not a pure function of (line, scroll).
 	s32 originX = s_affX[which], originY = s_affY[which];
@@ -517,8 +514,8 @@ static Pixel sampleAffineBg(int bg /*2 or 3*/, int line, int x)
 		int hSize = mosaicSize(mos, 0), vSize = mosaicSize(mos, 4);
 		sx = x - (x % hSize);
 		int sline = line - (line % vSize);
-		originX = s_affXHistory[sline][which];
-		originY = s_affYHistory[sline][which];
+		originX = g_gbaAffLines[sline].x[which];
+		originY = g_gbaAffLines[sline].y[which];
 	}
 
 	s32 srcX = originX + sx * pa;
@@ -994,9 +991,13 @@ static void gbaLzFlush(int why /*0 reg, 1 data, 2 bail, 3 oos*/)
 			e = -1;
 #endif
 			if (e != ep) { memcpy(MMU.GBA_IOREG, e < 0 ? live : s_lzEpRegs[e], GBA_LZ_IOBLOCK); ep = e; }
-			// the reference point in effect for that line (captured in gbaPpuHDrawEnd before its render)
-			s_affX[0] = s_affXHistory[l][0]; s_affX[1] = s_affXHistory[l][1];
-			s_affY[0] = s_affYHistory[l][0]; s_affY[1] = s_affYHistory[l][1];
+			// the reference point and matrix in effect for that line (captured in gbaPpuHDrawEnd before its render)
+			const GxGbaAffLine &a = g_gbaAffLines[l];
+			for (int i = 0; i < 2; ++i) {
+				s_affX[i] = a.x[i]; s_affY[i] = a.y[i];
+				const u32 pb = i ? IO_BG3PA : IO_BG2PA;
+				io16w(pb, (u16)a.pa[i]); io16w(pb + 2, (u16)a.pb[i]); io16w(pb + 4, (u16)a.pc[i]); io16w(pb + 6, (u16)a.pd[i]);
+			}
 			const GxGbaWinLine &w = g_gbaWinLines[l];
 			io16w(IO_WIN0H, w.win0h); io16w(IO_WIN1H, w.win1h); io16w(IO_WIN0V, w.win0v);
 			io16w(IO_WIN1V, w.win1v); io16w(IO_WININ, w.winIn); io16w(IO_WINOUT, w.winOut);
@@ -1173,13 +1174,16 @@ void gbaPpuHDrawEnd(int line)
 	// PZ_OTHER by default, which is what made an early perf-zones capture of
 	// Minish Cap misleadingly show ~95% "other" instead of naming this as
 	// the actual cost.
-	// Capture this line's affine reference point before it renders (and
-	// before advanceAffine() below moves it on to the next line) -- see
-	// s_affXHistory's comment: affine BG mosaic needs to look this back up
-	// for whatever earlier line a mosaic block aligns to.
+	// Capture this line's affine reference point and matrix before it renders
+	// (and before advanceAffine() below moves it on to the next line) -- see
+	// g_gbaAffLines' comment.
 	if (line >= 0 && line < GBA_SCREEN_H) {
-		s_affXHistory[line][0] = s_affX[0]; s_affXHistory[line][1] = s_affX[1];
-		s_affYHistory[line][0] = s_affY[0]; s_affYHistory[line][1] = s_affY[1];
+		GxGbaAffLine &af = g_gbaAffLines[line];
+		for (int i = 0; i < 2; ++i) {
+			af.x[i] = s_affX[i]; af.y[i] = s_affY[i];
+			const u32 pb = i ? IO_BG3PA : IO_BG2PA;
+			af.pa[i] = (s16)io16(pb); af.pb[i] = (s16)io16(pb + 2); af.pc[i] = (s16)io16(pb + 4); af.pd[i] = (s16)io16(pb + 6);
+		}
 		// this line's scroll and window state (see gxIsLineRegister): what an on-time render of it reads
 		GxGbaScrollLine &sc = g_gbaScrollLines[line];
 		for (int i = 0; i < 4; ++i) { sc.hofs[i] = io16(IO_BG0HOFS + i * 4); sc.vofs[i] = io16(IO_BG0HOFS + i * 4 + 2); }

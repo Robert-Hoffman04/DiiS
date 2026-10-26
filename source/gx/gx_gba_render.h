@@ -29,8 +29,8 @@
        single-pass alpha). Text-BG mosaic itself is drawn natively from a
        per-line texture gathered out of the baked CI8 plane, one texel per
        mosaic block (gxBuildMosaicTex); MOSAIC is part of the band snapshot.
-       Affine BG mosaic would also need gba_ppu.cpp's per-line reference-point
-       history (s_affXHistory), and OBJ mosaic its sprite-edge clamp
+       Affine BG mosaic would also need the per-line reference point of the
+       block's first line (g_gbaAffLines), and OBJ mosaic its sprite-edge clamp
        (renderObjLine).
      - alpha blend (BLDCNT effect field == 1) with more than one active
        1st-target layer in a band (semi-transparent sprites count OBJ as
@@ -320,13 +320,12 @@
        with no write must re-bake) and is only baked/drawn while DISPCNT
        BG2 is enabled, like the CPU sampler. Fixtures: tools/gba-refcheck/
        dirtygate.s, dirtybmp.s.
-     - Affine BG's per-band reference point (GxGbaBandRegs::affX/affY)
-       inherits gba_ppu.cpp's own documented simplification: it's an
-       accumulator latched once at frame start and advanced by PB/PD per
-       scanline, not re-latched on a mid-frame BGxX/Y write. This GX path
-       matches whatever the CPU reference does here by construction (it
-       reads that same accumulator), so it can't diverge from it, but both
-       inherit the same inaccuracy against real hardware.
+     - Affine BG parameters are per line (GxGbaAffLine), not per band: the
+       matrix and the internal reference point are sampled at each visible
+       line's hook, so HBlank-DMA / IRQ Mode-7 floors neither split bands nor
+       cost CPU lines. The reference point is gba_ppu.cpp's accumulator
+       (latched at frame start and on every BGxX/Y write, as on hardware,
+       advanced by PB/PD per line), read by the CPU and GX alike.
      - Output still round-trips through the CPU-side GBA_screen buffer (via
        GX_CopyTex) rather than presenting the EFB directly -- Stage 7 (final
        present) hasn't landed yet, so this keeps the existing harness/present
@@ -434,18 +433,11 @@
 struct GxGbaBandRegs {
 	u16 dispcnt;
 	u16 bgcnt[4];
-	// Affine BG2/BG3 state (modes 1/2 only), index 0=BG2, 1=BG3. affX/affY
-	// are gba_ppu.cpp's already-accumulated internal reference point
-	// (s_affX/s_affY, 20.8 fixed point) at this band's starting scanline --
-	// not a fresh read of BG2X/Y -- so this snapshot inherits that file's
-	// documented simplification of not re-latching immediately on a
-	// mid-frame BGxX/Y write.
-	s32 affX[2], affY[2];
-	s16 affPA[2], affPB[2], affPC[2], affPD[2];
 	// Blend registers, snapshotted for the same reason as the rest of this
 	// struct (Stage 4 runs at end-of-frame, after every register already
-	// holds its final value). The window registers are not here: they are
-	// per line (GxGbaWinLine).
+	// holds its final value). The window, scroll and affine registers are
+	// not here: they are per line (GxGbaWinLine, GxGbaScrollLine,
+	// GxGbaAffLine).
 	u16 bldcnt, bldalpha, bldy;
 	u16 mosaic;   // MOSAIC (BG H/V sizes drive the text-BG mosaic texture, gxBuildMosaicTex)
 };
@@ -465,9 +457,19 @@ struct GxGbaWinLine {
 struct GxGbaScrollLine {
 	u16 hofs[4], vofs[4];   // raw BG0-3 HOFS/VOFS (9 bits used)
 };
+// Affine BG2/BG3 (index 0/1) per line, for Mode-7 floors (PA-PD / BGxX/Y rewritten every line by
+// HBlank DMA or an IRQ): x/y is the internal reference point the line renders with (gba_ppu.cpp's
+// s_affX/s_affY, 20.8: latched at frame start and on every BGxX/Y write, advanced by PB/PD after each
+// line); pa..pd are the line's matrix. GX draws one quad per run of lines whose matrix is equal and
+// whose reference point advanced by exactly pb/pd (gxDrawAffineBgQuad).
+struct GxGbaAffLine {
+	s32 x[2], y[2];
+	s16 pa[2], pb[2], pc[2], pd[2];
+};
 static const int GX_GBA_LINES = 160;
 extern GxGbaWinLine g_gbaWinLines[GX_GBA_LINES];
 extern GxGbaScrollLine g_gbaScrollLines[GX_GBA_LINES];
+extern GxGbaAffLine g_gbaAffLines[GX_GBA_LINES];
 
 bool gxGbaRenderInit();
 void gxGbaRenderShutdown();
