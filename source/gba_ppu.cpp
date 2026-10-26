@@ -163,12 +163,11 @@ static inline bool gxIsLineRegister(u32 offset)
 static inline bool gxIsBarrierRegister(u32 offset) { return gxIsLayoutRegister(offset) && !gxIsLineRegister(offset); }
 
 // GXHOT_OBJWIN now means specifically "OBJ window (DISPCNT's WINOBJ enable
-// bit) is active this frame", not "any window feature" as it did before
-// WIN0/WIN1 are implemented natively in
-// gx_gba_render.cpp now (a per-line window texture, exact), so
-// they no longer need to force a CPU-bail; OBJ window's sprite-shaped mask
-// still does, since it isn't a per-line rectangle -- see that
-// file's header comment. GXHOT_MOSAIC and GXHOT_BLEND keep their original
+// bit) is active this frame", not "any window feature" as it did before.
+// WIN0/WIN1 and the OBJ window are all implemented natively in
+// gx_gba_render.cpp now (a per-line window texture, exact; the OBJ window's
+// sprite-shaped mask is sampled into it on the CPU), so none of them forces
+// a CPU-bail. GXHOT_MOSAIC and GXHOT_BLEND keep their original
 // "any use of this register group" meaning, but gx_gba_render.cpp no longer
 // bails on either flag: it decides mosaic per band from the MOSAIC snapshot
 // (text BGs drawn natively, the rest bails) and refines blend down to a real
@@ -1152,9 +1151,13 @@ void gbaPpuHDrawEnd(int line)
 		GxGbaScrollLine &sc = g_gbaScrollLines[line];
 		for (int i = 0; i < 4; ++i) { sc.hofs[i] = io16(IO_BG0HOFS + i * 4); sc.vofs[i] = io16(IO_BG0HOFS + i * 4 + 2); }
 		GxGbaWinLine &w = g_gbaWinLines[line];
-		w.winEn = io16(IO_DISPCNT) & 0x6000;
+		const u16 dcl = io16(IO_DISPCNT);
+		w.winEn = dcl & 0xE000;
 		w.win0h = io16(IO_WIN0H); w.win1h = io16(IO_WIN1H); w.win0v = io16(IO_WIN0V);
 		w.win1v = io16(IO_WIN1V); w.winIn = io16(IO_WININ); w.winOut = io16(IO_WINOUT);
+		const bool ow = (dcl >> 15) & 1;   // the OBJ window mask also reads OBJ enable / mapping / MOSAIC
+		w.objDc = ow ? (dcl & 0x1040) : 0;
+		w.mosaic = ow ? io16(IO_MOSAIC) : 0;
 	}
 #if GBA_LAZY_COMPILED
 	if (line >= 0 && line < GBA_SCREEN_H) {
@@ -1173,10 +1176,10 @@ void gbaPpuHDrawEnd(int line)
 			if (s_lzMode < 0) { s_lzMode = md; s_lzDc0 = dc; }
 			// Only the BG enables (bits 8-11) and the WIN0/WIN1 enables (13/14) are replayed per band by the
 			// GX path; every other DISPCNT bit (mode, frame select, OBJ mapping, OBJ enable, forced blank,
-			// OBJ window) is read once from the frame-final value, so a mid-frame change of any of them
-			// cannot be reproduced.
+			// OBJ window enable) is read once from the frame-final value, so a mid-frame change of any of
+			// them cannot be reproduced. The OBJ window itself is drawn by GX (gxWinPrepare's mask).
 			// MOSAIC is a layout register (barrier + band snapshot), so mosaic is decided per band by GX.
-			if (md > 5 || ((dc ^ s_lzDc0) & 0x90FF) || ((dc >> 15) & 1) || ((dc >> 7) & 1))
+			if (md > 5 || ((dc ^ s_lzDc0) & 0x90FF) || ((dc >> 7) & 1))
 				s_lzOos = true;
 			defer = !s_lzOos;
 #ifdef DSLZ_MUTATE_IGNOREOOS

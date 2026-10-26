@@ -23,14 +23,6 @@
     renderScanline(), untouched by this file) for:
      - the DISPCNT mode field's two prohibited encodings (6/7, which
        shouldn't occur on real ROMs);
-     - OBJ window (g_gbaFramePlan.isHot(GXHOT_OBJWIN), now meaning
-       specifically DISPCNT's WINOBJ enable bit, not "any window feature"
-       -- see gba_ppu.cpp's gxUpdateHotFlags()). OBJ window's mask is
-       sprite-shaped, not a rectangle, so it isn't expressible as a GX
-       per-line rectangle the way WIN0/WIN1 are; reproducing it natively would need a
-       stencil-style sprite-mask render pass, a materially bigger and
-       separately-scoped piece of work than the rectangular-window case.
-       Narrow, permanent bail -- not started by this change.
      - mosaic on an affine BG, the bitmap BG2 or a visible sprite with
        the OBJ mosaic bit (while the MOSAIC OBJ size is nonzero), and a
        mosaic'd text BG that needs a texel effect (brighten/darken, or the
@@ -54,9 +46,13 @@
     gba_ppu.cpp's gxIsWindowRegister), so an HBlank-DMA window shape
     (spotlights, wipes) neither splits bands nor makes the CPU render a
     line. gxWinPrepare writes each line's winning WININ/WINOUT byte (bits
-    0-5: BG0-3, OBJ, effect; WIN0 > WIN1 > outside, GBATEK's X2>240 /
-    X1>X2 clamp; 0x3F where no window is enabled) into a 256x256 CI8
-    texture, rebuilt only when the per-line table changed. A second TEV
+    0-5: BG0-3, OBJ, effect; WIN0 > WIN1 > OBJ window > outside,
+    GBATEK's X2>240 / X1>X2 clamp; 0x3F where no window is enabled) into
+    a 256x256 CI8 texture, rebuilt only when the per-line table changed
+    (or, with the OBJ window on, OAM / VRAM). The OBJ window's mask is
+    sampled on the CPU per window sprite pixel, a port of gba_ppu.cpp's
+    renderObjLine (affine, double-size, mosaic with its edge clamp,
+    4/8bpp, 1D/2D), so it is exact by construction. A second TEV
     stage samples it 1:1 through a screen-position texgen and multiplies
     the layer's alpha by its TLUT entry (0 or 255): one of 15 static
     256-entry tables per (layer bit, effect selector), selector = any /
@@ -65,8 +61,7 @@
     compose's top-mask pass, whose colour depends on the effect bit) is
     drawn twice, once per effect state; draws whose table enables no
     window byte present on the band's lines are skipped. Frames without
-    any enabled window keep the single-stage path. Exact for WIN0/WIN1
-    (genuinely axis-aligned per line in GBATEK), unlike OBJ window.
+    any enabled window keep the single-stage path.
     Texture sampling (task 19): EVERY texture this file bakes (text BG,
     affine BG, OBJ, bitmap, effect scratch, backdrop) is GX_NEAR. GX_LINEAR
     had bled neighbouring texels into every tile edge (Dolphin samples ~1/16
@@ -463,8 +458,9 @@ extern GxGbaBandRegs g_gbaBandRegs[GX_GBA_MAX_BAND_REGS];
 // per-line tables instead (gxWinPrepare, gxDrawBgQuad), and the deferred CPU lines swap them back in
 // (gbaLzFlush).
 struct GxGbaWinLine {
-	u16 winEn;   // DISPCNT & 0x6000 (WIN0/WIN1 enables)
+	u16 winEn;   // DISPCNT & 0xE000 (WIN0/WIN1/OBJ window enables)
 	u16 win0h, win1h, win0v, win1v, winIn, winOut;
+	u16 objDc, mosaic;   // with the OBJ window on: DISPCNT & 0x1040 (OBJ enable, 1D mapping) and MOSAIC, else 0
 };
 struct GxGbaScrollLine {
 	u16 hofs[4], vofs[4];   // raw BG0-3 HOFS/VOFS (9 bits used)

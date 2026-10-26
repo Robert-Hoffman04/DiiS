@@ -191,18 +191,139 @@ static bool gxWinAlloc()
 	return true;
 }
 
-// Builds this frame's window texture from g_gbaWinLines (skipped when the table is unchanged).
-// s_winOn = some line has WIN0 or WIN1 enabled. False only if the texture cannot be allocated.
+// OBJ window (DISPCNT bit 15): OAM mode-2 sprites never draw; where one has a non-transparent texel
+// the pixel takes WINOUT's high byte, below WIN0/WIN1. The mask is sampled on the CPU, a port of
+// gba_ppu.cpp's renderObjLine for objMode == 2 (affine incl. double-size, mosaic with its edge clamp,
+// 4/8bpp, 1D/2D): only the colour index's zero test matters, never the palette.
+static const u8 s_objSizeW[4][4] = { {8,16,32,64}, {16,32,32,64}, {8,8,16,32}, {0,0,0,0} };
+static const u8 s_objSizeH[4][4] = { {8,16,32,64}, {8,8,16,32}, {16,32,32,64}, {0,0,0,0} };
+struct GxWinObj {
+	s16 x, y;
+	u16 w, h, boxW, boxH;
+	s16 pa, pb, pc, pd;
+	u16 tileNum;
+	bool affine, hflip, vflip, colorMode, mosaic;
+};
+static GxWinObj s_winObjs[128];
+static int s_winObjCount;
+static u8 s_winObjOam[0x400];     // the OAM the window texture's OBJ mask was built from
+static bool s_winObjStale = true; // VRAM written since then (latched in gxInvalidateStaleCaches)
+
+static void gxCollectWinObj()
+{
+	s_winObjCount = 0;
+	for (int i = 0; i < 128; ++i) {
+		const u16 a0 = T1ReadWord(MMU.GBA_OAM, i * 8), a1 = T1ReadWord(MMU.GBA_OAM, i * 8 + 2);
+		const u16 a2 = T1ReadWord(MMU.GBA_OAM, i * 8 + 4);
+		const bool affine = (a0 >> 8) & 1, dbl = (a0 >> 9) & 1;
+		if (!affine && dbl) continue;            // OBJ disable bit
+		if (((a0 >> 10) & 3) != 2) continue;     // not an OBJ-window entry
+		const int shape = (a0 >> 14) & 3, sizeSel = (a1 >> 14) & 3;
+		if (shape == 3) continue;
+		const int w = s_objSizeW[shape][sizeSel], h = s_objSizeH[shape][sizeSel];
+		GxWinObj &o = s_winObjs[s_winObjCount++];
+		o.w = (u16)w; o.h = (u16)h;
+		o.boxW = (u16)(affine && dbl ? w * 2 : w); o.boxH = (u16)(affine && dbl ? h * 2 : h);
+		int y = a0 & 0xFF; if (y >= 160) y -= 256;
+		int x = a1 & 0x1FF; if (x >= 240) x -= 512;
+		o.x = (s16)x; o.y = (s16)y;
+		o.affine = affine;
+		o.pa = 256; o.pb = 0; o.pc = 0; o.pd = 256;
+		o.hflip = o.vflip = false;
+		if (affine) {
+			const int grp = (a1 >> 9) & 0x1F;
+			o.pa = (s16)T1ReadWord(MMU.GBA_OAM, grp * 32 + 6);
+			o.pb = (s16)T1ReadWord(MMU.GBA_OAM, grp * 32 + 14);
+			o.pc = (s16)T1ReadWord(MMU.GBA_OAM, grp * 32 + 22);
+			o.pd = (s16)T1ReadWord(MMU.GBA_OAM, grp * 32 + 30);
+		} else {
+			o.hflip = (a1 >> 12) & 1; o.vflip = (a1 >> 13) & 1;
+		}
+		o.colorMode = (a0 >> 13) & 1;
+		o.mosaic = (a0 >> 12) & 1;
+		o.tileNum = a2 & 0x3FF;
+	}
+}
+
+// Writes `b` into line[x] wherever line y's OBJ window mask is set (w: that line's window state).
+static void gxWinObjLine(int line, const GxGbaWinLine &w, u8 *row, u8 b)
+{
+	if (!(w.objDc & 0x1000)) return;   // OBJ disabled: no window sprites either
+	const bool oneDim = (w.objDc >> 6) & 1;
+	int mosH = ((w.mosaic >> 8) & 0xF) + 1, mosV = ((w.mosaic >> 12) & 0xF) + 1;
+#ifdef GBA_MUTATE_OBJWIN   // mutation: no OBJ mosaic V snap (objwin must then differ)
+	mosV = 1;
+#endif
+	for (int i = 0; i < s_winObjCount; ++i) {
+		const GxWinObj &o = s_winObjs[i];
+		const int rowInBox = line - o.y;
+		if (rowInBox < 0 || rowInBox >= o.boxH) continue;
+		const int tileBytes = o.colorMode ? 64 : 32;
+		for (int col = 0; col < o.boxW; ++col) {
+			const int sx = o.x + col;
+			if (sx < 0 || sx >= GBA_SCREEN_W) continue;
+			int sampleCol = col, sampleRow = rowInBox;
+			if (o.mosaic) {   // renderObjLine's screen-aligned snap, clamped into the sprite's box
+				sampleCol = sx - (sx % mosH) - o.x;
+				if (sampleCol < 0) sampleCol = 0;
+				if (sampleCol >= o.boxW) sampleCol = o.boxW - 1;
+				sampleRow = line - (line % mosV) - o.y;
+				if (sampleRow < 0) sampleRow = 0;
+				if (sampleRow >= o.boxH) sampleRow = o.boxH - 1;
+			}
+			int texx, texy;
+			if (o.affine) {
+				const s32 relx = sampleCol - o.boxW / 2, rely = sampleRow - o.boxH / 2;
+				texx = ((relx * o.pa + rely * o.pb) >> 8) + o.w / 2;
+				texy = ((relx * o.pc + rely * o.pd) >> 8) + o.h / 2;
+				if (texx < 0 || texy < 0 || texx >= o.w || texy >= o.h) continue;
+			} else {
+				texx = o.hflip ? (o.w - 1 - sampleCol) : sampleCol;
+				texy = o.vflip ? (o.h - 1 - sampleRow) : sampleRow;
+			}
+			const int tileX = texx >> 3, tileY = texy >> 3, subx = texx & 7, suby = texy & 7;
+			u32 addr;
+			if (oneDim)
+				addr = 0x10000 + (o.tileNum + tileY * (o.w / 8) + tileX) * tileBytes;
+			else
+				addr = 0x10000 + (o.tileNum + tileY * 32 + tileX * (o.colorMode ? 2 : 1)) * 32;
+			u8 idx;
+			if (!o.colorMode) {
+				const u8 v = T1ReadByte(MMU.GBA_VRAM, gxVramAddr(addr + suby * 4 + subx / 2));
+				idx = (subx & 1) ? (v >> 4) : (v & 0xF);
+			} else {
+				idx = T1ReadByte(MMU.GBA_VRAM, gxVramAddr(addr + suby * 8 + subx));
+			}
+			if (idx) row[sx] = b;
+		}
+	}
+}
+
+// Builds this frame's window texture from g_gbaWinLines (skipped when the table is unchanged and,
+// with the OBJ window on, OAM and VRAM are too).
+// s_winOn = some line has a window enabled. False only if the texture cannot be allocated.
 static bool gxWinPrepare()
 {
 	s_winOn = false;
-	for (int y = 0; y < GBA_SCREEN_H; ++y)
-		if (g_gbaWinLines[y].winEn) { s_winOn = true; break; }
+	bool objWin = false;
+	for (int y = 0; y < GBA_SCREEN_H; ++y) {
+		if (g_gbaWinLines[y].winEn) s_winOn = true;
+		if (g_gbaWinLines[y].winEn & 0x8000) { objWin = true; break; }
+	}
 	if (!s_winOn)
 		return true;
 	if (!gxWinAlloc())
 		return false;
-	if (s_winBuiltValid && !memcmp(s_winBuilt, g_gbaWinLines, sizeof(s_winBuilt)))
+	bool objStale = false;
+	if (objWin) {
+		objStale = s_winObjStale || memcmp(s_winObjOam, MMU.GBA_OAM, sizeof(s_winObjOam));
+		if (objStale) {
+			memcpy(s_winObjOam, MMU.GBA_OAM, sizeof(s_winObjOam));
+			s_winObjStale = false;
+			gxCollectWinObj();
+		}
+	}
+	if (s_winBuiltValid && !objStale && !memcmp(s_winBuilt, g_gbaWinLines, sizeof(s_winBuilt)))
 		return true;
 	memcpy(s_winBuilt, g_gbaWinLines, sizeof(s_winBuilt));
 	s_winBuiltValid = true;
@@ -221,6 +342,11 @@ static bool gxWinPrepare()
 			const u8 out = w.winOut & 0x3F;
 			memset(line, out, GBA_SCREEN_W);
 			set = 1ull << out;
+			if (w.winEn & 0x8000) {   // OBJ window: above outside, below WIN1/WIN0
+				const u8 ob = (u8)(w.winOut >> 8) & 0x3F;
+				gxWinObjLine(y, w, line, ob);
+				set |= 1ull << ob;
+			}
 			for (int k = 1; k >= 0; --k) {   // WIN1 first: WIN0 overwrites it where they overlap
 				if (!(w.winEn & (k ? 0x4000 : 0x2000))) continue;
 				int y1, y2, x1, x2;
@@ -1083,8 +1209,6 @@ static void gxBakeBackdrop()
 	s_backdropValid = true;
 }
 
-static const u8 s_objSizeW[4][4] = { {8,16,32,64}, {16,32,32,64}, {8,8,16,32}, {0,0,0,0} };
-static const u8 s_objSizeH[4][4] = { {8,16,32,64}, {8,8,16,32}, {16,32,32,64}, {0,0,0,0} };
 
 // Scans OAM for this frame's visible, drawable, non-window OBJ entries
 // (both regular and affine -- see gx_gba_render.h). Mirrors renderObjLine()'s
@@ -1582,6 +1706,8 @@ static bool gxAffineBgPlaneNeedsRebake(int which, u16 cnt)
 // ---------------------------------------------------------------------
 static void gxInvalidateStaleCaches()
 {
+	if (g_gbaFramePlan.vram.anyDirty())
+		s_winObjStale = true;   // the OBJ window mask reads OBJ tiles (wrapping 1D addresses reach BG VRAM)
 	if (!g_gbaFramePlan.vram.anyDirty() && !g_gbaFramePlan.palette.anyDirty())
 		return;
 	if (s_backdropValid && gxRangeDirty(g_gbaFramePlan.palette, 0, 2))
@@ -2443,17 +2569,10 @@ bool gxGbaRenderFrame()
 	if (cpuRows > GBA_SCREEN_H - 32)
 		GBA_ST(1, false);
 
-	// OBJ window remains a permanent bail (mosaic is checked per band below) -- narrower than task
-	// 1's original blanket "any window/mosaic/blend" bail, but still real,
-	// documented remaining gaps, not stubs to be removed later. See
-	// gx_gba_render.h's header comment for exactly why each one still
-	// bails. WIN0/WIN1 and BLDCNT/BLDALPHA/BLDY are now implemented
-	// natively below (gxDraw*LayerWindowed / gxResolveLayerEffect), so
-	// GXHOT_BLEND no longer forces an unconditional bail here -- the
-	// per-band alpha-blend precondition check below decides that case by
-	// case, per frame.
-	if (g_gbaFramePlan.isHot(GXHOT_OBJWIN))
-		GBA_ST(2, false);
+	// WIN0/WIN1/OBJ window (gxWinPrepare) and BLDCNT/BLDALPHA/BLDY are implemented natively below
+	// (gxDraw*LayerWindowed / gxResolveLayerEffect), so neither GXHOT_OBJWIN nor GXHOT_BLEND forces
+	// a bail here; the per-band alpha-blend precondition check below decides blend per frame, and
+	// mosaic is checked per band (gxMosaicPlan).
 
 	u16 dispcnt = T1ReadWord(MMU.GBA_IOREG, IO_DISPCNT);
 	int mode = dispcnt & 7;

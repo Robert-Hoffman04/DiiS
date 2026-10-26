@@ -50,5 +50,6 @@ build_one lzsplit       "LZSPLIT"    "ALZS"
 build_one mosaicbg      "MOSAICBG"   "AMBG"
 build_one winhdma       "WINHDMA"    "AWHD"
 build_one scrollhdma    "SCROLLHDMA" "ASHD"
+build_one objwin        "OBJWIN"     "AOWN"
 
-echo "built: $(pwd)/gradient.gba $(pwd)/checkerboard.gba $(pwd)/affinecheck.gba $(pwd)/irqsoak.gba $(pwd)/dsound.gba $(pwd)/waitcnt.gba $(pwd)/dmavcap.gba $(pwd)/windowcheck.gba $(pwd)/winblend.gba $(pwd)/objcache.gba $(pwd)/bgcache.gba $(pwd)/ci8check.gba $(pwd)/bmp4check.gba $(pwd)/winlayeroff.gba $(pwd)/affinezoom.gba $(pwd)/affinemag.gba $(pwd)/affineshrink.gba $(pwd)/affinenowrap.gba $(pwd)/dirtygate.gba $(pwd)/dirtybmp.gba $(pwd)/lztrans.gba $(pwd)/bgpatch.gba $(pwd)/lzsplit.gba $(pwd)/mosaicbg.gba $(pwd)/winhdma.gba $(pwd)/scrollhdma.gba"
+echo "built: $(pwd)/gradient.gba $(pwd)/checkerboard.gba $(pwd)/affinecheck.gba $(pwd)/irqsoak.gba $(pwd)/dsound.gba $(pwd)/waitcnt.gba $(pwd)/dmavcap.gba $(pwd)/windowcheck.gba $(pwd)/winblend.gba $(pwd)/objcache.gba $(pwd)/bgcache.gba $(pwd)/ci8check.gba $(pwd)/bmp4check.gba $(pwd)/winlayeroff.gba $(pwd)/affinezoom.gba $(pwd)/affinemag.gba $(pwd)/affineshrink.gba $(pwd)/affinenowrap.gba $(pwd)/dirtygate.gba $(pwd)/dirtybmp.gba $(pwd)/lztrans.gba $(pwd)/bgpatch.gba $(pwd)/lzsplit.gba $(pwd)/mosaicbg.gba $(pwd)/winhdma.gba $(pwd)/scrollhdma.gba $(pwd)/objwin.gba"
