@@ -145,8 +145,9 @@ static inline void gxWindowYRange(u16 winV, int &y1, int &y2)
 // (x, y), 0x3F on a line with no window enabled. CI8 256x256 (pow2, rows [0, 160) used), sampled
 // through one of s_winTlut's IA8 tables: table layerBit * 3 + sel gives 255 where that layer is
 // enabled and the effect bit matches sel (kWinAny: either), else 0; table kWinAll (the backdrop,
-// which no window removes) is 255 everywhere.
-enum { kWinAny = 0, kWinFx = 1, kWinNoFx = 2, kWinAll = 15, kWinTluts = 16 };
+// which no window removes) is 255 everywhere. The backdrop's layer bit 5 is the effect bit itself,
+// so its kWinFx table (16) is "effect on" and its kWinNoFx table (17) never passes.
+enum { kWinAny = 0, kWinFx = 1, kWinNoFx = 2, kWinAll = 15, kWinTluts = 18 };
 static const int kWinTexW = 256, kWinTexH = 256;
 static const u8 kWinTlutSlot = GX_TLUT8;
 static u8 *s_winTex;
@@ -695,16 +696,19 @@ static bool s_backdropValid; // false until first bake
 // GPU drains (GX_DrawDone + GX_InvalidateTexAll), since an earlier queued
 // draw may still read it (or TMEM may still hold it) on hardware. Every
 // GBA frame ends with both (gxGbaRenderFrame), so the pool restarts empty
-// each frame (gxEffectFrameBegin); when it runs out of slots or of its
-// byte budget mid-frame, gxEffectTexLookup / gxUploadEffectTex drain the
-// GPU themselves and reuse the slots from the start. Mid-frame drains are
-// counted as `fxdrain` under -DGBA_GX_STATS.
+// each frame (gxEffectFrameBegin); when it runs out of the frame's slots
+// mid-frame, gxEffectTexLookup drains the GPU itself and reuses the slots
+// from the start. Mid-frame drains are counted as `fxdrain` under
+// -DGBA_GX_STATS. Slots are only (re)allocated before the vidmutex lock
+// (gxEffectReserve), so a failed allocation bails the frame instead of
+// drawing a layer plain.
 // ---------------------------------------------------------------------
 struct GxEffectSlot { GXTexObj texObj; void *texData; u32 cap; u64 key; };
 static const int kEffectSlots = 16;
 static const u32 kEffectPoolBudget = 4u << 20;   // bytes kept across frames before mid-frame drains reuse slots
 static GxEffectSlot s_effectTex[kEffectSlots];
 static int s_effectUsed;   // slots written since the last GPU drain (keys valid below this)
+static int s_effectLimit;  // slots this frame may use (gxEffectReserve: each holds the frame's largest bake)
 static int s_effectCur;    // slot gxUploadEffectTex writes next (set by gxEffectTexLookup)
 static u32 s_effectBytes;  // sum of the slots' caps
 static GXTexObj *s_effectBaked;   // what the last gxUploadEffectTex produced (nullptr: allocation failed)
@@ -732,7 +736,7 @@ static GXTexObj *gxEffectTexLookup(u64 key)
 #ifndef GBA_MUTATE_FXSHARED   // mutation: one shared slot, rebaked per draw with no drain (effx must then differ)
 	for (int i = 0; i < s_effectUsed; ++i)
 		if (s_effectTex[i].key == key) return &s_effectTex[i].texObj;
-	if (s_effectUsed == kEffectSlots) {
+	if (s_effectUsed == s_effectLimit) {
 		GBA_ST_FX(s_gbaStFxDrain);
 		GX_DrawDone();
 		GX_InvalidateTexAll();
@@ -746,35 +750,51 @@ static GXTexObj *gxEffectTexLookup(u64 key)
 	return nullptr;
 }
 
+// Before the lock: makes slots [0, n) each hold `maxNeed` bytes, the largest effect texture this
+// frame bakes, for n = min(distinct keys, slots, budget / maxNeed) (at least 1), so the frame never
+// allocates under the lock. False (the frame bails) when not even slot 0 can be had. The previous
+// frame drained the GPU, so freeing or growing any slot here is safe.
+static bool gxEffectReserve(u32 maxNeed, int keys)
+{
+	if (keys == 0)
+		return true;
+	int n = keys < kEffectSlots ? keys : kEffectSlots;
+	const int fit = (int)(kEffectPoolBudget / maxNeed);
+	if (n > fit) n = fit > 0 ? fit : 1;
+	u32 grow = 0;
+	for (int i = 0; i < n; ++i)
+		if (s_effectTex[i].cap < maxNeed) grow += maxNeed - s_effectTex[i].cap;
+	for (int i = kEffectSlots - 1; i >= n && s_effectBytes + grow > kEffectPoolBudget; --i) {
+		s_effectBytes -= s_effectTex[i].cap;   // drop unused slots kept from earlier frames
+		free(s_effectTex[i].texData); s_effectTex[i].texData = nullptr; s_effectTex[i].cap = 0;
+	}
+	for (int i = 0; i < n; ++i) {
+		GxEffectSlot &sl = s_effectTex[i];
+		if (sl.cap >= maxNeed) continue;
+		s_effectBytes -= sl.cap;
+		free(sl.texData);
+		sl.texData = memalign(32, maxNeed);
+		sl.cap = sl.texData ? maxNeed : 0;
+		s_effectBytes += sl.cap;
+		if (!sl.texData) {
+			if (i == 0) return false;
+			n = i;
+			break;
+		}
+	}
+	s_effectLimit = n;
+	return true;
+}
+
 // Swizzles `linear` (w x h RGB5A3 texels, w/h already multiples of 4) into
 // slot s_effectCur and initializes its GXTexObj with the given wrap mode
-// (result in s_effectBaked).
+// (result in s_effectBaked; gxEffectReserve sized the slot for it).
 static void gxUploadEffectTex(const u16 *linear, int w, int h, u8 wrapMode)
 {
 	u32 needed = (u32)w * h * sizeof(u16);
 	GxEffectSlot *sl = &s_effectTex[s_effectCur];
-	if (needed > sl->cap) {
-		if (s_effectUsed > 0 && s_effectBytes - sl->cap + needed > kEffectPoolBudget) {
-			// over budget: drain and restart at slot 0, dropping every cached key
-			GBA_ST_FX(s_gbaStFxDrain);
-			GX_DrawDone();
-			GX_InvalidateTexAll();
-			u64 key = sl->key;
-			s_effectUsed = 0;
-			s_effectCur = 0;
-			sl = &s_effectTex[0];
-			sl->key = key;
-		}
-		if (needed > sl->cap) {
-			s_effectBytes -= sl->cap;
-			free(sl->texData);
-			sl->texData = memalign(32, needed);
-			sl->cap = sl->texData ? needed : 0;
-			s_effectBytes += sl->cap;
-		}
-	}
 	s_effectBaked = nullptr;
-	if (!sl->texData) return;
+	if (needed > sl->cap) return;   // not reserved (never: the reserve walk mirrors every bake)
 	GBA_ST_FX(s_gbaStFxBake);
 	GXBlockShape blk = gxBlockShape(GXTEXFMT_RGB5A3);
 	gxSwizzle16bpp(linear, (u16 *)sl->texData, blk.texelsWide, blk.texelsTall, w, h);
@@ -909,6 +929,7 @@ bool gxGbaRenderInit()
 	for (int i = 0; i < kEffectSlots; ++i) { s_effectTex[i].texData = nullptr; s_effectTex[i].cap = 0; }
 	s_effectBytes = 0;
 	s_effectUsed = 0;
+	s_effectLimit = 1;
 
 	s_initDone = true;
 	return true;
@@ -2424,6 +2445,100 @@ static inline bool gxObjSpriteBlends(const GxObjDraw &d, const GxBandBlendPlan &
 	return ((bp.target1 >> 4) & 1) || d.semiTransparent;
 }
 
+// The backdrop as a brighten/darken 1st target (BLDCNT bit 5, effect 2/3): composePixel fades it
+// wherever it is the top pixel and the window effect bit is set. EVY 0 is the plain colour.
+static inline GxTexelEffectParams gxBackdropEffect(const GxBandBlendPlan &bp)
+{
+	if (bp.effect < 2 || !((bp.target1 >> 5) & 1) || bp.evy == 0)
+		return kTexelEffectNone;
+	return gxResolveLayerEffect(5, bp);
+}
+
+// The faded backdrop, a 4x4 (one RGB5A3 block) effect slot of the one colour.
+static GXTexObj *gxBackdropEffectTex(const GxTexelEffectParams &fx)
+{
+	const u16 c = gxBgPalColor(0);
+	GXTexObj *t = gxEffectTexLookup(gxEffectKey(6, c, fx));
+	if (t)
+		return t;
+	u16 lin[16];
+	for (int i = 0; i < 16; ++i) lin[i] = gxTexel(c, true, fx);
+	gxUploadEffectTex(lin, 4, 4, GX_CLAMP);
+	return s_effectBaked;
+}
+
+// Over the band's plain backdrop: the faded one where the window effect bit is set (window table 16).
+static void gxDrawBackdropEffect(const GxBandBlendPlan &bp)
+{
+	const GxTexelEffectParams fx = gxBackdropEffect(bp);
+	if (fx.mode == GXTEXEFFECT_NONE)
+		return;
+	GXTexObj *tex = gxBackdropEffectTex(fx);
+	if (!tex)
+		return;
+	s_passLayer = 5;
+	gxForWindowSel(5, true, [&](bool on) {
+		if (on) gxDrawQuad(tex, 0, 0, GBA_SCREEN_W, GBA_SCREEN_H, 0, 0, 1, 1);
+	});
+}
+
+// Before the lock: every effect texture the frame's draw loop can bake (a superset: OBJ bakes are
+// counted per band they overlap, whatever the window), sized and keyed like the bake sites, then
+// gxEffectReserve. False when the pool cannot get memory: the frame bails.
+static bool gxEffectReserveFrame(int mode, bool tiled, u16 dispcnt, int bandCount, const GxBandBlendPlan *blendPlan,
+                                 const int *outStarts, const int *outEnds)
+{
+	u64 keys[kEffectSlots];
+	int nKeys = 0;
+	u32 maxNeed = 0;
+	auto add = [&](u64 key, u32 bytes) {
+		if (bytes > maxNeed) maxNeed = bytes;
+		for (int i = 0; i < nKeys; ++i)
+			if (keys[i] == key) return;
+		if (nKeys < kEffectSlots) keys[nKeys++] = key;
+	};
+	for (int b = 0; b < bandCount; ++b) {
+		const GxGbaBandRegs &r = tiled ? g_gbaBandRegs[b] : g_gbaBandRegs[0];
+		const GxBandBlendPlan &bp = blendPlan[b];
+		const GxTexelEffectParams bfx = gxBackdropEffect(bp);
+		if (bfx.mode != GXTEXEFFECT_NONE)
+			add(gxEffectKey(6, gxBgPalColor(0), bfx), 4 * 4 * sizeof(u16));
+		if (tiled) {
+			for (int bg = 0; bg < 4; ++bg) {
+				if (!((r.dispcnt >> (8 + bg)) & 1)) continue;
+				if (mode == 1 && bg == 3) continue;
+				if (mode == 2 && (bg == 0 || bg == 1)) continue;
+				const GxTexelEffectParams fx = gxResolveLayerEffect(bg, bp);
+				if (fx.mode == GXTEXEFFECT_NONE) continue;
+				const bool affineCapable = (mode == 2) ? (bg == 2 || bg == 3) : (mode == 1 ? bg == 2 : false);
+				if (affineCapable) {
+					const u16 cnt = r.bgcnt[bg];
+					const int mapPx = (16 << ((cnt >> 14) & 3)) * 8;
+					const int bufPx = ((cnt >> 13) & 1) ? mapPx : gxAffineBufDim(mapPx);
+					add(gxEffectKey(bg, cnt, fx), (u32)bufPx * bufPx * sizeof(u16));
+				} else {
+					const u16 cnt = T1ReadWord(MMU.GBA_IOREG, IO_BG0CNT + bg * 2);
+					const GxBgLayout li = gxBgLayoutFromCnt(cnt);
+					add(gxEffectKey(bg, cnt, fx), (u32)li.mapWtiles * 8 * li.mapHtiles * 8 * sizeof(u16));
+				}
+			}
+		} else if ((dispcnt >> 10) & 1) {
+			const GxTexelEffectParams fx = gxResolveLayerEffect(2, bp);
+			if (fx.mode != GXTEXEFFECT_NONE)
+				add(gxEffectKey(4, dispcnt, fx), GBA_SCREEN_W * GBA_SCREEN_H * sizeof(u16));
+		}
+		if ((((tiled ? r.dispcnt : dispcnt) >> 12) & 1)) {
+			for (int i = 0; i < s_objDrawCount; ++i) {
+				const GxObjDraw &d = s_objDraws[i];
+				if (d.y >= outEnds[b] || d.y + d.boxH <= outStarts[b] || !gxObjSpriteBlends(d, bp)) continue;
+				const GxTexelEffectParams fx = { GXTEXEFFECT_ALPHA, bp.eva, 0 };
+				add(gxEffectKey(8 + d.oamIndex, dispcnt & 0x40, fx), (u32)gxObjBufDim(d.texW) * gxObjBufDim(d.texH) * sizeof(u16));
+			}
+		}
+	}
+	return gxEffectReserve(maxNeed, nKeys);
+}
+
 // ---------------------------------------------------------------------
 // Windows (WIN0/WIN1): draws one layer's slice of one band through the
 // per-line window texture (gxForWindowSel) -- see gx_gba_render.h's
@@ -2619,14 +2734,14 @@ bool gxGbaRenderReady()
 #ifdef GBA_GX_STATS
 #include "../harness/harness_profile.h"
 // -DGBA_GX_STATS: per-frame outcome counters (bail reason / handled / composed), emitted every 60 frames
-static u32 s_gbaStBail[13], s_gbaStFrames;
-static const char *const kGbaStName[13] = { "sw", "lazy", "objwin", "mosaic", "mode", "affsz", "alpha", "handled", "fblank", "init", "alpha2l", "composed", "bandovf" };
+static u32 s_gbaStBail[14], s_gbaStFrames;
+static const char *const kGbaStName[14] = { "sw", "lazy", "objwin", "mosaic", "mode", "affsz", "alpha", "handled", "fblank", "init", "alpha2l", "composed", "bandovf", "fxmem" };
 static bool gxGbaStat(int k, bool r)
 {
 	++s_gbaStBail[k];
 	if ((++s_gbaStFrames % 60) == 0) {
 		char buf[256]; int n = 0;
-		for (int i = 0; i < 13; ++i) n += snprintf(buf + n, sizeof(buf) - n, " %s=%u", kGbaStName[i], (unsigned)s_gbaStBail[i]);
+		for (int i = 0; i < 14; ++i) n += snprintf(buf + n, sizeof(buf) - n, " %s=%u", kGbaStName[i], (unsigned)s_gbaStBail[i]);
 		harness_profile_emitf("gbagx n=%u%s bld=%04x alpha=%04x act=%03x dc=%04x objs=%d fxbake=%u fxdrain=%u", (unsigned)s_gbaStFrames, buf,
 		                      (unsigned)g_gbaStLastBld[0], (unsigned)g_gbaStLastBld[1], (unsigned)g_gbaStLastBld[2], (unsigned)g_gbaStLastBld[3], s_objDrawCount,
 		                      (unsigned)s_gbaStFxBake, (unsigned)s_gbaStFxDrain);
@@ -2781,6 +2896,10 @@ bool gxGbaRenderFrame()
 	// gates instead of this aggregate.
 	bool dirty = g_gbaFramePlan.vram.anyDirty() || g_gbaFramePlan.palette.anyDirty();
 
+	// Effect textures: every slot the frame may bake into is allocated now, not under the lock.
+	if (!gxEffectReserveFrame(mode, tiled, dispcnt, bandCount, blendPlan, outStarts, outEnds))
+		GBA_ST(13, false);
+
 	// ---- GX sequence, under vidmutex (task 12) --------------------------
 	// draw_thread (main.cpp) shares this GX FIFO from another LWP thread and
 	// only re-loads its position matrix per frame; viewport/scissor/projection/
@@ -2899,6 +3018,8 @@ bool gxGbaRenderFrame()
 					gxWinTlut(kWinAll);
 					gxDrawQuad(&s_backdropTexObj, 0, 0, GBA_SCREEN_W, GBA_SCREEN_H, 0, 0, 1, 1);
 				}
+				if (pass == kPassTop)
+					gxDrawBackdropEffect(bp);
 				for (int prio = 3; prio >= 0; --prio) {
 					for (int bg = 3; bg >= 0; --bg) {
 						if (!((r.dispcnt >> (8 + bg)) & 1)) continue;
@@ -2938,6 +3059,8 @@ bool gxGbaRenderFrame()
 			s_passL = L; s_passObjAll = compose && composeObjAll[0]; s_passT2 = bp.target2; s_passFx = true;
 			gxWinBand(0, GBA_SCREEN_H);
 			GX_SetScissor(0, 0, GBA_SCREEN_W, GBA_SCREEN_H);
+			if (pass == kPassTop)
+				gxDrawBackdropEffect(bp);
 
 			if (bmpOn && (s_bmpValid || s_bmpValidCI) && !(underStack && L == 2)) {
 				GxTexelEffectParams fx = gxResolveLayerEffect(2, bp); // bitmap BG2 == layer bit 2

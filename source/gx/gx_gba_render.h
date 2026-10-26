@@ -110,6 +110,13 @@
     covered by the same precondition check, treating each such sprite as
     an implicit extra 1st-target layer for that computation.
 
+    The backdrop as a brighten/darken 1st target (BLDCNT bit 5, the usual
+    fade to black/white): each band draws a 4x4 effect slot of the faded
+    colour over the plain backdrop, through window table 16 (effect bit
+    set) when windows are on (gxDrawBackdropEffect). Effect slots are
+    allocated before the vidmutex lock (gxEffectReserveFrame); a failed
+    allocation bails the frame (`fxmem`).
+
     Exact compose (a frame whose precondition fails, e.g. Minish Cap's
     title: EVA+EVB = 18 and BG2/OBJ/backdrop not 2nd targets under the
     BG0 light rays): the frame is drawn in four passes, each EFB-copied
