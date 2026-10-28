@@ -897,9 +897,10 @@ static const u8 kFxTlutSlot = GX_TLUT9;                                         
 // loads its TLUT into kFxTlutSlot just before the layer's draws (gxFxTlutLoad) and samples the plane
 // through s_fxCiTexObj, a CI8 texture object over the plane's data naming that slot.
 
-// Loads the effect TLUT for `key` into kFxTlutSlot, building it with build(u16 *tlut) on a miss.
+// Loads the effect TLUT for `key` into `slot` (`entries` long), building it with build(u16 *tlut) on
+// a miss. OBJ fade TLUTs (gxDrawObjLayerWindowed) go into kObjTlutSlot, which every sprite draw reloads.
 template <class Build>
-static void gxFxTlutLoad(u64 key, Build build)
+static void gxFxTlutLoad(u64 key, Build build, u8 slot = kFxTlutSlot, int entries = 256)
 {
 	int i = 0;
 	while (i < s_fxTlutUsed && s_fxTlutKey[i] != key) ++i;
@@ -913,13 +914,13 @@ static void gxFxTlutLoad(u64 key, Build build)
 		}
 		u16 *t = s_fxTlutData + i * 256;
 		build(t);
-		DCFlushRange(t, 256 * sizeof(u16));
-		GX_InitTlutObj(&s_fxTlutObj[i], t, GX_TL_RGB5A3, 256);
+		DCFlushRange(t, entries * sizeof(u16));
+		GX_InitTlutObj(&s_fxTlutObj[i], t, GX_TL_RGB5A3, entries);
 		s_fxTlutKey[i] = key;
 		++s_fxTlutUsed;
 		GBA_ST_FX(s_gbaStFxTlut);
 	}
-	GX_LoadTlut(&s_fxTlutObj[i], kFxTlutSlot);
+	GX_LoadTlut(&s_fxTlutObj[i], slot);
 }
 
 // s_fxCiTexObj over a CI8 plane, sampled through kFxTlutSlot.
@@ -2565,12 +2566,30 @@ static void gxDrawBitmapLayerWindowed(int mode, GXTexObj *baseTex, GXTexObj *eff
 	});
 }
 
-// OBJ layer for one priority tier of one band. Sprites never draw an effect texture: an OBJ alpha
-// 1st target (BLDCNT's OBJ bit, or a semi-transparent sprite, which forces alpha) always fails the
-// single pass's precondition, so such frames compose (gxComputeBandBlendPlan), and brighten/darken
-// is not applied to OBJ on GX (gba-perf follow-up 7): a band where it would show bails (`objfade`).
-static void gxDrawObjLayerWindowed(int prio, int y0, int y1)
+// The faded TLUT of a sprite (BLDCNT OBJ 1st target, effect 2/3) into kObjTlutSlot: the plain TLUT's
+// entries through gxTexel's fade (entry 0 transparent), so the sprite's CI4/CI8 texture draws faded.
+// Keyed by (4bpp palette / 8bpp, effect, EVY): sprites sharing a palette share it.
+static void gxObjFxTlutLoad(const GxObjTexSlot &slot, const GxTexelEffectParams &fx)
 {
+	const int base = slot.colorMode ? 0 : slot.palNum * 16, n = slot.colorMode ? 256 : 16;
+	gxFxTlutLoad(gxEffectKey(0x20 + (slot.colorMode ? 16 : slot.palNum), 0, fx), [&](u16 *t) {
+		for (int e = 0; e < n; ++e)
+			t[e] = gxTexel(gxObjPalColor(base + e), e != 0, fx);
+	}, kObjTlutSlot, n);
+}
+
+// OBJ layer for one priority tier of one band. Sprites never draw an alpha effect: an OBJ alpha
+// 1st target (BLDCNT's OBJ bit, or a semi-transparent sprite, which forces alpha) always fails the
+// single pass's precondition, so such frames compose (gxComputeBandBlendPlan). Brighten/darken of
+// an OBJ 1st target draws the top pass's effect-bit pixels through a faded TLUT (gxObjFxTlutLoad),
+// except a semi-transparent sprite on a composing semiBlend band: it draws plain, and gxComposeAlpha
+// blends it where a 2nd target lies under it and fades it elsewhere (composePixel blends a semi OBJ
+// over a 2nd target unfaded).
+static void gxDrawObjLayerWindowed(int prio, int y0, int y1, const GxBandBlendPlan &bp)
+{
+	GxTexelEffectParams fx = kTexelEffectNone;
+	if (s_pass == kPassTop && bp.effect >= 2 && bp.evy > 0)
+		fx = gxResolveLayerEffect(4, bp);
 	// Highest OAM index first: within a priority tier the lowest index is in front (renderObjLine
 	// keeps the first opaque sprite unless a later one has a strictly better priority).
 	for (int i = s_objDrawCount - 1; i >= 0; --i) {
@@ -2580,12 +2599,20 @@ static void gxDrawObjLayerWindowed(int prio, int y0, int y1)
 
 		GxObjTexSlot &slot = s_objTex[d.oamIndex];
 		s_passObjSemi = d.semiTransparent;
-		gxForWindowSel(4, false, [&](bool) {
+#ifndef GBA_MUTATE_OBJFADE   // mutation: sprites never fade (objfade must then differ)
+		const bool fade = fx.mode != GXTEXEFFECT_NONE && !(d.semiTransparent && bp.semiBlend && s_cmp);
+#else
+		const bool fade = false;
+#endif
+		gxForWindowSel(4, fade, [&](bool on) {
 			// reload the shared OBJ TLUT slot from this sprite's own tlutData immediately before
 			// binding its texture -- every persistent-cache OBJ draw does this (not just on a
 			// rebake), since another sprite's draw in between may have overwritten kObjTlutSlot's
 			// TMEM contents with a different sprite's palette. See GxObjTexSlot's comment.
-			GX_LoadTlut(&slot.tlutObj, kObjTlutSlot);
+			if (fade && on)
+				gxObjFxTlutLoad(slot, fx);
+			else
+				GX_LoadTlut(&slot.tlutObj, kObjTlutSlot);
 			gxDrawOneObj(d, &slot.texObj, (f32)slot.bufW, (f32)slot.bufH);
 		});
 	}
@@ -2648,7 +2675,9 @@ static int __attribute__((noinline)) gxMosaicPlan(int mode, bool tiled, int band
 // code (Z8 copy, see gxCmpCode) is a BLDCNT 1st target with the window effect bit set, over a 2nd
 // target (the under mask), becomes the GBATEK blend of top and under (composePixel's effect-1 branch);
 // in every band, so does a semi-transparent sprite over a 2nd target, effect bit or not (the top pass
-// draws sprites plain and the under pass draws no effect, so neither colour is faded, as composePixel). A backdrop top never blends (nothing lies under it; the
+// draws sprites plain and the under pass draws no effect, so neither colour is faded, as composePixel);
+// one not over a 2nd target is faded here in a brighten/darken band with BLDCNT's OBJ bit and the
+// effect bit (the top pass draws it plain there, see gxDrawObjLayerWindowed). A backdrop top never blends (nothing lies under it; the
 // under copies are not drawn there). The blended pixels are written back into s_copyBackBuf too,
 // which the direct present shows. Reads the copies in their tiled layouts (RGB5A3 4x4, Z8/R8 8x4).
 // Rows above yMin are CPU output (gbaPpuLazyCpuRows) and are left alone.
@@ -2670,7 +2699,17 @@ static void gxComposeAlpha(const GxBandBlendPlan *bp, int bands, const int *y0s,
 #ifdef GBA_MUTATE_CMPSEMI   // mutation: semi-transparent sprites don't force alpha (alpha2 must then differ)
 		for (int c = kCmpObjCode0; c < 24; ++c) blends[c] = (c & 2) && ((bp[b].target1 >> 4) & 1);
 #endif
-		const int eva = bp[b].eva, evb = bp[b].evb;
+		// fades[code]: a semi-transparent sprite with the effect bit not over a 2nd target, in a
+		// brighten/darken band with BLDCNT's OBJ 1st-target bit (drawn plain, see gxDrawObjLayerWindowed)
+		bool fades[24];
+		const bool objFade = bp[b].effect >= 2 && ((bp[b].target1 >> 4) & 1) && bp[b].evy > 0;
+		for (int c = 0; c < 24; ++c)
+			fades[c] = objFade && c >= kCmpObjCode0 && (c & 3) == 3;
+#ifdef GBA_MUTATE_OBJFADE
+		for (int c = 0; c < 24; ++c) fades[c] = false;
+#endif
+		const int eva = bp[b].eva, evb = bp[b].evb, evy = bp[b].evy;
+		const bool toWhite = bp[b].effect == 2;
 		for (int y = y0s[b] > yMin ? y0s[b] : yMin; y < y1s[b]; ++y) {
 			const u8 *mzRow = mz + (y >> 2) * (GBA_SCREEN_W / 8) * 32 + (y & 3) * 8;
 			const u8 *mbRow = mb + (y >> 2) * (GBA_SCREEN_W / 8) * 32 + (y & 3) * 8;
@@ -2679,10 +2718,13 @@ static void gxComposeAlpha(const GxBandBlendPlan *bp, int bands, const int *y0s,
 			for (int x = 0; x < GBA_SCREEN_W; ++x) {
 				const int i8 = (x >> 3) * 32 + (x & 7);
 				const int code = mzRow[i8] >> 2;
-				if (!(mbRow[i8] & 0x80) || code >= 24 || !blends[code])
+				if (code >= 24)
+					continue;
+				const bool blend = (mbRow[i8] & 0x80) && blends[code];
+				if (!blend && !fades[code])
 					continue;
 				const int i16 = row16 + (x >> 2) * 16 + (x & 3);
-				const u16 c = gxBlendAlpha(dst[x], gxRgb5a3ToGbaBgr555(under[i16]), eva, evb);
+				const u16 c = blend ? gxBlendAlpha(dst[x], gxRgb5a3ToGbaBgr555(under[i16]), eva, evb) : gxBlendFade(dst[x], evy, toWhite);
 				dst[x] = c;
 				top[i16] = gxOpaqueTexel(c);
 			}
@@ -2957,17 +2999,6 @@ bool gxGbaRenderFrame()
 			blendPlan[b].alphaNativeOk = false;
 	}
 
-	// Brighten/darken of an OBJ 1st target is not drawn on GX (sprites always draw plain, see
-	// gxDrawObjLayerWindowed): bail wherever a drawn sprite meets such a band.
-	for (int b = 0; b < bandCount; ++b) {
-		const GxBandBlendPlan &bp = blendPlan[b];
-		if (bp.effect < 2 || !((bp.target1 >> 4) & 1) || !((s_bandRegs[b].dispcnt >> 12) & 1))
-			continue;
-		for (int i = 0; i < s_objDrawCount; ++i)
-			if (s_objDraws[i].y < outEnds[b] && s_objDraws[i].y + s_objDraws[i].boxH > outStarts[b])
-				GBA_ST(14, false);
-	}
-
 	// Mosaic (see gxMosaicPlan)
 	int mosaicBgs = gxMosaicPlan(mode, tiled, bandCount, blendPlan);
 	if (mosaicBgs < 0)
@@ -3153,7 +3184,7 @@ bool gxGbaRenderFrame()
 					}
 					if ((r.dispcnt >> 12) & 1) {
 						s_passLayer = 4;
-						gxDrawObjLayerWindowed(prio, outStarts[b], outEnds[b]);
+						gxDrawObjLayerWindowed(prio, outStarts[b], outEnds[b], bp);
 					}
 				}
 			}
@@ -3203,7 +3234,7 @@ bool gxGbaRenderFrame()
 					}
 					if ((r.dispcnt >> 12) & 1) {
 						s_passLayer = 4;
-						gxDrawObjLayerWindowed(prio, outStarts[b], outEnds[b]);
+						gxDrawObjLayerWindowed(prio, outStarts[b], outEnds[b], bp);
 					}
 				}
 			}

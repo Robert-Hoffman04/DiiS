@@ -119,6 +119,15 @@
     allocated before the vidmutex lock (gxEffectReserveFrame); a failed
     allocation bails the frame (`fxmem`).
 
+    A sprite as a brighten/darken 1st target (BLDCNT bit 4) draws its
+    effect-bit pixels in the top pass through a faded copy of its TLUT
+    (gxObjFxTlutLoad: an effect-TLUT pool entry per 4bpp palette / 8bpp,
+    effect and EVY, loaded into the shared OBJ TLUT slot). A semi-
+    transparent sprite on a composing band that may blend (semiBlend,
+    below) draws plain instead: gxComposeAlpha blends it where a 2nd
+    target lies under it and fades it on the CPU elsewhere, as
+    composePixel (the blend takes the unfaded colour).
+
     Exact compose (a frame whose precondition fails, e.g. Minish Cap's
     title: EVA+EVB = 18 and BG2/OBJ/backdrop not 2nd targets under the
     BG0 light rays): the frame is drawn in three passes, each EFB-copied
