@@ -148,8 +148,9 @@
     lines with equal blend registers and draws every run as a band of its
     own (s_bandRegs): its own blend plan, effect textures / TLUTs (keyed
     per effect and EVY, so a BLDY ramp needs at most 17 per layer),
-    backdrop fade, scissor and compose table. Bitmap modes, which draw one
-    register band, are split into blend runs the same way.
+    backdrop fade, scissor and compose table. Bitmap modes use the same
+    register bands (BG2 enable and BG2CNT priority per band; the bitmap
+    draws between the OBJ tiers by that priority, as a tiled BG does).
     A CI8 layer (text BG, affine BG drawn from its frame plane, mode-4
     bitmap) takes its effect through a 256-entry effect TLUT over the
     persistent plane instead of a baked effect texture (gxFxTlutLoad): the

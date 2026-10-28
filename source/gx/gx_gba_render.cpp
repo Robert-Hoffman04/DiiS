@@ -24,7 +24,7 @@ GxGbaBlendLine g_gbaBlendLines[GX_GBA_LINES];
 GxGbaWinLine g_gbaWinLines[GX_GBA_LINES];
 GxGbaScrollLine g_gbaScrollLines[GX_GBA_LINES];
 GxGbaAffLine g_gbaAffLines[GX_GBA_LINES];
-// The frame's draw bands: each register band (g_gbaBandRegs; the one band 0 in the bitmap modes) split
+// The frame's draw bands: each register band (g_gbaBandRegs, in every mode) split
 // into runs of lines with equal blend registers (g_gbaBlendLines), with those filled in (gxSplitBlendRuns).
 // Every draw-side band index (blend plan, effect reserve, mosaic, layer draws, compose) is into this.
 static GxGbaBandRegs s_bandRegs[GX_GBA_LINES];
@@ -2593,7 +2593,7 @@ static bool gxEffectReserveFrame(int mode, bool tiled, u16 dispcnt, int bandCoun
 					add(gxEffectKey(bg, cnt, fx), (u32)li.mapWtiles * 8 * li.mapHtiles * 8 * sizeof(u16));
 				}
 			}
-		} else if ((dispcnt >> 10) & 1) {
+		} else if ((r.dispcnt >> 10) & 1) {
 			const GxTexelEffectParams fx = gxResolveLayerEffect(2, bp);
 			if (fx.mode != GXTEXEFFECT_NONE && mode != 4)
 				add(gxEffectKey(4, dispcnt, fx), GBA_SCREEN_W * GBA_SCREEN_H * sizeof(u16));
@@ -2682,16 +2682,14 @@ static inline u16 gxBlendAlpha(u16 c1, u16 c2, int eva, int evb)
 // Mosaic (see gxBuildMosaicTex): returns the BGs that draw from their per-line mosaic texture
 // (text BGs without a texel effect), or -1 to bail: affine / bitmap BG mosaic, a mosaic'd BG with a
 // texel effect, a visible sprite with the OBJ mosaic bit while an OBJ mosaic size is set, or no
-// memory. Every recorded band is checked, also in the bitmap modes (which draw band 0's state only).
+// memory. Every draw band is checked, also in the bitmap modes.
 // Kept out of line: inlined into gxGbaRenderFrame it cost Minish ~0.3 ms/frame (Dolphin) in codegen.
 static int __attribute__((noinline)) gxMosaicPlan(int mode, bool tiled, int bandCount, const GxBandBlendPlan *blendPlan)
 {
-	int mS[GxBandTracker::kMaxBands], mE[GxBandTracker::kMaxBands];
-	const int nb = tiled ? bandCount : g_gbaFramePlan.bands.finalize(GBA_SCREEN_H, mS, mE);
 	int bgs = 0;
 	bool objMos = false;
-	for (int b = 0; b < nb; ++b) {
-		const GxGbaBandRegs &r = tiled ? s_bandRegs[b] : g_gbaBandRegs[b];
+	for (int b = 0; b < bandCount; ++b) {
+		const GxGbaBandRegs &r = s_bandRegs[b];
 		if (r.mosaic & 0xFF00) objMos = true;
 		if (!(r.mosaic & 0xFF)) continue;
 		for (int bg = 0; bg < 4; ++bg) {
@@ -2813,11 +2811,11 @@ static bool gxGbaStat(int k, bool r)
 
 // Splits register bands [rs[i], re[i]) into the draw bands s_bandRegs / outS / outE at every line whose
 // blend registers (the bits the CPU reads) differ from the line above. At most one band per line.
-static int gxSplitBlendRuns(bool tiled, int regBands, const int *rs, const int *re, int *outS, int *outE)
+static int gxSplitBlendRuns(int regBands, const int *rs, const int *re, int *outS, int *outE)
 {
 	int n = 0;
 	for (int b = 0; b < regBands; ++b) {
-		const GxGbaBandRegs &src = g_gbaBandRegs[tiled ? b : 0];
+		const GxGbaBandRegs &src = g_gbaBandRegs[b];
 		for (int y = rs[b]; y < re[b] && n < GX_GBA_LINES;) {
 			const GxGbaBlendLine &bl = g_gbaBlendLines[y];
 			int e = y + 1;
@@ -2909,20 +2907,14 @@ bool gxGbaRenderFrame()
 	if (!gxWinPrepare())
 		GBA_ST(9, false);
 
-	// Draw bands: the register bands (bitmap modes: one, band 0's registers) split into blend runs.
+	// Draw bands: the register bands (bitmap modes too: BG2 enable / BG2CNT priority per band) split
+	// into blend runs.
 	static int outStarts[GX_GBA_LINES], outEnds[GX_GBA_LINES];
 	int bandCount;
 	{
 		int rs[GxBandTracker::kMaxBands], re[GxBandTracker::kMaxBands];
-		int regBands;
-		if (tiled) {
-			regBands = g_gbaFramePlan.bands.finalize(GBA_SCREEN_H, rs, re);
-		} else {
-			regBands = 1;
-			rs[0] = 0;
-			re[0] = GBA_SCREEN_H;
-		}
-		bandCount = gxSplitBlendRuns(tiled, regBands, rs, re, outStarts, outEnds);
+		const int regBands = g_gbaFramePlan.bands.finalize(GBA_SCREEN_H, rs, re);
+		bandCount = gxSplitBlendRuns(regBands, rs, re, outStarts, outEnds);
 	}
 
 	// Blend precondition (see gx_gba_render.h's "Blend" section /
@@ -2969,7 +2961,7 @@ bool gxGbaRenderFrame()
 	// gxDrawObjLayerWindowed): bail wherever a drawn sprite meets such a band.
 	for (int b = 0; b < bandCount; ++b) {
 		const GxBandBlendPlan &bp = blendPlan[b];
-		if (bp.effect < 2 || !((bp.target1 >> 4) & 1) || !(((tiled ? s_bandRegs[b].dispcnt : dispcnt) >> 12) & 1))
+		if (bp.effect < 2 || !((bp.target1 >> 4) & 1) || !((s_bandRegs[b].dispcnt >> 12) & 1))
 			continue;
 		for (int i = 0; i < s_objDrawCount; ++i)
 			if (s_objDraws[i].y < outEnds[b] && s_objDraws[i].y + s_objDraws[i].boxH > outStarts[b])
@@ -3034,7 +3026,9 @@ bool gxGbaRenderFrame()
 			gxBakeObjTexture(dispcnt, d);
 	}
 
-	const bool bmpOn = (dispcnt >> 10) & 1;
+	bool bmpOn = false;   // some band enables the bitmap (BG2)
+	for (int b = 0; b < bandCount && !tiled; ++b)
+		bmpOn |= (s_bandRegs[b].dispcnt >> 10) & 1;
 	if (tiled) {
 		// per-BG-plane re-bake gate, replacing
 		// the old `if (dirty) { bake all 4 enabled planes }` block -- each
@@ -3062,7 +3056,7 @@ bool gxGbaRenderFrame()
 		}
 	} else {
 		// Item 21: a bitmap layer is only drawn (and baked) while DISPCNT
-		// BG2 is enabled (the CPU's sampler gates on bit10 the same way).
+		// BG2 is enabled on some band (the CPU's sampler gates on bit10 per line).
 		// Re-bake when there is no cache for THIS mode/page (a dirty write
 		// while another mode / BG2-off dropped it, or a mode/page switch
 		// with no VRAM write) or on any dirty write.
@@ -3165,8 +3159,8 @@ bool gxGbaRenderFrame()
 				}
 			}
 		} else {
-			// band 0's registers throughout; one band per blend run
 			for (int b = 0; b < bandCount; ++b) {
+				const GxGbaBandRegs &r = s_bandRegs[b];
 				const GxBandBlendPlan &bp = blendPlan[b];
 				s_passT2 = bp.target2; s_passFx = true;
 				gxWinBand(outStarts[b], outEnds[b]);
@@ -3179,31 +3173,39 @@ bool gxGbaRenderFrame()
 				if (pass == kPassTop)
 					gxDrawBackdropEffect(bp);
 
-				if (bmpOn && (s_bmpValid || s_bmpValidCI)) {
-					GxTexelEffectParams fx = gxResolveLayerEffect(2, bp); // bitmap BG2 == layer bit 2
-					GXTexObj *effTex = nullptr;
-					if (fx.mode != GXTEXEFFECT_NONE && pass == kPassTop && mode == 4 && s_bmpValidCI) {
-						gxFxTlutForRule(2, fx);
-						effTex = gxFxCiTex(s_bmpTexDataCI, GBA_SCREEN_W, GBA_SCREEN_H, GX_CLAMP);
-					} else if (fx.mode != GXTEXEFFECT_NONE && pass == kPassTop) {
-						effTex = gxEffectTexLookup(gxEffectKey(4, dispcnt, fx));
-						if (!effTex) {
-							gxBakeBitmapMode(mode, dispcnt, fx, true);
-							effTex = s_effectBaked;
+				// the bitmap is BG2 at the band's BG2CNT priority: the OBJ tiers behind it first, a tied
+				// tier after it (an OBJ wins over a BG of the same priority), as in the tiled loop
+#ifndef GBA_MUTATE_BMPPRIO   // mutation: bitmap under every OBJ tier (bmpprio must then differ)
+				const int bmpPrio = r.bgcnt[2] & 3;
+#else
+				const int bmpPrio = 3;
+#endif
+				for (int prio = 3; prio >= 0; --prio) {
+					if (prio == bmpPrio && ((r.dispcnt >> 10) & 1) && (s_bmpValid || s_bmpValidCI)) {
+						GxTexelEffectParams fx = gxResolveLayerEffect(2, bp); // bitmap BG2 == layer bit 2
+						GXTexObj *effTex = nullptr;
+						if (fx.mode != GXTEXEFFECT_NONE && pass == kPassTop && mode == 4 && s_bmpValidCI) {
+							gxFxTlutForRule(2, fx);
+							effTex = gxFxCiTex(s_bmpTexDataCI, GBA_SCREEN_W, GBA_SCREEN_H, GX_CLAMP);
+						} else if (fx.mode != GXTEXEFFECT_NONE && pass == kPassTop) {
+							effTex = gxEffectTexLookup(gxEffectKey(4, dispcnt, fx));
+							if (!effTex) {
+								gxBakeBitmapMode(mode, dispcnt, fx, true);
+								effTex = s_effectBaked;
+							}
 						}
+						// mode 4's CI8 texture object
+						// (s_bmpTexObjCI) already has its TLUT permanently dedicated
+						// (kBmpTlutSlot, reloaded only when gxBakeBitmapMode() actually
+						// rebakes it) -- no per-draw GX_LoadTlut needed here, unlike OBJ.
+						GXTexObj *baseTex = (mode == 4 && s_bmpValidCI) ? &s_bmpTexObjCI : &s_bmpTexObj;
+						s_passLayer = 2;
+						gxDrawBitmapLayerWindowed(mode, baseTex, effTex);
 					}
-					// mode 4's CI8 texture object
-					// (s_bmpTexObjCI) already has its TLUT permanently dedicated
-					// (kBmpTlutSlot, reloaded only when gxBakeBitmapMode() actually
-					// rebakes it) -- no per-draw GX_LoadTlut needed here, unlike OBJ.
-					GXTexObj *baseTex = (mode == 4 && s_bmpValidCI) ? &s_bmpTexObjCI : &s_bmpTexObj;
-					s_passLayer = 2;
-					gxDrawBitmapLayerWindowed(mode, baseTex, effTex);
-				}
-				if ((dispcnt >> 12) & 1) {
-					s_passLayer = 4;
-					for (int prio = 3; prio >= 0; --prio)
+					if ((r.dispcnt >> 12) & 1) {
+						s_passLayer = 4;
 						gxDrawObjLayerWindowed(prio, outStarts[b], outEnds[b]);
+					}
 				}
 			}
 		}
