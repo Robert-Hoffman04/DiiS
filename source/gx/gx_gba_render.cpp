@@ -46,6 +46,28 @@ static inline u32 gxVramAddr(u32 addr)
 	return m;
 }
 
+// gba_ppu.cpp's objTexelAddr (see there): VRAM offset of OBJ texel (texx, texy). The tile number
+// counts 32-byte units in both depths; 2D mapping is a 32x32 slot grid whose rows wrap; the address
+// wraps within OBJ VRAM.
+static inline u32 gxObjTexelAddr(bool oneDim, bool colorMode, int tileNum, int w, int texx, int texy)
+{
+	const int tileX = texx >> 3, tileY = texy >> 3, subx = texx & 7, suby = texy & 7;
+	const u32 xb = colorMode ? tileX * 64 + subx : tileX * 32 + subx / 2;
+	const u32 yb = colorMode ? suby * 8 : suby * 4;
+	u32 off;
+#ifndef GBA_MUTATE_OBJTILE8   // mutation: 8bpp tile number in 64-byte units, no 2D row wrap (objtile8 must differ)
+	if (oneDim) {
+		off = (u32)tileNum * 32 + tileY * (w / 8) * (colorMode ? 64 : 32) + xb + yb;
+	} else {
+		const u32 cb = (u32)(tileNum & ~(int)colorMode) * 32;
+		off = (cb & 0x7C00) + tileY * 0x400 + ((cb + xb) & 0x3FF) + yb;
+	}
+#else
+	off = oneDim ? ((u32)tileNum + tileY * (w / 8)) * (colorMode ? 64 : 32) + xb + yb : ((u32)tileNum + tileY * 32) * 32 + xb + yb;
+#endif
+	return 0x10000 + (off & 0x7FFF);
+}
+
 // RGB5A3 -> GBA-native BGR555 (GBA_screen's documented layout, gba_ppu.h).
 // Exact inverse of gx_color.h's gxPackRGB5A3Opaque/Alpha given the same
 // GxRgb5 field convention (r = NDS bits0-4 etc.) -- see that file for why
@@ -258,15 +280,16 @@ static void gxWinObjLine(int line, const GxGbaWinLine &w, u8 *row, u8 b)
 {
 	if (!(w.objDc & 0x1000)) return;   // OBJ disabled: no window sprites either
 	const bool oneDim = (w.objDc >> 6) & 1;
+	const bool bitmap = (w.objDc & 7) >= 3;   // modes 3-5: sprites with a tile number below 512 are not drawn
 	int mosH = ((w.mosaic >> 8) & 0xF) + 1, mosV = ((w.mosaic >> 12) & 0xF) + 1;
 #ifdef GBA_MUTATE_OBJWIN   // mutation: no OBJ mosaic V snap (objwin must then differ)
 	mosV = 1;
 #endif
 	for (int i = 0; i < s_winObjCount; ++i) {
 		const GxWinObj &o = s_winObjs[i];
+		if (bitmap && o.tileNum < 512) continue;
 		const int rowInBox = line - o.y;
 		if (rowInBox < 0 || rowInBox >= o.boxH) continue;
-		const int tileBytes = o.colorMode ? 64 : 32;
 		for (int col = 0; col < o.boxW; ++col) {
 			const int sx = o.x + col;
 			if (sx < 0 || sx >= GBA_SCREEN_W) continue;
@@ -289,19 +312,8 @@ static void gxWinObjLine(int line, const GxGbaWinLine &w, u8 *row, u8 b)
 				texx = o.hflip ? (o.w - 1 - sampleCol) : sampleCol;
 				texy = o.vflip ? (o.h - 1 - sampleRow) : sampleRow;
 			}
-			const int tileX = texx >> 3, tileY = texy >> 3, subx = texx & 7, suby = texy & 7;
-			u32 addr;
-			if (oneDim)
-				addr = 0x10000 + (o.tileNum + tileY * (o.w / 8) + tileX) * tileBytes;
-			else
-				addr = 0x10000 + (o.tileNum + tileY * 32 + tileX * (o.colorMode ? 2 : 1)) * 32;
-			u8 idx;
-			if (!o.colorMode) {
-				const u8 v = T1ReadByte(MMU.GBA_VRAM, gxVramAddr(addr + suby * 4 + subx / 2));
-				idx = (subx & 1) ? (v >> 4) : (v & 0xF);
-			} else {
-				idx = T1ReadByte(MMU.GBA_VRAM, gxVramAddr(addr + suby * 8 + subx));
-			}
+			const u8 v = T1ReadByte(MMU.GBA_VRAM, gxObjTexelAddr(oneDim, o.colorMode, o.tileNum, o.w, texx, texy));
+			const u8 idx = o.colorMode ? v : (texx & 1) ? (v >> 4) : (v & 0xF);
 			if (idx) row[sx] = b;
 		}
 	}
@@ -1391,6 +1403,7 @@ static bool gxCollectVisibleObj(u16 dispcnt)
 		if (!affine && doubleOrDisable) continue; // OBJ-disable bit
 		int objMode = (a0 >> 10) & 3;
 		if (objMode == 2) continue; // OBJ-window entries don't draw pixels
+		if ((dispcnt & 7) >= 3 && (a2 & 0x3FF) < 512) continue; // bitmap modes: not drawn (renderObjLine)
 		int shape = (a0 >> 14) & 3;
 		if (shape == 3) continue;
 
@@ -1483,28 +1496,20 @@ static bool gxVramSpanDirty(u32 rawAddr, u32 len)
 	return gxRangeDirty(g_gbaFramePlan.vram, m, len);
 }
 
-// OBJ char-VRAM tile-grid byte range dirty check for a `tilesW`x`tilesH`
-// (in whole 8px tiles) sprite starting at `tileNum`, reusing exactly the
-// 1D/2D addressing math gxBakeObjTexture uses to decode it (see there)
-// rather than re-deriving it independently.
+// OBJ char-VRAM byte range dirty check for a `tilesW`x`tilesH` (in whole 8px tiles) sprite starting
+// at `tileNum`: the bytes gxObjTexelAddr reads for it (see there).
 static bool gxObjVramDepsDirty(bool oneDim, bool colorMode, int tileNum, int tilesW, int tilesH)
 {
-	const u32 charBase = 0x10000;
-	u32 tileBytes = colorMode ? 64 : 32;
-
+	const u32 tileBytes = colorMode ? 64 : 32;
 	if (oneDim) {
-		// Contiguous: tileIndex = tileNum + tileY*tilesW + tileX enumerates
-		// [tileNum, tileNum + tilesW*tilesH) with no gaps.
-		u32 numTiles = (u32)tilesW * (u32)tilesH;
-		return gxVramSpanDirty(charBase + (u32)tileNum * tileBytes, numTiles * tileBytes);
+		// Contiguous from tileNum*32 (gxVramSpanDirty's mirror rule wraps it within OBJ VRAM).
+		return gxVramSpanDirty(0x10000 + (u32)tileNum * 32, (u32)tilesW * tilesH * tileBytes);
 	}
-	// 2D: each tile row is contiguous but rows are spaced by a fixed
-	// 32-tile-slot stride regardless of sprite width -- check per row,
-	// same slotIndex math as gxBakeObjTexture's 2D branch.
-	int rowSlots = tilesW * (colorMode ? 2 : 1);
+	// 2D: one span per 1 KB grid row, wrapping within the row.
+	const u32 cb = (u32)(tileNum & ~(int)colorMode) * 32, col = cb & 0x3E0, len = (u32)tilesW * tileBytes;
 	for (int tileY = 0; tileY < tilesH; ++tileY) {
-		u32 slotIndex = (u32)tileNum + (u32)tileY * 32;
-		if (gxVramSpanDirty(charBase + slotIndex * 32, (u32)rowSlots * 32))
+		const u32 row = 0x10000 + (((cb & 0x7C00) + (u32)tileY * 0x400) & 0x7FFF);
+		if (col + len <= 0x400 ? gxVramSpanDirty(row + col, len) : gxVramSpanDirty(row, 0x400))
 			return true;
 	}
 	return false;
@@ -1926,8 +1931,6 @@ static void gxBakeObjTexture(u16 dispcnt, const GxObjDraw &d)
 	int palNum = (a2 >> 12) & 0xF;
 	bool oneDim = (dispcnt >> 6) & 1;
 
-	int tileBytes = colorMode ? 64 : 32;
-	u32 charBase = 0x10000;
 	int w = d.texW, h = d.texH;
 
 	// the OBJ bake
@@ -1952,27 +1955,9 @@ static void gxBakeObjTexture(u16 dispcnt, const GxObjDraw &d)
 	// as stale scratch-buffer content.
 	memset(s_objBakeIdxScratch, 0, (size_t)bufW * bufH);
 	for (int texy = 0; texy < h; ++texy) {
-		int tileY = texy / 8, suby = texy % 8;
 		for (int texx = 0; texx < w; ++texx) {
-			int tileX = texx / 8, subx = texx % 8;
-			u32 addr;
-			if (oneDim) {
-				u32 tileIndex = tileNum + tileY * (w / 8) + tileX;
-				addr = charBase + tileIndex * tileBytes;
-			} else {
-				u32 slotX = tileX * (colorMode ? 2 : 1);
-				u32 slotIndex = tileNum + tileY * 32 + slotX;
-				addr = charBase + slotIndex * 32;
-			}
-			u8 idx;
-			if (!colorMode) {
-				u32 a = addr + suby * 4 + subx / 2;
-				u8 byte = T1ReadByte(MMU.GBA_VRAM, gxVramAddr(a));
-				idx = (subx & 1) ? (byte >> 4) : (byte & 0xF);
-			} else {
-				u32 a = addr + suby * 8 + subx;
-				idx = T1ReadByte(MMU.GBA_VRAM, gxVramAddr(a));
-			}
+			const u8 v = T1ReadByte(MMU.GBA_VRAM, gxObjTexelAddr(oneDim, colorMode, tileNum, w, texx, texy));
+			const u8 idx = colorMode ? v : (texx & 1) ? (v >> 4) : (v & 0xF);
 			s_objBakeIdxScratch[(texy + 1) * bufW + (texx + 1)] = idx;
 		}
 	}

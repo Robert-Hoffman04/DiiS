@@ -382,6 +382,27 @@ static inline u32 vramAddr(u32 addr)
 	return m;
 }
 
+// VRAM offset of texel (texx, texy) of a w-pixel-wide sprite whose OAM tile number is tileNum (the
+// byte holding the nibble for 4bpp). GBATEK / mGBA software-obj.c: the tile number counts 32-byte
+// units in both depths (an 8bpp tile takes two), from VRAM+0x10000. 1D mapping: the sprite's tiles
+// follow each other, w/8 per tile row. 2D mapping: a 32x32 grid of 32-byte slots (a 1 KB row per
+// 8 pixel lines), an 8bpp tile two slots wide, bit 0 of an 8bpp tile number ignored, and a tile row
+// wraps within its 1 KB grid row. Either way the address wraps within the 32 KB of OBJ VRAM.
+static inline u32 objTexelAddr(bool oneDim, bool colorMode, int tileNum, int w, int texx, int texy)
+{
+	const int tileX = texx >> 3, tileY = texy >> 3, subx = texx & 7, suby = texy & 7;
+	const u32 xb = colorMode ? tileX * 64 + subx : tileX * 32 + subx / 2;
+	const u32 yb = colorMode ? suby * 8 : suby * 4;
+	u32 off;
+	if (oneDim) {
+		off = (u32)tileNum * 32 + tileY * (w / 8) * (colorMode ? 64 : 32) + xb + yb;
+	} else {
+		const u32 cb = (u32)(tileNum & ~(int)colorMode) * 32;
+		off = (cb & 0x7C00) + tileY * 0x400 + ((cb + xb) & 0x3FF) + yb;
+	}
+	return 0x10000 + (off & 0x7FFF);
+}
+
 struct Pixel { u16 color; bool opaque; int priority; bool semiTransparent; };
 
 // Mosaic block size from a MOSAIC-register nibble field: field value is
@@ -635,6 +656,9 @@ static void renderObjLine(int line, Pixel out[GBA_SCREEN_W], bool *winMask)
 
 		bool colorMode = (a0 >> 13) & 1; // 0=4bpp,1=8bpp
 		int tileNum = a2 & 0x3FF;
+		// Bitmap modes 3-5: the bitmap takes VRAM up to 0x14000 and a sprite whose tile number is
+		// below 512 is not drawn (GBATEK: only tiles 512-1023 usable; mGBA skips the sprite).
+		if ((dispcnt & 7) >= 3 && tileNum < 512) continue;
 		int priority = (a2 >> 10) & 3;
 		int palNum = (a2 >> 12) & 0xF;
 
@@ -650,8 +674,6 @@ static void renderObjLine(int line, Pixel out[GBA_SCREEN_W], bool *winMask)
 		bool hflip = false, vflip = false;
 		if (!affine) { hflip = (a1 >> 12) & 1; vflip = (a1 >> 13) & 1; }
 
-		int tileBytes = colorMode ? 64 : 32;
-		u32 charBase = 0x10000; // OBJ tiles always start at VRAM+0x10000
 
 		for (int col = 0; col < boxW; col++) {
 			int sx = x + col;
@@ -693,34 +715,16 @@ static void renderObjLine(int line, Pixel out[GBA_SCREEN_W], bool *winMask)
 				texy = vflip ? (h - 1 - sampleRow) : sampleRow;
 			}
 
-			int tileX = texx / 8, tileY = texy / 8;
-			int subx = texx % 8, suby = texy % 8;
-
-			// 1D mapping: tile index counts tileBytes-sized (32 or 64)
-			// tiles linearly. 2D mapping: VRAM is a fixed 32-slots-per-row
-			// grid of 32-byte (4bpp-tile-sized) slots regardless of color
-			// depth, so an 8bpp tile spans two horizontally-adjacent slots.
-			u32 addr;
-			if (oneDim) {
-				u32 tileIndex = tileNum + tileY * (w / 8) + tileX;
-				addr = charBase + tileIndex * tileBytes;
-			} else {
-				u32 slotX = tileX * (colorMode ? 2 : 1);
-				u32 slotIndex = tileNum + tileY * 32 + slotX;
-				addr = charBase + slotIndex * 32;
-			}
-
+			const u32 a = vramAddr(objTexelAddr(oneDim, colorMode, tileNum, w, texx, texy));
 			int colorIdx;
 			u16 color = 0;
 			if (!colorMode) {
-				u32 a = addr + suby * 4 + subx / 2;
-				u8 byte = T1ReadByte(MMU.GBA_VRAM, vramAddr(a));
-				colorIdx = (subx & 1) ? (byte >> 4) : (byte & 0xF);
+				u8 byte = T1ReadByte(MMU.GBA_VRAM, a);
+				colorIdx = (texx & 1) ? (byte >> 4) : (byte & 0xF);
 				if (colorIdx == 0) continue;
 				color = objPaletteColor(palNum * 16 + colorIdx);
 			} else {
-				u32 a = addr + suby * 8 + subx;
-				colorIdx = T1ReadByte(MMU.GBA_VRAM, vramAddr(a));
+				colorIdx = T1ReadByte(MMU.GBA_VRAM, a);
 				if (colorIdx == 0) continue;
 				color = objPaletteColor(colorIdx);
 			}
@@ -1199,8 +1203,8 @@ void gbaPpuHDrawEnd(int line)
 		w.winEn = dcl & 0xE000;
 		w.win0h = io16(IO_WIN0H); w.win1h = io16(IO_WIN1H); w.win0v = io16(IO_WIN0V);
 		w.win1v = io16(IO_WIN1V); w.winIn = io16(IO_WININ); w.winOut = io16(IO_WINOUT);
-		const bool ow = (dcl >> 15) & 1;   // the OBJ window mask also reads OBJ enable / mapping / MOSAIC
-		w.objDc = ow ? (dcl & 0x1040) : 0;
+		const bool ow = (dcl >> 15) & 1;   // the OBJ window mask also reads OBJ enable / mapping / BG mode / MOSAIC
+		w.objDc = ow ? (dcl & 0x1047) : 0;
 		w.mosaic = ow ? io16(IO_MOSAIC) : 0;
 		GxGbaBlendLine &bl = g_gbaBlendLines[line];
 		bl.bldcnt = io16(IO_BLDCNT); bl.bldalpha = io16(IO_BLDALPHA); bl.bldy = io16(IO_BLDY);

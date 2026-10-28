@@ -493,7 +493,7 @@ extern GxGbaBandRegs g_gbaBandRegs[GX_GBA_MAX_BAND_REGS];
 struct GxGbaWinLine {
 	u16 winEn;   // DISPCNT & 0xE000 (WIN0/WIN1/OBJ window enables)
 	u16 win0h, win1h, win0v, win1v, winIn, winOut;
-	u16 objDc, mosaic;   // with the OBJ window on: DISPCNT & 0x1040 (OBJ enable, 1D mapping) and MOSAIC, else 0
+	u16 objDc, mosaic;   // with the OBJ window on: DISPCNT & 0x1047 (OBJ enable, 1D mapping, BG mode) and MOSAIC, else 0
 };
 struct GxGbaScrollLine {
 	u16 hofs[4], vofs[4];   // raw BG0-3 HOFS/VOFS (9 bits used)
