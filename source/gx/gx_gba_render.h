@@ -32,12 +32,10 @@
        Affine BG mosaic would also need the per-line reference point of the
        block's first line (g_gbaAffLines), and OBJ mosaic its sprite-edge clamp
        (renderObjLine).
-     - alpha blend (BLDCNT effect field == 1) with more than one active
-       1st-target layer in a band (semi-transparent sprites count OBJ as
-       one) when the single-pass precondition under "Blend" fails; with
-       one such layer the frame takes the exact compose (see "Blend").
-       Brighten/darken (effect == 2/3) never bails on this account --
-       they're always exactly reproducible natively.
+     - alpha blend (BLDCNT effect field == 1) never bails: a frame the
+       single pass under "Blend" can't draw takes the exact compose, with
+       any number of 1st-target layers. Brighten/darken (effect == 2/3)
+       are always reproducible natively too.
 
     ### Windows (WIN0/WIN1)
 
@@ -57,8 +55,8 @@
     the layer's alpha by its TLUT entry (0 or 255): one of 15 static
     256-entry tables per (layer bit, effect selector), selector = any /
     effect bit set / effect bit clear. A masked-off texel is therefore
-    exactly a transparent one. A layer with an effect texture (or the
-    compose's top-mask pass, whose colour depends on the effect bit) is
+    exactly a transparent one. A layer with an effect texture (or any
+    layer in a compose pass, whose Z code carries the effect bit) is
     drawn twice, once per effect state; draws whose table enables no
     window byte present on the band's lines are skipped. Frames without
     any enabled window keep the single-stage path.
@@ -123,16 +121,25 @@
 
     Exact compose (a frame whose precondition fails, e.g. Minish Cap's
     title: EVA+EVB = 18 and BG2/OBJ/backdrop not 2nd targets under the
-    BG0 light rays): the frame is drawn in four passes, each EFB-copied
-    (s_pass in the .cpp): the plain stack with no alpha effect (the CPU's
-    top layer per pixel), the stack minus the band's one 1st-target layer
-    L (its 2nd layer), and two flat-colour masks (TEV C0 with the texture's
-    alpha), "top is L with the window effect bit on" and "the under-stack
-    layer is a 2nd target". The CPU then applies gba_ppu.cpp's blendAlpha
-    wherever both masks are set and writes the result into GBA_screen and
-    the direct-present copy. Exact (A/B equal to the CPU on every frame);
-    a band with two or more active 1st-target layers bails. Every
-    effect-1 band of such a frame composes, so it is uniform per frame.
+    BG0 light rays): the frame is drawn in three passes, each EFB-copied
+    (s_pass in the .cpp). The top pass is the plain stack with no alpha
+    effect (the CPU's top layer per pixel); every draw also writes a layer
+    code into Z (layer, window effect bit, semi-transparent sprite), and Z
+    is copied out as Z8. The under pass redraws the stack with Z tested,
+    not written: a BG/backdrop draw fails where Z holds its own code, a
+    sprite fails where Z holds any OBJ code, which leaves the layer
+    directly under each pixel's top (the GBA has one OBJ pixel per x, so
+    a sprite is never under a sprite). The mask pass repeats that with
+    flat white (TEV C0, texture alpha kept) where the layer is a 2nd
+    target. Transparent texels are alpha-compared away so they write no
+    Z. The CPU then applies gba_ppu.cpp's blendAlpha where the top code is
+    a 1st target (BLDCNT bit, or a semi-transparent sprite) with the
+    effect bit and the mask is set, and writes the result into GBA_screen
+    and the direct-present copy. Exact (A/B equal to the CPU on every
+    frame, alpha2.gba: 2-4 targets, semi sprites over semi sprites,
+    windows) whatever the 1st-target set, in a constant three passes.
+    Every effect-1 band of such a frame composes, so it is uniform per
+    frame.
     GxAccurate takes this path for every frame with an alpha band that
     blends something; GxFast only where the single pass's precondition
     fails.
