@@ -2059,9 +2059,15 @@ static void gxBakeObjTexture(u16 dispcnt, const GxObjDraw &d)
 	slot.bufH = (u16)bufH;
 }
 
-// Bitmap-mode content is always opaque (no transparent texels -- every
-// mode 3/4/5 pixel is a real color), so `fx` is applied unconditionally
-// rather than gated by an idx!=0 check the way tiled modes are.
+// Modes 3/5 are direct colour with no transparent value (GBATEK: "not supporting a 'transparent' BG
+// color"; mode 5 outside 160x128 is simply not drawn). Mode 4's palette index 0 is transparent
+// (GBATEK: "Color 0 (backdrop) is transparent, and OBJs may be displayed behind the bitmap"), same
+// as gba_ppu.cpp's sampleBitmapBg2.
+#ifndef GBA_MUTATE_BMP0   // mutation: mode-4 index 0 opaque in the plain and effect TLUTs (bmpfx must differ)
+#define GX_BMP4_OPAQUE(idx) ((idx) != 0)
+#else
+#define GX_BMP4_OPAQUE(idx) true
+#endif
 static void gxBakeBitmapMode(int mode, u16 dispcnt, const GxTexelEffectParams &fx = kTexelEffectNone, bool toEffectScratch = false)
 {
 	u32 page = ((dispcnt >> 4) & 1) ? 0xA000 : 0;
@@ -2074,7 +2080,7 @@ static void gxBakeBitmapMode(int mode, u16 dispcnt, const GxTexelEffectParams &f
 		} else if (mode == 4) {
 			for (int i = 0; i < GBA_SCREEN_W * GBA_SCREEN_H; ++i) {
 				u8 idx = T1ReadByte(MMU.GBA_VRAM, page + i);
-				dst[i] = gxTexel(gxBgPalColor(idx), true, fx);
+				dst[i] = gxTexel(gxBgPalColor(idx), GX_BMP4_OPAQUE(idx), fx);
 			}
 		} else { // mode 5: 160x128, rest of the buffer stays whatever it last held
 			const int W = 160, H = 128;
@@ -2090,13 +2096,7 @@ static void gxBakeBitmapMode(int mode, u16 dispcnt, const GxTexelEffectParams &f
 		// mode 4 (8bpp palette-indexed bitmap
 		// BG2, GBATEK) is a clean CI8 candidate -- direct idx 0-255 into
 		// the whole BG palette bank, same as affine BG, no per-tile
-		// palette indirection. Unlike tiled-mode BG/OBJ content, EVERY
-		// mode-4 pixel is always opaque (gxTexel's old call above always
-		// passed opaque=true, never gated by idx!=0) -- so, unlike every
-		// other TLUT this file builds, entry 0 here is NOT forced
-		// transparent; it keeps its real, opaque color. This is the
-		// deliberate distinction called out in this task's log entry
-		// ("bitmap mode 4... always opaque, unlike tile-indexed BG/OBJ").
+		// palette indirection; entry 0 transparent like the affine BG's.
 		for (int i = 0; i < GBA_SCREEN_W * GBA_SCREEN_H; ++i)
 			s_bmpBakeIdxScratch[i] = T1ReadByte(MMU.GBA_VRAM, page + i);
 		GXBlockShape blk = gxBlockShape(GXTEXFMT_CI8);
@@ -2105,7 +2105,7 @@ static void gxBakeBitmapMode(int mode, u16 dispcnt, const GxTexelEffectParams &f
 
 		u16 *tlut = (u16 *)s_bmpTlutData;
 		for (int e = 0; e < 256; ++e)
-			tlut[e] = gxOpaqueTexel(gxBgPalColor(e)); // no transparency -- see comment above
+			tlut[e] = gxTexel(gxBgPalColor(e), GX_BMP4_OPAQUE(e), kTexelEffectNone);
 		DCFlushRange(s_bmpTlutData, 256 * sizeof(u16));
 		GX_InitTlutObj(&s_bmpTlutObj, s_bmpTlutData, GX_TL_RGB5A3, 256);
 		GX_LoadTlut(&s_bmpTlutObj, kBmpTlutSlot);
@@ -2543,12 +2543,12 @@ static inline bool gxFxUsesTlut(int bg, bool affine, u16 bandCnt, u16 dispcnt)
 }
 
 // The effect TLUT's opacity rule: 0 4bpp text (index & 15 != 0), 1 8bpp text / affine (index != 0),
-// 2 bitmap mode 4 (all opaque). Equal (rule, effect) share one TLUT across layers.
+// 2 bitmap mode 4 (GX_BMP4_OPAQUE: index != 0). Equal (rule, effect) share one TLUT across layers.
 static void gxFxTlutForRule(int rule, const GxTexelEffectParams &fx)
 {
 	gxFxTlutLoad(gxEffectKey(0x10 + rule, 0, fx), [&](u16 *t) {
 		for (int e = 0; e < 256; ++e)
-			t[e] = gxTexel(gxBgPalColor(e), rule == 2 || (rule == 1 ? e != 0 : (e & 0xF) != 0), fx);
+			t[e] = gxTexel(gxBgPalColor(e), rule == 2 ? GX_BMP4_OPAQUE(e) : rule == 1 ? e != 0 : (e & 0xF) != 0, fx);
 	});
 }
 
@@ -2634,7 +2634,7 @@ static void gxDrawBitmapLayerWindowed(int mode, GXTexObj *baseTex, GXTexObj *eff
 // OBJ layer for one priority tier of one band. Sprites never draw an effect texture: an OBJ alpha
 // 1st target (BLDCNT's OBJ bit, or a semi-transparent sprite, which forces alpha) always fails the
 // single pass's precondition, so such frames compose (gxComputeBandBlendPlan), and brighten/darken
-// is not applied to OBJ on GX (gba-perf follow-up 7).
+// is not applied to OBJ on GX (gba-perf follow-up 7): a band where it would show bails (`objfade`).
 static void gxDrawObjLayerWindowed(int prio, int y0, int y1)
 {
 	// Highest OAM index first: within a priority tier the lowest index is in front (renderObjLine
@@ -2792,14 +2792,14 @@ bool gxGbaRenderReady()
 #ifdef GBA_GX_STATS
 #include "../harness/harness_profile.h"
 // -DGBA_GX_STATS: per-frame outcome counters (bail reason / handled / composed), emitted every 60 frames
-static u32 s_gbaStBail[14], s_gbaStFrames;
-static const char *const kGbaStName[14] = { "sw", "lazy", "objwin", "mosaic", "mode", "affsz", "alpha", "handled", "fblank", "init", "alpha2l", "composed", "bandovf", "fxmem" };
+static u32 s_gbaStBail[15], s_gbaStFrames;
+static const char *const kGbaStName[15] = { "sw", "lazy", "objwin", "mosaic", "mode", "affsz", "alpha", "handled", "fblank", "init", "alpha2l", "composed", "bandovf", "fxmem", "objfade" };
 static bool gxGbaStat(int k, bool r)
 {
 	++s_gbaStBail[k];
 	if ((++s_gbaStFrames % 60) == 0) {
 		char buf[256]; int n = 0;
-		for (int i = 0; i < 14; ++i) n += snprintf(buf + n, sizeof(buf) - n, " %s=%u", kGbaStName[i], (unsigned)s_gbaStBail[i]);
+		for (int i = 0; i < 15; ++i) n += snprintf(buf + n, sizeof(buf) - n, " %s=%u", kGbaStName[i], (unsigned)s_gbaStBail[i]);
 		harness_profile_emitf("gbagx n=%u%s a1p=%u bld=%04x alpha=%04x act=%03x dc=%04x objs=%d fxbake=%u fxdrain=%u fxtlut=%u", (unsigned)s_gbaStFrames, buf, (unsigned)s_gbaStA1p,
 		                      (unsigned)g_gbaStLastBld[0], (unsigned)g_gbaStLastBld[1], (unsigned)g_gbaStLastBld[2], (unsigned)g_gbaStLastBld[3], s_objDrawCount,
 		                      (unsigned)s_gbaStFxBake, (unsigned)s_gbaStFxDrain, (unsigned)s_gbaStFxTlut);
@@ -2963,6 +2963,17 @@ bool gxGbaRenderFrame()
 			GBA_ST(6, false);
 		for (int b = 0; b < blendBandCount; ++b)
 			blendPlan[b].alphaNativeOk = false;
+	}
+
+	// Brighten/darken of an OBJ 1st target is not drawn on GX (sprites always draw plain, see
+	// gxDrawObjLayerWindowed): bail wherever a drawn sprite meets such a band.
+	for (int b = 0; b < bandCount; ++b) {
+		const GxBandBlendPlan &bp = blendPlan[b];
+		if (bp.effect < 2 || !((bp.target1 >> 4) & 1) || !(((tiled ? s_bandRegs[b].dispcnt : dispcnt) >> 12) & 1))
+			continue;
+		for (int i = 0; i < s_objDrawCount; ++i)
+			if (s_objDraws[i].y < outEnds[b] && s_objDraws[i].y + s_objDraws[i].boxH > outStarts[b])
+				GBA_ST(14, false);
 	}
 
 	// Mosaic (see gxMosaicPlan)

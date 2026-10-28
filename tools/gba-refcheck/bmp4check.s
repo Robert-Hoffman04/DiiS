@@ -2,12 +2,9 @@
 @ BG2) coverage -- no existing tools/gba-refcheck ROM exercises any bitmap
 @ mode at all. Fills the mode-4 front buffer (VRAM page 0) with a left/right
 @ split: left half = palette index 1 (red), right half = palette index 2
-@ (green). Mode 4 pixels are always opaque (GBATEK), unlike tiled BG/OBJ --
-@ this specifically exercises gxBakeBitmapMode's mode==4 branch, whose CI8
-@ TLUT deliberately does NOT force index 0 transparent (see that function's
-@ comment) -- index 0 is never used by this ROM's own fill, but a real
-@ regression there would show as a black band if some other decode path
-@ mistakenly zeroed entry 0's alpha and something sampled it.
+@ (green). This exercises gxBakeBitmapMode's mode==4 branch (CI8 + TLUT).
+@ Index 0 is never used by this ROM's own fill; it is transparent (GBATEK:
+@ "Color 0 (backdrop) is transparent"), covered by bmpfx.s.
 
     .arm
     .section .text

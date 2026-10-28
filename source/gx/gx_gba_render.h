@@ -189,10 +189,9 @@
        get the maximal win but is a materially larger change, not attempted
        this pass -- documented follow-up.
      - Bitmap mode 4 (gxBakeBitmapMode, mode==4 only): CI8, direct idx 0-255
-       into the whole BG palette bank, same as affine BG. Unlike every tiled
-       format above, mode-4 pixels are ALWAYS opaque (no idx!=0 test), so
-       its TLUT does NOT force entry 0 transparent -- entry 0 keeps its real
-       color, same treatment as every other entry.
+       into the whole BG palette bank, same as affine BG, entry 0
+       transparent (GBATEK: "Color 0 (backdrop) is transparent, and OBJs
+       may be displayed behind the bitmap").
 
     Left as RGB5A3, deliberately out of this task's scope:
      - Bitmap modes 3/5: direct 16bpp truecolor, not palette-indexed at all
