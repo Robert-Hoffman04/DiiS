@@ -74,11 +74,8 @@ static void latchAffineY(int which);
 // The per-line history of the above plus the line's PA-PD (g_gbaAffLines,
 // gx_gba_render.h) is captured in gbaPpuHDrawEnd just before that line
 // renders, i.e. the exact reference point in effect for that line, before
-// advanceAffine()'s post-render PB/PD step. GX draws affine BGs from it, a
-// late CPU render swaps it in, and affine BG mosaic's V-snap (sampleAffineBg)
-// reads the mosaic-block-aligned line's entry: unlike text-mode mosaic's
-// plain coordinate snap, that can't be recovered from the current line's
-// accumulator since it's an iterative per-line accumulation.
+// advanceAffine()'s post-render PB/PD step. GX draws affine BGs from it and a
+// late CPU render swaps it in.
 
 // ---------------------------------------------------------------------
 // Queue item 13j: DEFERRED CPU scanline compositing.
@@ -524,20 +521,21 @@ static Pixel sampleAffineBg(int bg /*2 or 3*/, int line, int x)
 	s16 pc = (s16)io16(base + 4);
 
 	// Mosaic (BGxCNT bit6): H-snap is a plain coordinate snap of the
-	// screen column fed into the affine formula; V-snap has to substitute
-	// the reference-point value that was actually in effect at the
-	// mosaic-aligned line above this one (see g_gbaAffLines' comment) --
-	// unlike text-mode BGs, the affine reference point is an iterative
-	// per-line accumulator, not a pure function of (line, scroll).
+	// screen column fed into the affine formula; V-snap steps the line's
+	// own reference point back by (line % V) times the line's own PB/PD
+	// (mGBA 0.10.5 BACKGROUND_BITMAP_INIT). That is the block's first line
+	// for a static matrix; with PB/PD or BGxX/Y rewritten inside a block
+	// (Mode-7 HDMA) it is not that line's recorded point. The hardware has
+	// only the current accumulator to work from, so the history is not used.
 	s32 originX = s_affX[which], originY = s_affY[which];
 	int sx = x;
 	if ((cnt >> 6) & 1) {
 		u16 mos = io16(IO_MOSAIC);
 		int hSize = mosaicSize(mos, 0), vSize = mosaicSize(mos, 4);
 		sx = x - (x % hSize);
-		int sline = line - (line % vSize);
-		originX = g_gbaAffLines[sline].x[which];
-		originY = g_gbaAffLines[sline].y[which];
+		const int k = line % vSize;
+		originX -= k * (s16)io16(base + 2);
+		originY -= k * (s16)io16(base + 6);
 	}
 
 	s32 srcX = originX + sx * pa;

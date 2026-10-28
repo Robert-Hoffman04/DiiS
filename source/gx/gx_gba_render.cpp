@@ -953,10 +953,13 @@ static bool s_lastFrameNative = false;
 
 static bool s_initDone = false;
 
-// Per-BG text-mosaic textures (gxBuildMosaicTex), allocated on first use.
+// Per-BG mosaic textures (gxBuildMosaicTex / gxBuildAffineMosaicTex / gxBuildBitmapMosaicTex), allocated
+// on first use: CI8 for text / affine BGs and mode 4, RGB5A3 (s_mosTex16) for the mode 3/5 bitmap.
 static const int kMosTexW = 256, kMosTexH = 256;   // pow2 (task 19); rows [0, 160) used
 struct GxMosaicTex { GXTexObj texObj[2]; u8 *texData; };   // texObj[slot]: the plane slot's TLUT
 static GxMosaicTex s_mosTex[4];
+static u16 *s_mosTex16;
+static GXTexObj s_mosTex16Obj;
 
 bool gxGbaRenderInit()
 {
@@ -1068,6 +1071,7 @@ void gxGbaRenderShutdown()
 	for (int i = 0; i < kEffectSlots; ++i) { free(s_effectTex[i].texData); s_effectTex[i].texData = nullptr; s_effectTex[i].cap = 0; }
 	s_effectBytes = 0;
 	for (int i = 0; i < 4; ++i) { free(s_mosTex[i].texData); s_mosTex[i].texData = nullptr; }
+	free(s_mosTex16); s_mosTex16 = nullptr;
 	s_initDone = false;
 }
 
@@ -2176,8 +2180,8 @@ static void gxDrawOneObj(const GxObjDraw &d, GXTexObj *tex, f32 bufW, f32 bufH)
 // every band before the first draw (never rewritten while the GPU may still read it). Drawn with
 // u = x / (H * kMosTexW): GX samples pixel x at x + t (0 < t < 1, see kGbaGxSamplePoint), so the
 // texel is floor((x + t) / H) == x / H exactly, and v selects row y. Shares the plane's TLUT slot.
-// Affine / bitmap BG mosaic, OBJ mosaic and a mosaic BG with a texel effect still bail (see the check
-// in gxGbaRenderFrame).
+// Affine BGs and the bitmap BG2 do the same from VRAM (gxBuildAffineMosaicTex, gxBuildBitmapMosaicTex).
+// OBJ mosaic and a mosaic BG with a texel effect still bail (gxMosaicPlan).
 // (kMosTexW/kMosTexH, s_mosTex: declared with the other caches, near gxGbaRenderInit)
 
 static inline bool gxBandBgMosaic(const GxGbaBandRegs &r, int bg)
@@ -2185,8 +2189,14 @@ static inline bool gxBandBgMosaic(const GxGbaBandRegs &r, int bg)
 	return ((r.bgcnt[bg] >> 6) & 1) && (r.mosaic & 0xFF) != 0;
 }
 
-static bool gxMosaicAlloc(int bg)
+// wide: the RGB5A3 texture (bitmap modes 3/5) instead of BG `bg`'s CI8 one
+static bool gxMosaicAlloc(int bg, bool wide = false)
 {
+	if (wide) {
+		if (!s_mosTex16)
+			s_mosTex16 = (u16 *)memalign(32, kMosTexW * kMosTexH * sizeof(u16));
+		return s_mosTex16 != nullptr;
+	}
 	if (!s_mosTex[bg].texData)
 		s_mosTex[bg].texData = (u8 *)memalign(32, kMosTexW * kMosTexH);
 	return s_mosTex[bg].texData != nullptr;
@@ -2227,6 +2237,98 @@ static void gxBuildMosaicTex(int bg, int bandCount, const int *y0s, const int *y
 	for (int k = 0; k < 2; ++k) {
 		GX_InitTexObjCI(&mt.texObj[k], mt.texData, kMosTexW, kMosTexH, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, gxBgTlutSlot(bg + 4 * k));
 		GX_InitTexObjFilterMode(&mt.texObj[k], GX_NEAR, GX_NEAR);
+	}
+}
+
+// Affine BG mosaic (sampleAffineBg): line y samples block i at screen x = i*H with the line's own
+// matrix and its reference point stepped back by (y % V) * (PB, PD) (mGBA's rule, see there), each
+// band with its own BGxCNT, from VRAM (frame-final, as the plane bake). Index 0 outside a no-wrap map.
+// Shares the affine plane slot's TLUT (entry 0 transparent).
+static void gxBuildAffineMosaicTex(int bg, int bandCount, const int *y0s, const int *y1s)
+{
+	GxMosaicTex &mt = s_mosTex[bg];
+	const int which = bg - 2;
+	u8 *lin = s_bgBakeIdxScratch;               // free once this frame's bakes are done
+	memset(lin, 0, kMosTexW * GBA_SCREEN_H);
+	for (int b = 0; b < bandCount; ++b) {
+		const GxGbaBandRegs &r = s_bandRegs[b];
+		if (!gxBandBgMosaic(r, bg) || !((r.dispcnt >> (8 + bg)) & 1)) continue;
+		if (!s_affBgPlane[which + 2 * s_bandPlane[b][bg]].valid) continue;   // draws nothing, as the plain draw
+		const u16 cnt = r.bgcnt[bg];
+		const u32 charBase = ((cnt >> 2) & 3) * 0x4000, mapBase = ((cnt >> 8) & 0x1F) * 0x800;
+		const int sizeTiles = 16 << ((cnt >> 14) & 3), sizePx = sizeTiles * 8;
+		const bool wrap = (cnt >> 13) & 1;
+		const int h = (r.mosaic & 0xF) + 1, v = ((r.mosaic >> 4) & 0xF) + 1;
+		for (int y = y0s[b]; y < y1s[b]; ++y) {
+			const GxGbaAffLine &a = g_gbaAffLines[y];
+#ifndef GBA_MUTATE_AFFMOSAIC   // mutation: no vertical step-back / snap (affmosaic must then differ)
+			const int k = y % v;
+#else
+			const int k = 0;
+#endif
+			const s32 ox = a.x[which] - k * a.pb[which], oy = a.y[which] - k * a.pd[which];
+			u8 *drow = lin + y * kMosTexW;
+			for (int i = 0, sx = 0; sx < GBA_SCREEN_W; ++i, sx += h) {
+				int px = (ox + sx * a.pa[which]) >> 8, py = (oy + sx * a.pc[which]) >> 8;
+				if (wrap) { px &= sizePx - 1; py &= sizePx - 1; }
+				else if (px < 0 || py < 0 || px >= sizePx || py >= sizePx) continue;
+				const u8 tile = T1ReadByte(MMU.GBA_VRAM, gxVramAddr(mapBase + (py >> 3) * sizeTiles + (px >> 3)));
+				drow[i] = T1ReadByte(MMU.GBA_VRAM, gxVramAddr(charBase + tile * 64 + (py & 7) * 8 + (px & 7)));
+			}
+		}
+	}
+	GXBlockShape blk = gxBlockShape(GXTEXFMT_CI8);
+	gxSwizzle8bpp(lin, mt.texData, blk.texelsWide, blk.texelsTall, kMosTexW, GBA_SCREEN_H);
+	DCFlushRange(mt.texData, kMosTexW * GBA_SCREEN_H);
+	for (int k = 0; k < 2; ++k) {
+		GX_InitTexObjCI(&mt.texObj[k], mt.texData, kMosTexW, kMosTexH, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, gxAffineBgTlutSlot(which + 2 * k));
+		GX_InitTexObjFilterMode(&mt.texObj[k], GX_NEAR, GX_NEAR);
+	}
+}
+
+// Bitmap BG2 mosaic (sampleBitmapBg2: pixel (x - x%H, y - y%V), no matrix, as the plain bitmap path):
+// mode 4 CI8 through kBmpTlutSlot (s_mosTex[2]), modes 3/5 RGB5A3 (s_mosTex16, transparent outside
+// mode 5's 160x128), from VRAM with the frame's page like gxBakeBitmapMode.
+static void gxBuildBitmapMosaicTex(int mode, u16 dispcnt, int bandCount, const int *y0s, const int *y1s)
+{
+	const u32 page = (mode != 3 && ((dispcnt >> 4) & 1)) ? 0xA000 : 0;
+	u8 *lin8 = s_bgBakeIdxScratch;
+	u16 *lin16 = s_bgBakeScratch;               // both free once this frame's bakes are done
+	if (mode == 4) memset(lin8, 0, kMosTexW * GBA_SCREEN_H);
+	else memset(lin16, 0, kMosTexW * GBA_SCREEN_H * sizeof(u16));
+	for (int b = 0; b < bandCount; ++b) {
+		const GxGbaBandRegs &r = s_bandRegs[b];
+		if (!gxBandBgMosaic(r, 2) || !((r.dispcnt >> 10) & 1)) continue;
+		const int h = (r.mosaic & 0xF) + 1, v = ((r.mosaic >> 4) & 0xF) + 1;
+		for (int y = y0s[b]; y < y1s[b]; ++y) {
+#ifndef GBA_MUTATE_AFFMOSAIC
+			const int sline = y - y % v;
+#else
+			const int sline = y;
+#endif
+			for (int i = 0, sx = 0; sx < GBA_SCREEN_W; ++i, sx += h) {
+				if (mode == 4)
+					lin8[y * kMosTexW + i] = T1ReadByte(MMU.GBA_VRAM, page + sline * GBA_SCREEN_W + sx);
+				else if (mode == 3)
+					lin16[y * kMosTexW + i] = gxOpaqueTexel(T1ReadWord(MMU.GBA_VRAM, (sline * GBA_SCREEN_W + sx) * 2));
+				else if (sx < 160 && sline < 128)
+					lin16[y * kMosTexW + i] = gxOpaqueTexel(T1ReadWord(MMU.GBA_VRAM, page + (sline * 160 + sx) * 2));
+			}
+		}
+	}
+	if (mode == 4) {
+		GxMosaicTex &mt = s_mosTex[2];
+		GXBlockShape blk = gxBlockShape(GXTEXFMT_CI8);
+		gxSwizzle8bpp(lin8, mt.texData, blk.texelsWide, blk.texelsTall, kMosTexW, GBA_SCREEN_H);
+		DCFlushRange(mt.texData, kMosTexW * GBA_SCREEN_H);
+		GX_InitTexObjCI(&mt.texObj[0], mt.texData, kMosTexW, kMosTexH, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, kBmpTlutSlot);
+		GX_InitTexObjFilterMode(&mt.texObj[0], GX_NEAR, GX_NEAR);
+	} else {
+		GXBlockShape blk = gxBlockShape(GXTEXFMT_RGB5A3);
+		gxSwizzle16bpp(lin16, s_mosTex16, blk.texelsWide, blk.texelsTall, kMosTexW, GBA_SCREEN_H);
+		DCFlushRange(s_mosTex16, kMosTexW * GBA_SCREEN_H * sizeof(u16));
+		GX_InitTexObj(&s_mosTex16Obj, s_mosTex16, kMosTexW, kMosTexH, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+		GX_InitTexObjFilterMode(&s_mosTex16Obj, GX_NEAR, GX_NEAR);
 	}
 }
 
@@ -2278,10 +2380,16 @@ static void gxDrawBgQuad(int bg, int slot, const GxGbaBandRegs &r, int y0, int y
 // affine transform anchored at line ya's reference point to a parallelogram in texture space;
 // computing that mapping at the 4 rect corners and letting GX interpolate reproduces
 // sampleAffineBg()'s per-pixel formula (gba_ppu.cpp) exactly, since it's linear in (x, y-ya).
-static void gxDrawAffineBgQuad(int which, int pi, int y0, int y1, GXTexObj *texOverride = nullptr)
+static void gxDrawAffineBgQuad(int which, int pi, const GxGbaBandRegs &r, int y0, int y1, GXTexObj *texOverride = nullptr)
 {
 	GxAffineBgPlaneCache &pc = s_affBgPlane[pi];
 	if (!pc.valid) return;
+	if (gxBandBgMosaic(r, which + 2)) {   // never with an effect texture (gxMosaicPlan bails that)
+		const f32 h = (f32)((r.mosaic & 0xF) + 1);
+		gxDrawQuad(&s_mosTex[which + 2].texObj[pi >> 1], 0, (f32)y0, GBA_SCREEN_W, (f32)y1,
+		           0, (f32)y0 / kMosTexH, (f32)GBA_SCREEN_W / (h * kMosTexW), (f32)y1 / kMosTexH);
+		return;
+	}
 
 	int ys[GBA_SCREEN_H + 1], n = 0;
 	for (int y = y0; y < y1; ++y) {
@@ -2548,19 +2656,26 @@ static void gxDrawBgLayerWindowed(int bg, int slot, const GxGbaBandRegs &r, int 
 	gxForWindowSel(bg, effTex != nullptr, [&](bool fx) { gxDrawBgQuad(bg, slot, r, y0, y1, fx ? effTex : nullptr); });
 }
 
-static void gxDrawAffineBgLayerWindowed(int which, int pi, int bgBit, int y0, int y1, GXTexObj *effTex)
+static void gxDrawAffineBgLayerWindowed(int which, int pi, const GxGbaBandRegs &r, int bgBit, int y0, int y1, GXTexObj *effTex)
 {
-	gxForWindowSel(bgBit, effTex != nullptr, [&](bool fx) { gxDrawAffineBgQuad(which, pi, y0, y1, fx ? effTex : nullptr); });
+	gxForWindowSel(bgBit, effTex != nullptr, [&](bool fx) { gxDrawAffineBgQuad(which, pi, r, y0, y1, fx ? effTex : nullptr); });
 }
 
 // Bitmap-mode (3/4/5) BG2 layer: the single full-screen bitmap quad
-// (clipped to 160x128 for mode 5) instead of a tile-plane quad.
-static void gxDrawBitmapLayerWindowed(int mode, GXTexObj *baseTex, GXTexObj *effTex)
+// (clipped to 160x128 for mode 5) instead of a tile-plane quad; a mosaic band
+// draws the per-line mosaic texture (gxBuildBitmapMosaicTex) at the band's H.
+static void gxDrawBitmapLayerWindowed(int mode, const GxGbaBandRegs &r, GXTexObj *baseTex, GXTexObj *effTex)
 {
+	const int bgBit = 2; // bitmap-mode content is always "BG2" for BLDCNT/window purposes
+	if (gxBandBgMosaic(r, 2)) {   // never with an effect texture (gxMosaicPlan bails that)
+		GXTexObj *mt = mode == 4 ? &s_mosTex[2].texObj[0] : &s_mosTex16Obj;
+		const f32 s1 = (f32)GBA_SCREEN_W / (((r.mosaic & 0xF) + 1) * kMosTexW), t1 = (f32)GBA_SCREEN_H / kMosTexH;
+		gxForWindowSel(bgBit, false, [&](bool) { gxDrawQuad(mt, 0, 0, GBA_SCREEN_W, GBA_SCREEN_H, 0, 0, s1, t1); });
+		return;
+	}
 	int h = (mode == 5) ? 128 : GBA_SCREEN_H;
 	int w = (mode == 5) ? 160 : GBA_SCREEN_W;
 	f32 s1 = (f32)w / GBA_SCREEN_W, t1 = (f32)h / GBA_SCREEN_H;
-	const int bgBit = 2; // bitmap-mode content is always "BG2" for BLDCNT/window purposes
 	gxForWindowSel(bgBit, effTex != nullptr, [&](bool fx) {
 		gxDrawQuad(fx && effTex ? effTex : baseTex, 0, 0, (f32)w, (f32)h, 0, 0, s1, t1);
 	});
@@ -2641,7 +2756,7 @@ static inline u16 gxBlendAlpha(u16 c1, u16 c2, int eva, int evb)
 }
 
 // Mosaic (see gxBuildMosaicTex): returns the BGs that draw from their per-line mosaic texture
-// (text BGs without a texel effect), or -1 to bail: affine / bitmap BG mosaic, a mosaic'd BG with a
+// (text, affine and bitmap BGs without a texel effect), or -1 to bail: a mosaic'd BG with a
 // texel effect, a visible sprite with the OBJ mosaic bit while an OBJ mosaic size is set, or no
 // memory. Every draw band is checked, also in the bitmap modes.
 // Kept out of line: inlined into gxGbaRenderFrame it cost Minish ~0.3 ms/frame (Dolphin) in codegen.
@@ -2655,11 +2770,10 @@ static int __attribute__((noinline)) gxMosaicPlan(int mode, bool tiled, int band
 		if (!(r.mosaic & 0xFF)) continue;
 		for (int bg = 0; bg < 4; ++bg) {
 			if (!((r.dispcnt >> (8 + bg)) & 1) || !((r.bgcnt[bg] >> 6) & 1)) continue;
-			if (!tiled) { if (bg == 2) return -1; continue; }
+			if (!tiled && bg != 2) continue;
 			if (mode == 1 && bg == 3) continue;
 			if (mode == 2 && (bg == 0 || bg == 1)) continue;
-			const bool affineCapable = (mode == 2) ? (bg == 2 || bg == 3) : (mode == 1 ? bg == 2 : false);
-			if (affineCapable || gxResolveLayerEffect(bg, blendPlan[b]).mode != GXTEXEFFECT_NONE || !gxMosaicAlloc(bg))
+			if (gxResolveLayerEffect(bg, blendPlan[b]).mode != GXTEXEFFECT_NONE || !gxMosaicAlloc(bg, !tiled && mode != 4))
 				return -1;
 			bgs |= 1 << bg;
 		}
@@ -3104,9 +3218,15 @@ bool gxGbaRenderFrame()
 			gxBakeBitmapMode(mode, dispcnt);
 	}
 
-	for (int bg = 0; bg < 4; ++bg)
-		if ((mosaicBgs >> bg) & 1)
+	for (int bg = 0; bg < 4; ++bg) {
+		if (!((mosaicBgs >> bg) & 1)) continue;
+		if (!tiled)
+			gxBuildBitmapMosaicTex(mode, dispcnt, bandCount, outStarts, outEnds);
+		else if ((mode == 2 && bg >= 2) || (mode == 1 && bg == 2))
+			gxBuildAffineMosaicTex(bg, bandCount, outStarts, outEnds);
+		else
 			gxBuildMosaicTex(bg, bandCount, outStarts, outEnds);
+	}
 
 	// 1:1 copy: the filter in force is the display copy's (GxRestorePresentState), whose
 	// vertical deflicker taps would blend each row with its neighbours.
@@ -3178,7 +3298,7 @@ bool gxGbaRenderFrame()
 						}
 						s_passLayer = bg;
 						if (affineCapable)
-							gxDrawAffineBgLayerWindowed(bg - 2, bg - 2 + 2 * slot, bg, outStarts[b], outEnds[b], effTex);
+							gxDrawAffineBgLayerWindowed(bg - 2, bg - 2 + 2 * slot, r, bg, outStarts[b], outEnds[b], effTex);
 						else
 							gxDrawBgLayerWindowed(bg, slot, r, outStarts[b], outEnds[b], effTex);
 					}
@@ -3230,7 +3350,7 @@ bool gxGbaRenderFrame()
 						// rebakes it) -- no per-draw GX_LoadTlut needed here, unlike OBJ.
 						GXTexObj *baseTex = (mode == 4 && s_bmpValidCI) ? &s_bmpTexObjCI : &s_bmpTexObj;
 						s_passLayer = 2;
-						gxDrawBitmapLayerWindowed(mode, baseTex, effTex);
+						gxDrawBitmapLayerWindowed(mode, r, baseTex, effTex);
 					}
 					if ((r.dispcnt >> 12) & 1) {
 						s_passLayer = 4;

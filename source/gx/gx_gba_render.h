@@ -23,15 +23,15 @@
     renderScanline(), untouched by this file) for:
      - the DISPCNT mode field's two prohibited encodings (6/7, which
        shouldn't occur on real ROMs);
-     - mosaic on an affine BG, the bitmap BG2 or a visible sprite with
-       the OBJ mosaic bit (while the MOSAIC OBJ size is nonzero), and a
-       mosaic'd text BG that needs a texel effect (brighten/darken, or the
-       single-pass alpha). Text-BG mosaic itself is drawn natively from a
-       per-line texture gathered out of the baked CI8 plane, one texel per
-       mosaic block (gxBuildMosaicTex); MOSAIC is part of the band snapshot.
-       Affine BG mosaic would also need the per-line reference point of the
-       block's first line (g_gbaAffLines), and OBJ mosaic its sprite-edge clamp
-       (renderObjLine).
+     - a visible sprite with the OBJ mosaic bit (while the MOSAIC OBJ size
+       is nonzero), and a mosaic'd BG that needs a texel effect
+       (brighten/darken, or the single-pass alpha). BG mosaic itself is
+       drawn natively from a per-line texture, one texel per mosaic block:
+       text BGs gather it out of the baked CI8 plane (gxBuildMosaicTex),
+       affine BGs from VRAM with each line's g_gbaAffLines entry stepped
+       back by (line % V) * (PB, PD) (gxBuildAffineMosaicTex), the bitmap
+       BG2 from VRAM (gxBuildBitmapMosaicTex); MOSAIC is part of the band
+       snapshot. OBJ mosaic would need its sprite-edge clamp (renderObjLine).
      - alpha blend (BLDCNT effect field == 1) never bails: a frame the
        single pass under "Blend" can't draw takes the exact compose, with
        any number of 1st-target layers. Brighten/darken (effect == 2/3)
