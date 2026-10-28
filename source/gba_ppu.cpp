@@ -746,11 +746,11 @@ static void renderObjLine(int line, Pixel out[GBA_SCREEN_W], bool *winMask)
 //    GXHOT_OBJWIN condition, so a frame with that flag clear provably hits
 //    the plain/no-window path below.
 //  - Special effects blend the frontmost visible pixel (if it's a BLDCNT
-//    1st-target layer, or an OBJ drawn in semi-transparent mode -- which
-//    forces alpha-blend behavior for that OBJ regardless of BLDCNT's OBJ
-//    1st-target bit, per GBATEK) against the next visible layer down (for
-//    alpha blend, only if that layer is a 2nd-target; brighten/darken
-//    don't consult a 2nd layer at all -- they fade toward white/black).
+//    1st-target layer) against the next visible layer down (for alpha
+//    blend, only if that layer is a 2nd-target; brighten/darken don't
+//    consult a 2nd layer at all -- they fade toward white/black). An OBJ
+//    drawn in semi-transparent mode alpha-blends with a 2nd-target layer
+//    under it in every effect mode and window (see composePixel).
 // ---------------------------------------------------------------------
 struct WindowMasks { bool bg[4]; bool obj; bool effect; };
 
@@ -835,18 +835,22 @@ static u16 composePixel(const Layer *list, int count, bool effectEnabled, int ef
                          int target1, int target2, int eva, int evb, int evy)
 {
 	const Layer &top = list[0];
+	// A semi-transparent OBJ over a 2nd-target pixel alpha-blends with it, whatever BLDCNT's effect and the
+	// window's effect bit, with neither colour faded (GBATEK; NanoBoyAdvance merge.cc `force_alpha_blend`;
+	// mGBA too, except that it blends against a 2nd target already faded as a brighten/darken 1st target).
+	// Otherwise it is an ordinary OBJ pixel: brighten/darken only with BLDCNT's OBJ 1st-target bit (NBA, and
+	// mGBA when no layer is a 2nd target; GBATEK's "always 1st target" would fade it regardless).
+	if (top.isObj && top.semiTransparent && count >= 2 && ((target2 >> list[1].bit) & 1))
+		return blendAlpha(top.color, list[1].color, eva, evb);
 	if (!effectEnabled || effect == 0) return top.color;
 	bool bldTarget1 = (target1 >> top.bit) & 1;
 	if (effect == 1) { // alpha blend
-		bool forced = top.isObj && top.semiTransparent; // GBATEK: semi-transparent OBJ acts as 1st target regardless of BLDCNT's OBJ bit
-		if (!(bldTarget1 || forced) || count < 2) return top.color;
+		if (!bldTarget1 || count < 2) return top.color;
 		const Layer &sec = list[1];
 		if (!((target2 >> sec.bit) & 1)) return top.color; // no valid 2nd target below -> draws normally
 		return blendAlpha(top.color, sec.color, eva, evb);
 	}
-	// effect 2 = brighten, 3 = darken -- top layer only, no 2nd-target
-	// lookup, and semi-transparent OBJ status does NOT force these (only
-	// alpha-blend gets that GBATEK special case).
+	// effect 2 = brighten, 3 = darken -- top layer only, no 2nd-target lookup
 	if (!bldTarget1) return top.color;
 	return blendFade(top.color, evy, effect == 2);
 }

@@ -132,10 +132,12 @@
     a sprite is never under a sprite). The mask pass repeats that with
     flat white (TEV C0, texture alpha kept) where the layer is a 2nd
     target. Transparent texels are alpha-compared away so they write no
-    Z. The CPU then applies gba_ppu.cpp's blendAlpha where the top code is
-    a 1st target (BLDCNT bit, or a semi-transparent sprite) with the
-    effect bit and the mask is set, and writes the result into GBA_screen
-    and the direct-present copy. Exact (A/B equal to the CPU on every
+    Z. The CPU then applies gba_ppu.cpp's blendAlpha where the mask is set
+    and the top code is a BLDCNT 1st target with the effect bit (alpha
+    bands) or a semi-transparent sprite (any band, any window: a semi OBJ
+    over a 2nd target blends whatever the effect, so an effect 0/2/3 band
+    with one on its lines and an active 2nd target composes too), and
+    writes the result into GBA_screen and the direct-present copy. Exact (A/B equal to the CPU on every
     frame, alpha2.gba: 2-4 targets, semi sprites over semi sprites,
     windows) whatever the 1st-target set, in a constant three passes.
     The Z8 code copy assumes the RGB8_Z24 EFB: with rmode->aa main.cpp

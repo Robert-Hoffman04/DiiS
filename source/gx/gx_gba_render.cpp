@@ -425,8 +425,8 @@ static inline void gxWinBand(int y0, int y1)
 //                  (GBA has one OBJ pixel per x: under a sprite is never another sprite);
 //   kPassUnderMask kPassUnder's stack, flat white where the layer there is a BLDCNT 2nd target.
 // Whatever the number of 1st-target layers, the CPU then blends top/under with the GBATEK formula
-// where the top's code says 1st target (BLDCNT bit, or a semi-transparent sprite) with the window
-// effect bit set, and the mask is set. Transparent texels are dropped by the alpha compare, so they
+// where the mask is set and the top's code says BLDCNT 1st target with the window effect bit set
+// (effect-1 bands) or semi-transparent sprite (any band, effect bit or not: gxComposeAlpha). Transparent texels are dropped by the alpha compare, so they
 // never write Z. The mask pass recolours every draw through TEV C0 (texture alpha kept).
 enum { kPassTop = 0, kPassUnder = 1, kPassUnderMask = 2 };
 static int s_pass = kPassTop;
@@ -2363,8 +2363,10 @@ struct GxBandBlendPlan {
 	int target1, target2;  // BLDCNT bits 0-5 / 8-13
 	int eva, evb, evy;      // BLDALPHA EVA/EVB (EVB only for the exact compose), BLDY EVY, 16ths, clamped 0-16
 	bool alphaNativeOk;     // precondition holds for effect==1 this band (see header); irrelevant for effect!=1
-	int activeMask;         // effect==1 only: active layer bits this band (BG0-3, OBJ, backdrop)
+	int activeMask;         // active layer bits this band (BG0-3, OBJ, backdrop)
 	bool anySemi;           // effect==1 only: a visible semi-transparent sprite exists this frame
+	bool semiBlend;         // effect!=1 only: a semi-transparent sprite on the band may lie over a 2nd target
+	                        // (composePixel blends it whatever the effect / window bit); set by gxGbaRenderFrame
 };
 
 #ifdef GBA_GX_STATS
@@ -2390,14 +2392,9 @@ static GxBandBlendPlan gxComputeBandBlendPlan(int mode, u16 dispcnt, const GxGba
 	p.evb = evb;
 	p.activeMask = 0;
 	p.anySemi = false;
+	p.semiBlend = false;
 	p.evy = r.bldy & 0x1F; if (p.evy > 16) p.evy = 16;
 	p.alphaNativeOk = true;
-	if (p.effect != 1)
-		return p; // brighten/darken/none never need the precondition
-
-	bool anySemiTransparent = false;
-	for (int i = 0; i < s_objDrawCount; ++i)
-		if (s_objDraws[i].semiTransparent) { anySemiTransparent = true; break; }
 
 	int activeMask = 0;
 	for (int bg = 0; bg < 4; ++bg) {
@@ -2414,6 +2411,12 @@ static GxBandBlendPlan gxComputeBandBlendPlan(int mode, u16 dispcnt, const GxGba
 	if (((r.dispcnt >> 12) & 1) && s_objDrawCount > 0) activeMask |= (1 << 4);
 	activeMask |= (1 << 5); // backdrop is always present as the bottom layer
 	p.activeMask = activeMask;
+	if (p.effect != 1)
+		return p; // brighten/darken/none never need the precondition
+
+	bool anySemiTransparent = false;
+	for (int i = 0; i < s_objDrawCount; ++i)
+		if (s_objDraws[i].semiTransparent) { anySemiTransparent = true; break; }
 	p.anySemi = anySemiTransparent;
 
 	bool anyTarget1Active = (p.target1 & activeMask) != 0;
@@ -2657,9 +2660,10 @@ static int __attribute__((noinline)) gxMosaicPlan(int mode, bool tiled, int band
 }
 
 // CPU half of the compose: GBA_screen holds the top pass. In every effect-1 band, a pixel whose top
-// code (Z8 copy, see gxCmpCode) is a 1st target -- its BLDCNT bit, or a semi-transparent sprite --
-// with the window effect bit set, over a 2nd target (the under mask), becomes the GBATEK blend of top
-// and under (composePixel's effect-1 branch). A backdrop top never blends (nothing lies under it; the
+// code (Z8 copy, see gxCmpCode) is a BLDCNT 1st target with the window effect bit set, over a 2nd
+// target (the under mask), becomes the GBATEK blend of top and under (composePixel's effect-1 branch);
+// in every band, so does a semi-transparent sprite over a 2nd target, effect bit or not (the top pass
+// draws sprites plain and the under pass draws no effect, so neither colour is faded, as composePixel). A backdrop top never blends (nothing lies under it; the
 // under copies are not drawn there). The blended pixels are written back into s_copyBackBuf too,
 // which the direct present shows. Reads the copies in their tiled layouts (RGB5A3 4x4, Z8/R8 8x4).
 // Rows above yMin are CPU output (gbaPpuLazyCpuRows) and are left alone.
@@ -2669,13 +2673,14 @@ static void gxComposeAlpha(const GxBandBlendPlan *bp, int bands, const int *y0s,
 	const u16 *under = (const u16 *)s_cmpUnder;
 	const u8 *mz = (const u8 *)s_cmpTopZ, *mb = (const u8 *)s_cmpUnderMask;
 	for (int b = 0; b < bands; ++b) {
-		if (bp[b].effect != 1)
+		if (bp[b].effect != 1 && !bp[b].semiBlend)
 			continue;
-		// blends[code]: the top code is a 1st target with the effect bit (codes 0-23, see gxCmpCode)
+		// blends[code]: the top code is a 1st target with the effect bit (effect-1 bands), or a
+		// semi-transparent sprite, effect bit or not (codes 0-23, see gxCmpCode)
 		bool blends[24];
 		for (int c = 0; c < 24; ++c) {
 			const int slot = c >> 2, bit = slot == 5 ? 4 : slot;
-			blends[c] = slot != 4 && (c & 2) && (((bp[b].target1 >> bit) & 1) || (slot == 5 && (c & 1)));
+			blends[c] = (slot == 5 && (c & 1)) || (bp[b].effect == 1 && slot != 4 && (c & 2) && ((bp[b].target1 >> bit) & 1));
 		}
 #ifdef GBA_MUTATE_CMPSEMI   // mutation: semi-transparent sprites don't force alpha (alpha2 must then differ)
 		for (int c = kCmpObjCode0; c < 24; ++c) blends[c] = (c & 2) && ((bp[b].target1 >> 4) & 1);
@@ -2938,6 +2943,16 @@ bool gxGbaRenderFrame()
 		}
 		if (blendPlan[b].effect == 1 && !blendPlan[b].alphaNativeOk)
 			compose = true;
+		// A semi-transparent sprite alpha-blends with a 2nd target under it in every effect mode
+		// (composePixel): an effect 0/2/3 band with such a sprite on its lines composes too.
+		GxBandBlendPlan &bp = blendPlan[b];
+		if (bp.effect != 1 && ((r.dispcnt >> 12) & 1) && (bp.target2 & bp.activeMask & 0x2F)) {
+			for (int i = 0; i < s_objDrawCount && !bp.semiBlend; ++i)
+				bp.semiBlend = s_objDraws[i].semiTransparent && s_objDraws[i].y < outEnds[b] && s_objDraws[i].y + s_objDraws[i].boxH > outStarts[b];
+#ifndef GBA_MUTATE_SEMIFX   // mutation: semi sprites blend only in alpha bands (HEAD's rule; semiobj must then differ)
+			compose |= bp.semiBlend;
+#endif
+		}
 	}
 #ifdef GBA_GX_STATS
 	bool stA1p = false;
