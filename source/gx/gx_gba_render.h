@@ -113,9 +113,10 @@
     band that blends (below).
 
     The backdrop as a brighten/darken 1st target (BLDCNT bit 5, the usual
-    fade to black/white): each band draws a 4x4 effect slot of the faded
-    colour over the plain backdrop, through window table 16 (effect bit
-    set) when windows are on (gxDrawBackdropEffect). Effect slots are
+    fade to black/white): each band draws a 1x1 CI8 texel through a
+    16-entry effect TLUT of the faded colour over the plain backdrop,
+    through window table 16 (effect bit set) when windows are on
+    (gxDrawBackdropEffect). Effect slots (bitmap modes 3/5) are
     allocated before the vidmutex lock (gxEffectReserveFrame); a failed
     allocation bails the frame (`fxmem`).
 
@@ -159,7 +160,11 @@
     lines with equal blend registers and draws every run as a band of its
     own (s_bandRegs): its own blend plan, effect textures / TLUTs (keyed
     per effect and EVY, so a BLDY ramp needs at most 17 per layer),
-    backdrop fade, scissor and compose table. Bitmap modes use the same
+    backdrop fade, scissor and compose table. Each pass then draws
+    adjacent bands whose draws in that pass are the same as one run
+    (gxDrawRuns: equal layer registers and planes, plus the top pass's
+    per-layer effects / the mask pass's 2nd targets), so a BLDY ramp
+    costs its band count in the top pass only. Bitmap modes use the same
     register bands (BG2 enable and BG2CNT priority per band; the bitmap
     draws between the OBJ tiers by that priority, as a tiled BG does).
     A tiled BG draws each band from the plane of that band's BGxCNT
