@@ -147,7 +147,7 @@
     bands) or a semi-transparent sprite (any band, any window: a semi OBJ
     over a 2nd target blends whatever the effect, so an effect 0/2/3 band
     with one on its lines and an active 2nd target composes too), and
-    writes the result into GBA_screen and the direct-present copy. Exact (A/B equal to the CPU on every
+    writes the result into the direct-present copy (GBA_screen gets it through the lazy readback). Exact (A/B equal to the CPU on every
     frame, alpha2.gba: 2-4 targets, semi sprites over semi sprites,
     windows) whatever the 1st-target set, in a constant three passes.
     The Z8 code copy assumes the RGB8_Z24 EFB: with rmode->aa main.cpp
@@ -411,9 +411,9 @@
        top-screen present via a block-aligned memcpy instead of re-driving
        it through GBA_screen's BGR555 downconvert + Draw()'s own
        RGB15_REVERSE per-pixel reconversion back up to RGB5A3. GBA_screen
-       and GPU_screen are still populated exactly as before, unconditionally,
-       every frame -- this is strictly additive, not a replacement of that
-       path. See gxGbaBlitNativeTop()'s own comment below for the full reasoning,
+       and GPU_screen are filled from the same copy only on demand (lazy
+       readback, g_gbaScreenPending in gba_ppu.h: every reader resolves
+       first, so captures, CRCs and savestates see the same pixels). See gxGbaBlitNativeTop()'s own comment below for the full reasoning,
        including why draw_thread and Draw() being already serialized by
        vidmutex is what makes even this narrower change safe.
 
@@ -547,6 +547,9 @@ bool gxGbaRenderFrame();
 // Queue item 13j: true once gxGbaRenderInit() succeeded and the present mutex exists, i.e. when
 // gxGbaRenderFrame() could handle a frame at all (gates deferred CPU line rendering).
 bool gxGbaRenderReady();
+// Lazy readback: after a GX-handled frame GBA_screen rows below gbaPpuLazyCpuRows() are stale until
+// this runs (gbaPpuResolveScreen calls it; no-op unless g_gbaScreenPending, gba_ppu.h).
+void gxGbaReadbackScreen();
 
 // Task 3 (Stage 7 partial present win): when the most
 // recent gxGbaRenderFrame() call rendered this frame via the real GX

@@ -70,14 +70,18 @@ void gxDsPresentSet(int slot, const void *buf, u16 fence);
 void gxDsPresentReleaseBuffer(const void *buf, int keepSlot);
 
 void gxDsPresentResolveSlotImpl(int slot);
+// GBA mode's top slot (gba_ppu.h's lazy readback) resolves here too, so every GPU_screen reader covers it.
+extern bool g_gbaScreenPending;
+void gbaPpuResolveScreenImpl();
 static inline void gxDsPresentResolveSlot(int slot)
 {
+	if (slot == 0 && g_gbaScreenPending) gbaPpuResolveScreenImpl();
 	if (g_gxDsPresentPending[slot]) gxDsPresentResolveSlotImpl(slot);
 }
 // slot from an NDS_Screen offset (0 or 192)
 static inline void gxDsPresentResolveOffset(int offset) { gxDsPresentResolveSlot(offset ? 1 : 0); }
 static inline void gxDsPresentResolveAll() { gxDsPresentResolveSlot(0); gxDsPresentResolveSlot(1); }
-// GPU_screen is being overwritten wholesale: forget the pending state.
+// GPU_screen is being overwritten wholesale: forget the pending state (GBA's too).
 void gxDsPresentDropAll();
 
 // Task mbright: apply MASTER_BRIGHT (per line: mode 0 none / 1 up / 2 down, factor 0..16)

@@ -800,10 +800,10 @@ static void Draw(void) {
 	// RGB5A3-swizzled layout GbaTopTex needs -- gxGbaBlitNativeTop() block-
 	// copies it straight into GbaTopScreen (no per-pixel unswizzle/
 	// reconvert), which replaces the entire top-screen conversion loop
-	// below for this frame. GPU_screen/GBA_screen are still populated
-	// exactly as before by gbaPpuEndFrame() regardless of this flag, so
-	// harness_frame.cpp capture and GPU_screen-based savestate blobs are
-	// completely unaffected -- this only changes which buffer supplies the
+	// below for this frame. GPU_screen/GBA_screen are then filled only on
+	// demand (lazy readback, gbaPpuResolveScreen in gba_ppu.h), which
+	// harness_frame.cpp capture and GPU_screen-based savestate blobs do
+	// through gxDsPresentResolveAll() -- this only changes which buffer supplies the
 	// on-screen top-screen texture. draw_thread reads this same
 	// vidmutex-protected flag to choose GbaTopTex over TopTex.
 	GbaUseDirectTopTex = gameInfo.isGBA && gxGbaBlitNativeTop(GbaTopScreen);

@@ -79,6 +79,7 @@ void gxDsPresentReleaseBuffer(const void *buf, int keepSlot)
 void gxDsPresentDropAll()
 {
 	g_gxDsPresentPending[0] = g_gxDsPresentPending[1] = NULL;
+	g_gbaScreenPending = false;
 }
 
 // Task mbright: MASTER_BRIGHT on the GPU, exact.

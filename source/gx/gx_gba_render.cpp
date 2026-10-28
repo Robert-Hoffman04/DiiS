@@ -961,6 +961,13 @@ static u32 s_cmpSz16, s_cmpSz8;
 // path -- see that function's comment and gx_gba_render.h's header.
 static bool s_lastFrameNative = false;
 
+// Lazy readback: a GX-handled frame leaves GBA_screen rows [s_pendingCpuRows, 160) (and GPU_screen's
+// GBA rows) stale; the frame is only in s_copyBackBuf, which the direct present shows as is.
+// gbaPpuResolveScreen() (every GBA_screen / GPU_screen reader and the CPU compositor's first line)
+// fills them in through gxGbaReadbackScreen().
+bool g_gbaScreenPending = false;
+static int s_pendingCpuRows;
+
 static bool s_initDone = false;
 
 // Per-BG mosaic textures (gxBuildMosaicTex / gxBuildAffineMosaicTex / gxBuildBitmapMosaicTex), allocated
@@ -2799,15 +2806,15 @@ static int __attribute__((noinline)) gxMosaicPlan(int mode, bool tiled, int band
 	return bgs;
 }
 
-// CPU half of the compose: GBA_screen holds the top pass. In every effect-1 band, a pixel whose top
+// CPU half of the compose: s_copyBackBuf holds the top pass. In every effect-1 band, a pixel whose top
 // code (Z8 copy, see gxCmpCode) is a BLDCNT 1st target with the window effect bit set, over a 2nd
 // target (the under mask), becomes the GBATEK blend of top and under (composePixel's effect-1 branch);
 // in every band, so does a semi-transparent sprite over a 2nd target, effect bit or not (the top pass
 // draws sprites plain and the under pass draws no effect, so neither colour is faded, as composePixel);
 // one not over a 2nd target is faded here in a brighten/darken band with BLDCNT's OBJ bit and the
 // effect bit (the top pass draws it plain there, see gxDrawObjLayerWindowed). A backdrop top never blends (nothing lies under it; the
-// under copies are not drawn there). The blended pixels are written back into s_copyBackBuf too,
-// which the direct present shows. Reads the copies in their tiled layouts (RGB5A3 4x4, Z8/R8 8x4).
+// under copies are not drawn there). The blended pixels are written back into s_copyBackBuf (opaque,
+// so the lazy readback gets them back exactly), which the direct present shows. Reads the copies in their tiled layouts (RGB5A3 4x4, Z8/R8 8x4).
 // Rows above yMin are CPU output (gbaPpuLazyCpuRows) and are left alone.
 static void gxComposeAlpha(const GxBandBlendPlan *bp, int bands, const int *y0s, const int *y1s, int yMin)
 {
@@ -2842,7 +2849,6 @@ static void gxComposeAlpha(const GxBandBlendPlan *bp, int bands, const int *y0s,
 			const u8 *mzRow = mz + (y >> 2) * (GBA_SCREEN_W / 8) * 32 + (y & 3) * 8;
 			const u8 *mbRow = mb + (y >> 2) * (GBA_SCREEN_W / 8) * 32 + (y & 3) * 8;
 			const int row16 = (y >> 2) * (GBA_SCREEN_W / 4) * 16 + (y & 3) * 4;
-			u16 *dst = GBA_screen + y * GBA_SCREEN_W;
 			for (int x = 0; x < GBA_SCREEN_W; ++x) {
 				const int i8 = (x >> 3) * 32 + (x & 7);
 				const int code = mzRow[i8] >> 2;
@@ -2852,8 +2858,8 @@ static void gxComposeAlpha(const GxBandBlendPlan *bp, int bands, const int *y0s,
 				if (!blend && !fades[code])
 					continue;
 				const int i16 = row16 + (x >> 2) * 16 + (x & 3);
-				const u16 c = blend ? gxBlendAlpha(dst[x], gxRgb5a3ToGbaBgr555(under[i16]), eva, evb) : gxBlendFade(dst[x], evy, toWhite);
-				dst[x] = c;
+				const u16 t = gxRgb5a3ToGbaBgr555(top[i16]);
+				const u16 c = blend ? gxBlendAlpha(t, gxRgb5a3ToGbaBgr555(under[i16]), eva, evb) : gxBlendFade(t, evy, toWhite);
 				top[i16] = gxOpaqueTexel(c);
 			}
 		}
@@ -2882,6 +2888,16 @@ static void __attribute__((noinline)) gxCopyBackToScreen(int cpuRows)
 	}
 	for (int i = i0; i < n; ++i)
 		GBA_screen[i] = gxRgb5a3ToGbaBgr555(s_copyBackLinear[i]);
+}
+
+void gxGbaReadbackScreen()
+{
+	if (!g_gbaScreenPending)
+		return;
+	g_gbaScreenPending = false;
+	GXBlockShape blk = gxBlockShape(GXTEXFMT_RGB5A3);
+	gxUnswizzle16bpp((const u16 *)s_copyBackBuf, s_copyBackLinear, blk.texelsWide, blk.texelsTall, GBA_SCREEN_W, GBA_SCREEN_H);
+	gxCopyBackToScreen(s_pendingCpuRows);
 }
 
 bool gxGbaRenderReady()
@@ -3050,6 +3066,9 @@ bool gxGbaRenderFrame()
 	// so every bail (including the forced-blank early return, which never
 	// touches s_copyBackBuf) leaves it correctly false.
 	s_lastFrameNative = false;
+	// s_copyBackBuf is about to be redrawn. Every path below leaves GBA_screen whole for this frame
+	// (CPU lines resolve the previous frame first, see gbaPpuResolveScreen), so the previous one is dropped.
+	g_gbaScreenPending = false;
 
 	if (!s_initDone)
 		GBA_ST(9, false);
@@ -3469,9 +3488,6 @@ bool gxGbaRenderFrame()
 	GxRestorePresentState();
 	LWP_MutexUnlock(vidmutex);
 
-	GXBlockShape blk = gxBlockShape(GXTEXFMT_RGB5A3);
-	gxUnswizzle16bpp((const u16 *)s_copyBackBuf, s_copyBackLinear, blk.texelsWide, blk.texelsTall, GBA_SCREEN_W, GBA_SCREEN_H);
-	gxCopyBackToScreen(cpuRows);
 	if (compose)
 		gxComposeAlpha(blendPlan, bandCount, outStarts, outEnds, cpuRows);
 	if (cpuRows > 0) {
@@ -3485,6 +3501,10 @@ bool gxGbaRenderFrame()
 		}
 		DCFlushRange(s_copyBackBuf, (u32)((cpuRows + 3) >> 2) * (GBA_SCREEN_W / 4) * 16 * sizeof(u16));   // whole 4-row block-rows
 	}
+
+	// GBA_screen rows [cpuRows, 160) are read back from s_copyBackBuf only on demand (gxGbaReadbackScreen).
+	s_pendingCpuRows = cpuRows;
+	g_gbaScreenPending = true;
 
 	// s_copyBackBuf (still RGB5A3-swizzled, pre-unswizzle) stays valid for
 	// gxGbaBlitNativeTop() until the next gxGbaRenderFrame() call overwrites

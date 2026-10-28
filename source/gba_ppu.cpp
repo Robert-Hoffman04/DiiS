@@ -332,6 +332,7 @@ void gbaPpuReset()
 	gbaLzReset();
 	s_inHblank = false;
 	s_vcount = 0;
+	g_gbaScreenPending = false;
 	memset(GBA_screen, 0, sizeof(GBA_screen));
 
 	// Stage 0 dirty-bitmap sizing (once per GBA-mode boot, not per frame -
@@ -863,6 +864,7 @@ static u16 composePixel(const Layer *list, int count, bool effectEnabled, int ef
 static void renderScanline(int line)
 {
 	if (line < 0 || line >= GBA_SCREEN_H) return;
+	gbaPpuResolveScreen();   // the previous frame's GX rows (and its CPU rows this line may overwrite) first
 	u16 dispcnt = io16(IO_DISPCNT);
 	u16 *dst = GBA_screen + line * GBA_SCREEN_W;
 
@@ -1111,12 +1113,27 @@ void gbaPpuBeginFrame()
 	gxSnapshotBandRegs(&g_gbaBandRegs[0]);
 }
 
+static void gbaPpuBlitScreen()
+{
+	u16 *dst = (u16 *)GPU_screen;
+	for (int y = 0; y < GBA_SCREEN_H; y++)
+		memcpy(dst + y * 256, GBA_screen + y * GBA_SCREEN_W, GBA_SCREEN_W * sizeof(u16));
+}
+
+void gbaPpuResolveScreenImpl()
+{
+	PZ_SCOPE(PZ_2D_READBACK);
+	gxGbaReadbackScreen();
+	gbaPpuBlitScreen();
+}
+
 void gbaPpuEndFrame()
 {
 	// Stage 1+4 GX path (gx_gba_render.cpp): the frame's GX decision already ran at the end of the
 	// visible lines (gbaPpuFrameDecision, item 13j): if GX handled the frame it overwrote GBA_screen
 	// with its own result, superseding what the per-scanline CPU compositor would have written; if it
-	// bailed, the (deferred, then flushed) CPU-rendered lines already stand. Either way GBA_screen is final here.
+	// bailed, the (deferred, then flushed) CPU-rendered lines already stand. Either way GBA_screen is final here,
+	// except that a GX frame's rows may still be only in its copy buffer (g_gbaScreenPending, lazy readback).
 
 	// Blit into GPU_screen (offset 0 = the "main screen" slot the DS side
 	// uses -- see MainScreen.offset in GPU.cpp)
@@ -1126,12 +1143,17 @@ void gbaPpuEndFrame()
 	// drives the DS GPU_RenderLine() path (NDS_exec's isGBA branch calls
 	// gbaExecFrame() instead of the DS scheduler loop), so nothing else
 	// writes GPU_screen's first 160 rows while in GBA mode.
-	u16 *dst = (u16 *)GPU_screen;
-	for (int y = 0; y < GBA_SCREEN_H; y++)
-		memcpy(dst + y * 256, GBA_screen + y * GBA_SCREEN_W, GBA_SCREEN_W * sizeof(u16));
+	// A GX-handled frame defers both the readback and this blit to gbaPpuResolveScreen().
+	if (!g_gbaScreenPending)
+		gbaPpuBlitScreen();
 #ifdef DSLZ_FRAMECRC
 	{
 		static u32 s_fcrcFrame;
+#ifdef DSLZ_FRAMECRC_STRIDE   // hash every Nth frame only, so the others keep their readback deferred (lazy readback test)
+		if (s_fcrcFrame++ % DSLZ_FRAMECRC_STRIDE) return;
+		--s_fcrcFrame;
+#endif
+		gbaPpuResolveScreen();
 		u32 h = 2166136261u;
 		for (int i = 0; i < GBA_SCREEN_W * GBA_SCREEN_H; ++i) h = (h ^ (u32)(GBA_screen[i] & 0x7FFF)) * 16777619u;
 		harness_profile_emitf("fcrc %u %08x", (unsigned)s_fcrcFrame++, (unsigned)h);

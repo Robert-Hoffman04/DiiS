@@ -94,6 +94,13 @@ extern GxFramePlan g_gbaFramePlan;
 #define GBA_SCREEN_W 240
 #define GBA_SCREEN_H 160
 extern u16 GBA_screen[GBA_SCREEN_W * GBA_SCREEN_H];
+// Lazy readback (gx_gba_render.cpp): true while a GX-handled frame is only in the GX copy buffer
+// (the direct present shows it), with GBA_screen's GX rows and GPU_screen's GBA rows stale.
+// Every reader calls gbaPpuResolveScreen() first (the DS readers do through gxDsPresentResolve*,
+// gx_ds_present.h), and so does the CPU compositor before it writes a line of the next frame.
+extern bool g_gbaScreenPending;
+void gbaPpuResolveScreenImpl();
+static inline void gbaPpuResolveScreen() { if (g_gbaScreenPending) gbaPpuResolveScreenImpl(); }
 
 void gbaPpuReset();
 // Marks all of VRAM / palette / OAM written, for bulk changes that bypass the MMU write path
