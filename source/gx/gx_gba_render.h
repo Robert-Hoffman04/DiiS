@@ -138,6 +138,23 @@
     and the direct-present copy. Exact (A/B equal to the CPU on every
     frame, alpha2.gba: 2-4 targets, semi sprites over semi sprites,
     windows) whatever the 1st-target set, in a constant three passes.
+    The Z8 code copy assumes the RGB8_Z24 EFB: with rmode->aa main.cpp
+    runs RGB565_Z16, and a composing frame bails (`alpha`) there.
+
+    BLDCNT/BLDALPHA/BLDY are per line (GxGbaBlendLine, sampled at each
+    line's hook like scroll and windows), so a BLDY ramp or a BLDCNT
+    toggled by HBlank DMA neither splits register bands nor bails
+    `bandovf`. gxGbaRenderFrame splits each register band into runs of
+    lines with equal blend registers and draws every run as a band of its
+    own (s_bandRegs): its own blend plan, effect textures / TLUTs (keyed
+    per effect and EVY, so a BLDY ramp needs at most 17 per layer),
+    backdrop fade, scissor and compose table. Bitmap modes, which draw one
+    register band, are split into blend runs the same way.
+    A CI8 layer (text BG, affine BG drawn from its frame plane, mode-4
+    bitmap) takes its effect through a 256-entry effect TLUT over the
+    persistent plane instead of a baked effect texture (gxFxTlutLoad): the
+    texel effect depends on the palette index only, so the result is the
+    bake's, and a BLDY ramp costs one 512-byte TLUT per EVY.
     Every effect-1 band of such a frame composes, so it is uniform per
     frame.
     GxAccurate takes this path for every frame with an alpha band that
@@ -454,11 +471,12 @@
 struct GxGbaBandRegs {
 	u16 dispcnt;
 	u16 bgcnt[4];
-	// Blend registers, snapshotted for the same reason as the rest of this
-	// struct (Stage 4 runs at end-of-frame, after every register already
-	// holds its final value). The window, scroll and affine registers are
-	// not here: they are per line (GxGbaWinLine, GxGbaScrollLine,
-	// GxGbaAffLine).
+	// Blend registers: per line (GxGbaBlendLine), not banded. gxGbaRenderFrame
+	// splits each band into runs of lines with equal blend registers and gives
+	// each run a copy of its band's entry with these three filled from the
+	// line table; the snapshot's own values are unused. The window, scroll and
+	// affine registers are not here either: they are per line (GxGbaWinLine,
+	// GxGbaScrollLine, GxGbaAffLine).
 	u16 bldcnt, bldalpha, bldy;
 	u16 mosaic;   // MOSAIC (BG H/V sizes drive the text-BG mosaic texture, gxBuildMosaicTex)
 };
@@ -487,7 +505,14 @@ struct GxGbaAffLine {
 	s32 x[2], y[2];
 	s16 pa[2], pb[2], pc[2], pd[2];
 };
+// BLDCNT/BLDALPHA/BLDY per line (gradient fades and per-line transparency by HBlank DMA or a timer IRQ):
+// gxGbaRenderFrame draws each run of lines with equal values as its own band (blend plan, effect
+// textures, backdrop fade and compose table per run).
+struct GxGbaBlendLine {
+	u16 bldcnt, bldalpha, bldy;
+};
 static const int GX_GBA_LINES = 160;
+extern GxGbaBlendLine g_gbaBlendLines[GX_GBA_LINES];
 extern GxGbaWinLine g_gbaWinLines[GX_GBA_LINES];
 extern GxGbaScrollLine g_gbaScrollLines[GX_GBA_LINES];
 extern GxGbaAffLine g_gbaAffLines[GX_GBA_LINES];

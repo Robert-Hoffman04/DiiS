@@ -16,8 +16,8 @@
 @      mosaic 4x3 (per-line scroll through the mosaic texture)
 @   2  brighten BG0 (an effect texture under per-line scroll) inside WIN0 (x 40..200, y 20..140), WINOUT
 @      = BG1+BG2+OBJ without the effect
-@   3  DMA2 (HBlank, repeat, 16-bit) writes BLDY every line: more band boundaries than the band list
-@      holds (the frame must bail, exactly), with brighten BG2
+@   3  DMA2 (HBlank, repeat, 16-bit) writes BLDY every line, with brighten BG2 (BLDY is a per-line
+@      register: one blend run per line, no band split)
 
     .arm
     .section .text

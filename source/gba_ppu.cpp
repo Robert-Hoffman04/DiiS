@@ -164,15 +164,16 @@ static bool gxIsLayoutRegister(u32 offset)
 	return false;
 }
 
-// BG0-3 HOFS/VOFS, BG2/BG3 PA-PD and X/Y, and WIN0H/WIN1H/WIN0V/WIN1V/WININ/WINOUT are kept PER LINE
-// (g_gbaScrollLines / g_gbaAffLines / g_gbaWinLines, sampled at each visible line's hook) rather than
-// in the band list: a write to one is neither a band boundary nor a lazy barrier (the deferred-line
-// flush swaps each line's own values back in, gbaLzFlush), so a window shape, a scroll or a Mode-7
-// matrix rewritten every line by HBlank DMA (spotlights, wipes, wavy / parallax BGs, perspective
-// floors) stays one band and costs no CPU lines.
+// BG0-3 HOFS/VOFS, BG2/BG3 PA-PD and X/Y, WIN0H/WIN1H/WIN0V/WIN1V/WININ/WINOUT and BLDCNT/BLDALPHA/BLDY
+// are kept PER LINE (g_gbaScrollLines / g_gbaAffLines / g_gbaWinLines / g_gbaBlendLines, sampled at each
+// visible line's hook) rather than in the band list: a write to one is neither a band boundary nor a
+// lazy barrier (the deferred-line flush swaps each line's own values back in, gbaLzFlush), so a window
+// shape, a scroll, a Mode-7 matrix or a blend value rewritten every line by HBlank DMA (spotlights,
+// wipes, wavy / parallax BGs, perspective floors, gradient fades, per-line transparency) stays one band
+// and costs no CPU lines.
 static inline bool gxIsLineRegister(u32 offset)
 {
-	return (offset >= 0x010 && offset <= 0x03F) || (offset >= 0x040 && offset <= 0x04B);
+	return (offset >= 0x010 && offset <= 0x03F) || (offset >= 0x040 && offset <= 0x04B) || (offset >= 0x050 && offset <= 0x055);
 }
 
 // GBATEK: a write to BGxX / BGxY (either half) reloads that internal reference point at once; the
@@ -1003,6 +1004,8 @@ static void gbaLzFlush(int why /*0 reg, 1 data, 2 bail, 3 oos*/)
 			io16w(IO_WIN1V, w.win1v); io16w(IO_WININ, w.winIn); io16w(IO_WINOUT, w.winOut);
 			const GxGbaScrollLine &sc = g_gbaScrollLines[l];
 			for (int i = 0; i < 4; ++i) { io16w(IO_BG0HOFS + i * 4, sc.hofs[i]); io16w(IO_BG0HOFS + i * 4 + 2, sc.vofs[i]); }
+			const GxGbaBlendLine &bl = g_gbaBlendLines[l];
+			io16w(IO_BLDCNT, bl.bldcnt); io16w(IO_BLDALPHA, bl.bldalpha); io16w(IO_BLDY, bl.bldy);
 			renderScanline(l);
 		}
 		s_affX[0] = sx0; s_affX[1] = sx1; s_affY[0] = sy0; s_affY[1] = sy1;
@@ -1184,7 +1187,7 @@ void gbaPpuHDrawEnd(int line)
 			const u32 pb = i ? IO_BG3PA : IO_BG2PA;
 			af.pa[i] = (s16)io16(pb); af.pb[i] = (s16)io16(pb + 2); af.pc[i] = (s16)io16(pb + 4); af.pd[i] = (s16)io16(pb + 6);
 		}
-		// this line's scroll and window state (see gxIsLineRegister): what an on-time render of it reads
+		// this line's scroll, window and blend state (see gxIsLineRegister): what an on-time render of it reads
 		GxGbaScrollLine &sc = g_gbaScrollLines[line];
 		for (int i = 0; i < 4; ++i) { sc.hofs[i] = io16(IO_BG0HOFS + i * 4); sc.vofs[i] = io16(IO_BG0HOFS + i * 4 + 2); }
 		GxGbaWinLine &w = g_gbaWinLines[line];
@@ -1195,6 +1198,8 @@ void gbaPpuHDrawEnd(int line)
 		const bool ow = (dcl >> 15) & 1;   // the OBJ window mask also reads OBJ enable / mapping / MOSAIC
 		w.objDc = ow ? (dcl & 0x1040) : 0;
 		w.mosaic = ow ? io16(IO_MOSAIC) : 0;
+		GxGbaBlendLine &bl = g_gbaBlendLines[line];
+		bl.bldcnt = io16(IO_BLDCNT); bl.bldalpha = io16(IO_BLDALPHA); bl.bldy = io16(IO_BLDY);
 	}
 #if GBA_LAZY_COMPILED
 	if (line >= 0 && line < GBA_SCREEN_H) {
