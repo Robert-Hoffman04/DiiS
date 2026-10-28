@@ -4769,6 +4769,25 @@ void FASTCALL _MMU_ARM7GBA_write08(u32 adr, u8 val)
 	if (d.region == GBA_REGION_IO) { gbaIoWrite8(d.offset, val); return; }
 	if (gbaEepromRegionHit(d, adr)) return;
 	if (d.region == GBA_REGION_SRAM) { gbaSramWrite8(d.offset, val); return; }
+#ifndef GBA_MUTATE_BYTEWRITE
+	// GBATEK "Writing 8bit Data to Video Memory": palette RAM and BG VRAM
+	// (0x06000000-0x0600FFFF, 0x06013FFF in bitmap modes 3-5) store the byte
+	// to both halves of its halfword; OBJ VRAM and OAM ignore the write. The
+	// BG/OBJ split is tested on the raw 128 KB offset like mGBA's GBAStore8
+	// (DISPCNT mode >= 3), so the 0x18000-0x1FFFF mirror is always OBJ.
+	if (d.region >= GBA_REGION_PALETTE && d.region <= GBA_REGION_OAM)
+	{
+		if (d.region == GBA_REGION_OAM) return;
+		if (d.region == GBA_REGION_VRAM &&
+		    (adr & 0x0001FFFF) >= (((T1ReadWord(MMU.GBA_IOREG, 0) & 7) >= 3) ? 0x00014000u : 0x00010000u))
+			return;
+		u8* vbuf = (d.region == GBA_REGION_VRAM) ? MMU.GBA_VRAM : MMU.GBA_PALETTE;
+		gxLazyGbaData(d.region);
+		T1WriteWord_guaranteedAligned(vbuf, d.offset & ~1u, (u16)(val * 0x0101));
+		gxMarkGbaDirty(d.region, d.offset & ~1u, 2);
+		return;
+	}
+#endif
 	u8* buf = gbaWritableBuffer(d.region);
 	if (!buf) return;
 	gxLazyGbaData(d.region);
