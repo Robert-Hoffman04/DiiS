@@ -151,9 +151,12 @@
     backdrop fade, scissor and compose table. Bitmap modes use the same
     register bands (BG2 enable and BG2CNT priority per band; the bitmap
     draws between the OBJ tiers by that priority, as a tiled BG does).
-    A CI8 layer (text BG, affine BG drawn from its frame plane, mode-4
-    bitmap) takes its effect through a 256-entry effect TLUT over the
-    persistent plane instead of a baked effect texture (gxFxTlutLoad): the
+    A tiled BG draws each band from the plane of that band's BGxCNT
+    config (gxAssignPlanes: up to two planes per BG, else `bgcfg`), also
+    where the frame-end DISPCNT disables it.
+    A CI8 layer (text BG, affine BG, mode-4 bitmap) takes its effect
+    through a 256-entry effect TLUT over the band's persistent plane
+    instead of a baked effect texture (gxFxTlutLoad): the
     texel effect depends on the palette index only, so the result is the
     bake's, and a BLDY ramp costs one 512-byte TLUT per EVY.
     Every effect-1 band of such a frame composes, so it is uniform per
@@ -164,7 +167,7 @@
 
     ### Native CI4/CI8
 
-    The BASE (non-effect, toEffectScratch==false) persistent-cache bake path
+    The BASE (non-effect) persistent-cache bake path
     now uploads raw GBA palette-index texels via GX_InitTexObjCI + a TLUT
     built from the live GBA palette bank at bake time, instead of resolving
     each texel to RGB5A3 at bake time -- see docs/ARCHITECTURE.md
@@ -201,12 +204,9 @@
      - The backdrop (gxBakeBackdrop): a single 1x1 non-tile-indexed texel,
        lowest priority per the task brief; converting a 1-texel texture to
        CI+TLUT has no bandwidth benefit and adds a TLUT slot for no gain.
-     - The toEffectScratch==true bake-time-blend path (gxTexel's
-       GXTEXEFFECT_ALPHA/BRIGHTEN/DARKEN, see "Blend" above): completely
-       unchanged, still RGB5A3 -- explicit scope boundary per the task
-       brief, kept cleanly separable (every bake function's toEffectScratch
-       branch is untouched code, still calling gxTexel/gxUploadEffectTex
-       exactly as before task 6).
+     - The bake-time-blend path (gxTexel's GXTEXEFFECT_*, see "Blend"
+       above): RGB5A3, now only for bitmap modes 3/5 and the backdrop (BG
+       planes take effect TLUTs).
 
     Two correctness subtleties, both load-bearing for this conversion:
      - **Index-0 transparency**: GBA hardware treats palette index 0 WITHIN
@@ -230,8 +230,7 @@
        block shape is 8x8 and CI8's is 8x4 (gx_texformat.h) -- both wider
        than RGB5A3's 4x4, so +4 (only ever a multiple of 4) isn't guaranteed
        to satisfy either format's alignment the way +8 is (the underlying
-       map/sprite dimension is always itself a multiple of 8). The
-       toEffectScratch RGB5A3 path is unaffected, still uses +4.
+       map/sprite dimension is always itself a multiple of 8).
 
     TLUT hardware-slot assignment (gxBgTlutSlot/kBmpTlutSlot/kObjTlutSlot/
     gxAffineBgTlutSlot, gx_gba_render.cpp): text BG0-3 and affine BG2/BG3
@@ -248,8 +247,9 @@
     different sprite's draw in between may have overwritten it -- the index
     TEXTURE data is still cached/reused across frames exactly as task 4
     already does; only the (cheap, 32-512 byte) TLUT reload happens every
-    draw. 8 of the 16 available slots are used, well within GX_Init()'s
-    default 16-slot TMEM TLUT budget.
+    draw. The second (slot-1) planes of text BG0-3 / affine BG2-3
+    (gxAssignPlanes) take GX_TLUT10-13 / GX_TLUT14-15, the window mask
+    GX_TLUT8 and effect TLUTs GX_TLUT9: all 16 names are used.
 
     Known limitation, not fixed this pass: a rebake gate (gxObjNeedsRebake/
     gxBgPlaneNeedsRebake/gxAffineBgPlaneNeedsRebake, tasks 4-5) still

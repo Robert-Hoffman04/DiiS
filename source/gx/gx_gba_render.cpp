@@ -536,10 +536,13 @@ struct GxBgPlaneCache {
 	// the BG palette bank was written since tlutData was built (gxInvalidateStaleCaches); the TLUT
 	// is rebuilt in place before the plane is next drawn (gxBgPlaneNeedsRebake)
 	bool tlutStale;
+	u16 cfgKey;   // gxPlaneCfg of the BGxCNT baked (with `valid`: which config this plane holds)
 };
-static GxBgPlaneCache s_bgPlane[4];
+// Plane index pi = bg + 4 * slot: slot 0 is the BG's plane, slot 1 its second plane for a frame whose
+// bands draw the BG with two BGxCNT configs (gxAssignPlanes); slot 1's texture is allocated on first use.
+static GxBgPlaneCache s_bgPlane[8];
 static const int kBgPlaneMaxPx = 512;
-static u16 *s_bgBakeScratch; // linear (pre-swizzle) scratch, reused per-BG (toEffectScratch RGB5A3 path only -- see gxBakeBgPlane)
+static u16 *s_bgBakeScratch; // linear (pre-swizzle) scratch (bitmap-mode bakes)
 static u8 *s_bgBakeIdxScratch; // linear raw-index scratch for the persistent CI8 bake, reused per-BG
 
 // ---------------------------------------------------------------------
@@ -574,14 +577,17 @@ struct GxAffineBgPlaneCache {
 	// (mapPx/wrap above already capture the size-selector and overflow-bit
 	// half of this fingerprint -- see gxAffineBgPlaneNeedsRebake()).
 	u32 cfgCharBase, cfgMapBase;
+	u16 cfgKey;   // as GxBgPlaneCache::cfgKey
 };
-static GxAffineBgPlaneCache s_affBgPlane[2];
+// Plane index pi = (bg - 2) + 2 * slot, slots as s_bgPlane.
+static GxAffineBgPlaneCache s_affBgPlane[4];
+// Per draw band and BG: the plane slot (0/1) the band draws the BG from (gxAssignPlanes).
+static u8 s_bandPlane[GX_GBA_LINES][4];
 // +8 (not +4) so the persistent CI8 bake's
 // bordered buffer size (mapPx+8, see gxBakeAffineBgPlane) always fits --
 // CI8's block shape is 8x4 (gx_texformat.h), wider than RGB5A3's 4x4, so a
 // +4 pad (only ever a multiple of 4) isn't guaranteed to be a multiple of 8
-// the way +8 is (mapPx itself is always a multiple of 8). The toEffectScratch
-// RGB5A3 path is unaffected -- it still only ever needs mapPx+4.
+// the way +8 is (mapPx itself is always a multiple of 8).
 // Task 19: a bordered (non-wrapping) affine plane is baked into a
 // POWER-OF-TWO texture (gxAffineBufDim: smallest pow2 >= mapPx+2), because
 // non-pow2 textures sample with a small negative bias under Dolphin that
@@ -603,7 +609,6 @@ static inline bool gxAffinePlaneUnsupported(u16 cnt)
 {
 	return !((cnt >> 13) & 1) && ((cnt >> 14) & 3) == 3;
 }
-static u16 *s_affBgBakeScratch; // linear (pre-swizzle) scratch, reused per-BG (toEffectScratch RGB5A3 path only)
 static u8 *s_affBgBakeIdxScratch; // linear raw-index scratch for the persistent CI8 bake, reused per-BG
 
 // ---------------------------------------------------------------------
@@ -861,13 +866,14 @@ static void gxUploadEffectTex(const u16 *linear, int w, int h, u8 wrapMode)
 // "Native CI4/CI8" section. Text BG and affine BG each get their OWN
 // dedicated slot (not shared between a BG index's text/affine variants)
 // specifically to avoid a cross-mode-clobber hazard: see GxBgPlaneCache's
-// comment above. 8 of the 16 available GX_TLUT0-15 names are used, well
-// within budget (GX_Init()'s default TMEM layout reserves all 16).
+// comment above. All 16 GX_TLUT0-15 names are used (GX_Init()'s default
+// TMEM layout reserves all 16); the DS engines' names overlap 10-15, but GBA
+// mode never runs alongside them.
 // ---------------------------------------------------------------------
-static inline u8 gxBgTlutSlot(int bg) { return (u8)(GX_TLUT0 + bg); }              // BG0-3 text mode
+static inline u8 gxBgTlutSlot(int pi) { return (u8)(pi < 4 ? GX_TLUT0 + pi : GX_TLUT10 + pi - 4); }   // text BG0-3 (slot 1: TLUT10-13)
 static const u8 kBmpTlutSlot = GX_TLUT4;                                          // bitmap mode 4
 static const u8 kObjTlutSlot = GX_TLUT5;                                          // OBJ, shared/reloaded per-draw
-static inline u8 gxAffineBgTlutSlot(int which) { return (u8)(GX_TLUT6 + which); }  // affine BG2/BG3
+static inline u8 gxAffineBgTlutSlot(int pi) { return (u8)(pi < 2 ? GX_TLUT6 + pi : GX_TLUT14 + pi - 2); }   // affine BG2/BG3 (slot 1: TLUT14/15)
 static const u8 kFxTlutSlot = GX_TLUT9;                                           // effect TLUTs, reloaded per draw
 
 // Brighten/darken (and the GxFast single pass's alpha) of a CI8 layer -- text BG, affine BG, bitmap
@@ -936,7 +942,7 @@ static bool s_initDone = false;
 
 // Per-BG text-mosaic textures (gxBuildMosaicTex), allocated on first use.
 static const int kMosTexW = 256, kMosTexH = 256;   // pow2 (task 19); rows [0, 160) used
-struct GxMosaicTex { GXTexObj texObj; u8 *texData; };
+struct GxMosaicTex { GXTexObj texObj[2]; u8 *texData; };   // texObj[slot]: the plane slot's TLUT
 static GxMosaicTex s_mosTex[4];
 
 bool gxGbaRenderInit()
@@ -944,11 +950,11 @@ bool gxGbaRenderInit()
 	if (s_initDone)
 		return true;
 
-	for (int i = 0; i < 4; ++i) {
+	for (int i = 0; i < 8; ++i) {
 		u32 sz = kBgPlaneMaxPx * kBgPlaneMaxPx * sizeof(u16);
-		s_bgPlane[i].texData = memalign(32, sz);
-		if (!s_bgPlane[i].texData) return false;
-		memset(s_bgPlane[i].texData, 0, sz);
+		s_bgPlane[i].texData = i < 4 ? memalign(32, sz) : nullptr;   // slot 1: gxAssignPlanes
+		if (i < 4 && !s_bgPlane[i].texData) return false;
+		if (i < 4) memset(s_bgPlane[i].texData, 0, sz);
 		s_bgPlane[i].tlutData = memalign(32, 256 * sizeof(u16));
 		if (!s_bgPlane[i].tlutData) return false;
 		memset(s_bgPlane[i].tlutData, 0, 256 * sizeof(u16));
@@ -959,7 +965,7 @@ bool gxGbaRenderInit()
 	s_bgBakeIdxScratch = (u8 *)malloc((u32)kBgPlaneMaxPx * kBgPlaneMaxPx);
 	if (!s_bgBakeIdxScratch) return false;
 
-	for (int i = 0; i < 2; ++i) {
+	for (int i = 0; i < 4; ++i) {
 		s_affBgPlane[i].texData = nullptr;
 		s_affBgPlane[i].texDataCap = 0;
 		s_affBgPlane[i].tlutData = memalign(32, 256 * sizeof(u16));
@@ -967,8 +973,6 @@ bool gxGbaRenderInit()
 		memset(s_affBgPlane[i].tlutData, 0, 256 * sizeof(u16));
 		s_affBgPlane[i].valid = false;
 	}
-	s_affBgBakeScratch = (u16 *)malloc((u32)kAffineBgPlaneMaxPx * kAffineBgPlaneMaxPx * sizeof(u16));
-	if (!s_affBgBakeScratch) return false;
 	s_affBgBakeIdxScratch = (u8 *)malloc((u32)kAffineBgPlaneMaxPx * kAffineBgPlaneMaxPx);
 	if (!s_affBgBakeIdxScratch) return false;
 
@@ -1030,11 +1034,10 @@ void gxGbaRenderShutdown()
 {
 	if (!s_initDone)
 		return;
-	for (int i = 0; i < 4; ++i) { free(s_bgPlane[i].texData); s_bgPlane[i].texData = nullptr; free(s_bgPlane[i].tlutData); s_bgPlane[i].tlutData = nullptr; }
+	for (int i = 0; i < 8; ++i) { free(s_bgPlane[i].texData); s_bgPlane[i].texData = nullptr; free(s_bgPlane[i].tlutData); s_bgPlane[i].tlutData = nullptr; }
 	free(s_bgBakeScratch); s_bgBakeScratch = nullptr;
 	free(s_bgBakeIdxScratch); s_bgBakeIdxScratch = nullptr;
-	for (int i = 0; i < 2; ++i) { free(s_affBgPlane[i].texData); s_affBgPlane[i].texData = nullptr; s_affBgPlane[i].texDataCap = 0; free(s_affBgPlane[i].tlutData); s_affBgPlane[i].tlutData = nullptr; }
-	free(s_affBgBakeScratch); s_affBgBakeScratch = nullptr;
+	for (int i = 0; i < 4; ++i) { free(s_affBgPlane[i].texData); s_affBgPlane[i].texData = nullptr; s_affBgPlane[i].texDataCap = 0; free(s_affBgPlane[i].tlutData); s_affBgPlane[i].tlutData = nullptr; }
 	free(s_affBgBakeIdxScratch); s_affBgBakeIdxScratch = nullptr;
 	for (int i = 0; i < 128; ++i) { free(s_objTex[i].texData); s_objTex[i].texData = nullptr; free(s_objTex[i].tlutData); s_objTex[i].tlutData = nullptr; }
 	free(s_objBakeIdxScratch); s_objBakeIdxScratch = nullptr;
@@ -1189,15 +1192,14 @@ static inline void gxDecodeBgTile(u32 charBase, bool colorMode, u16 entry, u8 *o
 	}
 }
 
-// `fx`/`toEffectScratch`: see gx_gba_render.h's "Blend" section. The
-// ordinary (unblended, GXTEXEFFECT_NONE) call sites behave exactly as
-// before this task; `toEffectScratch` bakes this BG's blended variant
-// into a per-frame effect slot (gxEffectTexLookup) instead of its own
-// persistent cache, for use alongside a plain-cache draw of the same BG
-// within the same band (see gxDrawBgLayerWindowed).
-static void gxBakeBgPlane(int bg, const GxTexelEffectParams &fx = kTexelEffectNone, bool toEffectScratch = false)
+// The BGxCNT bits a baked plane depends on: text char/map base, colour mode, size; affine char/map
+// base, size, wrap (priority and mosaic are applied at draw time).
+static inline u16 gxPlaneCfg(bool affine, u16 cnt) { return cnt & (affine ? 0xFF0C : 0xDF8C); }
+
+// Bakes plane `pi` (bg + 4 * slot) from BGxCNT `cnt` (gxAssignPlanes: the config of the bands drawing
+// from it). Brighten/darken draws the plane through an effect TLUT (gxFxTlutLoad), never a re-bake.
+static void gxBakeBgPlane(int pi, u16 cnt)
 {
-	u16 cnt = T1ReadWord(MMU.GBA_IOREG, IO_BG0CNT + bg * 2);
 	GxBgLayout li = gxBgLayoutFromCnt(cnt);
 	int mapWpx = li.mapWtiles * 8, mapHpx = li.mapHtiles * 8;
 
@@ -1208,23 +1210,14 @@ static void gxBakeBgPlane(int bg, const GxTexelEffectParams &fx = kTexelEffectNo
 			for (int suby = 0; suby < 8; ++suby) {
 				for (int subx = 0; subx < 8; ++subx) {
 					int dstIdx = (ty * 8 + suby) * mapWpx + (tx * 8 + subx);
-					u8 c = t[suby * 8 + subx];
-					if (toEffectScratch)
-						s_bgBakeScratch[dstIdx] = gxTexel(gxBgPalColor(c), li.colorMode ? c != 0 : (c & 0xF) != 0, fx);
-					else
-						s_bgBakeIdxScratch[dstIdx] = c;
+					s_bgBakeIdxScratch[dstIdx] = t[suby * 8 + subx];
 				}
 			}
 		}
 	}
 
-	if (toEffectScratch) {
-		gxUploadEffectTex(s_bgBakeScratch, mapWpx, mapHpx, GX_REPEAT);
-		return;
-	}
-
 	// CI8 raw-index bake, replacing the old
-	// pre-resolved RGB5A3 bake, for the persistent (non-effect) cache --
+	// pre-resolved RGB5A3 bake, for the persistent cache --
 	// see gx_gba_render.h's "Native CI4/CI8" section. Both 4bpp and 8bpp
 	// text BG content are baked into the SAME CI8 format (not CI4 for
 	// 4bpp, despite the task brief's literal wording) using an 8-bit
@@ -1236,8 +1229,8 @@ static void gxBakeBgPlane(int bg, const GxTexelEffectParams &fx = kTexelEffectNo
 	// object per draw call -- a 16-entry CI4 TLUT could only ever
 	// correctly represent ONE of those sub-banks, silently corrupting
 	// every tile using a different one. The combined index already
-	// exactly matches gxBgPalColor()'s own existing palette-offset math
-	// (see the toEffectScratch branch above, unchanged), and a 256-entry
+	// exactly matches gxBgPalColor()'s own existing palette-offset math,
+	// and a 256-entry
 	// CI8 TLUT spanning the *whole* BG palette bank makes every possible
 	// combined-index value resolve correctly regardless of which
 	// sub-banks this plane's tiles actually reference -- still a real,
@@ -1246,7 +1239,7 @@ static void gxBakeBgPlane(int bg, const GxTexelEffectParams &fx = kTexelEffectNo
 	// scheme (docs/ARCHITECTURE.md's "Extended-palette 2D
 	// BGs" option) would have given for the 4bpp case -- that multi-draw
 	// scheme is a real, larger follow-up, not attempted this pass.
-	GxBgPlaneCache &pc = s_bgPlane[bg];
+	GxBgPlaneCache &pc = s_bgPlane[pi];
 	GXBlockShape blk = gxBlockShape(GXTEXFMT_CI8);
 	gxSwizzle8bpp(s_bgBakeIdxScratch, (u8 *)pc.texData, blk.texelsWide, blk.texelsTall, mapWpx, mapHpx);
 	DCFlushRange(pc.texData, (u32)mapWpx * mapHpx);
@@ -1264,7 +1257,7 @@ static void gxBakeBgPlane(int bg, const GxTexelEffectParams &fx = kTexelEffectNo
 		tlut[e] = transparentEntry ? kTransparentTexel : gxOpaqueTexel(gxBgPalColor(e));
 	}
 	DCFlushRange(pc.tlutData, 256 * sizeof(u16));
-	u8 tlutSlot = gxBgTlutSlot(bg);
+	u8 tlutSlot = gxBgTlutSlot(pi);
 	GX_InitTlutObj(&pc.tlutObj, pc.tlutData, GX_TL_RGB5A3, 256);
 	GX_LoadTlut(&pc.tlutObj, tlutSlot);
 	GX_InitTexObjCI(&pc.texObj, pc.texData, mapWpx, mapHpx, GX_TF_CI8, GX_REPEAT, GX_REPEAT, GX_FALSE, tlutSlot);
@@ -1274,14 +1267,15 @@ static void gxBakeBgPlane(int bg, const GxTexelEffectParams &fx = kTexelEffectNo
 	pc.cfgCharBase = li.charBase;
 	pc.cfgMapBase = li.mapBase;
 	pc.cfgColorMode = li.colorMode;
+	pc.cfgKey = gxPlaneCfg(false, cnt);
 	pc.tlutStale = false;
 	pc.valid = true;
 }
 
 // Affine BG map entries are 1 byte (tile index 0-255 into a fixed 8bpp
 // charset), no per-tile flip -- unlike text mode's 2-byte entries with
-// hflip/vflip/palette bits. which: 0=BG2, 1=BG3.
-static void gxBakeAffineBgPlane(int which, u16 cnt, const GxTexelEffectParams &fx = kTexelEffectNone, bool toEffectScratch = false)
+// hflip/vflip/palette bits. pi: (bg - 2) + 2 * slot, as gxBakeBgPlane.
+static void gxBakeAffineBgPlane(int pi, u16 cnt)
 {
 	u32 charBase = ((cnt >> 2) & 3) * 0x4000;
 	u32 mapBase = ((cnt >> 8) & 0x1F) * 0x800;
@@ -1289,31 +1283,6 @@ static void gxBakeAffineBgPlane(int which, u16 cnt, const GxTexelEffectParams &f
 	int mapTiles = 16 << sizeSel; // 16/32/64/128
 	int mapPx = mapTiles * 8;
 	bool wrap = (cnt >> 13) & 1;
-
-	if (toEffectScratch) {
-		int bufPx = wrap ? mapPx : gxAffineBufDim(mapPx);
-		int borderOff = wrap ? 0 : 1;
-		if (!wrap) // whole buffer transparent first: border + pow2 padding
-			for (int i = 0; i < bufPx * bufPx; ++i) s_affBgBakeScratch[i] = kTransparentTexel;
-		for (int ty = 0; ty < mapTiles; ++ty) {
-			for (int tx = 0; tx < mapTiles; ++tx) {
-				u32 entryAddr = mapBase + (ty * mapTiles + tx);
-				u8 tileNum = T1ReadByte(MMU.GBA_VRAM, gxVramAddr(entryAddr));
-				for (int suby = 0; suby < 8; ++suby) {
-					for (int subx = 0; subx < 8; ++subx) {
-						u32 tileAddr = charBase + tileNum * 64 + suby * 8 + subx;
-						u8 idx = T1ReadByte(MMU.GBA_VRAM, gxVramAddr(tileAddr));
-						u16 texel = gxTexel(gxBgPalColor(idx), idx != 0, fx);
-						int dstX = tx * 8 + subx + borderOff;
-						int dstY = ty * 8 + suby + borderOff;
-						s_affBgBakeScratch[dstY * bufPx + dstX] = texel;
-					}
-				}
-			}
-		}
-		gxUploadEffectTex(s_affBgBakeScratch, bufPx, bufPx, wrap ? GX_REPEAT : GX_CLAMP);
-		return;
-	}
 
 	// CI8 raw-index bake for the persistent
 	// cache -- affine BG map entries are a full byte (0-255) indexing
@@ -1353,7 +1322,7 @@ static void gxBakeAffineBgPlane(int which, u16 cnt, const GxTexelEffectParams &f
 		}
 	}
 
-	GxAffineBgPlaneCache &pc = s_affBgPlane[which];
+	GxAffineBgPlaneCache &pc = s_affBgPlane[pi];
 	u32 needed = (u32)bufPx * bufPx; // CI8: 1 byte/texel
 	if (needed > pc.texDataCap) {
 		if (pc.texData) free(pc.texData);
@@ -1367,7 +1336,7 @@ static void gxBakeAffineBgPlane(int which, u16 cnt, const GxTexelEffectParams &f
 	DCFlushRange(pc.texData, needed);
 
 	// Index-0 transparency: affine BG tile texels use idx!=0 as their
-	// opacity test (see the toEffectScratch branch above), so TLUT entry 0
+	// opacity test (gba_ppu.cpp sampleAffineBg), so TLUT entry 0
 	// must be forced alpha=0 regardless of its real stored RGB -- this is
 	// also what makes the border-clamp technique (border/padding filled
 	// with raw index 0 above) keep working under CI8.
@@ -1375,7 +1344,7 @@ static void gxBakeAffineBgPlane(int which, u16 cnt, const GxTexelEffectParams &f
 	for (int e = 0; e < 256; ++e)
 		tlut[e] = (e == 0) ? kTransparentTexel : gxOpaqueTexel(gxBgPalColor(e));
 	DCFlushRange(pc.tlutData, 256 * sizeof(u16));
-	u8 tlutSlot = gxAffineBgTlutSlot(which);
+	u8 tlutSlot = gxAffineBgTlutSlot(pi);
 	GX_InitTlutObj(&pc.tlutObj, pc.tlutData, GX_TL_RGB5A3, 256);
 	GX_LoadTlut(&pc.tlutObj, tlutSlot);
 	u8 wm = wrap ? GX_REPEAT : GX_CLAMP;
@@ -1386,6 +1355,7 @@ static void gxBakeAffineBgPlane(int which, u16 cnt, const GxTexelEffectParams &f
 	pc.wrap = wrap;
 	pc.cfgCharBase = charBase;
 	pc.cfgMapBase = mapBase;
+	pc.cfgKey = gxPlaneCfg(true, cnt);
 	pc.valid = true;
 }
 
@@ -1777,15 +1747,15 @@ static void gxPatchBgPlane(GxBgPlaneCache &pc)
 		DCFlushRange(pc.texData, (u32)pc.mapWpx * pc.mapHpx);
 }
 
-// True if s_bgPlane[bg] is not valid or its tile/map layout changed since the
-// last bake into this slot, i.e. gxBakeBgPlane(bg) needs to run for it this
+// True if s_bgPlane[pi] is not valid or its tile/map layout changed since the
+// last bake into this slot, i.e. gxBakeBgPlane(pi, cnt) needs to run for it this
 // frame. Dependency writes were already applied by gxInvalidateStaleCaches()
 // this frame (texels patched, or `valid` cleared). Task 23: a palette-only
 // write leaves the index texture as is and only rebuilds the TLUT here
 // (cheap: 512 bytes).
-static bool gxBgPlaneNeedsRebake(int bg, const GxBgLayout &li)
+static bool gxBgPlaneNeedsRebake(int pi, const GxBgLayout &li)
 {
-	GxBgPlaneCache &pc = s_bgPlane[bg];
+	GxBgPlaneCache &pc = s_bgPlane[pi];
 	int mapWpx = li.mapWtiles * 8, mapHpx = li.mapHtiles * 8;
 
 	bool sameConfig = pc.valid &&
@@ -1795,7 +1765,7 @@ static bool gxBgPlaneNeedsRebake(int bg, const GxBgLayout &li)
 	if (!sameConfig)
 		return true;
 	if (pc.tlutStale) {
-		gxRebuildBgPlaneTlut(pc, gxBgTlutSlot(bg));
+		gxRebuildBgPlaneTlut(pc, gxBgTlutSlot(pi));
 		pc.tlutStale = false;
 	}
 	return false;
@@ -1838,12 +1808,12 @@ static void gxRebuildAffineBgTlut(GxAffineBgPlaneCache &pc, u8 tlutSlot)
 	GX_LoadTlut(&pc.tlutObj, tlutSlot);
 }
 
-// True if s_affBgPlane[which] is stale and gxBakeAffineBgPlane(which, cnt)
-// needs to run for it this frame. `which`: 0=BG2, 1=BG3. Task 23: same
+// True if s_affBgPlane[pi] is stale and gxBakeAffineBgPlane(pi, cnt)
+// needs to run for it this frame. `pi`: (bg - 2) + 2 * slot. Task 23: same
 // palette-only fast path as gxBgPlaneNeedsRebake() above.
-static bool gxAffineBgPlaneNeedsRebake(int which, u16 cnt)
+static bool gxAffineBgPlaneNeedsRebake(int pi, u16 cnt)
 {
-	GxAffineBgPlaneCache &pc = s_affBgPlane[which];
+	GxAffineBgPlaneCache &pc = s_affBgPlane[pi];
 	u32 charBase = ((cnt >> 2) & 3) * 0x4000;
 	u32 mapBase = ((cnt >> 8) & 0x1F) * 0x800;
 	int sizeSel = (cnt >> 14) & 3;
@@ -1865,7 +1835,7 @@ static bool gxAffineBgPlaneNeedsRebake(int which, u16 cnt)
 	if (vramDirty)
 		return true;
 	if (palDirty)
-		gxRebuildAffineBgTlut(pc, gxAffineBgTlutSlot(which));
+		gxRebuildAffineBgTlut(pc, gxAffineBgTlutSlot(pi));
 	return false;
 }
 
@@ -1901,8 +1871,9 @@ static void gxInvalidateStaleCaches()
 	if (s_backdropValid && gxRangeDirty(g_gbaFramePlan.palette, 0, 2))
 		s_backdropValid = false;
 	// A text BG plane that this frame draws from the same config is patched in place (gxPatchBgPlane;
-	// animated tiles rewrite a few pages of a 256x256+ plane most frames); any other dirty plane is
-	// dropped and re-baked when next drawn. Software mode / GBA_FORCE_CPU only drop.
+	// animated tiles rewrite a few pages of a 256x256+ plane most frames); any other dirty plane (also
+	// every slot-1 plane, see gxAssignPlanes) is dropped and re-baked when next drawn. Software mode /
+	// GBA_FORCE_CPU only drop.
 	const u16 dispcnt = T1ReadWord(MMU.GBA_IOREG, IO_DISPCNT);
 	const int mode = dispcnt & 7;
 #ifdef GBA_FORCE_CPU
@@ -1910,7 +1881,7 @@ static void gxInvalidateStaleCaches()
 #else
 	const bool patch = !gxRenderModeIsSoftware();
 #endif
-	for (int i = 0; i < 4; ++i) {
+	for (int i = 0; i < 8; ++i) {
 		GxBgPlaneCache &pc = s_bgPlane[i];
 		if (!pc.valid)
 			continue;
@@ -1918,8 +1889,8 @@ static void gxInvalidateStaleCaches()
 		gxBgPlaneDepsDirtySplit(pc, &vramDirty, &palDirty);
 		if (!vramDirty && !palDirty)
 			continue;
-		const GxBgLayout li = gxBgLayoutFromCnt(T1ReadWord(MMU.GBA_IOREG, IO_BG0CNT + i * 2));
-		const bool live = patch && ((dispcnt >> (8 + i)) & 1) && (mode == 0 || (mode == 1 && i < 2)) &&
+		const GxBgLayout li = gxBgLayoutFromCnt(T1ReadWord(MMU.GBA_IOREG, IO_BG0CNT + (i & 3) * 2));
+		const bool live = patch && i < 4 && ((dispcnt >> (8 + i)) & 1) && (mode == 0 || (mode == 1 && i < 2)) &&
 			pc.cfgCharBase == li.charBase && pc.cfgMapBase == li.mapBase && pc.cfgColorMode == li.colorMode &&
 			pc.mapWpx == li.mapWtiles * 8 && pc.mapHpx == li.mapHtiles * 8;
 		if (!live) {
@@ -1931,7 +1902,7 @@ static void gxInvalidateStaleCaches()
 		if (palDirty)
 			pc.tlutStale = true;
 	}
-	for (int i = 0; i < 2; ++i)
+	for (int i = 0; i < 4; ++i)
 		if (s_affBgPlane[i].valid && gxAffineBgPlaneDepsDirty(s_affBgPlane[i]))
 			s_affBgPlane[i].valid = false;
 	for (int i = 0; i < 128; ++i)
@@ -2238,15 +2209,15 @@ static bool gxMosaicAlloc(int bg)
 static void gxBuildMosaicTex(int bg, int bandCount, const int *y0s, const int *y1s)
 {
 	GxMosaicTex &mt = s_mosTex[bg];
-	const GxBgPlaneCache &pc = s_bgPlane[bg];
-	if (!pc.valid) return;
-	const u8 *src = (const u8 *)pc.texData;     // CI8, 8x4 blocks
-	const int srcBlocksPerRow = pc.mapWpx / 8;
 	u8 *lin = s_bgBakeIdxScratch;               // free once this frame's bakes are done
 	memset(lin, 0, kMosTexW * GBA_SCREEN_H);
 	for (int b = 0; b < bandCount; ++b) {
 		const GxGbaBandRegs &r = s_bandRegs[b];
-		if (!gxBandBgMosaic(r, bg)) continue;
+		if (!gxBandBgMosaic(r, bg) || !((r.dispcnt >> (8 + bg)) & 1)) continue;
+		const GxBgPlaneCache &pc = s_bgPlane[bg + 4 * s_bandPlane[b][bg]];   // the band's own plane
+		if (!pc.valid) continue;
+		const u8 *src = (const u8 *)pc.texData;     // CI8, 8x4 blocks
+		const int srcBlocksPerRow = pc.mapWpx / 8;
 		const int h = (r.mosaic & 0xF) + 1, v = ((r.mosaic >> 4) & 0xF) + 1;
 		for (int y = y0s[b]; y < y1s[b]; ++y) {
 #ifndef GBA_MUTATE_MOSAIC   // mutation: no vertical snap (the refcheck mosaic fixtures must then differ)
@@ -2267,17 +2238,20 @@ static void gxBuildMosaicTex(int bg, int bandCount, const int *y0s, const int *y
 	GXBlockShape blk = gxBlockShape(GXTEXFMT_CI8);
 	gxSwizzle8bpp(lin, mt.texData, blk.texelsWide, blk.texelsTall, kMosTexW, GBA_SCREEN_H);
 	DCFlushRange(mt.texData, kMosTexW * GBA_SCREEN_H);
-	GX_InitTexObjCI(&mt.texObj, mt.texData, kMosTexW, kMosTexH, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, gxBgTlutSlot(bg));
-	GX_InitTexObjFilterMode(&mt.texObj, GX_NEAR, GX_NEAR);
+	for (int k = 0; k < 2; ++k) {
+		GX_InitTexObjCI(&mt.texObj[k], mt.texData, kMosTexW, kMosTexH, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, gxBgTlutSlot(bg + 4 * k));
+		GX_InitTexObjFilterMode(&mt.texObj[k], GX_NEAR, GX_NEAR);
+	}
 }
 
-static void gxDrawBgQuad(int bg, const GxGbaBandRegs &r, int y0, int y1, GXTexObj *texOverride = nullptr)
+// `slot`: the plane slot the band draws this BG from (s_bandPlane).
+static void gxDrawBgQuad(int bg, int slot, const GxGbaBandRegs &r, int y0, int y1, GXTexObj *texOverride = nullptr)
 {
-	GxBgPlaneCache &pc = s_bgPlane[bg];
+	GxBgPlaneCache &pc = s_bgPlane[bg + 4 * slot];
 	if (!pc.valid) return;
 	if (gxBandBgMosaic(r, bg)) {   // never with an effect texture (gxGbaRenderFrame bails that)
 		const f32 h = (f32)((r.mosaic & 0xF) + 1);
-		gxDrawQuad(&s_mosTex[bg].texObj, 0, (f32)y0, GBA_SCREEN_W, (f32)y1,
+		gxDrawQuad(&s_mosTex[bg].texObj[slot], 0, (f32)y0, GBA_SCREEN_W, (f32)y1,
 		           0, (f32)y0 / kMosTexH, (f32)GBA_SCREEN_W / (h * kMosTexW), (f32)y1 / kMosTexH);
 		return;
 	}
@@ -2312,15 +2286,15 @@ static void gxDrawBgQuad(int bg, const GxGbaBandRegs &r, int y0, int y1, GXTexOb
 	GX_End();
 }
 
-// which: 0=BG2, 1=BG3. The band's lines [y0,y1) are drawn as one quad per run of lines with the same
+// which: 0=BG2, 1=BG3; pi: its plane, which + 2 * slot. The band's lines [y0,y1) are drawn as one quad per run of lines with the same
 // matrix whose reference point advanced by exactly PB/PD (g_gbaAffLines; a Mode-7 floor is one quad per
 // line, a static rotation one per band). A run's screen rect (0,ya)-(GBA_SCREEN_W,yb) maps through the
 // affine transform anchored at line ya's reference point to a parallelogram in texture space;
 // computing that mapping at the 4 rect corners and letting GX interpolate reproduces
 // sampleAffineBg()'s per-pixel formula (gba_ppu.cpp) exactly, since it's linear in (x, y-ya).
-static void gxDrawAffineBgQuad(int which, int y0, int y1, GXTexObj *texOverride = nullptr)
+static void gxDrawAffineBgQuad(int which, int pi, int y0, int y1, GXTexObj *texOverride = nullptr)
 {
-	GxAffineBgPlaneCache &pc = s_affBgPlane[which];
+	GxAffineBgPlaneCache &pc = s_affBgPlane[pi];
 	if (!pc.valid) return;
 
 	int ys[GBA_SCREEN_H + 1], n = 0;
@@ -2531,16 +2505,8 @@ static void gxDrawBackdropEffect(const GxBandBlendPlan &bp)
 	});
 }
 
-// A tiled BG's effect draws through an effect TLUT over its persistent CI8 plane (gxFxTlutLoad) when
-// that plane is the one the frame bakes from the live BGxCNT (frame DISPCNT enables the BG) and, for an
-// affine BG, the band's BGxCNT addresses the same plane (char/map base, size, wrap); else it bakes an
-// effect texture as before. Mode 4's bitmap always takes the TLUT.
-static inline bool gxFxUsesTlut(int bg, bool affine, u16 bandCnt, u16 dispcnt)
-{
-	if (!((dispcnt >> (8 + bg)) & 1))
-		return false;
-	return !affine || ((bandCnt ^ T1ReadWord(MMU.GBA_IOREG, IO_BG0CNT + bg * 2)) & 0xFF0C) == 0;
-}
+// A tiled BG's effect draws through an effect TLUT over the band's persistent CI8 plane (gxFxTlutLoad;
+// every band's BGxCNT config has its own plane, gxAssignPlanes). Mode 4's bitmap takes the TLUT too.
 
 // The effect TLUT's opacity rule: 0 4bpp text (index & 15 != 0), 1 8bpp text / affine (index != 0),
 // 2 bitmap mode 4 (GX_BMP4_OPAQUE: index != 0). Equal (rule, effect) share one TLUT across layers.
@@ -2573,27 +2539,7 @@ static bool gxEffectReserveFrame(int mode, bool tiled, u16 dispcnt, int bandCoun
 		const GxTexelEffectParams bfx = gxBackdropEffect(bp);
 		if (bfx.mode != GXTEXEFFECT_NONE)
 			add(gxEffectKey(6, gxBgPalColor(0), bfx), 4 * 4 * sizeof(u16));
-		if (tiled) {
-			for (int bg = 0; bg < 4; ++bg) {
-				if (!((r.dispcnt >> (8 + bg)) & 1)) continue;
-				if (mode == 1 && bg == 3) continue;
-				if (mode == 2 && (bg == 0 || bg == 1)) continue;
-				const GxTexelEffectParams fx = gxResolveLayerEffect(bg, bp);
-				if (fx.mode == GXTEXEFFECT_NONE) continue;
-				const bool affineCapable = (mode == 2) ? (bg == 2 || bg == 3) : (mode == 1 ? bg == 2 : false);
-				if (gxFxUsesTlut(bg, affineCapable, r.bgcnt[bg], dispcnt)) continue;
-				if (affineCapable) {
-					const u16 cnt = r.bgcnt[bg];
-					const int mapPx = (16 << ((cnt >> 14) & 3)) * 8;
-					const int bufPx = ((cnt >> 13) & 1) ? mapPx : gxAffineBufDim(mapPx);
-					add(gxEffectKey(bg, cnt, fx), (u32)bufPx * bufPx * sizeof(u16));
-				} else {
-					const u16 cnt = T1ReadWord(MMU.GBA_IOREG, IO_BG0CNT + bg * 2);
-					const GxBgLayout li = gxBgLayoutFromCnt(cnt);
-					add(gxEffectKey(bg, cnt, fx), (u32)li.mapWtiles * 8 * li.mapHtiles * 8 * sizeof(u16));
-				}
-			}
-		} else if ((r.dispcnt >> 10) & 1) {
+		if (!tiled && ((r.dispcnt >> 10) & 1)) {   // tiled BGs: effect TLUTs only
 			const GxTexelEffectParams fx = gxResolveLayerEffect(2, bp);
 			if (fx.mode != GXTEXEFFECT_NONE && mode != 4)
 				add(gxEffectKey(4, dispcnt, fx), GBA_SCREEN_W * GBA_SCREEN_H * sizeof(u16));
@@ -2608,14 +2554,14 @@ static bool gxEffectReserveFrame(int mode, bool tiled, u16 dispcnt, int bandCoun
 // "Windows" section; with an effect texture the window-effect-on pixels
 // draw from it and the rest from the plain texture ("Blend" section).
 // ---------------------------------------------------------------------
-static void gxDrawBgLayerWindowed(int bg, const GxGbaBandRegs &r, int y0, int y1, GXTexObj *effTex)
+static void gxDrawBgLayerWindowed(int bg, int slot, const GxGbaBandRegs &r, int y0, int y1, GXTexObj *effTex)
 {
-	gxForWindowSel(bg, effTex != nullptr, [&](bool fx) { gxDrawBgQuad(bg, r, y0, y1, fx ? effTex : nullptr); });
+	gxForWindowSel(bg, effTex != nullptr, [&](bool fx) { gxDrawBgQuad(bg, slot, r, y0, y1, fx ? effTex : nullptr); });
 }
 
-static void gxDrawAffineBgLayerWindowed(int which, int bgBit, int y0, int y1, GXTexObj *effTex)
+static void gxDrawAffineBgLayerWindowed(int which, int pi, int bgBit, int y0, int y1, GXTexObj *effTex)
 {
-	gxForWindowSel(bgBit, effTex != nullptr, [&](bool fx) { gxDrawAffineBgQuad(which, y0, y1, fx ? effTex : nullptr); });
+	gxForWindowSel(bgBit, effTex != nullptr, [&](bool fx) { gxDrawAffineBgQuad(which, pi, y0, y1, fx ? effTex : nullptr); });
 }
 
 // Bitmap-mode (3/4/5) BG2 layer: the single full-screen bitmap quad
@@ -2790,14 +2736,14 @@ bool gxGbaRenderReady()
 #ifdef GBA_GX_STATS
 #include "../harness/harness_profile.h"
 // -DGBA_GX_STATS: per-frame outcome counters (bail reason / handled / composed), emitted every 60 frames
-static u32 s_gbaStBail[15], s_gbaStFrames;
-static const char *const kGbaStName[15] = { "sw", "lazy", "objwin", "mosaic", "mode", "affsz", "alpha", "handled", "fblank", "init", "alpha2l", "composed", "bandovf", "fxmem", "objfade" };
+static u32 s_gbaStBail[16], s_gbaStFrames;
+static const char *const kGbaStName[16] = { "sw", "lazy", "objwin", "mosaic", "mode", "affsz", "alpha", "handled", "fblank", "init", "alpha2l", "composed", "bandovf", "fxmem", "objfade", "bgcfg" };
 static bool gxGbaStat(int k, bool r)
 {
 	++s_gbaStBail[k];
 	if ((++s_gbaStFrames % 60) == 0) {
 		char buf[256]; int n = 0;
-		for (int i = 0; i < 15; ++i) n += snprintf(buf + n, sizeof(buf) - n, " %s=%u", kGbaStName[i], (unsigned)s_gbaStBail[i]);
+		for (int i = 0; i < 16; ++i) n += snprintf(buf + n, sizeof(buf) - n, " %s=%u", kGbaStName[i], (unsigned)s_gbaStBail[i]);
 		harness_profile_emitf("gbagx n=%u%s a1p=%u bld=%04x alpha=%04x act=%03x dc=%04x objs=%d fxbake=%u fxdrain=%u fxtlut=%u", (unsigned)s_gbaStFrames, buf, (unsigned)s_gbaStA1p,
 		                      (unsigned)g_gbaStLastBld[0], (unsigned)g_gbaStLastBld[1], (unsigned)g_gbaStLastBld[2], (unsigned)g_gbaStLastBld[3], s_objDrawCount,
 		                      (unsigned)s_gbaStFxBake, (unsigned)s_gbaStFxDrain, (unsigned)s_gbaStFxTlut);
@@ -2836,6 +2782,60 @@ static int gxSplitBlendRuns(int regBands, const int *rs, const int *re, int *out
 		}
 	}
 	return n;
+}
+
+// Plane slots: each BG the frame's draw bands enable is baked once per distinct BGxCNT config
+// (gxPlaneCfg) those bands draw it with -- a BG enabled only above or below a split, or whose char/map
+// base, colour mode, size or wrap changes between bands, draws its own band's config, as the CPU reads
+// BGxCNT per line. At most two configs per BG (slot 0 s_bgPlane[bg] / s_affBgPlane[bg - 2], slot 1 at
+// +4 / +2); a config already held by a slot's valid plane keeps that slot, so a frame-to-frame
+// repeating split re-bakes nothing. Fills s_bandPlane and the per-slot BGxCNT to bake (cnt[slot][bg],
+// 0 if unused). False (the frame bails `bgcfg`) for a third config or no memory for a slot-1 plane.
+static bool gxAssignPlanes(int mode, int bandCount, u16 cnt[2][4], bool used[2][4])
+{
+	for (int bg = 0; bg < 4; ++bg) {
+		used[0][bg] = used[1][bg] = false;
+		if ((mode == 1 && bg == 3) || (mode == 2 && bg < 2)) continue;
+		const bool affine = (mode == 2) ? bg >= 2 : (mode == 1 && bg == 2);
+		u16 cfg[2], full[2];
+		int n = 0;
+		for (int b = 0; b < bandCount; ++b) {
+			const GxGbaBandRegs &r = s_bandRegs[b];
+#ifdef GBA_MUTATE_BGPLANE   // mutation: one plane per BG from the frame-end BGxCNT, gated by the frame-end DISPCNT (HEAD)
+			const u16 dc = T1ReadWord(MMU.GBA_IOREG, IO_DISPCNT), c = T1ReadWord(MMU.GBA_IOREG, IO_BG0CNT + bg * 2);
+			if (!((dc >> (8 + bg)) & 1) || !((r.dispcnt >> (8 + bg)) & 1)) { s_bandPlane[b][bg] = 0; continue; }
+#else
+			const u16 c = r.bgcnt[bg];
+			if (!((r.dispcnt >> (8 + bg)) & 1)) { s_bandPlane[b][bg] = 0; continue; }
+#endif
+			const u16 k = gxPlaneCfg(affine, c);
+			int i = 0;
+			while (i < n && cfg[i] != k) ++i;
+			if (i == n) {
+				if (n == 2) return false;
+				cfg[n] = k; full[n++] = c;
+			}
+			s_bandPlane[b][bg] = (u8)i;   // config index, mapped to a slot below
+		}
+		if (n == 0) continue;
+		auto holds = [&](int slot, u16 k) {
+			if (affine) { const GxAffineBgPlaneCache &pc = s_affBgPlane[bg - 2 + 2 * slot]; return pc.valid && pc.cfgKey == k; }
+			const GxBgPlaneCache &pc = s_bgPlane[bg + 4 * slot]; return pc.valid && pc.cfgKey == k;
+		};
+		// config i goes to slot i ^ swap
+		const int swap = (n == 2) ? (holds(0, cfg[1]) || holds(1, cfg[0])) : (holds(1, cfg[0]) && !holds(0, cfg[0]));
+		for (int i = 0; i < n; ++i) {
+			used[i ^ swap][bg] = true;
+			cnt[i ^ swap][bg] = full[i];
+		}
+		for (int b = 0; b < bandCount; ++b)
+			s_bandPlane[b][bg] ^= (u8)swap;
+		if (used[1][bg] && !affine && !s_bgPlane[bg + 4].texData) {
+			s_bgPlane[bg + 4].texData = memalign(32, (u32)kBgPlaneMaxPx * kBgPlaneMaxPx);   // CI8
+			if (!s_bgPlane[bg + 4].texData) return false;
+		}
+	}
+	return true;
 }
 
 bool gxGbaRenderFrame()
@@ -2933,8 +2933,8 @@ bool gxGbaRenderFrame()
 		// Task 19: non-wrapping 1024px affine map cannot fit a pow2 bordered
 		// texture in GX's 1024 limit -> CPU fallback (see kAffineBgPlaneMaxPx).
 		if (mode == 1 || mode == 2) {
-			if ((dispcnt & (1 << 10)) && gxAffinePlaneUnsupported(r.bgcnt[2])) GBA_ST(5, false);
-			if (mode == 2 && (dispcnt & (1 << 11)) && gxAffinePlaneUnsupported(r.bgcnt[3])) GBA_ST(5, false);
+			if ((r.dispcnt & (1 << 10)) && gxAffinePlaneUnsupported(r.bgcnt[2])) GBA_ST(5, false);
+			if (mode == 2 && (r.dispcnt & (1 << 11)) && gxAffinePlaneUnsupported(r.bgcnt[3])) GBA_ST(5, false);
 		}
 		if (blendPlan[b].effect == 1 && !blendPlan[b].alphaNativeOk)
 			compose = true;
@@ -2972,6 +2972,12 @@ bool gxGbaRenderFrame()
 	int mosaicBgs = gxMosaicPlan(mode, tiled, bandCount, blendPlan);
 	if (mosaicBgs < 0)
 		GBA_ST(3, false);
+
+	// Tiled BG planes per (BG, BGxCNT config) the bands draw (see gxAssignPlanes)
+	u16 planeCnt[2][4];
+	bool planeUsed[2][4];
+	if (tiled && !gxAssignPlanes(mode, bandCount, planeCnt, planeUsed))
+		GBA_ST(15, false);
 
 	// `dirty`: still used below to gate bitmap-mode (DISPCNT mode 3/4/5)
 	// baking -- out of this task's scope (this task is
@@ -3039,19 +3045,20 @@ bool gxGbaRenderFrame()
 		// (e.g. another BG's tiles, or OBJ VRAM/palette) this frame. See
 		// the comment block above gxBackdropNeedsRebake() for the exact
 		// per-plane dependency-range design.
+		// Every plane some band draws, from that band's BGxCNT (gxAssignPlanes).
 		for (int bg = 0; bg < 4; ++bg) {
-			if (!((dispcnt >> (8 + bg)) & 1)) continue;
-			if (mode == 1 && bg == 3) continue; // mode 1 has no BG3
-			if (mode == 2 && (bg == 0 || bg == 1)) continue; // mode 2 has no BG0/BG1
 			bool affineCapable = (mode == 2) ? (bg == 2 || bg == 3) : (mode == 1 ? bg == 2 : false);
-			u16 cnt = T1ReadWord(MMU.GBA_IOREG, IO_BG0CNT + bg * 2);
-			if (affineCapable) {
-				if (gxAffineBgPlaneNeedsRebake(bg - 2, cnt))
-					gxBakeAffineBgPlane(bg - 2, cnt);
-			} else {
-				GxBgLayout li = gxBgLayoutFromCnt(cnt);
-				if (gxBgPlaneNeedsRebake(bg, li))
-					gxBakeBgPlane(bg);
+			for (int k = 0; k < 2; ++k) {
+				if (!planeUsed[k][bg]) continue;
+				const u16 cnt = planeCnt[k][bg];
+				if (affineCapable) {
+					if (gxAffineBgPlaneNeedsRebake(bg - 2 + 2 * k, cnt))
+						gxBakeAffineBgPlane(bg - 2 + 2 * k, cnt);
+				} else {
+					GxBgLayout li = gxBgLayoutFromCnt(cnt);
+					if (gxBgPlaneNeedsRebake(bg + 4 * k, li))
+						gxBakeBgPlane(bg + 4 * k, cnt);
+				}
 			}
 		}
 	} else {
@@ -3118,39 +3125,31 @@ bool gxGbaRenderFrame()
 						if (mode == 2 && (bg == 0 || bg == 1)) continue;
 						if ((r.bgcnt[bg] & 3) != prio) continue;
 						bool affineCapable = (mode == 2) ? (bg == 2 || bg == 3) : (mode == 1 ? bg == 2 : false);
+						const int slot = s_bandPlane[b][bg];
 
 						GxTexelEffectParams fx = gxResolveLayerEffect(bg, bp);
 						GXTexObj *effTex = nullptr;
-						if (fx.mode != GXTEXEFFECT_NONE && pass == kPassTop && gxFxUsesTlut(bg, affineCapable, r.bgcnt[bg], dispcnt)) {
-							// the plane through an effect TLUT (an invalid plane draws nothing, as the bake did)
+						if (fx.mode != GXTEXEFFECT_NONE && pass == kPassTop) {
+							// the band's plane through an effect TLUT (an invalid plane draws nothing)
 							if (affineCapable) {
-								const GxAffineBgPlaneCache &pc = s_affBgPlane[bg - 2];
+								const GxAffineBgPlaneCache &pc = s_affBgPlane[bg - 2 + 2 * slot];
 								if (pc.valid) {
 									gxFxTlutForRule(1, fx);
 									effTex = gxFxCiTex(pc.texData, pc.bufPx, pc.bufPx, pc.wrap ? GX_REPEAT : GX_CLAMP);
 								}
 							} else {
-								const GxBgPlaneCache &pc = s_bgPlane[bg];
+								const GxBgPlaneCache &pc = s_bgPlane[bg + 4 * slot];
 								if (pc.valid) {
 									gxFxTlutForRule(pc.cfgColorMode ? 1 : 0, fx);
 									effTex = gxFxCiTex(pc.texData, pc.mapWpx, pc.mapHpx, GX_REPEAT);
 								}
 							}
-						} else if (fx.mode != GXTEXEFFECT_NONE && pass == kPassTop) {
-							// text BGs bake from the live BGxCNT (gxBakeBgPlane), affine from the band's
-							const u16 fxCnt = affineCapable ? r.bgcnt[bg] : T1ReadWord(MMU.GBA_IOREG, IO_BG0CNT + bg * 2);
-							effTex = gxEffectTexLookup(gxEffectKey(bg, fxCnt, fx));
-							if (!effTex) {
-								if (affineCapable) gxBakeAffineBgPlane(bg - 2, r.bgcnt[bg], fx, true);
-								else gxBakeBgPlane(bg, fx, true);
-								effTex = s_effectBaked;
-							}
 						}
 						s_passLayer = bg;
 						if (affineCapable)
-							gxDrawAffineBgLayerWindowed(bg - 2, bg, outStarts[b], outEnds[b], effTex);
+							gxDrawAffineBgLayerWindowed(bg - 2, bg - 2 + 2 * slot, bg, outStarts[b], outEnds[b], effTex);
 						else
-							gxDrawBgLayerWindowed(bg, r, outStarts[b], outEnds[b], effTex);
+							gxDrawBgLayerWindowed(bg, slot, r, outStarts[b], outEnds[b], effTex);
 					}
 					if ((r.dispcnt >> 12) & 1) {
 						s_passLayer = 4;
