@@ -945,7 +945,17 @@ static GXTexObj *gxFxCiTex(void *data, int w, int h, u8 wrap)
 // GX's own block-tiled layout for the copy format (see gx_texformat.h) --
 // gxUnswizzle16bpp turns that back into a plain row-major buffer before the
 // RGB5A3->GBA-BGR555 conversion pass writes into GBA_screen.
+//
+// CPU access order (real-HW cache coherency; Dolphin doesn't model it): every frame that copies into
+// it drains the GPU *after* its last GX_CopyTex (GX_DrawDone: the PE signals draw-done only once the
+// copies before it have reached memory) and then DCInvalidateRange's it, so the CPU readers after
+// that (gxComposeAlpha, the cpuRows writes, gxGbaBlitNativeTop's per-frame memcpy, the lazy
+// gxGbaReadbackScreen) never see cache lines older than the copy, and the cpuRows writes can't
+// race the copy. Every CPU write ends in DCFlushRange (dcbf), so no dirty line is left to be
+// evicted over the next frame's copy. The drain is the one every GX frame already had (the effect
+// pool relies on it, gxEffectFrameBegin); it moved from before the copy to after it.
 static void *s_copyBackBuf;
+static u32 s_copyBackSz;
 static u16 *s_copyBackLinear;
 // Exact alpha compose copy targets (see s_pass), allocated on the first frame that needs them.
 static void *s_cmpUnder, *s_cmpTopZ, *s_cmpUnderMask;
@@ -1054,8 +1064,8 @@ bool gxGbaRenderInit()
 	GX_InitTexObjFilterMode(&s_bdFxTexObj, GX_NEAR, GX_NEAR);
 	s_backdropValid = false;
 
-	u32 copySz = GX_GetTexBufferSize(GBA_SCREEN_W, GBA_SCREEN_H, GX_TF_RGB5A3, GX_FALSE, 0);
-	s_copyBackBuf = memalign(32, copySz);
+	s_copyBackSz = GX_GetTexBufferSize(GBA_SCREEN_W, GBA_SCREEN_H, GX_TF_RGB5A3, GX_FALSE, 0);
+	s_copyBackBuf = memalign(32, s_copyBackSz);
 	if (!s_copyBackBuf) return false;
 	s_copyBackLinear = (u16 *)malloc(GBA_SCREEN_W * GBA_SCREEN_H * sizeof(u16));
 	if (!s_copyBackLinear) return false;
@@ -3471,7 +3481,6 @@ bool gxGbaRenderFrame()
 		DCInvalidateRange(s_cmpTopZ, s_cmpSz8);
 		DCInvalidateRange(s_cmpUnderMask, s_cmpSz8);
 	} else {
-		GX_DrawDone();
 		GX_SetTexCopyDst(GBA_SCREEN_W, GBA_SCREEN_H, GX_TF_RGB5A3, GX_FALSE);
 		// clear=GX_TRUE: wipe the 240x160 EFB corner this pass just drew into
 		// (using InitVideo()'s GX_SetCopyClear colour) after the readback. The
@@ -3480,6 +3489,8 @@ bool gxGbaRenderFrame()
 		// corner underneath the presented screens (seen in the live window).
 		GX_CopyTex(s_copyBackBuf, GX_TRUE);
 		GX_PixModeSync();
+		GX_DrawDone();   // the copy must land before the CPU reads (present memcpy, readback) or writes (cpuRows) it
+		DCInvalidateRange(s_copyBackBuf, s_copyBackSz);
 	}
 	GX_InvalidateTexAll();
 
