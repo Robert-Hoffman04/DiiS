@@ -769,8 +769,10 @@ static GXTexObj *s_effectBaked;   // what the last gxUploadEffectTex produced (n
 static const int kFxTluts = 128;
 static u16 *s_fxTlutData;               // kFxTluts x 256 RGB5A3
 static GXTlutObj s_fxTlutObj[kFxTluts];
-static u64 s_fxTlutKey[kFxTluts];
-static int s_fxTlutUsed;                // buffers written since the last drain
+static u64 s_fxTlutKey[kFxTluts];       // the TLUT buffer i holds (0: none); kept across frames until stale
+static u32 s_fxTlutStamp[kFxTluts];     // s_fxTlutEpoch of buffer i's last write or GX_LoadTlut
+static u32 s_fxTlutEpoch = 1;           // advanced at every GPU drain: a buffer stamped before it is idle
+static u8 s_fxTlutHint[256];            // key hash -> the buffer that last held that key (verified on use)
 static int s_fxSlotHeld = -1;           // the buffer kFxTlutSlot was last loaded from (-1: unknown)
 static GXTexObj s_fxCiTexObj;
 static GXTexObj s_bdFxTexObj;   // 1x1 CI8 index 0 through kFxTlutSlot: the faded backdrop (gxBackdropEffectTex)
@@ -794,7 +796,7 @@ static inline u64 gxEffectKey(u32 layer, u32 cfg, const GxTexelEffectParams &fx)
 static void gxEffectFrameBegin()
 {
 	s_effectUsed = 0;
-	s_fxTlutUsed = 0;
+	++s_fxTlutEpoch;   // every fx TLUT buffer is idle (kept TLUTs stay valid, see gxFxTlutLoad)
 	s_fxSlotHeld = -1;
 }
 
@@ -810,6 +812,7 @@ static GXTexObj *gxEffectTexLookup(u64 key)
 		GX_DrawDone();
 		GX_InvalidateTexAll();
 		s_effectUsed = 0;
+		++s_fxTlutEpoch;
 	}
 	s_effectCur = s_effectUsed;
 #else
@@ -896,35 +899,67 @@ static const u8 kFxTlutSlot = GX_TLUT9;                                         
 // mode 4 -- without re-baking the plane: the effect bake's texel is gxTexel(palette[index], opaque(index),
 // fx), a function of the index alone, so the same CI8 plane drawn through a TLUT of those 256 texels is
 // the bake, bit for bit. A per-line BLDY ramp then costs one 512-byte TLUT per (layer, EVY) instead of
-// one whole-plane bake. The TLUTs live in a per-frame keyed pool; like the effect slots, a buffer is
-// written at most once between GPU drains (GX_LoadTlut reads it when the GPU gets there). The draw
-// loads its TLUT into kFxTlutSlot just before the layer's draws (gxFxTlutLoad) and samples the plane
-// through s_fxCiTexObj, a CI8 texture object over the plane's data naming that slot.
+// one whole-plane bake. The TLUTs live in a keyed pool that is kept across frames: a TLUT is a
+// function of its key and the palette half it reads, so gxInvalidateStaleCaches drops the keys whose
+// palette entries changed (gxFxTlutInvalidate) and every other key is reused as is. The backdrop's
+// key holds its colour and is never stale.
+// GPU hazard rule: a buffer is (re)written only while no queued command may still read it, i.e. when
+// its stamp (the s_fxTlutEpoch of its last write or GX_LoadTlut) is older than the last GPU drain.
+// Every GX frame ends with a drain (gxEffectFrameBegin advances the epoch), so a buffer kept from an
+// earlier frame may be rewritten once; when every buffer is in use this epoch, gxFxTlutLoad drains
+// itself. A kept buffer is never written by the CPU again until it is rebuilt, and each build ends
+// in DCFlushRange. The draw loads its TLUT into kFxTlutSlot just before the layer's draws
+// (gxFxTlutLoad) and samples the plane through s_fxCiTexObj, a CI8 texture object over the plane's
+// data naming that slot.
+
+static inline int gxFxTlutHash(u64 key) { return (int)((key * 0x9E3779B97F4A7C15ull) >> 56); }
+
+// The buffer a miss may build into: idle (stamped before the last drain), empty first, else least
+// recently used. -1: every buffer is in use since the last drain.
+static int gxFxTlutVictim()
+{
+	int v = -1;
+	for (int i = 0; i < kFxTluts; ++i) {
+		if (s_fxTlutStamp[i] == s_fxTlutEpoch)
+			continue;
+		if (!s_fxTlutKey[i])
+			return i;
+		if (v < 0 || (s32)(s_fxTlutStamp[i] - s_fxTlutStamp[v]) < 0)
+			v = i;
+	}
+	return v;
+}
 
 // Loads the effect TLUT for `key` into `slot` (`entries` long), building it with build(u16 *tlut) on
 // a miss. OBJ fade TLUTs (gxDrawObjLayerWindowed) go into kObjTlutSlot, which every sprite draw reloads.
 template <class Build>
 static void gxFxTlutLoad(u64 key, Build build, u8 slot = kFxTlutSlot, int entries = 256)
 {
-	int i = 0;
-	while (i < s_fxTlutUsed && s_fxTlutKey[i] != key) ++i;
-	if (i == s_fxTlutUsed) {
-		if (s_fxTlutUsed == kFxTluts) {   // every buffer may still be pending a load: drain, then reuse
-			GBA_ST_FX(s_gbaStFxDrain);
-			GX_DrawDone();
-			GX_InvalidateTexAll();
-			s_fxTlutUsed = 0;
-			i = 0;
+	const int h = gxFxTlutHash(key);
+	int i = s_fxTlutHint[h];
+	if (s_fxTlutKey[i] != key) {
+		i = 0;
+		while (i < kFxTluts && s_fxTlutKey[i] != key) ++i;
+		if (i == kFxTluts) {
+			i = gxFxTlutVictim();
+			if (i < 0) {   // every buffer may still be pending a load: drain, then reuse
+				GBA_ST_FX(s_gbaStFxDrain);
+				GX_DrawDone();
+				GX_InvalidateTexAll();
+				++s_fxTlutEpoch;
+				i = gxFxTlutVictim();
+			}
+			u16 *t = s_fxTlutData + i * 256;
+			build(t);
+			DCFlushRange(t, entries * sizeof(u16));
+			GX_InitTlutObj(&s_fxTlutObj[i], t, GX_TL_RGB5A3, entries);
+			s_fxTlutKey[i] = key;
+			GBA_ST_FX(s_gbaStFxTlut);
+			if (s_fxSlotHeld == i) s_fxSlotHeld = -1;
 		}
-		u16 *t = s_fxTlutData + i * 256;
-		build(t);
-		DCFlushRange(t, entries * sizeof(u16));
-		GX_InitTlutObj(&s_fxTlutObj[i], t, GX_TL_RGB5A3, entries);
-		s_fxTlutKey[i] = key;
-		++s_fxTlutUsed;
-		GBA_ST_FX(s_gbaStFxTlut);
-		if (s_fxSlotHeld == i) s_fxSlotHeld = -1;
+		s_fxTlutHint[h] = (u8)i;
 	}
+	s_fxTlutStamp[i] = s_fxTlutEpoch;
 	if (slot == kFxTlutSlot) {   // only this function loads kFxTlutSlot: the layers of a band sharing a TLUT load it once
 		if (s_fxSlotHeld == i)
 			return;
@@ -1050,6 +1085,7 @@ bool gxGbaRenderInit()
 	s_bmpValidCI = false;
 	s_fxTlutData = (u16 *)memalign(32, kFxTluts * 256 * sizeof(u16));
 	if (!s_fxTlutData) return false;
+	for (int i = 0; i < kFxTluts; ++i) { s_fxTlutKey[i] = 0; s_fxTlutStamp[i] = 0; }
 
 	s_backdropTexData = memalign(32, 32); // GX's minimum texture alloc granularity
 	if (!s_backdropTexData) return false;
@@ -1883,6 +1919,44 @@ static bool gxAffineBgPlaneNeedsRebake(int pi, u16 cnt)
 	return false;
 }
 
+// Effect TLUTs (gxFxTlutLoad), before the frame: drops every kept TLUT whose palette entries changed.
+// 0x10-0x12: the BG half (gxFxTlutForRule); 0x20+n: OBJ bank n, 0x30: the OBJ half (gxObjFxTlutLoad);
+// 0x38: the backdrop (colour in the key). The written pages are compared with s_fxPal, the palette
+// the kept TLUTs were built from, so a rewrite with the same colours (a whole-palette copy every
+// VBlank) or of an entry no TLUT shows drops nothing: BG entry 0 (the backdrop) and OBJ entry 0 are
+// transparent in every rule. Every palette write marks its page dirty, so clean pages equal s_fxPal.
+static u16 s_fxPal[512];
+static void gxFxTlutInvalidate()
+{
+#ifndef GBA_MUTATE_FXTLUTKEEP   // mutation: kept TLUTs never rebuilt on palette writes (palfx must then differ)
+	const GxDirtyBitmap &bm = g_gbaFramePlan.palette;
+	bool bgChanged = false;
+	u32 objBanks = 0;   // bit n: OBJ bank n changed
+	const int pe = (int)bm.pageSize() / 2;   // entries per page (0: untracked, compare them all)
+	for (int e = 0; e < 512; ++e) {
+		if (pe && !bm.isPageDirty((u32)(e / pe))) {
+			e += pe - 1;   // skip the rest of the page
+			continue;
+		}
+		const u16 c = T1ReadWord(MMU.GBA_PALETTE, e * 2);
+		if (c == s_fxPal[e])
+			continue;
+		s_fxPal[e] = c;
+		if (e < 256)
+			bgChanged |= e != 0;
+		else if (e != 256)
+			objBanks |= 1u << ((e - 256) >> 4);
+	}
+	if (!bgChanged && !objBanks)
+		return;
+	for (int i = 0; i < kFxTluts; ++i) {
+		const u32 layer = (u32)(s_fxTlutKey[i] >> 40);
+		if ((layer >= 0x10 && layer < 0x20) ? bgChanged : layer == 0x30 ? objBanks != 0 : (layer >= 0x20 && layer < 0x30 && ((objBanks >> (layer & 15)) & 1)))
+			s_fxTlutKey[i] = 0;
+	}
+#endif
+}
+
 // ---------------------------------------------------------------------
 // not-drawn cache invalidation.
 //
@@ -1914,6 +1988,8 @@ static void gxInvalidateStaleCaches()
 		return;
 	if (s_backdropValid && gxRangeDirty(g_gbaFramePlan.palette, 0, 2))
 		s_backdropValid = false;
+	if (g_gbaFramePlan.palette.anyDirty())
+		gxFxTlutInvalidate();
 	// A text BG plane that this frame draws from the same config is patched in place (gxPatchBgPlane;
 	// animated tiles rewrite a few pages of a 256x256+ plane most frames); any other dirty plane (also
 	// every slot-1 plane, see gxAssignPlanes) is dropped and re-baked when next drawn. Software mode /
@@ -2610,11 +2686,11 @@ static inline GxTexelEffectParams gxBackdropEffect(const GxBandBlendPlan &bp)
 
 // The faded backdrop: a 1x1 CI8 texel through a 16-entry effect TLUT of the one colour (the same
 // RGB5A3 texel an effect-slot bake held, but a per-line BLDY ramp no longer fills the 16 effect
-// slots and drains the GPU mid-frame).
+// slots and drains the GPU mid-frame). Key layer 0x38 (0x30 is the 8bpp OBJ fade's).
 static GXTexObj *gxBackdropEffectTex(const GxTexelEffectParams &fx)
 {
 	const u16 c = gxBgPalColor(0);
-	gxFxTlutLoad(gxEffectKey(0x30, c, fx), [&](u16 *t) {
+	gxFxTlutLoad(gxEffectKey(0x38, c, fx), [&](u16 *t) {
 		for (int e = 0; e < 16; ++e)
 			t[e] = gxTexel(c, true, fx);
 	}, kFxTlutSlot, 16);
