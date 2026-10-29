@@ -163,8 +163,15 @@
     backdrop fade, scissor and compose table. Each pass then draws
     adjacent bands whose draws in that pass are the same as one run
     (gxDrawRuns: equal layer registers and planes, plus the top pass's
-    per-layer effects / the mask pass's 2nd targets), so a BLDY ramp
-    costs its band count in the top pass only. Bitmap modes use the same
+    per-layer effects / the mask pass's 2nd targets). In the top pass a
+    brighten/darken that varies between the bands does not split the run:
+    a CI8 layer whose effect varies draws once through an indirect lookup
+    (its I8 index offsets the s coordinate of a 256 x 160 line texture
+    whose row y is a copy of line y's effect TLUT: the TLUT draw's texel,
+    bit for bit; gxFxLineBuild / gxFxLineStage), the backdrop through a
+    4 x 160 line texture and sprites per sub-run of equal fade, so a
+    per-line BLDY / BLDCNT ramp costs one draw per layer (an alpha effect,
+    GxFast's single pass, and modes 3/5 still split). Bitmap modes use the same
     register bands (BG2 enable and BG2CNT priority per band; the bitmap
     draws between the OBJ tiers by that priority, as a tiled BG does).
     A tiled BG draws each band from the plane of that band's BGxCNT
