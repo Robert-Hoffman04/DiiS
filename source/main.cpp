@@ -863,6 +863,12 @@ static void Draw(void) {
 
 	if (GbaUseDirectTopTex)
 		DCFlushRange(GbaTopScreen, 256*192*2);
+	// GBA: TMEM may still cache GbaTopScreen/TopScreen lines from a present that ran between
+	// gxGbaRenderFrame's GX_InvalidateTexAll and the rewrite above (a CPU-rendered frame issues
+	// none at all); draw_thread's next present must fetch the new texels. Not in DS mode, whose 3D
+	// renderer keeps TMEM warm across frames (gx_ds_3d_render.cpp's s_texDirty).
+	if (gameInfo.isGBA)
+		GX_InvalidateTexAll();
 	} // PZ_DRAW_CONVERT
 
 	LWP_MutexUnlock(vidmutex);
