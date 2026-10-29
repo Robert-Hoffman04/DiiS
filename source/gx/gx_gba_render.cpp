@@ -549,6 +549,7 @@ struct GxBgPlaneCache {
 	// is rebuilt in place before the plane is next drawn (gxBgPlaneNeedsRebake)
 	bool tlutStale;
 	u16 cfgKey;   // gxPlaneCfg of the BGxCNT baked (with `valid`: which config this plane holds)
+	u32 lastUse;  // s_planeFrame of the last frame that drew this plane (gxInvalidateStaleCaches: patch or drop)
 };
 // Plane index pi = bg + 4 * slot: slot 0 is the BG's plane, slot 1 its second plane for a frame whose
 // bands draw the BG with two BGxCNT configs (gxAssignPlanes); slot 1's texture is allocated on first use.
@@ -590,6 +591,8 @@ struct GxAffineBgPlaneCache {
 	// half of this fingerprint -- see gxAffineBgPlaneNeedsRebake()).
 	u32 cfgCharBase, cfgMapBase;
 	u16 cfgKey;   // as GxBgPlaneCache::cfgKey
+	bool tlutStale;   // as GxBgPlaneCache::tlutStale
+	u32 lastUse;      // as GxBgPlaneCache::lastUse
 };
 // Plane index pi = (bg - 2) + 2 * slot, slots as s_bgPlane.
 static GxAffineBgPlaneCache s_affBgPlane[4];
@@ -783,6 +786,7 @@ static u32 s_gbaStFxTlut;
 #ifdef GBA_GX_STATS
 static u32 s_gbaStFxBake, s_gbaStFxDrain;   // effect textures baked / mid-frame pool drains
 static u32 s_gbaStA1p;   // handled frames that drew an alpha effect in the single SRCALPHA pass (GxFast only)
+static u32 s_gbaStBgBake, s_gbaStAffBake, s_gbaStBgPatch, s_gbaStBgTlut;   // full text / affine plane bakes, patches, TLUT rebuilds
 #define GBA_ST_FX(c) (++(c))
 #else
 #define GBA_ST_FX(c) ((void)0)
@@ -1283,23 +1287,31 @@ static inline void gxDecodeBgTile(u32 charBase, bool colorMode, u16 entry, u8 *o
 // base, size, wrap (priority and mosaic are applied at draw time).
 static inline u16 gxPlaneCfg(bool affine, u16 cnt) { return cnt & (affine ? 0xFF0C : 0xDF8C); }
 
+// Writes one decoded text BG tile (gxDecodeBgTile) into a swizzled CI8 plane `mapWpx` texels wide. A CI8
+// block is 8x4 texels, 32 bytes row-major, so tile (tx, ty) is exactly blocks (tx, 2ty) and (tx, 2ty+1)
+// and each is 32 contiguous bytes of t (one cache line each). Returns the first block's address.
+static inline u8 *gxPutBgTile(u8 *tex, int mapWpx, int tx, int ty, const u8 *t)
+{
+	u8 *b0 = tex + ((2 * ty) * (mapWpx / 8) + tx) * 32;
+	memcpy(b0, t, 32);
+	memcpy(b0 + mapWpx * 4, t + 32, 32);   // next block row: mapWpx / 8 blocks of 32 bytes
+	return b0;
+}
+
 // Bakes plane `pi` (bg + 4 * slot) from BGxCNT `cnt` (gxAssignPlanes: the config of the bands drawing
 // from it). Brighten/darken draws the plane through an effect TLUT (gxFxTlutLoad), never a re-bake.
 static void gxBakeBgPlane(int pi, u16 cnt)
 {
+	GBA_ST_FX(s_gbaStBgBake);
 	GxBgLayout li = gxBgLayoutFromCnt(cnt);
 	int mapWpx = li.mapWtiles * 8, mapHpx = li.mapHtiles * 8;
 
+	GxBgPlaneCache &pc = s_bgPlane[pi];
 	for (int ty = 0; ty < li.mapHtiles; ++ty) {
 		for (int tx = 0; tx < li.mapWtiles; ++tx) {
 			u8 t[64];
 			gxDecodeBgTile(li.charBase, li.colorMode, T1ReadWord(MMU.GBA_VRAM, gxVramAddr(gxBgMapEntryAddr(li.mapBase, li.mapWtiles, tx, ty))), t);
-			for (int suby = 0; suby < 8; ++suby) {
-				for (int subx = 0; subx < 8; ++subx) {
-					int dstIdx = (ty * 8 + suby) * mapWpx + (tx * 8 + subx);
-					s_bgBakeIdxScratch[dstIdx] = t[suby * 8 + subx];
-				}
-			}
+			gxPutBgTile((u8 *)pc.texData, mapWpx, tx, ty, t);   // straight into the swizzled texture
 		}
 	}
 
@@ -1326,9 +1338,6 @@ static void gxBakeBgPlane(int pi, u16 cnt)
 	// scheme (docs/ARCHITECTURE.md's "Extended-palette 2D
 	// BGs" option) would have given for the 4bpp case -- that multi-draw
 	// scheme is a real, larger follow-up, not attempted this pass.
-	GxBgPlaneCache &pc = s_bgPlane[pi];
-	GXBlockShape blk = gxBlockShape(GXTEXFMT_CI8);
-	gxSwizzle8bpp(s_bgBakeIdxScratch, (u8 *)pc.texData, blk.texelsWide, blk.texelsTall, mapWpx, mapHpx);
 	DCFlushRange(pc.texData, (u32)mapWpx * mapHpx);
 
 	// Index-0 transparency (see gx_gba_render.h "Native CI4/CI8" and the
@@ -1364,6 +1373,7 @@ static void gxBakeBgPlane(int pi, u16 cnt)
 // hflip/vflip/palette bits. pi: (bg - 2) + 2 * slot, as gxBakeBgPlane.
 static void gxBakeAffineBgPlane(int pi, u16 cnt)
 {
+	GBA_ST_FX(s_gbaStAffBake);
 	u32 charBase = ((cnt >> 2) & 3) * 0x4000;
 	u32 mapBase = ((cnt >> 8) & 0x1F) * 0x800;
 	int sizeSel = (cnt >> 14) & 3;
@@ -1443,6 +1453,7 @@ static void gxBakeAffineBgPlane(int pi, u16 cnt)
 	pc.cfgCharBase = charBase;
 	pc.cfgMapBase = mapBase;
 	pc.cfgKey = gxPlaneCfg(true, cnt);
+	pc.tlutStale = false;
 	pc.valid = true;
 }
 
@@ -1750,32 +1761,27 @@ static bool gxBackdropNeedsRebake()
 	return gxRangeDirty(g_gbaFramePlan.palette, 0, 2);
 }
 
-// Task 21/23: dependency test from the plane's cached fingerprint (see
-// gxObjSlotDepsDirty), split into VRAM (char+map) vs palette so a caller can
-// tell "the tile/tilemap bytes are untouched" from "only the BG palette bank
-// was written". This file's text-BG TLUT (see
-// gxBakeBgPlane) is already a pure function of the whole 512-byte BG palette
-// bank -- it never walks the tilemap, so a palette-only-dirty plane can have
-// its TLUT rebuilt in place with no tilemap/tile re-decode, re-swizzle or
-// re-upload of the (unchanged) index texture at all.
-static void gxBgPlaneDepsDirtySplit(const GxBgPlaneCache &pc, bool *vramDirty, bool *palDirty)
+// Task 21/23: VRAM (char+map) dependency test from the plane's cached fingerprint (see
+// gxObjSlotDepsDirty). The palette half is separate (gxBgPlanePalInvalidate): the text-BG TLUT (see
+// gxBakeBgPlane) is a pure function of the BG palette bank -- it never walks the tilemap, so a
+// palette change only rebuilds the TLUT, with no tilemap/tile re-decode, re-swizzle or re-upload
+// of the (unchanged) index texture at all.
+static bool gxBgPlaneVramDirty(const GxBgPlaneCache &pc)
 {
 	u32 tileBytes = pc.cfgColorMode ? 64 : 32;
-	*vramDirty = gxVramSpanDirty(pc.cfgCharBase, 1024u * tileBytes);
-	if (!*vramDirty) {
-		u32 mapRangeBytes = (u32)(pc.mapWpx / 8) * (u32)(pc.mapHpx / 8) * 2;
-		*vramDirty = gxVramSpanDirty(pc.cfgMapBase, mapRangeBytes);
-	}
-	*palDirty = gxRangeDirty(g_gbaFramePlan.palette, 0, 512);
+	if (gxVramSpanDirty(pc.cfgCharBase, 1024u * tileBytes))
+		return true;
+	u32 mapRangeBytes = (u32)(pc.mapWpx / 8) * (u32)(pc.mapHpx / 8) * 2;
+	return gxVramSpanDirty(pc.cfgMapBase, mapRangeBytes);
 }
 
 // Task 23: rebuild ONLY a text BG plane's TLUT (see the identical index-0
 // transparency rule inside gxBakeBgPlane -- kept in sync with it, not a
 // reimplementation) without touching pc.texData (the CI8 index texture),
-// which cannot have changed since the plane's char/map VRAM read-set is, by
-// the caller's own check, clean.
+// which is kept current by gxInvalidateStaleCaches (patched or dropped).
 static void gxRebuildBgPlaneTlut(GxBgPlaneCache &pc, u8 tlutSlot)
 {
+	GBA_ST_FX(s_gbaStBgTlut);
 	u16 *tlut = (u16 *)pc.tlutData;
 	for (int e = 0; e < 256; ++e) {
 		bool transparentEntry = pc.cfgColorMode ? (e == 0) : ((e & 0xF) == 0);
@@ -1789,42 +1795,46 @@ static void gxRebuildBgPlaneTlut(GxBgPlaneCache &pc, u8 tlutSlot)
 // Re-decodes, straight into the swizzled CI8 texture, only the map entries of a valid plane whose
 // entry bytes or tile bytes were written this frame (page granularity, gxVramSpanDirty). Every other
 // texel is a function of unwritten bytes, so the result is byte-identical to a full gxBakeBgPlane()
-// from the same config; the TLUT is untouched (palette writes: tlutStale).
+// from the same config; the TLUT is untouched (palette writes: tlutStale). Tiles are tested per
+// 256-byte VRAM page (a tile never straddles one), map entries per 32-entry row segment (64 bytes,
+// one page); with no tile written only the written segments are read. Each rewritten tile flushes
+// its own two cache lines (gxPutBgTile).
 static void gxPatchBgPlane(GxBgPlaneCache &pc)
 {
+	GBA_ST_FX(s_gbaStBgPatch);
 	const u32 tileBytes = pc.cfgColorMode ? 64 : 32;
 	const int mapWtiles = pc.mapWpx / 8, mapHtiles = pc.mapHpx / 8;
+	const int tilesPerPage = 256 / (int)tileBytes;
 	bool tileDirty[1024];
-	for (int t = 0; t < 1024; ++t)
-		tileDirty[t] = gxVramSpanDirty(pc.cfgCharBase + t * tileBytes, tileBytes);
+	bool anyTile = false;
+	for (int t = 0; t < 1024; t += tilesPerPage) {
+		const bool d = gxVramSpanDirty(pc.cfgCharBase + t * tileBytes, 256);
+		memset(tileDirty + t, d, tilesPerPage);
+		anyTile |= d;
+	}
 #ifdef GBA_MUTATE_BGPATCH
 	memset(tileDirty, 0, sizeof tileDirty);   // fixture check (tools/gba-refcheck/bgpatch.s): tile writes missed
+	anyTile = false;
 #endif
-	const GXBlockShape blk = gxBlockShape(GXTEXFMT_CI8);
-	const int blocksPerRow = pc.mapWpx / blk.texelsWide, bytesPerBlock = blk.texelsWide * blk.texelsTall;
 	u8 *tex = (u8 *)pc.texData;
-	bool any = false;
 	for (int ty = 0; ty < mapHtiles; ++ty) {
-		for (int tx = 0; tx < mapWtiles; ++tx) {
-			const u32 entryAddr = gxBgMapEntryAddr(pc.cfgMapBase, mapWtiles, tx, ty);
-			const u16 entry = T1ReadWord(MMU.GBA_VRAM, gxVramAddr(entryAddr));
-			if (!tileDirty[entry & 0x3FF] && !gxVramSpanDirty(entryAddr, 2))
+		for (int bx = 0; bx < mapWtiles; bx += 32) {
+			const u32 segAddr = gxBgMapEntryAddr(pc.cfgMapBase, mapWtiles, bx, ty);
+			const bool segDirty = gxVramSpanDirty(segAddr, 64);
+			if (!segDirty && !anyTile)
 				continue;
-			u8 t[64];
-			gxDecodeBgTile(pc.cfgCharBase, pc.cfgColorMode, entry, t);
-			for (int suby = 0; suby < 8; ++suby) {
-				const int y = ty * 8 + suby;
-				for (int subx = 0; subx < 8; ++subx) {
-					const int x = tx * 8 + subx;
-					tex[((y / blk.texelsTall) * blocksPerRow + x / blk.texelsWide) * bytesPerBlock +
-					    (y % blk.texelsTall) * blk.texelsWide + x % blk.texelsWide] = t[suby * 8 + subx];
-				}
+			for (int i = 0; i < 32; ++i) {
+				const u16 entry = T1ReadWord(MMU.GBA_VRAM, gxVramAddr(segAddr + i * 2));
+				if (!tileDirty[entry & 0x3FF] && !segDirty)
+					continue;
+				u8 t[64];
+				gxDecodeBgTile(pc.cfgCharBase, pc.cfgColorMode, entry, t);
+				u8 *b0 = gxPutBgTile(tex, pc.mapWpx, bx + i, ty, t);
+				DCFlushRange(b0, 32);
+				DCFlushRange(b0 + pc.mapWpx * 4, 32);
 			}
-			any = true;
 		}
 	}
-	if (any)
-		DCFlushRange(pc.texData, (u32)pc.mapWpx * pc.mapHpx);
 }
 
 // True if s_bgPlane[pi] is not valid or its tile/map layout changed since the
@@ -1851,35 +1861,63 @@ static bool gxBgPlaneNeedsRebake(int pi, const GxBgLayout &li)
 	return false;
 }
 
-// Task 21: dependency test from the affine plane's cached fingerprint.
-static bool gxAffineBgPlaneDepsDirty(const GxAffineBgPlaneCache &pc)
+// Task 21: VRAM dependency test from the affine plane's cached fingerprint (palette: as
+// gxBgPlaneVramDirty; the affine TLUT is also a pure function of the BG palette bank).
+static bool gxAffineBgPlaneVramDirty(const GxAffineBgPlaneCache &pc)
 {
 	if (gxVramSpanDirty(pc.cfgCharBase, 256u * 64))
 		return true;
 	u32 mapTiles = (u32)pc.mapPx / 8;
-	u32 mapRangeBytes = mapTiles * mapTiles;
-	if (gxVramSpanDirty(pc.cfgMapBase, mapRangeBytes))
-		return true;
-	return gxRangeDirty(g_gbaFramePlan.palette, 0, 512);
+	return gxVramSpanDirty(pc.cfgMapBase, mapTiles * mapTiles);
 }
 
-// Task 23: split form of gxAffineBgPlaneDepsDirty(), same rationale as
-// gxBgPlaneDepsDirtySplit() above. The affine-BG TLUT (gxBakeAffineBgPlane)
-// is also a pure function of the whole 512-byte BG palette bank.
-static void gxAffineBgPlaneDepsDirtySplit(const GxAffineBgPlaneCache &pc, bool *vramDirty, bool *palDirty)
+// As gxPatchBgPlane, for an affine plane: re-decodes only the map entries whose entry byte or
+// 8bpp tile was written, into the bordered swizzled CI8 texture (gxBakeAffineBgPlane's layout).
+// The border/padding is index 0 and never written, so the result equals a full bake. Each rewritten
+// tile flushes the block rows it touches (the border offset makes it straddle blocks).
+static void gxPatchAffineBgPlane(GxAffineBgPlaneCache &pc)
 {
-	*vramDirty = gxVramSpanDirty(pc.cfgCharBase, 256u * 64);
-	if (!*vramDirty) {
-		u32 mapTiles = (u32)pc.mapPx / 8;
-		*vramDirty = gxVramSpanDirty(pc.cfgMapBase, mapTiles * mapTiles);
+	GBA_ST_FX(s_gbaStBgPatch);
+	bool tileDirty[256];
+	for (int t = 0; t < 256; ++t)
+		tileDirty[t] = gxVramSpanDirty(pc.cfgCharBase + t * 64, 64);
+#ifdef GBA_MUTATE_BGPATCH
+	memset(tileDirty, 0, sizeof tileDirty);
+#endif
+	const int mapTiles = pc.mapPx / 8, bufPx = pc.bufPx, borderOff = pc.wrap ? 0 : 1;
+	const GXBlockShape blk = gxBlockShape(GXTEXFMT_CI8);
+	const int blocksPerRow = bufPx / blk.texelsWide, bytesPerBlock = blk.texelsWide * blk.texelsTall;
+	u8 *tex = (u8 *)pc.texData;
+	for (int ty = 0; ty < mapTiles; ++ty) {
+		const u32 rowAddr = pc.cfgMapBase + ty * mapTiles;
+		const bool rowDirty = gxVramSpanDirty(rowAddr, mapTiles);
+		for (int tx = 0; tx < mapTiles; ++tx) {
+			const u8 tileNum = T1ReadByte(MMU.GBA_VRAM, gxVramAddr(rowAddr + tx));
+			if (!tileDirty[tileNum] && !(rowDirty && gxVramSpanDirty(rowAddr + tx, 1)))
+				continue;
+			const u32 tileAddr = pc.cfgCharBase + tileNum * 64;
+			for (int suby = 0; suby < 8; ++suby) {
+				const int y = ty * 8 + suby + borderOff;
+				for (int subx = 0; subx < 8; ++subx) {
+					const int x = tx * 8 + subx + borderOff;
+					tex[((y / blk.texelsTall) * blocksPerRow + x / blk.texelsWide) * bytesPerBlock +
+					    (y % blk.texelsTall) * blk.texelsWide + x % blk.texelsWide] =
+						T1ReadByte(MMU.GBA_VRAM, gxVramAddr(tileAddr + suby * 8 + subx));
+				}
+			}
+			const int x0 = tx * 8 + borderOff, y0 = ty * 8 + borderOff;
+			const int bx0 = x0 / blk.texelsWide, bx1 = (x0 + 7) / blk.texelsWide;
+			for (int by = y0 / blk.texelsTall; by <= (y0 + 7) / blk.texelsTall; ++by)
+				DCFlushRange(tex + (by * blocksPerRow + bx0) * bytesPerBlock, (u32)(bx1 - bx0 + 1) * bytesPerBlock);
+		}
 	}
-	*palDirty = gxRangeDirty(g_gbaFramePlan.palette, 0, 512);
 }
 
 // Task 23: rebuild ONLY an affine BG plane's TLUT -- see gxRebuildBgPlaneTlut's
 // identical rationale. Mirrors gxBakeAffineBgPlane's TLUT-build block exactly.
 static void gxRebuildAffineBgTlut(GxAffineBgPlaneCache &pc, u8 tlutSlot)
 {
+	GBA_ST_FX(s_gbaStBgTlut);
 	u16 *tlut = (u16 *)pc.tlutData;
 	for (int e = 0; e < 256; ++e)
 		tlut[e] = (e == 0) ? kTransparentTexel : gxOpaqueTexel(gxBgPalColor(e));
@@ -1889,8 +1927,9 @@ static void gxRebuildAffineBgTlut(GxAffineBgPlaneCache &pc, u8 tlutSlot)
 }
 
 // True if s_affBgPlane[pi] is stale and gxBakeAffineBgPlane(pi, cnt)
-// needs to run for it this frame. `pi`: (bg - 2) + 2 * slot. Task 23: same
-// palette-only fast path as gxBgPlaneNeedsRebake() above.
+// needs to run for it this frame. `pi`: (bg - 2) + 2 * slot. Dependency writes were already
+// applied by gxInvalidateStaleCaches() (texels patched, or `valid` cleared); a palette change
+// only rebuilds the TLUT, as gxBgPlaneNeedsRebake() above.
 static bool gxAffineBgPlaneNeedsRebake(int pi, u16 cnt)
 {
 	GxAffineBgPlaneCache &pc = s_affBgPlane[pi];
@@ -1909,13 +1948,10 @@ static bool gxAffineBgPlaneNeedsRebake(int pi, u16 cnt)
 		pc.mapPx == (u16)mapPx && pc.wrap == wrap;
 	if (!sameConfig)
 		return true;
-
-	bool vramDirty, palDirty;
-	gxAffineBgPlaneDepsDirtySplit(pc, &vramDirty, &palDirty);
-	if (vramDirty)
-		return true;
-	if (palDirty)
+	if (pc.tlutStale) {
 		gxRebuildAffineBgTlut(pc, gxAffineBgTlutSlot(pi));
+		pc.tlutStale = false;
+	}
 	return false;
 }
 
@@ -1957,6 +1993,41 @@ static void gxFxTlutInvalidate()
 #endif
 }
 
+// BG planes (text and affine, both slots): the BG palette entries their TLUTs were built from, so a
+// palette write that changes no entry a plane TLUT shows (the backdrop, entry 0, rewritten every frame;
+// a same-colour copy every VBlank) leaves every TLUT alone. Every palette write marks its page dirty, so
+// clean pages equal s_bgPlanePal (reset / state load mark the whole palette dirty).
+static u16 s_bgPlanePal[256];
+// Returns bit 0: an entry e with (e & 15) != 0 changed (4bpp text TLUTs show those), bit 1: an entry
+// e != 0 changed (8bpp text and affine TLUTs).
+static int gxBgPlanePalInvalidate()
+{
+	const GxDirtyBitmap &bm = g_gbaFramePlan.palette;
+	int chg = 0;
+	const int pe = (int)bm.pageSize() / 2;   // entries per page (0: untracked, compare them all)
+	for (int e = 0; e < 256; ++e) {
+		if (pe && !bm.isPageDirty((u32)(e / pe))) {
+			e += pe - 1;
+			continue;
+		}
+		const u16 c = T1ReadWord(MMU.GBA_PALETTE, e * 2);
+		if (c == s_bgPlanePal[e])
+			continue;
+		s_bgPlanePal[e] = c;
+		if (e != 0)
+			chg |= ((e & 15) ? 1 : 0) | 2;
+	}
+#ifdef GBA_MUTATE_PLANEKEEP
+	chg = 0;
+#endif
+	return chg;
+}
+
+// A plane drawn within this many frames is patched in place on a VRAM write; an older one is dropped
+// (re-baked if drawn again), so dormant planes cost nothing while tiles stream.
+static const u32 kPlanePatchAge = 8;
+static u32 s_planeFrame;   // gxGbaRenderFrame calls (GxBgPlaneCache::lastUse)
+
 // ---------------------------------------------------------------------
 // not-drawn cache invalidation.
 //
@@ -1982,6 +2053,7 @@ static void gxFxTlutInvalidate()
 // ---------------------------------------------------------------------
 static void gxInvalidateStaleCaches()
 {
+	++s_planeFrame;
 	if (g_gbaFramePlan.vram.anyDirty())
 		s_winObjStale = true;   // the OBJ window mask reads OBJ tiles (wrapping 1D addresses reach BG VRAM)
 	if (!g_gbaFramePlan.vram.anyDirty() && !g_gbaFramePlan.palette.anyDirty())
@@ -1990,41 +2062,52 @@ static void gxInvalidateStaleCaches()
 		s_backdropValid = false;
 	if (g_gbaFramePlan.palette.anyDirty())
 		gxFxTlutInvalidate();
-	// A text BG plane that this frame draws from the same config is patched in place (gxPatchBgPlane;
-	// animated tiles rewrite a few pages of a 256x256+ plane most frames); any other dirty plane (also
-	// every slot-1 plane, see gxAssignPlanes) is dropped and re-baked when next drawn. Software mode /
-	// GBA_FORCE_CPU only drop.
-	const u16 dispcnt = T1ReadWord(MMU.GBA_IOREG, IO_DISPCNT);
-	const int mode = dispcnt & 7;
+	// BG planes (every slot, text and affine): a palette change marks the TLUT stale (rebuilt before the
+	// plane is next drawn, gx*BgPlaneNeedsRebake); a VRAM write into a plane's char/map range patches
+	// the plane in place (gxPatch*BgPlane: only the written map entries / tiles) if it was drawn
+	// recently (kPlanePatchAge), else drops it. The patch reads the plane's own config, so it is exact
+	// whatever BGxCNT says now. Patching happens here, before the frame's GX work and after the
+	// previous GX frame's drain (GX_DrawDone + GX_InvalidateTexAll), so no queued draw can still read
+	// the texels it rewrites (HW hazard #6). Software mode / GBA_FORCE_CPU only drop.
 #ifdef GBA_FORCE_CPU
 	const bool patch = false;
 #else
 	const bool patch = !gxRenderModeIsSoftware();
 #endif
+	const int palChg = g_gbaFramePlan.palette.anyDirty() ? gxBgPlanePalInvalidate() : 0;
+	const bool vramAny = g_gbaFramePlan.vram.anyDirty();
 	for (int i = 0; i < 8; ++i) {
 		GxBgPlaneCache &pc = s_bgPlane[i];
 		if (!pc.valid)
 			continue;
-		bool vramDirty, palDirty;
-		gxBgPlaneDepsDirtySplit(pc, &vramDirty, &palDirty);
-		if (!vramDirty && !palDirty)
-			continue;
-		const GxBgLayout li = gxBgLayoutFromCnt(T1ReadWord(MMU.GBA_IOREG, IO_BG0CNT + (i & 3) * 2));
-		const bool live = patch && i < 4 && ((dispcnt >> (8 + i)) & 1) && (mode == 0 || (mode == 1 && i < 2)) &&
-			pc.cfgCharBase == li.charBase && pc.cfgMapBase == li.mapBase && pc.cfgColorMode == li.colorMode &&
-			pc.mapWpx == li.mapWtiles * 8 && pc.mapHpx == li.mapHtiles * 8;
-		if (!live) {
-			pc.valid = false;
-			continue;
-		}
-		if (vramDirty)
-			gxPatchBgPlane(pc);
-		if (palDirty)
+		if (palChg & (pc.cfgColorMode ? 2 : 1))
 			pc.tlutStale = true;
+		if (!vramAny || !gxBgPlaneVramDirty(pc))
+			continue;
+#ifdef GBA_MUTATE_PLANEKEEP   // mutation: written planes are kept unpatched (bgenable/bgpatch/palfx must differ)
+		continue;
+#endif
+		if (patch && s_planeFrame - pc.lastUse <= kPlanePatchAge)
+			gxPatchBgPlane(pc);
+		else
+			pc.valid = false;
 	}
-	for (int i = 0; i < 4; ++i)
-		if (s_affBgPlane[i].valid && gxAffineBgPlaneDepsDirty(s_affBgPlane[i]))
-			s_affBgPlane[i].valid = false;
+	for (int i = 0; i < 4; ++i) {
+		GxAffineBgPlaneCache &pc = s_affBgPlane[i];
+		if (!pc.valid)
+			continue;
+		if (palChg & 2)
+			pc.tlutStale = true;
+		if (!vramAny || !gxAffineBgPlaneVramDirty(pc))
+			continue;
+#ifdef GBA_MUTATE_PLANEKEEP
+		continue;
+#endif
+		if (patch && s_planeFrame - pc.lastUse <= kPlanePatchAge)
+			gxPatchAffineBgPlane(pc);
+		else
+			pc.valid = false;
+	}
 	for (int i = 0; i < 128; ++i)
 		if (s_objTex[i].valid && gxObjSlotDepsDirty(s_objTex[i]))
 			s_objTex[i].valid = false;
@@ -3006,8 +3089,9 @@ static bool gxGbaStat(int k, bool r)
 	if ((++s_gbaStFrames % 60) == 0) {
 		char buf[256]; int n = 0;
 		for (int i = 0; i < 16; ++i) n += snprintf(buf + n, sizeof(buf) - n, " %s=%u", kGbaStName[i], (unsigned)s_gbaStBail[i]);
-		harness_profile_emitf("gbagx n=%u%s a1p=%u bld=%04x alpha=%04x act=%03x dc=%04x objs=%d fxbake=%u fxdrain=%u fxtlut=%u", (unsigned)s_gbaStFrames, buf, (unsigned)s_gbaStA1p,
+		harness_profile_emitf("gbagx n=%u%s a1p=%u bld=%04x alpha=%04x act=%03x dc=%04x objs=%d bgbake=%u affbake=%u bgpatch=%u bgtlut=%u fxbake=%u fxdrain=%u fxtlut=%u", (unsigned)s_gbaStFrames, buf, (unsigned)s_gbaStA1p,
 		                      (unsigned)g_gbaStLastBld[0], (unsigned)g_gbaStLastBld[1], (unsigned)g_gbaStLastBld[2], (unsigned)g_gbaStLastBld[3], s_objDrawCount,
+		                      (unsigned)s_gbaStBgBake, (unsigned)s_gbaStAffBake, (unsigned)s_gbaStBgPatch, (unsigned)s_gbaStBgTlut,
 		                      (unsigned)s_gbaStFxBake, (unsigned)s_gbaStFxDrain, (unsigned)s_gbaStFxTlut);
 	}
 	return r;
@@ -3363,10 +3447,12 @@ bool gxGbaRenderFrame()
 				if (affineCapable) {
 					if (gxAffineBgPlaneNeedsRebake(bg - 2 + 2 * k, cnt))
 						gxBakeAffineBgPlane(bg - 2 + 2 * k, cnt);
+					s_affBgPlane[bg - 2 + 2 * k].lastUse = s_planeFrame;
 				} else {
 					GxBgLayout li = gxBgLayoutFromCnt(cnt);
 					if (gxBgPlaneNeedsRebake(bg + 4 * k, li))
 						gxBakeBgPlane(bg + 4 * k, cnt);
+					s_bgPlane[bg + 4 * k].lastUse = s_planeFrame;
 				}
 			}
 		}
