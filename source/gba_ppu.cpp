@@ -607,6 +607,31 @@ static Pixel sampleBitmapBg2(int mode, u16 dispcnt, int line, int x)
 static const u8 s_objSizeW[4][4] = { {8,16,32,64}, {16,32,32,64}, {8,8,16,32}, {0,0,0,0} };
 static const u8 s_objSizeH[4][4] = { {8,16,32,64}, {8,8,16,32}, {16,32,32,64}, {0,0,0,0} };
 
+// mGBA's first drawn pixel of an affine sprite's line (GBAVideoSoftwareRendererPreprocessSprite's
+// "clip off early pixels"): from outX (the box's first on-screen pixel) the accumulators of the pixel
+// before it are stepped by whole pixels to the texture edge, in x then in y (C integer division).
+// Only the affine horizontal mosaic depends on it (the hold before the first block start). False:
+// mGBA draws nothing on this line.
+static bool objAffineMosaicStart(int x, int boxW, int boxH, int w, int h, int row, s32 pa, s32 pb, s32 pc, s32 pd, int &outX)
+{
+	const int inX = outX - x;
+	s32 xAcc = pa * (inX - 1 - boxW / 2) + pb * (row - boxH / 2) + (w << 7);
+	s32 yAcc = pc * (inX - 1 - boxW / 2) + pd * (row - boxH / 2) + (h << 7);
+	s32 n = 0;
+	if (pa) {
+		if ((xAcc >> 8) < 0) n = (-xAcc - 1) / pa;
+		else if ((xAcc >> 8) >= w) n = ((w << 8) - xAcc) / pa;
+		xAcc += pa * n; yAcc += pc * n; outX += n;
+	}
+	if (pc) {
+		n = 0;
+		if ((yAcc >> 8) < 0) n = (-yAcc - 1) / pc;
+		else if ((yAcc >> 8) >= h) n = ((h << 8) - yAcc) / pc;
+		outX += n;
+	}
+	return outX >= 0;
+}
+
 // `winMask`, if non-null, is filled in for OBJ-window (objMode==2) entries:
 // winMask[x] is set true wherever such a sprite's sampled texel is opaque.
 // Those entries never touch `out[]` -- they mask, they don't draw (GBATEK).
@@ -674,30 +699,50 @@ static void renderObjLine(int line, Pixel out[GBA_SCREEN_W], bool *winMask)
 		if (!affine) { hflip = (a1 >> 12) & 1; vflip = (a1 >> 13) & 1; }
 
 
-		for (int col = 0; col < boxW; col++) {
+		// OBJ mosaic (attribute0 bit12), mGBA 0.10.5's rules (software-obj.c / video-software.c):
+		// - vertical: the row of line - line%V (blocks aligned to the screen), clamped into the box
+		//   (window sprites too);
+		// - horizontal (H > 1, not for OBJ-window sprites): a regular sprite samples column
+		//   sx - sx%H - x clamped into [0, w-1]; an affine sprite holds the sample of each block's
+		//   first pixel, and before its first block start (a box starting mid-block) the sample of
+		//   the pixel left of its first drawn pixel (after mGBA's early clip, objAffineMosaicStart);
+		// - a sprite with the bit draws on to the end of its last horizontal block (an affine one
+		//   only when its box ends before the screen edge; not a sprite whose box ends left of the
+		//   screen: mGBA's negative `condition % mosaicH` widens that one onto the screen).
+		// mGBA's per-window-span restart of the affine hold is not modelled (one span per line).
+		int sampleRow = rowInBox;
+		if (mosaicOn) {
+			sampleRow = line - (line % objMosV) - y;
+			if (sampleRow < 0) sampleRow = 0;
+			if (sampleRow >= boxH) sampleRow = boxH - 1;
+		}
+		const bool mosH = mosaicOn && !isWindowObj && objMosH > 1;
+		int colBegin = 0, colEnd = boxW;
+		if (mosaicOn && !isWindowObj) {
+			int end = x + boxW;
+			if (affine && end > GBA_SCREEN_W) end = GBA_SCREEN_W;
+			if (end > 0 && end % objMosH && !(affine && end == GBA_SCREEN_W)) end += objMosH - end % objMosH;
+			colEnd = end - x;
+		}
+		if (mosH && affine) {
+			int outX = x >= 0 ? x : 0;
+			if (!objAffineMosaicStart(x, boxW, boxH, w, h, sampleRow, pa, pb, pc, pd, outX) || outX >= x + colEnd) continue;
+			colBegin = outX - x;
+		}
+
+		for (int col = colBegin; col < colEnd; col++) {
 			int sx = x + col;
 			if (sx < 0 || sx >= GBA_SCREEN_W) continue;
 			if (!isWindowObj && out[sx].opaque && out[sx].priority <= priority) continue;
 
-			// OBJ mosaic (attribute0 bit12): like BG mosaic, blocks are
-			// aligned to the top-left of the *screen*, not the sprite -- so
-			// snap the screen coordinate (sx, line), then re-derive which
-			// sprite-local column/row that corresponds to. A block can
-			// straddle the sprite's own edge (its top-left isn't
-			// necessarily mosaic-aligned); real hardware's exact behavior
-			// there is underdocumented, so this clamps into the sprite's
-			// own bounds rather than reading outside it -- a reasonable,
-			// documented simplification, not a guess at exact edge pixels.
-			int sampleCol = col, sampleRow = rowInBox;
-			if (mosaicOn) {
-				int snappedSx = sx - (sx % objMosH);
-				int snappedLine = line - (line % objMosV);
-				sampleCol = snappedSx - x;
-				if (sampleCol < 0) sampleCol = 0;
-				if (sampleCol >= boxW) sampleCol = boxW - 1;
-				sampleRow = snappedLine - y;
-				if (sampleRow < 0) sampleRow = 0;
-				if (sampleRow >= boxH) sampleRow = boxH - 1;
+			int sampleCol = col;
+			if (mosH) {
+				const int snapped = sx - (sx % objMosH) - x;
+				if (affine) {
+					sampleCol = snapped >= colBegin ? snapped : colBegin - 1;
+				} else {
+					sampleCol = snapped < 0 ? 0 : snapped >= w ? w - 1 : snapped;
+				}
 			}
 
 			int texx, texy;

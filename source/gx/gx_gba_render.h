@@ -23,15 +23,17 @@
     renderScanline(), untouched by this file) for:
      - the DISPCNT mode field's two prohibited encodings (6/7, which
        shouldn't occur on real ROMs);
-     - a visible sprite with the OBJ mosaic bit (while the MOSAIC OBJ size
-       is nonzero), and a mosaic'd BG that needs a texel effect
-       (brighten/darken, or the single-pass alpha). BG mosaic itself is
-       drawn natively from a per-line texture, one texel per mosaic block:
-       text BGs gather it out of the baked CI8 plane (gxBuildMosaicTex),
-       affine BGs from VRAM with each line's g_gbaAffLines entry stepped
-       back by (line % V) * (PB, PD) (gxBuildAffineMosaicTex), the bitmap
-       BG2 from VRAM (gxBuildBitmapMosaicTex); MOSAIC is part of the band
-       snapshot. OBJ mosaic would need its sprite-edge clamp (renderObjLine).
+     - no memory for a mosaic texture. Mosaic is drawn natively: a BG
+       from a per-line texture, one texel per mosaic block: text BGs
+       gather it out of the baked CI8 plane (gxBuildMosaicTex), affine
+       BGs from VRAM with each line's g_gbaAffLines entry stepped back by
+       (line % V) * (PB, PD) (gxBuildAffineMosaicTex), the bitmap BG2 from
+       VRAM (gxBuildBitmapMosaicTex); MOSAIC is part of the band snapshot.
+       Brighten/darken draws those through the effect TLUT / per-line
+       lookup (modes 3/5: a faded twin texture); a mosaic alpha 1st target
+       composes. A sprite with the OBJ mosaic bit draws from a per-frame
+       CI8 texture of its on-screen pixels (gxBuildObjMosaicTex, a port of
+       renderObjLine's mGBA rules: edge clamp, affine hold, widening).
      - alpha blend (BLDCNT effect field == 1) never bails: a frame the
        single pass under "Blend" can't draw takes the exact compose, with
        any number of 1st-target layers. Brighten/darken (effect == 2/3)
@@ -49,8 +51,8 @@
     a 256x256 CI8 texture, rebuilt only when the per-line table changed
     (or, with the OBJ window on, OAM / VRAM). The OBJ window's mask is
     sampled on the CPU per window sprite pixel, a port of gba_ppu.cpp's
-    renderObjLine (affine, double-size, mosaic with its edge clamp,
-    4/8bpp, 1D/2D), so it is exact by construction. A second TEV
+    renderObjLine (affine, double-size, vertical mosaic with its edge
+    clamp, 4/8bpp, 1D/2D), so it is exact by construction. A second TEV
     stage samples it 1:1 through a screen-position texgen and multiplies
     the layer's alpha by its TLUT entry (0 or 255): one of 15 static
     256-entry tables per (layer bit, effect selector), selector = any /
