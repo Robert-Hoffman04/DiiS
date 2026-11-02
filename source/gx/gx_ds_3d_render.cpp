@@ -398,10 +398,13 @@ static void gxDs3dTexFree(int i)
 	s_texK[i] = s_texK[s_texCount];
 }
 
-// Frees every texture the current frame doesn't use until `need` more bytes fit.
+// Frees every texture the current frame doesn't use until `need` more bytes and one more
+// slot fit. Slots count too: many small textures fill all kTexSlots well under the byte
+// budget, and nothing else ever frees one (HeartGold's overworld: every later frame failed
+// here and fell back to the CPU raster).
 static bool gxDs3dTexMakeRoom(u32 need, u32 seq)
 {
-	for (int i = s_texCount - 1; i >= 0 && s_texBytes + need > kTexBudget; --i)
+	for (int i = s_texCount - 1; i >= 0 && (s_texBytes + need > kTexBudget || s_texCount >= kTexSlots); --i)
 		if (s_texK[i].seq != seq) gxDs3dTexFree(i);
 	return s_texBytes + need <= kTexBudget && s_texCount < kTexSlots;
 }
