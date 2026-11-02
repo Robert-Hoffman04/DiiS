@@ -313,13 +313,16 @@ JitCpuProfile* jitBuildArm9Profile()
 	s_arm9Profile.cyclesForArm   = arm9_cyclesForArm;
 
 	s_arm9Profile.isaLevel    = 5;                          // ARMv5TE
-	// ARM9 executes from ITCM (bank 0x00, CP15-relocatable but its default
-	// window is low), main RAM (0x02, shared) and shared WRAM (0x03). DTCM
-	// never executes. The static mask can't track relocatable TCM, so it is
+	// ARM9 executes from ITCM (mirrored over 0x00000000..0x01FFFFFF: bank 0x00
+	// and bank 0x01, where the SDK runs it at 0x01FF8000), main RAM (0x02,
+	// shared) and shared WRAM (0x03). DTCM never executes. Without bank 0x01
+	// an ITCM block was never registered, so code copied over it ran stale
+	// (Pokemon B2's crt0 reuses 0x01FF8000 for two boot handshake routines).
+	// The static mask can't track relocatable TCM, so it is
 	// backed by a full jitCacheArm9 flush on any CP15 TCM-config write
 	// (cp15.cpp) -- a relocated DTCM sharing a tracked bank just costs a
 	// wasted empty-bucket walk.
-	s_arm9Profile.smcBankMask = (1u << 0) | (1u << 2) | (1u << 3);
+	s_arm9Profile.smcBankMask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3);
 
 	// P16: two-region inline load guard (main RAM + DTCM inline; every other
 	// region via the slowRead C call). MMU.MAIN_MEM / MMU.ARM9_DTCM are allocated
