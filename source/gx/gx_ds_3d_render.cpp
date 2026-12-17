@@ -3125,6 +3125,7 @@ struct GxDs3dTexState {
 	bool decal;     // stage 0 is the decal lerp (gxDs3dDecalTex), not GX_MODULATE
 	bool lane;      // Task ge-lane: the lane format (GX_VTXFMT2, per-vertex matrix index; gxDs3dLaneDraw)
 	u32 texParam, texPal, amode;
+	const void *tlutData;
 	u16 mtxW, mtxH;   // Task rec-prep-opt: the texture size GX_TEXMTX0's scale was loaded for (0: none)
 };
 
@@ -3132,6 +3133,7 @@ static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, boo
 {
 	const bool textured = gxDs3dTexFormat(p) != 0;
 	const bool decal = !accurate && gxDs3dDecalTex(p);
+	if (first) st.tlutData = NULL;
 	if (first || textured != st.textured || toonLut != st.toonLut || decal != st.decal || lane != st.lane) {
 		GXDS3D_PS(kPsDesc);
 		GX_ClearVtxDesc();
@@ -3177,7 +3179,10 @@ static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, boo
 	const u8 ws = (p.texParam & (1 << 16)) ? ((p.texParam & (1 << 18)) ? GX_MIRROR : GX_REPEAT) : GX_CLAMP;
 	const u8 wt = (p.texParam & (1 << 17)) ? ((p.texParam & (1 << 19)) ? GX_MIRROR : GX_REPEAT) : GX_CLAMP;
 	GX_InitTexObjWrapMode(&t.obj, ws, wt);
-	if (t.tlutData) GX_LoadTlut(&t.tlutObj, GX_TLUT0);
+	if (t.tlutData && t.tlutData != st.tlutData) {
+		GX_LoadTlut(&t.tlutObj, GX_TLUT0);
+		st.tlutData = t.tlutData;
+	}
 	GX_LoadTexObj(&t.obj, GX_TEXMAP0);
 	// Task rec-prep-opt: a texture of the same size needs the same scale, which GX_TEXMTX0 still
 	// holds (only this function loads it, and st is per pass). -DDSA_GXGEOM_MUTATE_STATEDEDUP: always.

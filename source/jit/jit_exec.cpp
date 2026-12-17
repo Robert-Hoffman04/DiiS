@@ -299,6 +299,28 @@ template<int PROCNUM, bool THUMB>
 static FORCEINLINE u32 jitInterpFallback(u32 opcode, u32 pc)
 {
 	PZ_SCOPE(PROCNUM == ARMCPU_ARM9 ? PZ_JIT9_FB : PZ_JIT7_FB);
+#ifdef JIT_FB_PROFILE
+	if (PROCNUM == ARMCPU_ARM9) {
+		static u32 s_fbOpc[64]; static u32 s_fbCnt[64]; static u8 s_fbThumb[64]; static int s_fbN = 0; static u64 s_fbTot = 0;
+		u32 key = THUMB ? (opcode & 0xFFFFu) : (opcode & 0x0FF000F0u);
+		int i = 0; for (; i < s_fbN; ++i) if (s_fbOpc[i] == key && s_fbThumb[i] == (u8)THUMB) break;
+		if (i == s_fbN && s_fbN < 64) { s_fbOpc[s_fbN] = key; s_fbThumb[s_fbN] = (u8)THUMB; s_fbCnt[s_fbN] = 0; s_fbN++; }
+		if (i < 64) s_fbCnt[i]++;
+		if ((++s_fbTot & 0x3FFF) == 0) {
+			for (int a = 0; a < s_fbN; ++a)
+				for (int b = a + 1; b < s_fbN; ++b)
+					if (s_fbCnt[b] > s_fbCnt[a]) {
+						u32 to = s_fbOpc[a]; s_fbOpc[a] = s_fbOpc[b]; s_fbOpc[b] = to;
+						u32 tc = s_fbCnt[a]; s_fbCnt[a] = s_fbCnt[b]; s_fbCnt[b] = tc;
+						u8  tt = s_fbThumb[a]; s_fbThumb[a] = s_fbThumb[b]; s_fbThumb[b] = tt;
+					}
+			char buf[256]; int pos = snprintf(buf, sizeof(buf), "j9fb tot=%llu", (unsigned long long)s_fbTot);
+			for (int a = 0; a < s_fbN && a < 8 && pos < 230; ++a)
+				pos += snprintf(buf + pos, sizeof(buf) - pos, " %c:%08x=%u", s_fbThumb[a] ? 'T' : 'A', (unsigned)s_fbOpc[a], (unsigned)s_fbCnt[a]);
+			harness_profile_emit(buf);
+		}
+	}
+#endif
 #ifdef DIIS_ARM7PROF
 	const u64 _a7t0 = gettime();
 #endif

@@ -1055,7 +1055,7 @@ void emitExtraDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 // LDM{...,pc} exit: the raw popped pc is stashed at 100(r1), the base
 // writeback already committed. Interworks per the core's LDTBit and ends the
 // block. Shared by the inline and the slow LDM paths.
-static void emitLdmPcExit(JitTraceCtx& ctx, u32 op)
+static void emitLdmPcExit(JitTraceCtx& ctx, u32 op, bool fallthrough = false)
 {
 	u32*& p = ctx.emitPtr;
 	const u32 term = ctx.cpu.cyclesForArm(op);
@@ -1094,10 +1094,12 @@ static void emitLdmPcExit(JitTraceCtx& ctx, u32 op)
 	*p++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 0, 29);      // & ~3
 	ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, term, /*targetThumb=*/false);
 
-	ctx.instrCount++;
-	ctx.currentPC += 4;
-	ctx.endBlock = true;
-	ctx.blockTerminatedEarly = true;
+	if (!fallthrough) {
+		ctx.instrCount++;
+		ctx.currentPC += 4;
+		ctx.endBlock = true;
+		ctx.blockTerminatedEarly = true;
+	}
 }
 
 // ------------------------------------------------ block data transfer (B4)
@@ -1131,18 +1133,19 @@ void emitBlockDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 	const u32  n    = (u32)__builtin_popcount(list);
 	const bool pcInList = (list & 0x8000u) != 0;
 
-	if (S)                         { ctx.endBlock = true; return; }  // user-bank / SPSR -> B6
-	if (n == 0)                    { ctx.endBlock = true; return; }  // empty list -> interp
-	if (rn == 15)                  { ctx.endBlock = true; return; }  // base = pc, unpredictable
-	if (W && (list & (1u << rn)))  { ctx.endBlock = true; return; }  // base in list + WB -> interp
-	if (pcInList && !L)            { ctx.endBlock = true; return; }  // STM{pc} (rare) -> interp
-	if (predicated && pcInList)    { ctx.endBlock = true; return; }  // LDMcc{pc}: terminator -> interp
+	if (S)                          { ctx.endBlock = true; return; }  // user-bank / SPSR -> B6
+	if (n == 0)                     { ctx.endBlock = true; return; }  // empty list -> interp
+	if (rn == 15)                   { ctx.endBlock = true; return; }  // base = pc, unpredictable
+	if (W && !L && (list & (1u << rn))) { ctx.endBlock = true; return; }  // STM base in list + WB -> interp
+	if (pcInList && !L)             { ctx.endBlock = true; return; }  // STM{pc} (rare) -> interp
+	const bool doWB = W && !(L && (list & (1u << rn)));               // LDM base in list: loaded value wins over WB
 
 	ctx.ensureArena();
 	u32*& p = ctx.emitPtr;
 	u32 lockedMask = 0;
 
 	const u8 hRn = ctx.readReg(rn, lockedMask);
+	if (predicated && pcInList) ctx.ensureFlagsLoaded();
 
 	// low address of the contiguous block -> slot 96
 	//   IA base | IB base+4 | DA base-4*(n-1) | DB base-4*n
@@ -1167,20 +1170,21 @@ void emitBlockDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 	if ((ctx.cpu.pageDescBase || ctx.cpu.arm9DtcmBase) && L) {
 		if (lowOff) *p++ = PPC_ADDI(PPC_R12, hRn, lowOff);
 		else        *p++ = PPC_OR  (PPC_R12, hRn, hRn);
-		if (W) {                                        // WB value from hRn, before any spill
+		if (doWB) {                                        // WB value from hRn, before any spill
 			*p++ = PPC_ADDI(PPC_R10, hRn, U ? (s32)(4 * n) : -(s32)(4 * n));
 			*p++ = PPC_STW(PPC_R10, 1, 104);
 		}
 		u8 regs[16]; u32 nn = 0;
 		for (int i = 0; i < 16; i++) if (list & (1u << i)) regs[nn++] = (u8)i;
 		ctx.emitInlineBlockLoad(regs, nn, PPC_R12, lockedMask);
-		if (W) {
+		if (doWB) {
 			const u8 hRnW = ctx.writeReg(rn, /*fullOverwrite=*/true, lockedMask);
 			*p++ = PPC_LWZ(hRnW, 1, 104);
 		}
 		if (pcInList) {
 			*p++ = PPC_STW(ctx.hostRegFor(15), 1, 100);                // raw popped pc
-			emitLdmPcExit(ctx, op);
+			emitLdmPcExit(ctx, op, predicated);
+			if (guard) ctx.patchCondSkip(guard);
 			return;
 		}
 		if (guard) ctx.patchCondSkip(guard);
