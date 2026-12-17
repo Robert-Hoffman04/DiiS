@@ -2263,9 +2263,9 @@ static int gxDs3dFrameGate(bool requireTex)
 	const GeLaneRun *lr;
 	const GeLaneVtx *lv;
 	const int nlr = gfx3d_laneRuns(gfx3d.polylist, &lr, &lv);   // Task ge-lane (see its section)
-	if (polycount <= 0 && !nlr) return kGateEmpty;
-	if (gfx3d.polylist->mtxOverflow) return kGatePolyMtx;   // POLYMTX pool full: zero matrices (gfx3d.h)
 	const bool fast = gxRenderModeIsFast();
+	if (polycount <= 0 && !nlr && (!fast || gfx3d.enableClearImage || gfx3d.enableFog)) return kGateEmpty;
+	if (gfx3d.polylist->mtxOverflow) return kGatePolyMtx;   // POLYMTX pool full: zero matrices (gfx3d.h)
 	if (nlr && !fast) return kGateLane;
 	// W-buffer mode: GxFast only, drawn with the depth mapping of gxDs3dWDepthInv()
 	// (see s_wK). GX's 24-bit D = 1 - K/w buckets w differently from the CPU's
