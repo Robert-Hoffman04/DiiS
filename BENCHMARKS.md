@@ -7,11 +7,13 @@ in-game savestates.
 
 | Game | Before: fps | Before: ms/frame | DiiS: fps | DiiS: ms/frame | Speed-up |
 |---|--:|--:|--:|--:|--:|
-| Super Mario 64 DS | 19.3 | 52.0 | 59.8 | 16.7 | **3.1×** (capped) |
-| LEGO Indiana Jones | 10.3 | 96.7 | 33.5 | 29.8 | **3.3×** |
-| New Super Mario Bros. | 12.4 | 80.5 | 22.1 | 45.2 | **1.8×** |
-| Zelda: Spirit Tracks | 10.9 | 91.6 | 24.7 | 40.5 | **2.3×** |
-| Mario Kart DS | 7.8 | 128.0 | 19.1 | 52.5 | **2.4×** |
+| Super Mario 64 DS | 19.3 | 52.0 | 64.6 *(uncapped)* | 15.5 | **3.4×** (full speed) |
+| Kirby: Canvas Curse | — | — | 66.2 *(uncapped)* | 15.1 | full speed |
+| LEGO Indiana Jones | 10.3 | 96.7 | 58.6 | 17.1 | **5.7×** |
+| New Super Mario Bros. | 12.4 | 80.5 | 58.5 | 17.1 | **4.7×** |
+| Pokémon HeartGold | — | — | 44.3 | 22.6 | — |
+| Zelda: Spirit Tracks | 10.9 | 91.6 | 43.2 | 23.2 | **4.0×** |
+| Mario Kart DS | 7.8 | 128.0 | 19.8 | 50.5 | **2.5×** |
 
 A real DS runs at 59.8 fps, so anything at that rate is full speed. SM64 DS hits the frame
 limiter, so its real headroom is higher than the table shows.
