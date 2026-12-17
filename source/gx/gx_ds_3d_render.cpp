@@ -443,6 +443,26 @@ static void gxDs3dTexFillTlut(u16 *tlut, const u8 *palBytes, int count, bool col
 	DCFlushRange(tlut, (u32)count * 2);
 }
 
+static void gxDs3dTexConvertCI2(GxDs3dTex &t, const TexCacheItem *item, bool color0Trans)
+{
+	const u8 *src = item->dump.texture;
+	u8 *dst = (u8 *)t.data;
+	const int w = t.w, h = t.h, stride = w >> 2;
+	for (int ty = 0; ty < h; ty += 8)
+		for (int tx = 0; tx < stride; tx += 2) {
+			const u8 *row = src + ty * stride + tx;
+			for (int dy = 0; dy < 8; ++dy, row += stride)
+				for (int dx = 0; dx < 2; ++dx) {
+					const u8 b = row[dx];
+					*dst++ = (u8)(((b & 0x03) << 4) | ((b >> 2) & 0x03));
+					*dst++ = (u8)((((b >> 4) & 0x03) << 4) | ((b >> 6) & 0x03));
+				}
+		}
+	DCFlushRange(t.data, t.bytes);
+	gxDs3dTexFillTlut((u16 *)t.tlutData, item->dump.palette, 4, color0Trans);
+	s_texDirty = true;
+}
+
 static void gxDs3dTexConvertCI4(GxDs3dTex &t, const TexCacheItem *item, bool color0Trans)
 {
 	const u8 *src = item->dump.texture;
@@ -489,17 +509,24 @@ static void gxDs3dTexConvertTrans(GxDs3dTex &t, const TexCacheItem *item)
 	const int w = t.w, h = t.h;
 	const int p6 = GFX3D_5TO6((int)(t.amode & 0x1F));
 	const int ref = (int)((t.amode >> 8) & 0x1F);
-	for (int y = 0; y < h; ++y)
-		for (int x = 0; x < w; ++x) {
-			const u32 c = src[y * w + x];
-			const int t6 = GFX3D_5TO6((int)(c >> 24));
-			const int a = (((t6 + 1) * (p6 + 1) - 1) >> 6) >> 1;
-			u8 *tile = dst + (((y >> 2) * (w >> 2) + (x >> 2)) << 6) + ((((y & 3) << 2) + (x & 3)) << 1);
-			if (t.amode & kTexADecal) tile[0] = (u8)(((c >> 24) * 255 + 15) / 31);
-			else tile[0]  = (a == 0 || a < ref) ? 0 : gxDs3dGxAlpha(a);
-			tile[1]  = gxDs3d6To8Tex((u8)(c & 0x3F));
-			tile[32] = gxDs3d6To8Tex((u8)((c >> 8) & 0x3F));
-			tile[33] = gxDs3d6To8Tex((u8)((c >> 16) & 0x3F));
+	const bool isDecal = (t.amode & kTexADecal) != 0;
+	for (int ty = 0; ty < h; ty += 4)
+		for (int tx = 0; tx < w; tx += 4, dst += 64) {
+			const u32 *row = src + ty * w + tx;
+			u8 *ar = dst, *gb = dst + 32;
+			for (int dy = 0; dy < 4; ++dy, row += w)
+				for (int dx = 0; dx < 4; ++dx, ar += 2, gb += 2) {
+					const u32 c = row[dx];
+					if (isDecal) ar[0] = (u8)(((c >> 24) * 255 + 15) / 31);
+					else {
+						const int t6 = GFX3D_5TO6((int)(c >> 24));
+						const int a = (((t6 + 1) * (p6 + 1) - 1) >> 6) >> 1;
+						ar[0] = (a == 0 || a < ref) ? 0 : gxDs3dGxAlpha(a);
+					}
+					ar[1] = gxDs3d6To8Tex((u8)(c & 0x3F));
+					gb[0] = gxDs3d6To8Tex((u8)((c >> 8) & 0x3F));
+					gb[1] = gxDs3d6To8Tex((u8)((c >> 16) & 0x3F));
+				}
 		}
 	DCFlushRange(t.data, t.bytes);
 	s_texDirty = true;
@@ -516,11 +543,12 @@ static bool gxDs3dPrepareTex(u32 texParam, u32 pal, u32 amode, u32 seq)
 	item->deleteCallback = gxDs3dTexItemDeleted;
 	if (k >= 0 && s_tex[k].src == item) { s_texK[k].seq = seq; return true; }
 	const u16 w = (u16)item->sizeX, h = (u16)item->sizeY;
+	const bool useCI2 = !amode && item->mode == 2 && item->dump.texture && w >= 8 && h >= 8;
 	const bool useCI4 = !amode && item->mode == 3 && item->dump.texture && w >= 8 && h >= 8;
 	const bool useCI8 = !amode && item->mode == 4 && item->dump.texture && w >= 8 && h >= 4;
-	const u8 gxFmt = amode ? GX_TF_RGBA8 : (useCI4 ? GX_TF_CI4 : (useCI8 ? GX_TF_CI8 : GX_TF_RGB5A3));
-	const u32 bytes = amode ? ((u32)w * h * 4) : (useCI4 ? ((u32)w * h / 2) : (useCI8 ? ((u32)w * h) : ((u32)w * h * 2)));
-	const u32 tlutBytes = useCI4 ? 32 : (useCI8 ? 512 : 0);
+	const u8 gxFmt = amode ? GX_TF_RGBA8 : ((useCI2 || useCI4) ? GX_TF_CI4 : (useCI8 ? GX_TF_CI8 : GX_TF_RGB5A3));
+	const u32 bytes = amode ? ((u32)w * h * 4) : ((useCI2 || useCI4) ? ((u32)w * h / 2) : (useCI8 ? ((u32)w * h) : ((u32)w * h * 2)));
+	const u32 tlutBytes = (useCI2 || useCI4) ? 32 : (useCI8 ? 512 : 0);
 	if (k >= 0 && (s_tex[k].bytes != bytes || s_tex[k].gxFmt != gxFmt)) { gxDs3dTexFree(k); k = -1; }
 	if (k < 0) {
 		if (!gxDs3dTexMakeRoom(bytes, seq)) return false;
@@ -539,6 +567,10 @@ static bool gxDs3dPrepareTex(u32 texParam, u32 pal, u32 amode, u32 seq)
 	if (amode) {
 		gxDs3dTexConvertTrans(t, item);
 		GX_InitTexObj(&t.obj, t.data, w, h, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	} else if (useCI2) {
+		gxDs3dTexConvertCI2(t, item, color0Trans);
+		GX_InitTlutObj(&t.tlutObj, t.tlutData, GX_TL_RGB5A3, 16);
+		GX_InitTexObjCI(&t.obj, t.data, w, h, GX_TF_CI4, GX_CLAMP, GX_CLAMP, GX_FALSE, GX_TLUT0);
 	} else if (useCI4) {
 		gxDs3dTexConvertCI4(t, item, color0Trans);
 		GX_InitTlutObj(&t.tlutObj, t.tlutData, GX_TL_RGB5A3, 16);

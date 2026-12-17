@@ -1285,8 +1285,9 @@ void emitBlockDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 // Bails (end the trace, interpreter takes it): any operand or destination == pc;
 // long form with RdHi == RdLo or Rm aliasing either destination (ARM-unpredictable);
 // predicated (handled at the dispatch site, cond == AL only).
-void emitMultiply(JitTraceCtx& ctx, u32 op)
+void emitMultiply(JitTraceCtx& ctx, u32 op, u8 cond)
 {
+	const bool predicated = (cond != COND_AL);
 	const bool longForm = (op >> 23) & 1;
 	const bool sign     = (op >> 22) & 1;   // long form only
 	const bool accum    = (op >> 21) & 1;
@@ -1309,12 +1310,15 @@ void emitMultiply(JitTraceCtx& ctx, u32 op)
 		const u8 hRs = ctx.readReg(rs, lockedMask);
 		u8 hRn = 0;
 		if (accum) hRn = ctx.readReg(rn, lockedMask);
-		const u8 hRd = ctx.writeReg(rd, true, lockedMask);
+		const u8 hRd = ctx.writeReg(rd, !predicated, lockedMask);
+		if (S) ctx.ensureFlagsLoaded();
 
+		u32* skip = predicated ? ctx.emitCondSkip(cond) : nullptr;
 		*p++ = PPC_MULLW(PPC_R12, hRm, hRs);
 		if (accum) *p++ = PPC_ADD(hRd, PPC_R12, hRn);
 		else       *p++ = PPC_OR (hRd, PPC_R12, PPC_R12);
 		if (S) ctx.emitNZ(hRd);
+		if (skip) JitTraceCtx::aimSkip(skip, p);
 		return;
 	}
 
@@ -1330,9 +1334,11 @@ void emitMultiply(JitTraceCtx& ctx, u32 op)
 
 	const u8 hRm = ctx.readReg(rm, lockedMask);
 	const u8 hRs = ctx.readReg(rs, lockedMask);
-	const u8 hLo = ctx.writeReg(rdlo, !accum, lockedMask);
-	const u8 hHi = ctx.writeReg(rdhi, !accum, lockedMask);
+	const u8 hLo = ctx.writeReg(rdlo, !accum && !predicated, lockedMask);
+	const u8 hHi = ctx.writeReg(rdhi, !accum && !predicated, lockedMask);
+	if (S) ctx.ensureFlagsLoaded();
 
+	u32* skip = predicated ? ctx.emitCondSkip(cond) : nullptr;
 	*p++ = PPC_MULLW(PPC_R11, hRm, hRs);                        // low 32
 	*p++ = sign ? PPC_MULHW(PPC_R12, hRm, hRs)
 	            : PPC_MULHWU(PPC_R12, hRm, hRs);                // high 32
@@ -1362,6 +1368,7 @@ void emitMultiply(JitTraceCtx& ctx, u32 op)
 		*p++ = PPC_CNTLZW(PPC_R8, PPC_R8);
 		ctx.emitFlagBit(JITF_Z, PPC_R8, 27);
 	}
+	if (skip) JitTraceCtx::aimSkip(skip, p);
 }
 
 // ---------------------------------------------------------- BX / BLX reg (B6)
@@ -1500,8 +1507,9 @@ void emitSwap(JitTraceCtx& ctx, u32 op)
 // MRS Rd, CPSR : cond 00010 0 00 1111 Rd 0000 0000 0000 -- Rd = whole CPSR word.
 // PPC_REG_FLAGS holds exactly that (the non-flag bits are unchanged since block
 // entry; only BX / MSR touch them and both are handled here). SPSR form -> interp.
-void emitMrs(JitTraceCtx& ctx, u32 op)
+void emitMrs(JitTraceCtx& ctx, u32 op, u8 cond)
 {
+	const bool predicated = (cond != COND_AL);
 	const u8 rd = (op >> 12) & 0xF;
 	if (rd == 15) { ctx.endBlock = true; return; }
 
@@ -1509,15 +1517,17 @@ void emitMrs(JitTraceCtx& ctx, u32 op)
 	u32*& p = ctx.emitPtr;
 	u32 lockedMask = 0;
 
-	const u8 hRd = ctx.writeReg(rd, true, lockedMask);
+	const u8 hRd = ctx.writeReg(rd, !predicated, lockedMask);
+	if (!((op >> 22) & 1)) ctx.ensureFlagsLoaded();
+	u32* skip = predicated ? ctx.emitCondSkip(cond) : nullptr;
 	if ((op >> 22) & 1) {                                    // MRS Rd, SPSR (OP_MRS_SPSR)
 		// SPSR is never pinned: cpu.SPSR (&R[0] + 68) is authoritative mid-trace.
 		*p++ = PPC_LWZ(PPC_R10, 1, 80);
 		*p++ = PPC_LWZ(hRd, PPC_R10, 68);
-		return;
+	} else {
+		*p++ = PPC_OR(hRd, PPC_REG_FLAGS, PPC_REG_FLAGS);
 	}
-	ctx.ensureFlagsLoaded();
-	*p++ = PPC_OR(hRd, PPC_REG_FLAGS, PPC_REG_FLAGS);
+	if (skip) JitTraceCtx::aimSkip(skip, p);
 }
 
 // MSR CPSR_f, <Rm | #imm> : only the flags byte (field mask == 0b1000, R == 0) is
@@ -1615,8 +1625,9 @@ void emitMsr(JitTraceCtx& ctx, u32 op, bool immForm)
 // ------------------------------------------------------------------ CLZ (B7)
 // cond 0001 0110 1111 Rd 1111 0001 Rm -- Rd = count leading zeros of Rm. PPC
 // cntlzw is an exact match, cntlzw(0) == 32 included (OP_CLZ's Rm == 0 case).
-void emitClz(JitTraceCtx& ctx, u32 op)
+void emitClz(JitTraceCtx& ctx, u32 op, u8 cond)
 {
+	const bool predicated = (cond != COND_AL);
 	const u8 rd = (op >> 12) & 0xF;
 	const u8 rm = op & 0xF;
 	if (rd == 15 || rm == 15) { ctx.endBlock = true; return; }
@@ -1625,8 +1636,10 @@ void emitClz(JitTraceCtx& ctx, u32 op)
 	u32*& p = ctx.emitPtr;
 	u32 lockedMask = 0;
 	const u8 hRm = ctx.readReg(rm, lockedMask);
-	const u8 hRd = ctx.writeReg(rd, true, lockedMask);
+	const u8 hRd = ctx.writeReg(rd, !predicated, lockedMask);
+	u32* skip = predicated ? ctx.emitCondSkip(cond) : nullptr;
 	*p++ = PPC_CNTLZW(hRd, hRm);
+	if (skip) JitTraceCtx::aimSkip(skip, p);
 }
 
 // -------------------------------------------------------- BLX immediate (B7)
@@ -1781,8 +1794,9 @@ void emitSaturate(u32*& p, u8 hRes)
 // XER[OV] == the ARM signed overflow/underflow the interpreter's
 // SIGNED_OVERFLOW / SIGNED_UNDERFLOW compute. cond == AL only; Rd == 15 (a
 // non-interworking word-aligned PC write) -> interp.
-void emitQArith(JitTraceCtx& ctx, u32 op)
+void emitQArith(JitTraceCtx& ctx, u32 op, u8 cond)
 {
+	const bool predicated = (cond != COND_AL);
 	const bool doubled = (op >> 22) & 1;
 	const bool isSub   = (op >> 21) & 1;
 	const u8   rn = (op >> 16) & 0xF;
@@ -1796,8 +1810,10 @@ void emitQArith(JitTraceCtx& ctx, u32 op)
 
 	const u8 hRn = ctx.readReg(rn, lockedMask);
 	const u8 hRm = ctx.readReg(rm, lockedMask);
-	const u8 hRd = ctx.writeReg(rd, true, lockedMask);
+	const u8 hRd = ctx.writeReg(rd, !predicated, lockedMask);
 	ctx.ensureFlagsLoaded();
+
+	u32* skip = predicated ? ctx.emitCondSkip(cond) : nullptr;
 
 	u8 term = hRn;                                      // the Rn-side addend/subtrahend
 	if (doubled) {
@@ -1828,6 +1844,7 @@ void emitQArith(JitTraceCtx& ctx, u32 op)
 	*p++ = PPC_RLWIMI(PPC_REG_FLAGS, PPC_R8, 27, 4, 4);
 	*noSat = PPC_BEQ((u32)((p - noSat) * 4));
 	ctx.flagsDirty = true;
+	if (skip) JitTraceCtx::aimSkip(skip, p);
 }
 
 // ---------------- sign-extended half of a register -> dst (B7b DSP muls) ----
@@ -2000,13 +2017,13 @@ void jitArmEmitOne(JitTraceCtx& ctx, u32 op)
 	// QADD family and the SM* DSP multiplies. All cond == AL only (predicated ->
 	// B-later). BKPT still falls through to emitDataProc's testOnly && !S guard.
 	if ((op & 0x0FF000F0u) == 0x01600010u) {              // CLZ (B7)
-		if (cond != COND_AL || !v5) { ctx.endBlock = true; return; }   // ARMv5 only
-		emitClz(ctx, op);
+		if (!v5) { ctx.endBlock = true; return; }   // ARMv5 only
+		emitClz(ctx, op, cond);
 		return;
 	}
 	if ((op & 0x0F900FF0u) == 0x01000050u) {              // QADD / QSUB / QDADD / QDSUB (B7b)
-		if (cond != COND_AL || !v5) { ctx.endBlock = true; return; }   // ARMv5TE only
-		emitQArith(ctx, op);
+		if (!v5) { ctx.endBlock = true; return; }   // ARMv5TE only
+		emitQArith(ctx, op, cond);
 		return;
 	}
 	if ((op & 0x0F900090u) == 0x01000080u) {              // SM{UL,LA,LAL,ULW,LAW}<x><y> (B7b)
@@ -2034,8 +2051,7 @@ void jitArmEmitOne(JitTraceCtx& ctx, u32 op)
 		return;
 	}
 	if ((op & 0x0FBF0FFFu) == 0x010F0000u) {              // MRS Rd, CPSR/SPSR
-		if (cond != COND_AL) { ctx.endBlock = true; return; }
-		emitMrs(ctx, op);
+		emitMrs(ctx, op, cond);
 		return;
 	}
 	if ((op & 0x0FB0FFF0u) == 0x0120F000u ||              // MSR CPSR/SPSR, register
@@ -2049,8 +2065,7 @@ void jitArmEmitOne(JitTraceCtx& ctx, u32 op)
 	// (short MUL/MLA: 27..22 == 000000 ; long: 27..23 == 00001). SWP is 27..23
 	// == 00010 and handled just above.
 	if ((op & 0x0FC000F0u) == 0x00000090u || (op & 0x0F8000F0u) == 0x00800090u) {
-		if (cond != COND_AL) { ctx.endBlock = true; return; }   // predicated -> B-later
-		emitMultiply(ctx, op);
+		emitMultiply(ctx, op, cond);
 		return;
 	}
 
