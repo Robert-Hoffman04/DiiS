@@ -162,10 +162,14 @@ class JITCache {
 		BasicBlock** smcRegistry;
 		bool isInitialized;
 		u32 smcBankMask;   // bit b set => guest bank b holds JIT-tracked code
+		static const int kMaxItcmMirrors = 16;
+		u32 itcmMirrorBases[kMaxItcmMirrors];
+		int itcmMirrorCount;
 
 		inline bool smcTrackedBank(u32 bank) const {
 			return (smcBankMask >> (bank & 31)) & 1u;
 		}
+		void invalidateSMCRange(u32 targetEA);
 
 	public:
 		JITCache();

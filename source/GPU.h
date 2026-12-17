@@ -87,7 +87,11 @@ enum BGType {
 
 ///////////////////////////////////////////
 
+#ifdef HW_RVL
+extern u8 (*gpuBlendTable555)[17][32][32];
+#else
 extern CACHE_ALIGN u8 gpuBlendTable555[17][17][32][32];
+#endif
 extern CACHE_ALIGN u8 GPU_screen[4*256*192];
 extern const BGType GPU_mode2type[8][4];
 extern MMU_struct MMU;

@@ -91,9 +91,11 @@ JITCache::JITCache() {
 	memset(memThunk, 0, sizeof memThunk);
 	thunkWords = 0;
 	arenaOffset = 0;
+	itcmMirrorCount = 0;
 	arenaSize = 0;
 	isInitialized = false;
 	smcBankMask = 0;
+	itcmMirrorCount = 0;
 #if defined(DIIS_HARNESS) && defined(HARNESS_PROFILE)
 	installFrame = nullptr;
 	installSeq = 0;
@@ -123,6 +125,7 @@ void JITCache::initialize(u32* arenaPtr, size_t arenaBytes, BasicBlock* blockPtr
 	smcPageFlags = smcFlagsPtr;
 	smcBankMask = trackedBankMask;
 	arenaOffset = 0;
+	itcmMirrorCount = 0;
 #if defined(DIIS_HARNESS) && defined(HARNESS_PROFILE)
 	if (!installFrame)
 		installFrame = (u32*)calloc(BLOCK_TABLE_SLOTS, sizeof(u32));
@@ -146,6 +149,7 @@ void JITCache::destroy() {
 	smcRegistry = nullptr;
 	smcPageFlags = nullptr;
 	arenaOffset = 0;
+	itcmMirrorCount = 0;
 	arenaSize = 0;
 	isInitialized = false;
 #if defined(DIIS_HARNESS) && defined(HARNESS_PROFILE)
@@ -178,7 +182,8 @@ void JITCache::rewindJITMemory(size_t numBytes) {
 	if (arenaOffset >= numBytes) {
 		arenaOffset -= numBytes;
 	} else {
-		arenaOffset = 0; // Fallback underflow protection
+		arenaOffset = 0;
+	itcmMirrorCount = 0; // Fallback underflow protection
 	}
 }
 
@@ -262,6 +267,19 @@ BasicBlock* JITCache::registerBlock(u32 pc, u32 length, JITBlockFunc execute, bo
 			// Intrusively push block to registry head
 			block->nextSMC = smcRegistry[startPage];
 			smcRegistry[startPage] = block;
+			// ITCM (0x00000000..0x01FFFFFF) is 32 KB mirrored across the whole
+			// region; track every 32 KB mirror base that holds compiled code so
+			// a write through any alias invalidates all aliases.
+			if (pc < 0x02000000u) {
+				u32 base = pc & ~0x7FFFu;
+				bool found = false;
+				for (int m = 0; m < itcmMirrorCount; m++) {
+					if (itcmMirrorBases[m] == base) { found = true; break; }
+				}
+				if (!found && itcmMirrorCount < kMaxItcmMirrors) {
+					itcmMirrorBases[itcmMirrorCount++] = base;
+				}
+			}
 		}
 	}
 
@@ -373,6 +391,7 @@ void JITCache::flushCache() {
 	JIT_LOG_CACHE_FLUSH();
 
 	arenaOffset = 0;
+	itcmMirrorCount = 0;
 
 	// Defensive null-guards (matching the `if (jitArena)` below): flushCache()
 	// is now also called from outside jit_trace.cpp's own lifecycle (P4 --
@@ -551,6 +570,20 @@ void JITCache::invalidateSMCTarget(u32 targetEA) {
 		}
 	}
 #endif
+	// ITCM is 32 KB mirrored over 0x00000000..0x01FFFFFF: a write to any mirror
+	// must invalidate compiled blocks at the same 32 KB offset in every active
+	// ITCM mirror base.
+	if (targetEA < 0x02000000u && smcTrackedBank(0)) {
+		u32 off = targetEA & 0x7FFFu;
+		for (int m = 0; m < itcmMirrorCount; m++) {
+			invalidateSMCRange(itcmMirrorBases[m] | off);
+		}
+		return;
+	}
+	invalidateSMCRange(targetEA);
+}
+
+void JITCache::invalidateSMCRange(u32 targetEA) {
 	// Maximum trace span is (JIT_TRACE_MAX_INSTRUCTIONS+1)*4 bytes (ARM; THUMB is
 	// half). Maximum write size is 36 bytes. Branchless minimum boundary clamp at 0.
 	s32 offsetDiff = (s32)(targetEA - ((JIT_TRACE_MAX_INSTRUCTIONS + 1) * 4));

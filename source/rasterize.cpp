@@ -35,6 +35,10 @@
 #include <assert.h>
 #include <math.h>
 #include <string.h>
+#ifdef HW_RVL
+#include <gccore.h>
+#include <malloc.h>
+#endif
 
 #include "bits.h"
 #include "common.h"
@@ -62,7 +66,11 @@ template<typename T> T _max(T a, T b, T c, T d) { return max(_max(a,b,d),c); }
 static const int kUnsetTranslucentPolyID = 255;
 
 static u8 modulate_table[64][64];
+#ifdef HW_RVL
+static u8 (*decal_table)[64][64] = NULL;
+#else
 static u8 decal_table[32][64][64];
+#endif
 static u8 index_lookup_table[65];
 static u8 index_start_table[8];
 
@@ -78,9 +86,15 @@ static u8 index_start_table[8];
 #define SOFTRAST_MAX_CLIPPED_POLYS 4096
 static GFX3D_Clipper clipper;
 static GFX3D_Clipper::TClippedPoly *clippedPolys = NULL;
+#ifdef HW_RVL
+static TexCacheItem** polyTexKeys = NULL;
+static bool* polyVisible = NULL;
+static bool* polyBackfacing = NULL;
+#else
 static TexCacheItem* polyTexKeys[POLYLIST_SIZE];
 static bool polyVisible[POLYLIST_SIZE];
 static bool polyBackfacing[POLYLIST_SIZE];
+#endif
 static int clippedPolyCounter;
 
 
@@ -167,10 +181,49 @@ struct Fragment
 //	verts[vert_index] = &rawvert;
 //}
 
+#ifdef HW_RVL
+static Fragment* screen = NULL;
+static FragmentColor* screenColor = NULL;
+static FragmentColor toonTable[32];
+static u8* fogTable = NULL;
+
+static void SoftRastAllocMem2()
+{
+	if (screen) return;
+	const u32 szScreen      = (256 * 192 * sizeof(Fragment) + 31) & ~31u;
+	const u32 szScreenColor = (256 * 192 * sizeof(FragmentColor) + 31) & ~31u;
+	const u32 szDecal       = (32 * 64 * 64 + 31) & ~31u;
+	const u32 szTexKeys     = (POLYLIST_SIZE * sizeof(TexCacheItem*) + 31) & ~31u;
+	const u32 szVisible     = (POLYLIST_SIZE * sizeof(bool) + 31) & ~31u;
+	const u32 szBackfacing  = (POLYLIST_SIZE * sizeof(bool) + 31) & ~31u;
+	const u32 szFog         = (32768 + 31) & ~31u;
+	const u32 total         = szScreen + szScreenColor + szDecal + szTexKeys + szVisible + szBackfacing + szFog;
+	u8* base = NULL;
+	u32 level = IRQ_Disable();
+	u32 lo = ((u32)SYS_GetArena2Lo() + 31) & ~31u;
+	if (lo + total <= (u32)SYS_GetArena2Hi()) {
+		SYS_SetArena2Lo((void*)(lo + total));
+		base = (u8*)lo;
+	}
+	IRQ_Restore(level);
+	if (!base) base = (u8*)memalign(32, total);
+	memset(base, 0, total);
+	u8* p = base;
+	screen         = (Fragment*)p;            p += szScreen;
+	screenColor    = (FragmentColor*)p;       p += szScreenColor;
+	decal_table    = (u8 (*)[64][64])p;       p += szDecal;
+	polyTexKeys    = (TexCacheItem**)p;       p += szTexKeys;
+	polyVisible    = (bool*)p;                p += szVisible;
+	polyBackfacing = (bool*)p;                p += szBackfacing;
+	fogTable       = p;
+}
+#else
 static Fragment screen[256*192];
 static FragmentColor screenColor[256*192];
 static FragmentColor toonTable[32];
 static u8 fogTable[32768];
+static void SoftRastAllocMem2() {}
+#endif
 
 static FORCEINLINE int iround(float f) {
 	return (int)f;
@@ -1000,6 +1053,7 @@ static char SoftRastInit(void)
 	if(!tables_generated)
 	{
 		tables_generated = true;
+		SoftRastAllocMem2();
 
 		/*
 			clipper.clippedPolys = clippedPolys = new GFX3D_Clipper::TClippedPoly[POLYLIST_SIZE*2];

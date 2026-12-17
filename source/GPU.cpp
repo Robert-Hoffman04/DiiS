@@ -188,35 +188,43 @@ static const CACHE_ALIGN u8 win_empty[256] = {
 // the MEM1 the JIT's ARM9 block table + SMC tables now use (jitInitSlot()).
 // Never raises Arena2Hi (main RAM via SYS_SetArena2Hi crashed on hardware).
 typedef u16 FadeTable[0x8000];
+typedef u8 GpuBlendTableRow[17][32][32];
 #ifdef HW_RVL
 static FadeTable* fadeInColors;
 FadeTable* fadeOutColors;
+//this should be public, because it gets used somewhere else
+u8 (*gpuBlendTable555)[17][32][32];
 static void GPU_AllocFadeTables()
 {
 	if (fadeInColors) return;
-	const u32 bytes = 2 * 17 * sizeof(FadeTable);
+	const u32 fadeBytes  = 2 * 17 * sizeof(FadeTable);
+	const u32 blendBytes = (17 * sizeof(GpuBlendTableRow) + 31) & ~31u;
+	const u32 bytes      = fadeBytes + blendBytes;
 	u32 level;
 	level = IRQ_Disable();
 	u32 lo = ((u32)SYS_GetArena2Lo() + 31) & ~31u;
 	if (lo + bytes <= (u32)SYS_GetArena2Hi()) {
 		SYS_SetArena2Lo((void*)(lo + bytes));
-		fadeInColors  = (FadeTable*)lo;
-		fadeOutColors = (FadeTable*)(lo + 17 * sizeof(FadeTable));
+		fadeInColors     = (FadeTable*)lo;
+		fadeOutColors    = (FadeTable*)(lo + 17 * sizeof(FadeTable));
+		gpuBlendTable555 = (GpuBlendTableRow*)(lo + fadeBytes);
 	}
 	IRQ_Restore(level);
 	if (!fadeInColors) {   // arena2 exhausted (cannot happen at boot): heap
-		fadeInColors  = (FadeTable*)memalign(32, bytes);
-		fadeOutColors = fadeInColors + 17;
+		u8* p = (u8*)memalign(32, bytes);
+		fadeInColors     = (FadeTable*)p;
+		fadeOutColors    = fadeInColors + 17;
+		gpuBlendTable555 = (GpuBlendTableRow*)(p + fadeBytes);
 	}
 }
 #else
 static CACHE_ALIGN FadeTable fadeInColors[17];
 CACHE_ALIGN FadeTable fadeOutColors[17];
 static void GPU_AllocFadeTables() {}
-#endif
 
 //this should be public, because it gets used somewhere else
 CACHE_ALIGN u8 gpuBlendTable555[17][17][32][32];
+#endif
 
 
 

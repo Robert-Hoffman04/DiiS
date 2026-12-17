@@ -63,18 +63,98 @@
 // Harness/benchmark/test builds bypass it entirely and keep the old flat
 // sd:/DS/ROMS/test.nds + sd:/DS/SAVES/test.ds<slot> layout their scripts and
 // the Dolphin SD image depend on.
-#if !defined(DIIS_FORCE_ROM) && !defined(DIIS_AUTOLOADSTATE) && !defined(DIIS_HARNESS) && !defined(DIIS_FORCE_CORE)
+#if !defined(DIIS_FORCE_ROM) && !defined(DIIS_AUTOLOADSTATE) && !defined(DIIS_HARNESS) && !defined(DIIS_FORCE_CORE) && !defined(DIIS_AUTO_PLAYLIST)
 #define DIIS_USE_LIBRARY 1
 #include "library/library.h"
 #include "path.h"
 #include "gui/gui.h"   // the menu: gui/gui_library.cpp
 #endif
 
-#ifdef DIIS_FORCE_ROM
+#if defined(DIIS_FORCE_ROM) || defined(DIIS_AUTO_PLAYLIST)
 // Needed for the NDS_ADDON_NONE CFlash-boot-hang sidestep below. Declared here, ahead of the more specific probe blocks
 // below, since DIIS_FORCE_ROM alone (no other probe macro) is now a
 // valid, supported combination -- e.g. a plain single-ROM boot test.
 #include "addons.h"
+#endif
+
+#ifdef DIIS_AUTO_PLAYLIST
+#include <sys/stat.h>
+#include <stdarg.h>
+#ifndef DIIS_AUTO_OUTDIR
+#define DIIS_AUTO_OUTDIR "sd:/autotest/out/"
+#endif
+struct AutoPlaylistEntry {
+	char tag[64];
+	char rom[256];
+	char state[256];
+	u32  frames;
+};
+static AutoPlaylistEntry s_autoList[32];
+static int s_autoCount = 0;
+static int s_autoIdx = 0;
+
+static void autoLogStatus(const char *fmt, ...) {
+	char path[256];
+	snprintf(path, sizeof(path), "%sstatus.log", DIIS_AUTO_OUTDIR);
+	FILE *f = fopen(path, "a");
+	if (!f) return;
+	va_list ap;
+	va_start(ap, fmt);
+	vfprintf(f, fmt, ap);
+	va_end(ap);
+	fputc('\n', f);
+	fclose(f);
+}
+
+static void autoMkdir(const char *p) {
+	char tmp[256];
+	snprintf(tmp, sizeof(tmp), "%s", p);
+	size_t n = strlen(tmp);
+	while (n > 0 && tmp[n - 1] == '/') tmp[--n] = 0;
+	mkdir(tmp, 0777);
+}
+
+static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
+	autoMkdir("sd:/autotest");
+	autoMkdir(DIIS_AUTO_OUTDIR);
+	char dir[256];
+	snprintf(dir, sizeof(dir), "%s%s/", DIIS_AUTO_OUTDIR, e.tag);
+	autoMkdir(dir);
+	sdLogSetDir(dir);
+}
+
+static void autoPlaylistLoad() {
+	autoMkdir("sd:/autotest");
+	autoMkdir(DIIS_AUTO_OUTDIR);
+	FILE *f = fopen("sd:/autotest/playlist.txt", "r");
+	if (!f) {
+		autoLogStatus("ERROR: cannot open sd:/autotest/playlist.txt");
+		return;
+	}
+	char line[600];
+	while (s_autoCount < 32 && fgets(line, sizeof(line), f)) {
+		char *nl = strpbrk(line, "\r\n");
+		if (nl) *nl = 0;
+		if (!line[0] || line[0] == '#') continue;
+		char *p1 = strchr(line, '|');
+		if (!p1) continue;
+		*p1++ = 0;
+		char *p2 = strchr(p1, '|');
+		if (!p2) continue;
+		*p2++ = 0;
+		char *p3 = strchr(p2, '|');
+		if (!p3) continue;
+		*p3++ = 0;
+		AutoPlaylistEntry &e = s_autoList[s_autoCount++];
+		snprintf(e.tag, sizeof(e.tag), "%s", line);
+		snprintf(e.rom, sizeof(e.rom), "%s", p1);
+		snprintf(e.state, sizeof(e.state), "%s", p2);
+		e.frames = (u32)atoi(p3);
+		if (e.frames == 0) e.frames = 600;
+	}
+	fclose(f);
+	autoLogStatus("LOADED %d entries", s_autoCount);
+}
 #endif
 
 #ifdef DIIS_ARMWRESTLER_PROBE
@@ -364,7 +444,11 @@ int main(int argc, char **argv){
 		rom_filename[MAXPATHLEN - 1] = 0;
 	}
 #else
+#ifdef DIIS_AUTO_PLAYLIST
+	bool device = false;
+#else
 	bool device = PickDevice();
+#endif
   
 	VIDEO_WaitVSync();
 
@@ -434,7 +518,7 @@ int main(int argc, char **argv){
 
 	cflash_disk_image_file = NULL;
 
-#ifdef DIIS_FORCE_ROM
+#if defined(DIIS_FORCE_ROM) || defined(DIIS_AUTO_PLAYLIST)
 	// Root cause: the default CFlash slot-2 passthrough
 	// (addonsInit()'s default pak) defaults to ADDON_CFLASH_MODE_Path with
 	// an empty CFlash_Path (never assigned anywhere outside the interactive
@@ -538,6 +622,20 @@ int main(int argc, char **argv){
 	}
   
 	sdLogSetRom(rom_filename);   // per-game SD perf logs (sd_log_path.h)
+#ifdef DIIS_AUTO_PLAYLIST
+	autoPlaylistLoad();
+	if (s_autoCount == 0) {
+		printf("Auto-playlist empty.\n");
+		exit(0);
+	}
+	gxSetRenderMode(RenderMode::GxFast);
+	gxSetA3dMode(A3dMode::Gpu);
+	s_autoIdx = 0;
+	autoPrepEntryDir(s_autoList[0]);
+	strncpy(rom_filename, s_autoList[0].rom, MAXPATHLEN - 1);
+	rom_filename[MAXPATHLEN - 1] = 0;
+	autoLogStatus("START %s rom=%s", s_autoList[0].tag, s_autoList[0].rom);
+#endif
 	printf("Placing ROM into virtual NDS...\n");
 	if (NDS_LoadROM(rom_filename, cflash_disk_image_file) < 0) {
 		printf("Error loading ROM\n");
@@ -863,11 +961,10 @@ static void Draw(void) {
 
 	if (GbaUseDirectTopTex)
 		DCFlushRange(GbaTopScreen, 256*192*2);
-	// GBA: TMEM may still cache GbaTopScreen/TopScreen lines from a present that ran between
-	// gxGbaRenderFrame's GX_InvalidateTexAll and the rewrite above (a CPU-rendered frame issues
-	// none at all); draw_thread's next present must fetch the new texels. Not in DS mode, whose 3D
-	// renderer keeps TMEM warm across frames (gx_ds_3d_render.cpp's s_texDirty).
-	if (gameInfo.isGBA)
+	// Invalidate TMEM after CPU rewrites a present texture (GBA, or DS CPU-rendered/bailed screen):
+	// TMEM may still cache lines from a present that ran before the rewrite above. Skipped on
+	// GX-handled DS frames (both DsUseDirectTex[0] and [1] true), keeping 3D TMEM warm.
+	if (gameInfo.isGBA || !DsUseDirectTex[0] || !DsUseDirectTex[1])
 		GX_InvalidateTexAll();
 	} // PZ_DRAW_CONVERT
 
@@ -1177,6 +1274,36 @@ void Execute() {
 			if(romBudget && romFrame >= romBudget) break;
 		}
 	} while(!quit_game && harness_boot_advance());
+#elif defined(DIIS_AUTO_PLAYLIST)
+	while (!quit_game && s_autoIdx < s_autoCount) {
+		const AutoPlaylistEntry &e = s_autoList[s_autoIdx];
+		u32 romFrame = 0;
+		bool stateLoaded = false;
+		while (!quit_game && romFrame < e.frames) {
+			if (SkipFrameTracker) NDS_SkipNextFrame();
+			DSExec();
+			SkipFrameTracker++;
+			if (SkipFrameTracker > SkipFrame) SkipFrameTracker = 0;
+			++romFrame;
+			if (!stateLoaded && e.state[0] && romFrame >= 90) {
+				stateLoaded = true;
+				bool ok = savestate_load(e.state);
+				autoLogStatus("STATE %s ok=%d path=%s", e.tag, ok ? 1 : 0, e.state);
+			}
+		}
+		autoLogStatus("DONE %s frames=%u", e.tag, (unsigned)romFrame);
+		s_autoIdx++;
+		if (!quit_game && s_autoIdx < s_autoCount) {
+			const AutoPlaylistEntry &next = s_autoList[s_autoIdx];
+			autoPrepEntryDir(next);
+			autoLogStatus("START %s rom=%s", next.tag, next.rom);
+			if (NDS_LoadROM(next.rom, NULL) < 0) {
+				autoLogStatus("ERROR %s load failed", next.tag);
+				break;
+			}
+		}
+	}
+	autoLogStatus("ALL DONE");
 #else
 	while(!quit_game){
 
@@ -2227,7 +2354,7 @@ void DSExec(){
 
 	if(showfps) ShowFPS();
 
-#if !defined(DIIS_HARNESS) && !defined(DIIS_BENCH)
+#if !defined(DIIS_HARNESS) && !defined(DIIS_BENCH) && !defined(DIIS_AUTO_PLAYLIST)
 	frameLimiterTick();
 #endif
 }
