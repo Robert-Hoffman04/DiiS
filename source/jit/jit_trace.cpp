@@ -233,7 +233,8 @@ static void jitFreeSlot(int i)
 	free(s_smcRegistry[i]);
 	free(s_smcPageFlags[i]);
 #else
-	if (i == JIT_ARM7) free(s_blockTable[i]);   // only the ARM7 block table is heap (MEM2)
+	if (i == JIT_ARM7) free(s_blockTable[i]);   // ARM7 block table is heap (MEM2)
+	free(s_smcRegistry[i]);                     // SMC registry is heap (MEM2; cold, only walked on SMC/register)
 #endif
 	s_blockTable[i]   = nullptr;
 	s_smcRegistry[i]  = nullptr;
@@ -290,11 +291,10 @@ static bool jitInitSlot(int i, size_t arenaBytes, JITCache& cache, JitCpuProfile
 	// be left with < 256 KB) and stays a lazy memalign, i.e. MEM2.
 	// -DJIT_TABLES_HEAP restores the old all-memalign path.
 	static BasicBlock  s_bssBlockTable9[(BLOCK_TABLE_SLOTS * sizeof(BasicBlock) + s_jitCanaryPad) / sizeof(BasicBlock)] __attribute__((aligned(32)));
-	static BasicBlock* s_bssSmcRegistry[2][(SMC_MAP_SIZE * sizeof(BasicBlock*) + s_jitCanaryPad) / sizeof(BasicBlock*)] __attribute__((aligned(32)));
 	static u8          s_bssSmcPageFlags[2][SMC_MAP_SIZE + s_jitCanaryPad] __attribute__((aligned(32)));
 	s_blockTable[i]   = (i == JIT_ARM9) ? s_bssBlockTable9
 	                  : (BasicBlock*)memalign(16, blockTableBytes + s_jitCanaryPad);
-	s_smcRegistry[i]  = s_bssSmcRegistry[i];
+	s_smcRegistry[i]  = (BasicBlock**)memalign(32, smcRegistryBytes + s_jitCanaryPad);
 	s_smcPageFlags[i] = s_bssSmcPageFlags[i];
 #endif
 

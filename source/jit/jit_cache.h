@@ -62,7 +62,7 @@
 #define JIT_ARENA_SIZE					(1024 * 1024 * 1) // 1 MB (ARM7)
 #endif
 #ifndef JIT_ARENA_SIZE_ARM9
-#define JIT_ARENA_SIZE_ARM9				(1024 * 1024 * 4) // 4 MB (ARM9 is the hot core)
+#define JIT_ARENA_SIZE_ARM9				(1024 * 1024 * 5) // 5 MB (ARM9 is the hot core; avoids MKDS 4 MB thrash)
 #endif
 #define HASH_TABLE_SIZE					65536
 #define SMC_MAP_SIZE                    65536 // 64K pages (1KB page granularity across 64MB)
