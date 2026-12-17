@@ -297,9 +297,12 @@ struct GxDs3dTex {
 	u32 amode;             // copy of s_texK[].amode (fixed for the slot's life), for the converters
 	TexCacheItem *src;     // texcache item this was converted from; NULL = stale
 	void *data;
+	void *tlutData;        // non-NULL for native CI4/CI8 textures (GX_TLUT0)
 	u32 bytes;
 	u16 w, h;
+	u8 gxFmt;              // GX_TF_CI4 / GX_TF_CI8 / GX_TF_RGB5A3 / GX_TF_RGBA8
 	GXTexObj obj;          // wrap modes set per polygon, see gxDs3dBindTex
+	GXTlutObj tlutObj;
 };
 static const int kTexSlots = 256;
 static const u32 kTexBudget = 1536 * 1024;   // heap is tight (Task ssload-hang)
@@ -392,6 +395,7 @@ static int gxDs3dTexFind(u32 key, u32 pal, u32 amode)
 static void gxDs3dTexFree(int i)
 {
 	free(s_tex[i].data);
+	free(s_tex[i].tlutData);
 	s_texBytes -= s_tex[i].bytes;
 	--s_texCount;
 	s_tex[i] = s_tex[s_texCount];
@@ -414,15 +418,63 @@ static void gxDs3dTexConvert(GxDs3dTex &t, const TexCacheItem *item)
 	const u32 *src = (const u32 *)item->decoded;   // RGB15TO6665: r bits 0-7, g 8-15, b 16-23, a 24-31
 	u16 *dst = (u16 *)t.data;
 	const int w = t.w, h = t.h;
-	for (int y = 0; y < h; ++y)
-		for (int x = 0; x < w; ++x) {
-			const u32 c = src[y * w + x];
-			u16 o = 0;   // alpha 0: dropped by the alpha compare, like the CPU's a == 0 fragment
-			if (c >> 24)
-				o = 0x8000 | (((c >> 1) & 0x1F) << 10) | (((c >> 9) & 0x1F) << 5) | ((c >> 17) & 0x1F);
-			dst[(((y >> 2) * (w >> 2) + (x >> 2)) << 4) + ((y & 3) << 2) + (x & 3)] = o;
+	for (int ty = 0; ty < h; ty += 4)
+		for (int tx = 0; tx < w; tx += 4) {
+			const u32 *row = src + ty * w + tx;
+			for (int dy = 0; dy < 4; ++dy, row += w)
+				for (int dx = 0; dx < 4; ++dx) {
+					const u32 c = row[dx];
+					*dst++ = (c >> 24)
+						? (u16)(0x8000 | (((c >> 1) & 0x1F) << 10) | (((c >> 9) & 0x1F) << 5) | ((c >> 17) & 0x1F))
+						: 0;
+				}
 		}
 	DCFlushRange(t.data, t.bytes);
+	s_texDirty = true;
+}
+
+static void gxDs3dTexFillTlut(u16 *tlut, const u8 *palBytes, int count, bool color0Trans)
+{
+	for (int i = 0; i < count; ++i) {
+		if (i == 0 && color0Trans) { tlut[0] = 0; continue; }
+		const u16 c = ((const u16 *)palBytes)[i];
+		tlut[i] = (u16)(0x8000 | ((c & 0x1F) << 10) | (((c >> 5) & 0x1F) << 5) | ((c >> 10) & 0x1F));
+	}
+	DCFlushRange(tlut, (u32)count * 2);
+}
+
+static void gxDs3dTexConvertCI4(GxDs3dTex &t, const TexCacheItem *item, bool color0Trans)
+{
+	const u8 *src = item->dump.texture;
+	u8 *dst = (u8 *)t.data;
+	const int w = t.w, h = t.h, stride = w >> 1;
+	for (int ty = 0; ty < h; ty += 8)
+		for (int tx = 0; tx < stride; tx += 4) {
+			const u8 *row = src + ty * stride + tx;
+			for (int dy = 0; dy < 8; ++dy, row += stride)
+				for (int dx = 0; dx < 4; ++dx) {
+					const u8 b = row[dx];
+					*dst++ = (u8)(((b & 0x0F) << 4) | (b >> 4));
+				}
+		}
+	DCFlushRange(t.data, t.bytes);
+	gxDs3dTexFillTlut((u16 *)t.tlutData, item->dump.palette, 16, color0Trans);
+	s_texDirty = true;
+}
+
+static void gxDs3dTexConvertCI8(GxDs3dTex &t, const TexCacheItem *item, bool color0Trans)
+{
+	const u8 *src = item->dump.texture;
+	u8 *dst = (u8 *)t.data;
+	const int w = t.w, h = t.h;
+	for (int ty = 0; ty < h; ty += 4)
+		for (int tx = 0; tx < w; tx += 8) {
+			const u8 *row = src + ty * w + tx;
+			for (int dy = 0; dy < 4; ++dy, row += w, dst += 8)
+				memcpy(dst, row, 8);
+		}
+	DCFlushRange(t.data, t.bytes);
+	gxDs3dTexFillTlut((u16 *)t.tlutData, item->dump.palette, 256, color0Trans);
 	s_texDirty = true;
 }
 
@@ -464,22 +516,41 @@ static bool gxDs3dPrepareTex(u32 texParam, u32 pal, u32 amode, u32 seq)
 	item->deleteCallback = gxDs3dTexItemDeleted;
 	if (k >= 0 && s_tex[k].src == item) { s_texK[k].seq = seq; return true; }
 	const u16 w = (u16)item->sizeX, h = (u16)item->sizeY;
-	const u32 bytes = (u32)w * h * (amode ? 4 : 2);
-	if (k >= 0 && s_tex[k].bytes != bytes) { gxDs3dTexFree(k); k = -1; }
+	const bool useCI4 = !amode && item->mode == 3 && item->dump.texture && w >= 8 && h >= 8;
+	const bool useCI8 = !amode && item->mode == 4 && item->dump.texture && w >= 8 && h >= 4;
+	const u8 gxFmt = amode ? GX_TF_RGBA8 : (useCI4 ? GX_TF_CI4 : (useCI8 ? GX_TF_CI8 : GX_TF_RGB5A3));
+	const u32 bytes = amode ? ((u32)w * h * 4) : (useCI4 ? ((u32)w * h / 2) : (useCI8 ? ((u32)w * h) : ((u32)w * h * 2)));
+	const u32 tlutBytes = useCI4 ? 32 : (useCI8 ? 512 : 0);
+	if (k >= 0 && (s_tex[k].bytes != bytes || s_tex[k].gxFmt != gxFmt)) { gxDs3dTexFree(k); k = -1; }
 	if (k < 0) {
 		if (!gxDs3dTexMakeRoom(bytes, seq)) return false;
 		void *data = memalign(32, bytes);
 		if (!data) return false;
+		void *tlutData = tlutBytes ? memalign(32, tlutBytes) : NULL;
+		if (tlutBytes && !tlutData) { free(data); return false; }
 		k = s_texCount++;
 		s_texK[k].key = key; s_texK[k].pal = pal; s_texK[k].amode = amode; s_tex[k].amode = amode;
-		s_tex[k].data = data; s_tex[k].bytes = bytes;
+		s_tex[k].data = data; s_tex[k].tlutData = tlutData; s_tex[k].bytes = bytes; s_tex[k].gxFmt = gxFmt;
 		s_texBytes += bytes;
 	}
 	GxDs3dTex &t = s_tex[k];
 	t.w = w; t.h = h; t.src = item; s_texK[k].seq = seq;
-	if (amode) gxDs3dTexConvertTrans(t, item);
-	else       gxDs3dTexConvert(t, item);
-	GX_InitTexObj(&t.obj, t.data, w, h, amode ? GX_TF_RGBA8 : GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	const bool color0Trans = (texParam & (1u << 29)) != 0;
+	if (amode) {
+		gxDs3dTexConvertTrans(t, item);
+		GX_InitTexObj(&t.obj, t.data, w, h, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	} else if (useCI4) {
+		gxDs3dTexConvertCI4(t, item, color0Trans);
+		GX_InitTlutObj(&t.tlutObj, t.tlutData, GX_TL_RGB5A3, 16);
+		GX_InitTexObjCI(&t.obj, t.data, w, h, GX_TF_CI4, GX_CLAMP, GX_CLAMP, GX_FALSE, GX_TLUT0);
+	} else if (useCI8) {
+		gxDs3dTexConvertCI8(t, item, color0Trans);
+		GX_InitTlutObj(&t.tlutObj, t.tlutData, GX_TL_RGB5A3, 256);
+		GX_InitTexObjCI(&t.obj, t.data, w, h, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, GX_TLUT0);
+	} else {
+		gxDs3dTexConvert(t, item);
+		GX_InitTexObj(&t.obj, t.data, w, h, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	}
 	GX_InitTexObjFilterMode(&t.obj, GX_NEAR, GX_NEAR);
 	return true;
 }
@@ -3074,6 +3145,7 @@ static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, boo
 	const u8 ws = (p.texParam & (1 << 16)) ? ((p.texParam & (1 << 18)) ? GX_MIRROR : GX_REPEAT) : GX_CLAMP;
 	const u8 wt = (p.texParam & (1 << 17)) ? ((p.texParam & (1 << 19)) ? GX_MIRROR : GX_REPEAT) : GX_CLAMP;
 	GX_InitTexObjWrapMode(&t.obj, ws, wt);
+	if (t.tlutData) GX_LoadTlut(&t.tlutObj, GX_TLUT0);
 	GX_LoadTexObj(&t.obj, GX_TEXMAP0);
 	// Task rec-prep-opt: a texture of the same size needs the same scale, which GX_TEXMTX0 still
 	// holds (only this function loads it, and st is per pass). -DDSA_GXGEOM_MUTATE_STATEDEDUP: always.
