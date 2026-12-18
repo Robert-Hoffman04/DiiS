@@ -4,6 +4,7 @@
 #include "gx_swizzle.h"
 #include "gx_texformat.h"
 #include "gx_rendermode.h"
+#include "gx_fence.h"
 #include "../gba_ppu.h"
 #include "../MMU.h"
 #include "../readwrite.h"
@@ -746,9 +747,10 @@ static bool s_backdropValid; // false until first bake
 // of the frame that needs it.
 //
 // GPU hazard rule: a slot's memory is written at most once between two
-// GPU drains (GX_DrawDone + GX_InvalidateTexAll), since an earlier queued
-// draw may still read it (or TMEM may still hold it) on hardware. Every
-// GBA frame ends with both (gxGbaRenderFrame), so the pool restarts empty
+// GPU drains (GX_DrawDone or a fence wait, + GX_InvalidateTexAll), since an
+// earlier queued draw may still read it (or TMEM may still hold it) on
+// hardware. Every GBA frame ends with GX_InvalidateTexAll and a fence that
+// the next frame waits for first (gxCopyBackWait), so the pool restarts empty
 // each frame (gxEffectFrameBegin); when it runs out of the frame's slots
 // mid-frame, gxEffectTexLookup drains the GPU itself and reuses the slots
 // from the start. Mid-frame drains are counted as `fxdrain` under
@@ -1006,19 +1008,34 @@ static GXTexObj *gxFxCiTex(void *data, int w, int h, u8 wrap)
 // RGB5A3->GBA-BGR555 conversion pass writes into GBA_screen.
 //
 // CPU access order (real-HW cache coherency; Dolphin doesn't model it): every frame that copies into
-// it drains the GPU *after* its last GX_CopyTex (GX_DrawDone: the PE signals draw-done only once the
-// copies before it have reached memory) and then DCInvalidateRange's it, so the CPU readers after
-// that (gxComposeAlpha, the cpuRows writes, gxGbaBlitNativeTop's per-frame memcpy, the lazy
-// gxGbaReadbackScreen) never see cache lines older than the copy, and the cpuRows writes can't
-// race the copy. Every CPU write ends in DCFlushRange (dcbf), so no dirty line is left to be
-// evicted over the next frame's copy. The drain is the one every GX frame already had (the effect
-// pool relies on it, gxEffectFrameBegin); it moved from before the copy to after it.
+// it issues a fence (gx_fence.h) *after* its last GX_CopyTex (the PE reaches the token only once the
+// copies before it have reached memory), and gxCopyBackWait waits for it and then DCInvalidateRange's
+// the buffer, so the CPU readers after that (gxComposeAlpha, the cpuRows writes, gxGbaBlitNativeTop's
+// per-frame memcpy, the lazy gxGbaReadbackScreen) never see cache lines older than the copy, and the
+// cpuRows writes can't race the copy. Every CPU write ends in DCFlushRange (dcbf), so no dirty line is
+// left to be evicted over the next frame's copy. The fence also follows every frame command that reads
+// memory (only the TMEM invalidate and state restores come after it), so reaching it means the GPU is done with every texture / TLUT the frame read: gxGbaRenderFrame
+// waits for it first thing, before any CPU texture write (gxInvalidateStaleCaches' patches, the
+// bakes, the effect pool restart in gxEffectFrameBegin). A frame that needs nothing on the CPU right
+// away (no compose, no CPU rows) leaves the wait to the first of those, so the VBlank lines emulate
+// while the GPU renders (open-items A.15; it used to be a GX_DrawDone under vidmutex).
 static void *s_copyBackBuf;
 static u32 s_copyBackSz;
 static u16 *s_copyBackLinear;
 // Exact alpha compose copy targets (see s_pass), allocated on the first frame that needs them.
 static void *s_cmpUnder, *s_cmpTopZ, *s_cmpUnderMask;
 static u32 s_cmpSz16, s_cmpSz8;
+static u16 s_copyFence;   // the token after the last GX frame's copies (0: none pending)
+
+// Waits for the last GX frame's copies (and so for all its GPU work), see above.
+static void gxCopyBackWait()
+{
+	if (!s_copyFence)
+		return;
+	gxFenceWait(s_copyFence);
+	s_copyFence = 0;
+	DCInvalidateRange(s_copyBackBuf, s_copyBackSz);
+}
 
 // true only while s_copyBackBuf holds *this*
 // frame's real GX_CopyTex output (the actual draw+copy path just below,
@@ -1153,6 +1170,7 @@ void gxGbaRenderShutdown()
 {
 	if (!s_initDone)
 		return;
+	gxCopyBackWait();
 	for (int i = 0; i < 8; ++i) { free(s_bgPlane[i].texData); s_bgPlane[i].texData = nullptr; free(s_bgPlane[i].tlutData); s_bgPlane[i].tlutData = nullptr; }
 	free(s_bgBakeScratch); s_bgBakeScratch = nullptr;
 	free(s_bgBakeIdxScratch); s_bgBakeIdxScratch = nullptr;
@@ -2100,7 +2118,7 @@ static void gxInvalidateStaleCaches()
 	// the plane in place (gxPatch*BgPlane: only the written map entries / tiles) if it was drawn
 	// recently (kPlanePatchAge), else drops it. The patch reads the plane's own config, so it is exact
 	// whatever BGxCNT says now. Patching happens here, before the frame's GX work and after the
-	// previous GX frame's drain (GX_DrawDone + GX_InvalidateTexAll), so no queued draw can still read
+	// previous GX frame's drain (its fence, gxCopyBackWait, + GX_InvalidateTexAll), so no queued draw can still read
 	// the texels it rewrites (HW hazard #6). Software mode / GBA_FORCE_CPU only drop.
 #ifdef GBA_FORCE_CPU
 	const bool patch = false;
@@ -3426,6 +3444,7 @@ void gxGbaReadbackScreen()
 	if (!g_gbaScreenPending)
 		return;
 	g_gbaScreenPending = false;
+	gxCopyBackWait();
 	GXBlockShape blk = gxBlockShape(GXTEXFMT_RGB5A3);
 	gxUnswizzle16bpp((const u16 *)s_copyBackBuf, s_copyBackLinear, blk.texelsWide, blk.texelsTall, GBA_SCREEN_W, GBA_SCREEN_H);
 	gxCopyBackToScreen(s_pendingCpuRows);
@@ -3715,6 +3734,8 @@ bool gxGbaRenderFrame()
 	// so every bail (including the forced-blank early return, which never
 	// touches s_copyBackBuf) leaves it correctly false.
 	s_lastFrameNative = false;
+	// The previous GX frame's GPU work must be done before any texture below is rewritten.
+	gxCopyBackWait();
 	// s_copyBackBuf is about to be redrawn. Every path below leaves GBA_screen whole for this frame
 	// (CPU lines resolve the previous frame first, see gbaPpuResolveScreen), so the previous one is dropped.
 	g_gbaScreenPending = false;
@@ -3874,7 +3895,7 @@ bool gxGbaRenderFrame()
 	// draw_thread (main.cpp) shares this GX FIFO from another LWP thread and
 	// only re-loads its position matrix per frame; viewport/scissor/projection/
 	// Z-mode/EFB-copy registers are set once by InitVideo(). So this whole
-	// sequence (state setup -> draws -> GX_DrawDone -> GX_CopyTex) is held
+	// sequence (state setup -> draws -> GX_CopyTex -> fence) is held
 	// under vidmutex, and GxRestorePresentState() hands the FIFO back in
 	// draw_thread's expected state before unlock. vidmutex is NOT recursive
 	// (LWP_MutexInit(&m,false)); this function is never called with it held
@@ -3886,7 +3907,7 @@ bool gxGbaRenderFrame()
 	LWP_MutexLock(vidmutex);
 
 	gxSetup2DState();
-	gxEffectFrameBegin();   // the previous frame drained the GPU (GX_DrawDone + GX_InvalidateTexAll below)
+	gxEffectFrameBegin();   // the previous frame's GPU work is done (gxCopyBackWait at the top; GX_InvalidateTexAll below)
 	if (s_winOn)
 		gxWinStageOn();
 	GX_SetViewport(0, 0, GBA_SCREEN_W, GBA_SCREEN_H, 0, 1);
@@ -4172,8 +4193,8 @@ bool gxGbaRenderFrame()
 		Mtx mv;
 		guMtxIdentity(mv);
 		GX_LoadPosMtxImm(mv, GX_PNMTX0);
-		GX_DrawDone();   // the copies must land before the CPU compose reads them
-		DCInvalidateRange(s_copyBackBuf, s_cmpSz16);
+		s_copyFence = gxFenceIssue();
+		gxCopyBackWait();   // the copies must land before the CPU compose reads them
 		DCInvalidateRange(s_cmpUnder, s_cmpSz16);
 		DCInvalidateRange(s_cmpTopZ, s_cmpSz8);
 		DCInvalidateRange(s_cmpUnderMask, s_cmpSz8);
@@ -4186,8 +4207,7 @@ bool gxGbaRenderFrame()
 		// corner underneath the presented screens (seen in the live window).
 		GX_CopyTex(s_copyBackBuf, GX_TRUE);
 		GX_PixModeSync();
-		GX_DrawDone();   // the copy must land before the CPU reads (present memcpy, readback) or writes (cpuRows) it
-		DCInvalidateRange(s_copyBackBuf, s_copyBackSz);
+		s_copyFence = gxFenceIssue();   // waited for by the first CPU reader / writer (gxCopyBackWait)
 	}
 	GX_InvalidateTexAll();
 
@@ -4199,6 +4219,7 @@ bool gxGbaRenderFrame()
 	if (compose)
 		gxComposeAlpha(blendPlan, bandCount, outStarts, outEnds, cpuRows);
 	if (cpuRows > 0) {
+		gxCopyBackWait();   // the cpuRows writes must not race the copy
 		// the CPU rows go into the copy too, which the direct present shows (same tiled layout as gxComposeAlpha)
 		u16 *top = (u16 *)s_copyBackBuf;
 		for (int y = 0; y < cpuRows; ++y) {
@@ -4231,6 +4252,7 @@ bool gxGbaBlitNativeTop(void *dst256x192Rgb5a3)
 {
 	if (!s_lastFrameNative || !s_copyBackBuf)
 		return false;
+	gxCopyBackWait();
 
 	// Block-row memcpy, not a per-pixel loop: both GBA_SCREEN_W (240) and
 	// GBA_SCREEN_H (160) are multiples of the RGB5A3 block shape (4x4), so
