@@ -91,11 +91,11 @@ JITCache::JITCache() {
 	memset(memThunk, 0, sizeof memThunk);
 	thunkWords = 0;
 	arenaOffset = 0;
-	itcmMirrorCount = 0;
 	arenaSize = 0;
 	isInitialized = false;
 	smcBankMask = 0;
-	itcmMirrorCount = 0;
+	memset(smcMirror, 0, sizeof smcMirror);
+	smcMirrorCount = 0;
 #if defined(DIIS_HARNESS) && defined(HARNESS_PROFILE)
 	installFrame = nullptr;
 	installSeq = 0;
@@ -125,7 +125,6 @@ void JITCache::initialize(u32* arenaPtr, size_t arenaBytes, BasicBlock* blockPtr
 	smcPageFlags = smcFlagsPtr;
 	smcBankMask = trackedBankMask;
 	arenaOffset = 0;
-	itcmMirrorCount = 0;
 #if defined(DIIS_HARNESS) && defined(HARNESS_PROFILE)
 	if (!installFrame)
 		installFrame = (u32*)calloc(BLOCK_TABLE_SLOTS, sizeof(u32));
@@ -149,7 +148,6 @@ void JITCache::destroy() {
 	smcRegistry = nullptr;
 	smcPageFlags = nullptr;
 	arenaOffset = 0;
-	itcmMirrorCount = 0;
 	arenaSize = 0;
 	isInitialized = false;
 #if defined(DIIS_HARNESS) && defined(HARNESS_PROFILE)
@@ -182,8 +180,7 @@ void JITCache::rewindJITMemory(size_t numBytes) {
 	if (arenaOffset >= numBytes) {
 		arenaOffset -= numBytes;
 	} else {
-		arenaOffset = 0;
-	itcmMirrorCount = 0; // Fallback underflow protection
+		arenaOffset = 0; // Fallback underflow protection
 	}
 }
 
@@ -267,17 +264,15 @@ BasicBlock* JITCache::registerBlock(u32 pc, u32 length, JITBlockFunc execute, bo
 			// Intrusively push block to registry head
 			block->nextSMC = smcRegistry[startPage];
 			smcRegistry[startPage] = block;
-			// ITCM (0x00000000..0x01FFFFFF) is 32 KB mirrored across the whole
-			// region; track every 32 KB mirror base that holds compiled code so
-			// a write through any alias invalidates all aliases.
-			if (pc < 0x02000000u) {
-				u32 base = pc & ~0x7FFFu;
-				bool found = false;
-				for (int m = 0; m < itcmMirrorCount; m++) {
-					if (itcmMirrorBases[m] == base) { found = true; break; }
-				}
-				if (!found && itcmMirrorCount < kMaxItcmMirrors) {
-					itcmMirrorBases[itcmMirrorCount++] = base;
+			// Mirrored region: remember this alias so a write through any
+			// other one reaches the block (invalidateSMCTarget()).
+			if (SmcMirror* m = const_cast<SmcMirror*>(smcMirrorFor(pc))) {
+				const u32 base = pc & ~m->mask;
+				u32 i = 0;
+				while (i < m->count && m->bases[i] != base) i++;
+				if (i == m->count) {
+					if (m->count < kMaxMirrorBases) m->bases[m->count++] = base;
+					else m->all = true;
 				}
 			}
 		}
@@ -391,7 +386,7 @@ void JITCache::flushCache() {
 	JIT_LOG_CACHE_FLUSH();
 
 	arenaOffset = 0;
-	itcmMirrorCount = 0;
+	for (u32 r = 0; r < smcMirrorCount; r++) { smcMirror[r].count = 0; smcMirror[r].all = false; }
 
 	// Defensive null-guards (matching the `if (jitArena)` below): flushCache()
 	// is now also called from outside jit_trace.cpp's own lifecycle (P4 --
@@ -570,17 +565,40 @@ void JITCache::invalidateSMCTarget(u32 targetEA) {
 		}
 	}
 #endif
-	// ITCM is 32 KB mirrored over 0x00000000..0x01FFFFFF: a write to any mirror
-	// must invalidate compiled blocks at the same 32 KB offset in every active
-	// ITCM mirror base.
-	if (targetEA < 0x02000000u && smcTrackedBank(0)) {
-		u32 off = targetEA & 0x7FFFu;
-		for (int m = 0; m < itcmMirrorCount; m++) {
-			invalidateSMCRange(itcmMirrorBases[m] | off);
+	// Mirrored region (ARM9 ITCM, GBA EWRAM/IWRAM): the write reaches the same
+	// offset in every alias, so invalidate it in each one that holds code.
+	if (const SmcMirror* m = smcMirrorFor(targetEA)) {
+		const u32 off = targetEA & m->mask;
+		if (m->all) {
+			for (u32 base = m->lo; base - m->lo < m->hi - m->lo; base += m->mask + 1)
+				invalidateSMCRange(base | off);
+		} else {
+			for (u32 i = 0; i < m->count; i++)
+				invalidateSMCRange(m->bases[i] | off);
 		}
 		return;
 	}
 	invalidateSMCRange(targetEA);
+}
+
+void JITCache::setSmcMirrors(const JitCpuProfile* profile)
+{
+	const u32 n = profile ? profile->smcMirrorCount : 0;
+	bool same = n == smcMirrorCount;
+	for (u32 r = 0; r < n; r++)
+		same = same && smcMirror[r].lo == profile->smcMirror[r].lo &&
+		       smcMirror[r].hi == profile->smcMirror[r].hi &&
+		       smcMirror[r].mask == profile->smcMirror[r].mask;
+	if (same) return;
+	memset(smcMirror, 0, sizeof smcMirror);
+	for (u32 r = 0; r < n; r++) {
+		smcMirror[r].lo   = profile->smcMirror[r].lo;
+		smcMirror[r].hi   = profile->smcMirror[r].hi;
+		smcMirror[r].mask = profile->smcMirror[r].mask;
+	}
+	smcMirrorCount = n;
+	// Blocks registered under the old regions have no alias record.
+	if (isInitialized) flushCache();
 }
 
 void JITCache::invalidateSMCRange(u32 targetEA) {

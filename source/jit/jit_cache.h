@@ -162,9 +162,29 @@ class JITCache {
 		BasicBlock** smcRegistry;
 		bool isInitialized;
 		u32 smcBankMask;   // bit b set => guest bank b holds JIT-tracked code
-		static const int kMaxItcmMirrors = 16;
-		u32 itcmMirrorBases[kMaxItcmMirrors];
-		int itcmMirrorCount;
+		// Mirrored code regions (JitCpuProfile::smcMirror): the alias bases
+		// (pc & ~mask) that have had a block registered since the last flush.
+		// A write anywhere in the region is replayed at the same offset in each
+		// of them. Past kMaxMirrorBases, `all` replays it in every alias.
+		static const u32 kMaxMirrorBases = 16;
+		struct SmcMirror {
+			u32 lo, hi, mask;
+			u32 count;
+			bool all;
+			u32 bases[kMaxMirrorBases];
+		};
+		SmcMirror smcMirror[2];
+		u32 smcMirrorCount;
+
+		inline const SmcMirror* smcMirrorFor(u32 ea) const {
+			for (u32 r = 0; r < smcMirrorCount; r++)
+				if (ea - smcMirror[r].lo < smcMirror[r].hi - smcMirror[r].lo) return &smcMirror[r];
+			return nullptr;
+		}
+		inline bool smcPageOrBelow(u32 ea) const {
+			const u32 page = (ea >> 10) & 0xFFFF;
+			return (smcPageFlags[page] | smcPageFlags[(page - 1) & 0xFFFF]) != 0;
+		}
 
 		inline bool smcTrackedBank(u32 bank) const {
 			return (smcBankMask >> (bank & 31)) & 1u;
@@ -227,6 +247,21 @@ class JITCache {
 		inline size_t getArenaOffset() const { return arenaOffset; }
 		void flushCache();
 		void invalidateSMCTarget(u32 targetEA);
+		// Takes the profile's mirrored regions; flushes if they change.
+		void setSmcMirrors(const JitCpuProfile* profile);
+		// Pre-test for invalidateSMCTarget(): true if compiled code may sit on
+		// the page of adr or the one below (its trace lookback), at adr or at
+		// any alias of it holding code.
+		inline bool smcAliasFlagged(u32 adr) const {
+			if (!smcPageFlags) return false;
+			const SmcMirror* m = smcMirrorFor(adr);
+			if (!m) return smcPageOrBelow(adr);
+			if (m->all) return true;
+			const u32 off = adr & m->mask;
+			for (u32 i = 0; i < m->count; i++)
+				if (smcPageOrBelow(m->bases[i] | off)) return true;
+			return false;
+		}
 
 #if defined(DIIS_HARNESS) && defined(HARNESS_PROFILE)
 		// §3.3 JIT cache-pressure telemetry. One counter set per core; the

@@ -310,6 +310,7 @@ static bool jitInitSlot(int i, size_t arenaBytes, JITCache& cache, JitCpuProfile
 	// resolution; ARM7: SMC guard + slowWrite); initialize()'s flushCache()
 	// emits them. The ARM7 cache is built against the DS profile.
 	cache.thunkProfile = profile;
+	cache.setSmcMirrors(profile);
 	cache.initialize(s_arena[i], arenaBytes, s_blockTable[i], s_smcRegistry[i],
 	                 s_smcPageFlags[i], profile->smcBankMask);
 	jitProfile[i] = profile;
@@ -405,6 +406,7 @@ bool jitEnsureArm7()
 	jitMemAccountReport("after-arm7");
 #endif
 	jitProfile[JIT_ARM7] = s_arm7GbaMode ? s_arm7GbaProfile : s_arm7DsProfile;
+	jitCacheArm7.setSmcMirrors(jitProfile[JIT_ARM7]);
 	return true;
 }
 
@@ -417,8 +419,10 @@ void jitSetArm7GBAMode(bool enable)
 	s_arm7GbaMode = enable;
 	// Publish now only if the slot already exists; otherwise jitEnsureArm7()
 	// publishes the remembered choice when it allocates it.
-	if (jitProfile[JIT_ARM7])
+	if (jitProfile[JIT_ARM7]) {
 		jitProfile[JIT_ARM7] = enable ? s_arm7GbaProfile : s_arm7DsProfile;
+		jitCacheArm7.setSmcMirrors(jitProfile[JIT_ARM7]);   // GBA EWRAM/IWRAM aliases
+	}
 }
 
 #ifdef JIT_CODE_STATS

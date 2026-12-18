@@ -245,6 +245,16 @@ JitCpuProfile* jitBuildArm7GBAProfile()
 	// see _MMU_ARM7GBA_write08/16/32 in MMU.cpp), so it can never hold SMC.
 	// Cartridge ROM (0x08+) isn't backed by a writable buffer yet (step 7).
 	s_arm7GbaProfile.smcBankMask = (1u << 2) | (1u << 3);
+	// EWRAM (256 KB) repeats over 0x02000000..0x02FFFFFF and IWRAM (32 KB) over
+	// 0x03000000..0x03FFFFFF: a write through any alias reaches code compiled
+	// at every other.
+	s_arm7GbaProfile.smcMirror[0].lo   = 0x02000000u;
+	s_arm7GbaProfile.smcMirror[0].hi   = 0x03000000u;
+	s_arm7GbaProfile.smcMirror[0].mask = 0x3FFFFu;
+	s_arm7GbaProfile.smcMirror[1].lo   = 0x03000000u;
+	s_arm7GbaProfile.smcMirror[1].hi   = 0x04000000u;
+	s_arm7GbaProfile.smcMirror[1].mask = 0x7FFFu;
+	s_arm7GbaProfile.smcMirrorCount    = 2;
 
 	return &s_arm7GbaProfile;
 }

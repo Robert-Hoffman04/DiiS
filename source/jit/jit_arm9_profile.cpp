@@ -335,6 +335,12 @@ JitCpuProfile* jitBuildArm9Profile()
 	// (cp15.cpp) -- a relocated DTCM sharing a tracked bank just costs a
 	// wasted empty-bucket walk.
 	s_arm9Profile.smcBankMask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3);
+	// ITCM is 32 KB repeated over 0x00000000..0x01FFFFFF: a write through any
+	// alias reaches code compiled at every other.
+	s_arm9Profile.smcMirror[0].lo   = 0x00000000u;
+	s_arm9Profile.smcMirror[0].hi   = 0x02000000u;
+	s_arm9Profile.smcMirror[0].mask = 0x7FFFu;
+	s_arm9Profile.smcMirrorCount    = 1;
 
 	// P16: two-region inline load guard (main RAM + DTCM inline; every other
 	// region via the slowRead C call). MMU.MAIN_MEM / MMU.ARM9_DTCM are allocated

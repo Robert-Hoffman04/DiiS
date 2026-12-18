@@ -4692,14 +4692,14 @@ static inline void gxMarkGbaDirty(GBAMemRegion region, u32 offset, u32 size)
 // DS main-RAM hook in _MMU_write08 one call covers every writer. A compiled
 // store has already page-tested and bailed; DMA and SWI copies have not.
 // invalidateSMCRange() looks back one trace span (< 1 KB) for blocks that
-// start before adr, so the page flags of adr's page and the one below decide.
+// start before adr, so the page flags of adr's page and the one below decide,
+// at every EWRAM/IWRAM alias holding code (a compiled store's inline page test
+// only sees adr's own page; a mirror write reaches this call instead).
 static inline void gbaJitSmc(GBAMemRegion region, u32 adr)
 {
 #ifdef DIIS_JIT
 	if (!g_jitOn || (region != GBA_REGION_EWRAM && region != GBA_REGION_IWRAM)) return;
-	const u8* f = jitCacheArm7.smcPageFlags;
-	const u32 page = (adr >> 10) & 0xFFFF;
-	if (f && (f[page] | f[(page - 1) & 0xFFFF])) jitCacheArm7.invalidateSMCTarget(adr);
+	if (jitCacheArm7.smcAliasFlagged(adr)) jitCacheArm7.invalidateSMCTarget(adr);
 #else
 	(void)region; (void)adr;
 #endif

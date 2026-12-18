@@ -51,6 +51,9 @@
 #include "gba_ppu.h"
 #include "debug.h"
 #include "NDSSystem.h"
+#ifdef DIIS_JIT
+#include "jit/jit.h"
+#endif
 
 #define cpu (&NDS_ARM7)
 
@@ -127,6 +130,11 @@ static u32 gba_RegisterRamReset()
 	// matches real hardware's RegisterRamReset, which spares exactly what
 	// SoftReset itself would clear/re-read.
 	if (flags & 0x02) memset(MMU.GBA_IWRAM,   0, sizeof(MMU.GBA_IWRAM) - 0x200);
+#ifdef DIIS_JIT
+	// The memsets bypass the gbaJitSmc() write hook: drop compiled code wholesale
+	// (an in-block interpreter fallback sees the arena change and exits).
+	if (g_jitOn && (flags & 0x03)) jitCacheArm7.flushCache();
+#endif
 	if (flags & 0x1C) GBA_LAZY_DATA_BARRIER();   // item 13j: deferred scanlines render before the wipe
 	if (flags & 0x04) memset(MMU.GBA_PALETTE, 0, sizeof(MMU.GBA_PALETTE));
 	if (flags & 0x08) memset(MMU.GBA_VRAM,    0, sizeof(MMU.GBA_VRAM));

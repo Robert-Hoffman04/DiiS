@@ -129,6 +129,13 @@ struct JitCpuProfile {
 	// 0x03800000-0x03FFFFFF), written inline by the ARM7 store thunks. 0 on the
 	// ARM9 and on the GBA ARM7 profile (which never uses the thunks).
 	u32  arm7EramBase;
+
+	// Mirrored code regions: guest [lo, hi) repeats (mask + 1) bytes of memory,
+	// so a write through one alias must invalidate code compiled at any other.
+	// The cache records which aliases hold compiled code (JITCache::setSmcMirrors).
+	// ARM9: ITCM. GBA ARM7: EWRAM and IWRAM. DS ARM7: none.
+	struct { u32 lo, hi, mask; } smcMirror[2];
+	u32  smcMirrorCount;
 };
 
 // One cached page descriptor (see JitCpuProfile::pageDescBase). LAYOUT IS ABI:
