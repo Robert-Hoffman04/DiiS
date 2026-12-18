@@ -19,12 +19,54 @@ bool g_gxDsPresentHoldWrong = false;
 // Task gpu-overlap: gx_fence.h.
 u16 g_gxFenceNext, g_gxFence3d, g_gxFencePresent;
 
+#ifdef DIIS_FENCESTATS
+#include "../harness/harness_profile.h"
+#include <ogc/lwp_watchdog.h>
+#include <string.h>
+#undef gxFenceWait
+
+static u64 s_fsIssueT[256];
+void gxFenceStatIssue(u16 t) { s_fsIssueT[t & 255] = gettime(); }
+// Per site: calls, calls not yet reached, summed token age (us) at those, summed spin (us).
+static struct { const char *f; int line; u32 n, pend, minAge; u64 ageUs, waitUs, ageAll; } s_fs[24];
+void gxFenceWaitAt(u16 t, const char *file, int line)
+{
+	static u32 s_fsCalls;
+	int k = 0;
+	while (k < 23 && s_fs[k].f && !(s_fs[k].line == line && s_fs[k].f == file)) ++k;
+	if (!s_fs[k].f) s_fs[k].minAge = 0xFFFFFFFF;
+	s_fs[k].f = file; s_fs[k].line = line; ++s_fs[k].n;
+	if (t) {
+		const u32 age = ticks_to_microsecs(gettime() - s_fsIssueT[t & 255]);
+		s_fs[k].ageAll += age;
+		if (age < s_fs[k].minAge) s_fs[k].minAge = age;
+	}
+	if (!gxFenceReached(t)) {
+		const u64 t0 = gettime();
+		++s_fs[k].pend;
+		s_fs[k].ageUs += ticks_to_microsecs(t0 - s_fsIssueT[t & 255]);
+		gxFenceWait(t);
+		s_fs[k].waitUs += ticks_to_microsecs(gettime() - t0);
+	}
+	if ((++s_fsCalls & 1023) == 0)
+		for (int i = 0; i < 24 && s_fs[i].f; ++i) {
+			const char *b = strrchr(s_fs[i].f, '/');
+			harness_profile_emitf("fencestat %s:%d n=%u pend=%u ageus=%llu waitus=%llu meanage=%llu minage=%u", b ? b + 1 : s_fs[i].f, s_fs[i].line, (unsigned)s_fs[i].n,
+			                      (unsigned)s_fs[i].pend, (unsigned long long)s_fs[i].ageUs, (unsigned long long)s_fs[i].waitUs,
+			                      (unsigned long long)(s_fs[i].ageAll / s_fs[i].n), (unsigned)s_fs[i].minAge);
+		}
+}
+#endif
+
 void gxFenceWait(u16 t)
 {
 	if (gxFenceReached(t)) return;
 	PZ_SUB_SCOPE(PZ_GX_FENCE);
 	while (!gxFenceReached(t)) {}
 }
+#ifdef DIIS_FENCESTATS
+#define gxFenceWait(t) gxFenceWaitAt((t), __FILE__, __LINE__)
+#endif
 
 // Task host-zone: interrupt-driven sleep. The usleep(50) poll this replaces woke the
 // higher-priority draw_thread ~every 50 us for the whole GPU backlog, preempting the emulation

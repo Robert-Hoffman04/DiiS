@@ -317,6 +317,13 @@ static int s_texLastHit = 0;
 // texParam bits 0-15 address, 20-28 size/format, 29 colour-0 transparent.
 static inline u32 gxDs3dTexKey(u32 texParam) { return texParam & 0x3FF0FFFF; }
 
+// Task mkds-perf: the CPU rewrites or frees a buffer the last GX 3D pass may still be reading
+// (s_tex texels / TLUTs, the clear image's textures). g_gxFence3d follows every batch that drew
+// the pass (Engine A's compositor and readback). gxDs3dGeomFramePrepare used to wait for it
+// up front, which on hardware stalled VBlank end for the GPU's whole Engine A frame
+// (zone gxfence, MKDS ~10 ms); now only a frame that actually writes one of them waits.
+static inline void gxDs3dGpuReuseWait() { gxFenceWait(g_gxFence3d); }
+
 // ---------------------------------------------------------------------------------
 // Translucent polygons, GxFast only.
 //
@@ -394,6 +401,7 @@ static int gxDs3dTexFind(u32 key, u32 pal, u32 amode)
 
 static void gxDs3dTexFree(int i)
 {
+	gxDs3dGpuReuseWait();
 	free(s_tex[i].data);
 	free(s_tex[i].tlutData);
 	s_texBytes -= s_tex[i].bytes;
@@ -563,6 +571,7 @@ static bool gxDs3dPrepareTex(u32 texParam, u32 pal, u32 amode, u32 seq)
 	}
 	GxDs3dTex &t = s_tex[k];
 	t.w = w; t.h = h; t.src = item; s_texK[k].seq = seq;
+	gxDs3dGpuReuseWait();   // (a reused slot's texels; a new one may be memory the pass read)
 	const bool color0Trans = (texParam & (1u << 29)) != 0;
 	if (amode) {
 		gxDs3dTexConvertTrans(t, item);
@@ -2090,6 +2099,7 @@ static void gxDs3dClearImageSnap()
 		if (!s_ciZData) s_ciZData = (u8 *)memalign(32, kScreenW * kScreenH * 4);
 		if (!s_ciDep) s_ciDep = (u16 *)malloc(kScreenW * kScreenH * sizeof(u16));
 		if (!s_ciColor || !s_ciZData || !s_ciDep) return;
+		gxDs3dGpuReuseWait();   // s_ciZData is a texture of the last pass
 		const int xo = ofs & 0xFF, yo = (ofs >> 8) & 0xFF;
 		bool opaque = true;
 		for (int y = 0; y < kScreenH; ++y) {
@@ -2188,6 +2198,7 @@ GXTexObj *gxDs3dClearImageTex()
 		if (!s_ciTexData) return NULL;
 		memset(s_ciTexData, 0, bytes);   // rows 192.. transparent, never sampled
 	}
+	gxDs3dGpuReuseWait();   // the last pass's background (gxDsEngineA3dReadback)
 	for (int y = 0; y < kScreenH; ++y)
 		for (int x = 0; x < kScreenW; ++x) {
 			const u16 c = src[y * kScreenW + x];
@@ -2887,9 +2898,11 @@ static void gxDs3dReplayDrop();
 bool gxDs3dGeomFramePrepare()
 {
 	PZ_SUB_SCOPE(PZ_GX3D_PREP);
-	// Task gpu-overlap: this runs outside vidmutex at VBlank end and rewrites / frees buffers
-	// the last GX 3D pass read (tag buffers, s_tex), which no GX_DrawDone drains any more.
-	gxFenceWait(g_gxFence3d);
+	// Task gpu-overlap: this runs outside vidmutex at VBlank end and may rewrite / free buffers
+	// the last GX 3D pass read (s_tex, the clear image), which no GX_DrawDone drains any more:
+	// each such write waits for g_gxFence3d first (gxDs3dGpuReuseWait). The display list and
+	// the pass's own buffers (tag, shadow, fog, toon LUT) are only rewritten by the next
+	// recording, behind Engine A's wait on its last fence.
 	gxDs3dReplayDrop();   // a new seq: the recorded pass is dead
 	s_suppCache.valid = false;
 	s_atRef = gfx3d.enableAlphaTest ? gfx3d.alphaTestRef : 0;
@@ -5181,10 +5194,11 @@ bool gxDs3dFastReplayGen(u32 *gen)
 	return true;
 }
 
-// No GX calls: runs at VBlank end outside vidmutex. The GPU is done with the list and the
-// tag buffers by then (Task gpu-overlap: gxDs3dGeomFramePrepare waits on g_gxFence3d), and
-// whatever reuses the freed memory as a texture invalidates TMEM itself (s_texDirty for
-// ours, and the compositor's GX_InvalidateTexAll after every copy).
+// No GX calls: runs at VBlank end outside vidmutex. The GPU may still be reading the list;
+// it is only re-recorded (gxDs3dRenderFast) behind Engine A's wait on its last fence (the
+// compositor's entry wait, gxDsEngineA3dReadback's), and whatever reuses freed memory as a
+// texture invalidates TMEM itself (s_texDirty for ours, and the compositor's
+// GX_InvalidateTexAll after every copy).
 static void gxDs3dReplayDrop()
 {
 	s_dlSize = 0;   // the tag buffers stay (see gxDs3dTagBuffers' Task g3-dcache note)

@@ -21,6 +21,11 @@
 extern u16 g_gxFenceNext;      // next token to issue (0: not initialised yet)
 extern u16 g_gxFence3d;        // last batch that read the GX 3D pass's buffers (Engine A / readback)
 extern u16 g_gxFencePresent;   // last draw_thread present batch (reads TopTex/BottomTex/GbaTopTex)
+#ifdef DIIS_FENCESTATS
+// Diagnostic: per call site, waits and how old (CPU time since issue) the token was when waited on.
+void gxFenceStatIssue(u16 t);
+void gxFenceWaitAt(u16 t, const char *fsFile, int fsLine);
+#endif
 
 static inline u16 gxFenceIssue()
 {
@@ -32,6 +37,9 @@ static inline u16 gxFenceIssue()
 	if (!g_gxFenceNext) g_gxFenceNext = 1;
 	GX_SetDrawSync(t);
 	GX_Flush();
+#ifdef DIIS_FENCESTATS
+	gxFenceStatIssue(t);
+#endif
 	return t;
 }
 
@@ -44,5 +52,8 @@ static inline bool gxFenceReached(u16 t)
 void gxFenceWait(u16 t);
 // Same, sleeping between polls (for draw_thread, which must not starve the emulation thread).
 void gxFenceWaitSleep(u16 t);
+#ifdef DIIS_FENCESTATS
+#define gxFenceWait(t) gxFenceWaitAt((t), __FILE__, __LINE__)
+#endif
 
 #endif

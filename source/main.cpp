@@ -885,7 +885,10 @@ static void Draw(void) {
 	LWP_MutexLock(vidmutex);
 	// Task gpu-overlap: draw_thread no longer drains the GPU under vidmutex, so its last present
 	// may still be sampling the textures rewritten below (DsDirectTex's GX_InitTexObj is CPU-only).
-	gxFenceWait(g_gxFencePresent);
+	// Task mkds-perf: waited for only where one is rewritten. A DS frame presenting both screens
+	// from their engines' copies rewrites none, and a present issued since this frame's
+	// compositor pass sits behind that whole pass in the FIFO.
+	if (gameInfo.isGBA) gxFenceWait(g_gxFencePresent);
 
 	{ PZ_SCOPE(PZ_DRAW_CONVERT);
 
@@ -927,6 +930,7 @@ static void Draw(void) {
 	g_gxDsPresentHold = false;   // every bound buffer holds this frame's content again
 
 	if (!GbaUseDirectTopTex && !DsUseDirectTex[0]) {
+		gxFenceWait(g_gxFencePresent);
 		u16 *dTop = TopScreen;
 		for (int y = 0; y < 48; y++) {
 			for (int h = 0; h < 4; h++) {
@@ -944,6 +948,7 @@ static void Draw(void) {
 	}
 
 	if (!DsUseDirectTex[1] && !gameInfo.isGBA) {   // GBA mode presents no bottom screen
+	gxFenceWait(g_gxFencePresent);
 	for (int y = 0; y < 48; y++) {
 		for (int h = 0; h < 4; h++) {
 			for (int x = 0; x < 64; x++) {
