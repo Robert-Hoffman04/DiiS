@@ -681,11 +681,12 @@ void emitDataProc(JitTraceCtx& ctx, u32 op, u8 cond)
 		// / BX / CLZ / QADD encoding space -- routed before here, so a stray one
 		// ends the trace. bit4 == 1 && bit7 == 0 is a shift-by-register (B6b).
 		if (((op >> 4) & 1) && ((op >> 7) & 1)) { ctx.endBlock = true; return; }
-		if (rm == 15)                           { ctx.endBlock = true; return; }   // PC operand
-		if (rn == 15 && !ignoresRn)             { ctx.endBlock = true; return; }
 		// shift-by-register reading pc: the interpreter sees pipeline + 12 for a
 		// pc operand of a register-shifted instruction. Rare / UNPREDICTABLE -> bail.
-		if (regShift && rs == 15)               { ctx.endBlock = true; return; }
+		// The shift-by-immediate form reads pc as currentPC + 8 (the interpreter's
+		// R[15] during execution), materialized into PPC_R9 below -- `MOV lr,pc`
+		// before a BX call and `ADD r12,pc,r12` veneers (ARM7 hot paths).
+		if (regShift && (rm == 15 || rs == 15 || (rn == 15 && !ignoresRn))) { ctx.endBlock = true; return; }
 	}
 
 	// The immediate form's ADR / MOV / MVN cases fold to a compile-time constant.
@@ -703,12 +704,18 @@ void emitDataProc(JitTraceCtx& ctx, u32 op, u8 cond)
 	// Pre-allocate every guest register the body touches BEFORE the predication
 	// skip (a spill inside the skipped region would write guest memory only on
 	// the taken path).
+	// A pc operand (register form, shift by immediate) is the constant
+	// currentPC + 8 in PPC_R9 -- untouched by emitOp2/emitAlu (see
+	// emitDataProcToPc). Loaded before the skip: scratch only, both paths.
+	const bool pcOperand = !immForm && (rm == 15 || (rn == 15 && !ignoresRn));
+	if (pcOperand) emitLoadImm32(p, PPC_R9, ctx.currentPC + 8);
 	u8 hRm = 0;
-	if (!immForm) hRm = ctx.readReg(rm, lockedMask);
+	if (!immForm) hRm = (rm == 15) ? (u8)PPC_R9 : ctx.readReg(rm, lockedMask);
 	u8 hRs = 0;
 	if (regShift) hRs = ctx.readReg(rs, lockedMask);
 	u8 hRn = 0;
 	if (!ignoresRn && rn != 15) hRn = ctx.readReg(rn, lockedMask);
+	else if (!ignoresRn && !immForm) hRn = PPC_R9;
 	u8 hRd = 0;
 	if (!testOnly) hRd = ctx.writeReg(rd, !predicated, lockedMask);
 
@@ -1001,10 +1008,23 @@ void emitSingleDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 		// without clearing the low bits, so an unaligned one keeps the C call.
 #if !defined(JIT_NO_ARM7_WRAM_LIT)
 		const bool litEram = ctx.cpu.arm7EramBase != 0 && (ea >> 23) == 0x07u && (ea & (size - 1)) == 0;
+		// ARM7 shared WRAM (0x030xxxxx-0x037xxxxx) through the P14 page table --
+		// fixed MMU.SWIRAM / mask 0x7FFF on the ARM7 in this build. SM64's ARM7
+		// runs from 0x037F8000, so its literal pools (incl. the hot LDRNE in
+		// its IRQ path) live here. Aligned EAs only, as above.
+		const JitPageDesc* litPd = nullptr;
+		if (ctx.cpu.pageDescBase && (ea >> 23) == 0x06u && (ea & (size - 1)) == 0 &&
+		    (ea >> 20) >= ctx.cpu.pageDescLo && (ea >> 20) <= ctx.cpu.pageDescHi) {
+			litPd = (const JitPageDesc*)(uintptr_t)ctx.cpu.pageDescBase + ((ea >> 20) - ctx.cpu.pageDescLo);
+			if (litPd->hostBase == 0) litPd = nullptr;
+		}
+		const bool litSwram = litPd != nullptr;
 #else
 		const bool litEram = false;
+		const bool litSwram = false;
+		const JitPageDesc* litPd = nullptr;
 #endif
-		const bool litFold = L && rd != 15 && !inDtcm && (litMain || litItcm || litEram);
+		const bool litFold = L && rd != 15 && !inDtcm && (litMain || litItcm || litEram || litSwram);
 		// Task ph-arm7: a predicated literal load (the ARM7 IRQ code's
 		// LDREQ/LDRNE rX,[pc,#imm]) folds too when the profile gives its exact
 		// interpreter cost: 1 when the condition fails (counted statically), the
@@ -1021,9 +1041,10 @@ void emitSingleDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 			u32 lockedMask = 0;
 			const u8 hRd = ctx.writeReg(rd, /*fullOverwrite=*/!predicated, lockedMask);
 			u32* guard = predicated ? ctx.emitCondSkip(cond) : nullptr;
-			emitLoadImm32(p, PPC_R12, litMain ? ctx.cpu.mainMemBase + (ea & m)
-			                        : litEram ? ctx.cpu.arm7EramBase + (ea & 0xFFFFu)
-			                                  : ctx.cpu.arm9ItcmBase + (ea & m & 0x7FFFu));
+			emitLoadImm32(p, PPC_R12, litMain  ? ctx.cpu.mainMemBase + (ea & m)
+			                        : litEram  ? ctx.cpu.arm7EramBase + (ea & 0xFFFFu)
+			                        : litSwram ? litPd->hostBase + (ea & litPd->mask)
+			                                   : ctx.cpu.arm9ItcmBase + (ea & m & 0x7FFFu));
 			if (size == 4) {
 				*p++ = PPC_LWBRX(hRd, 0, PPC_R12);
 				if (ea & 3)                                     // OP_LDR's ROR(word, 8*(adr&3))
