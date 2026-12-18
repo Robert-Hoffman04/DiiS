@@ -4537,6 +4537,7 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 	int pn[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };   // the slot in PNMTX2 + i
 	u32 projKey[7];
 	bool haveProj = false;
+	const float *lastP = NULL;   // the projection matrix projKey was built from
 	POLY p;
 	memset(&p, 0, sizeof(p));
 	p.type = 3;
@@ -4567,8 +4568,11 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 		}
 		GX_SetCullMode(cm == 3 ? GX_CULL_NONE : cm == 1 ? GX_CULL_BACK : GX_CULL_FRONT);
 		// The run's projection (its slots share it, gxDs3dLaneGate), with the +0.5 px sample
-		// offset in clip space as gxDs3dFastPoly's.
-		{
+		// offset in clip space as gxDs3dFastPoly's. Task mkds-laneproj: x.proj depends on P alone
+		// (wbuf, s_wK and s_wC are fixed for the pass), so a run whose P is bitwise the last
+		// one's keeps it without the build (MKDS: ~1300 builds a frame, a third of the lane draw).
+		if (!haveProj || !gxDs3dMtxEq(mtx[r.slotLo].proj, lastP)) {
+			lastP = mtx[r.slotLo].proj;
 			p.projMatrix = mtx[r.slotLo].proj; p.mvMatrix = mtx[r.slotLo].mv;
 			GxDs3dFastXform x;
 			gxDs3dFastXformBuild(p, x, c.wbuf, s_wK);
