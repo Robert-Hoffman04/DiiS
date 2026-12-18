@@ -2219,6 +2219,52 @@ void emitDspMul(JitTraceCtx& ctx, u32 op)
 
 } // namespace
 
+// MCR p15, 0, Rd, c7, c0, 4 -- wait for interrupt, the ARM9's idle halt (HG
+// runs it ~420 times a frame). armcp15_moveARM2CP() -> CP15wait4IRQ() inline:
+// refused (nop) in USR mode; first run sets waitIRQ, wirq and IME and repeats
+// the instruction; the re-run after the wake-up IRQ (waitIRQ cleared, wirq
+// still set) clears wirq and falls through. The halting paths exit back to the
+// dispatcher with PC = this instruction, as jitInterpFallback() does whenever
+// waitIRQ is set; the other two keep compiling. OP_MCR costs 2.
+static void emitWaitForIrq(JitTraceCtx& ctx)
+{
+	ctx.ensureArena();
+	ctx.ensureFlagsLoaded();
+	u32*& p = ctx.emitPtr;
+	const u32 wa = (u32)(uintptr_t)&NDS_ARM9.waitIRQ;
+	const s32 dWirq = (s32)(offsetof(armcpu_t, wirq) - offsetof(armcpu_t, waitIRQ));
+	const u32 ime = (u32)(uintptr_t)&MMU.reg_IME[ARMCPU_ARM9];
+	const s32 imeLo = (s32)(s16)(ime & 0xFFFF);
+
+	*p++ = PPC_RLWINM(PPC_R8, PPC_REG_FLAGS, 0, 27, 31);    // CPSR.mode
+	*p++ = PPC_CMPWI(0, PPC_R8, 0x10);
+	u32* usr = p++;                                          // beq: USR, refused
+	emitLoadImm32(p, PPC_R10, wa);
+	*p++ = PPC_LWZ(PPC_R11, PPC_R10, dWirq);
+	*p++ = PPC_CMPWI(0, PPC_R11, 0);
+	u32* first = p++;                                        // beq: first run
+	*p++ = PPC_LWZ(PPC_R12, PPC_R10, 0);                     // waitIRQ
+	*p++ = PPC_CMPWI(0, PPC_R12, 0);
+	u32* wait = p++;                                         // bne: still halted, repeat
+	*p++ = PPC_STW(PPC_R12, PPC_R10, dWirq);                 // woken: wirq = 0
+	u32* done = p++;                                         // b: fall through
+
+	*first = PPC_BEQ((u32)((p - first) * 4));
+	*p++ = PPC_LI(PPC_R12, 1);
+	*p++ = PPC_STW(PPC_R12, PPC_R10, 0);                     // waitIRQ = 1
+	*p++ = PPC_STW(PPC_R12, PPC_R10, dWirq);                 // wirq = 1
+	*p++ = PPC_LIS(PPC_R11, (ime - imeLo) >> 16);
+	*p++ = PPC_STW(PPC_R12, PPC_R11, imeLo);                 // IME = 1
+	*wait = PPC_BNE((u32)((p - wait) * 4));
+	ctx.emitAddCycles(ctx.cyclesAccum + ctx.cpu.cyclesForArm(0xEE070F90u));
+	ctx.emitResultMetadata(ctx.instrCount + 1, 0);
+	emitLoadImm32(p, PPC_R4, ctx.currentPC);
+	{ s32 o = (s32)((u8*)ctx.cache.linkerReturnAddress - (u8*)p); *p++ = PPC_B(o); }
+
+	*usr  = PPC_BEQ((u32)((p - usr) * 4));
+	*done = PPC_B((u32)((p - done) * 4));
+}
+
 void jitArmEmitOne(JitTraceCtx& ctx, u32 op)
 {
 	const u8 cond = (u8)(op >> 28);
@@ -2239,12 +2285,14 @@ void jitArmEmitOne(JitTraceCtx& ctx, u32 op)
 
 	// MCR p15, 0, Rd, c7, CRm, op2 -- the ARM9's cache / write-buffer
 	// maintenance ops. DeSmuME models no caches, so armcp15_moveARM2CP()
-	// ignores all of them except c7,c0,4 (wait for interrupt): emit nothing
-	// and let the block keep compiling (cost 2, arm9_cyclesForArm). Everything
-	// else in coprocessor space ends the block / goes through the fallback.
-	if (v5 && cond == COND_AL && (op & 0x0FFF0F10u) == 0x0E070F10u &&
-	    !((op & 0x0Fu) == 0 && ((op >> 5) & 7) == 4))
+	// ignores all of them except c7,c0,4 (wait for interrupt, emitWaitForIrq()):
+	// emit nothing and let the block keep compiling (cost 2, arm9_cyclesForArm).
+	// Everything else in coprocessor space ends the block / goes through the
+	// fallback.
+	if (v5 && cond == COND_AL && (op & 0x0FFF0F10u) == 0x0E070F10u) {
+		if ((op & 0x0Fu) == 0 && ((op >> 5) & 7) == 4) emitWaitForIrq(ctx);
 		return;
+	}
 
 	// MRC p15, 0, Rd, c9, c1, {0,1} -- read the DTCM / ITCM region register (the
 	// libnds IRQ dispatcher does this on every IRQ). armcp15_moveCP2ARM() returns
