@@ -518,6 +518,10 @@ struct JitTraceCtx {
 	// caller to aim, taken before anything is written. Returns the count.
 	// Clobbers r0, r4..r11 (r9 = &cpu.R[0] on return).
 	int emitArm9UserBlockXfer(const u8* regs, u32 n, bool load, s32 usrOfs, u32** miss);
+	// ARM7 counterpart: inline only for a run inside one 64 KB mirror of ARM7
+	// private WRAM (0x03800000-0x03FFFFFF, MMU.ARM7_ERAM; a store: no compiled
+	// code on either end's page), same contract otherwise (at most 4 misses).
+	int emitArm7UserBlockXfer(const u8* regs, u32 n, bool load, s32 usrOfs, u32** miss);
 
 	// ---- P14 inline RAM load via cached page descriptors ------------------
 	// eaReg MUST be PPC_R12 and holds the runtime EA (any alignment). Emits a

@@ -1486,6 +1486,63 @@ int JitTraceCtx::emitArm9UserBlockXfer(const u8* regs, u32 n, bool load, s32 usr
 	return nMiss;
 }
 
+// ARM7 user-bank block transfer. See jit_trace.h. ARM7 private WRAM is what
+// slowRead/slowWrite reach through the ARM7's static page table for
+// 0x038..0x03F (T1Read/WriteLong(MMU.ARM7_ERAM, adr & 0xFFFC)); the ARM9 cannot
+// see it, so a store needs only the ARM7's own SMC page test (as the ARM7 store
+// thunks' inline WRAM path). Every other region -- main RAM and shared WRAM
+// are visible to the ARM9's code cache -- and a run wrapping the 64 KB mirror
+// take a miss branch before anything is written.
+int JitTraceCtx::emitArm7UserBlockXfer(const u8* regs, u32 n, bool load, s32 usrOfs, u32** miss)
+{
+	u32*& p = emitPtr;
+	const u32 span = 4 * (n - 1);
+	int nMiss = 0;
+	{
+	JIT_STAT_SCOPE(*this, JCS_MEMGUARD, false);
+	*p++ = PPC_RLWINM(PPC_R9, PPC_R12, 9, 23, 31);                 // EA >> 23
+	*p++ = PPC_CMPLI(0, PPC_R9, 0x07);
+	miss[nMiss++] = p; *p++ = PPC_BNE(0);                          // not 0x038..0x03F
+	if (span) {
+		*p++ = PPC_ADDI(PPC_R9, PPC_R12, (s32)span);
+		*p++ = PPC_XOR(PPC_R9, PPC_R9, PPC_R12);
+		*p++ = PPC_RLWINM(PPC_R9, PPC_R9, 16, 16, 31) | 1;         // (EA ^ EA+span) >> 16
+		miss[nMiss++] = p; *p++ = PPC_BNE(0);                      // wraps the 64 KB mirror
+	}
+	}
+	if (!load) {
+		JIT_STAT_SCOPE(*this, JCS_SMCGUARD, false);
+		const u32 fp = (u32)cache.smcPageFlags;
+		emitSmcPageTest(p, PPC_R12, PPC_R9, PPC_R8, fp);              // low end
+		miss[nMiss++] = p; *p++ = PPC_BNE(0);
+		if (span) {
+			*p++ = PPC_ADDI(PPC_R9, PPC_R12, (s32)span);
+			emitSmcPageTest(p, PPC_R9, PPC_R9, PPC_R8, fp);
+			miss[nMiss++] = p; *p++ = PPC_BNE(0);
+		}
+	}
+	JIT_STAT_SCOPE(*this, JCS_MEMHIT, false);
+	jitImm32(p, PPC_R10, cpu.arm7EramBase);
+	*p++ = PPC_RLWINM(PPC_R11, PPC_R12, 0, 16, 29);                // EA & 0xFFFC
+	*p++ = PPC_ADD(PPC_R10, PPC_R10, PPC_R11);                     // host addr of the low word
+	if (!load) emitJournalKeep(*this, 4 * n);
+	*p++ = PPC_LWZ(PPC_R9, 1, 80);                                 // &cpu.R[0]
+	for (u32 k = 0; k < n; k++) {
+		const u8 r = regs[k];
+		if (r >= 13) {                                             // R13_usr / R14_usr
+			const s32 o = usrOfs + 4 * (r - 13);
+			if (load) { *p++ = PPC_LWBRX(PPC_R8, 0, PPC_R10); *p++ = PPC_STW(PPC_R8, PPC_R9, o); }
+			else      { *p++ = PPC_LWZ(PPC_R8, PPC_R9, o); *p++ = PPC_STWBRX(PPC_R8, 0, PPC_R10); }
+		} else if (load) {
+			*p++ = PPC_LWBRX(hostRegFor(r), 0, PPC_R10);
+		} else {
+			*p++ = PPC_STWBRX(hostRegFor(r), 0, PPC_R10);
+		}
+		if (k + 1 < n) *p++ = PPC_ADDI(PPC_R10, PPC_R10, 4);
+	}
+	return nMiss;
+}
+
 // Emitted by jitCompileTrace() after the block's last exit (the yield stub):
 // every cold stub registered during the scan, with its branch slots aimed at
 // it. Fails (sets coldOverflow, the block is then not used) if a slot's

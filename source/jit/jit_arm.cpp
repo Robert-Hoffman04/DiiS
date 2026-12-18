@@ -25,7 +25,7 @@
  *        (IA/IB/DA/DB), optional writeback. pc in the register list makes an
  *        LDM a block terminator with ARMv5 bit0 interworking (the common
  *        function-return shape). The S form without pc (user-bank
- *        transfer, ARM9) compiles in emitBlockTransferUser(); STM with pc,
+ *        transfer) compiles in emitBlockTransferUser(); STM with pc,
  *        LDM{pc}^ (CPSR restore), an empty list, base == pc, and
  *        base-in-list + writeback all end the trace. cond == AL only.
  *   B5  - multiplies: MUL / MLA (32-bit) and UMULL / SMULL / UMLAL / SMLAL
@@ -1236,10 +1236,12 @@ static void emitLdmPcExit(JitTraceCtx& ctx, u32 op, bool fallthrough = false)
 	}
 }
 
-// LDM/STM with the S bit and no pc (ARM9): the user-bank transfer of an OS
-// context save/restore (HeartGold's IRQ glue `stmdb r0!,{r2-r14}^`, `ldmdb
+// LDM/STM with the S bit and no pc: the user-bank transfer of an OS context
+// save/restore (HeartGold's ARM9 IRQ glue `stmdb r0!,{r2-r14}^`, `ldmdb
 // r1,{r0-r14}^`, the SVC `ldmia r0,{r0-r14}^` -- ~3/4 of its ARM9 interpreter
-// fallbacks). OP_{LDM,STM}xx2[_W] exactly, for a privileged non-FIQ mode:
+// fallbacks; the ARM7 OS's `stmib r0!,{r2-r14}^` / `ldmia r0,{r0-r14}^` /
+// `ldmib r1!,{r0-r14}^` into ARM7 WRAM -- the costliest ARM7 fallbacks in
+// SM64DS, HeartGold and Kirby). OP_{LDM,STM}xx2[_W] exactly, for a privileged non-FIQ mode:
 // they swap to SYS around the transfer, so r13/r14 move to/from R13_usr /
 // R14_usr, r0-r12 are the shared registers, the base is read from the current
 // mode and a writeback (STM, rn < 13) lands in the shared register. The two
@@ -1250,20 +1252,26 @@ static void emitLdmPcExit(JitTraceCtx& ctx, u32 op, bool fallthrough = false)
 // new, else continue in-block. USR/SYS (where the handlers do no transfer or
 // a plain one), FIQ (banked r8-r12), invalid modes, a run outside one
 // main-RAM page or a store onto a page with compiled code take the
-// interpreter fallback at run time, before anything is written. Writeback
-// with r13/r14 as the base (the handler writes the USR copy), LDM^ with
-// writeback, predicated forms and ARM7 stay on the compile-time fallback.
+// interpreter fallback at run time, before anything is written. The ARM7
+// transfers inline only within one 64 KB mirror of its private WRAM
+// (0x03800000+, emitArm7UserBlockXfer) and charges the handler's exact count
+// for it, alu + n. LDM^ writeback with the base in the list is no writeback
+// (the handlers skip it). Writeback with r13/r14 as the base (the handler
+// writes the USR copy), other LDM^ writeback and predicated forms stay on the
+// compile-time fallback.
 static bool emitBlockTransferUser(JitTraceCtx& ctx, u32 op, u8 cond)
 {
 	const bool P = (op >> 24) & 1;
 	const bool U = (op >> 23) & 1;
-	const bool W = (op >> 21) & 1;
+	bool       W = (op >> 21) & 1;
 	const bool L = (op >> 20) & 1;
 	const u8   rn   = (op >> 16) & 0xF;
 	const u32  list = op & 0xFFFF;
 	const u32  n    = (u32)__builtin_popcount(list);
 
-	if (cond != COND_AL || !ctx.cpu.arm9DtcmBase || n == 0 || rn == 15 || (list & 0x8000u)) return false;
+	const bool arm9 = ctx.cpu.arm9DtcmBase != 0;
+	if (cond != COND_AL || !(arm9 || ctx.cpu.arm7EramBase) || n == 0 || rn == 15 || (list & 0x8000u)) return false;
+	if (W && L && (list & (1u << rn))) W = false;              // OP_LDMxx2_W: base in list, no writeback
 	if (W && (L || rn >= 13 || (list & (1u << rn)))) return false;
 
 	ctx.ensureArena();
@@ -1298,9 +1306,17 @@ static bool emitBlockTransferUser(JitTraceCtx& ctx, u32 op, u8 cond)
 
 	u8 regs[15]; u32 nn = 0;
 	for (int i = 0; i < 15; i++) if (list & (1u << i)) regs[nn++] = (u8)i;
-	nSlow += ctx.emitArm9UserBlockXfer(regs, nn, L,
-	             (s32)(offsetof(armcpu_t, R13_usr) - offsetof(armcpu_t, R)), toSlow + nSlow);
+	const s32 usrOfs = (s32)(offsetof(armcpu_t, R13_usr) - offsetof(armcpu_t, R));
+	if (arm9) nSlow += ctx.emitArm9UserBlockXfer(regs, nn, L, usrOfs, toSlow + nSlow);
+	else      nSlow += ctx.emitArm7UserBlockXfer(regs, nn, L, usrOfs, toSlow + nSlow);
 	if (W) *p++ = PPC_LWZ(ctx.hostRegFor(rn), 1, 104);
+	// ARM7 WRAM is 1 cycle per word: the handler returns alu (LDM 2, STM 1) +
+	// n, cyclesForArm() assumes main RAM -- r3 carries the difference on both
+	// exits. (ARM9 main RAM: cyclesForArm() is already the handler's 4n.)
+	if (!arm9) {
+		const s32 d = (s32)((L ? 2u : 1u) + n) - (s32)cyc;
+		if (d) *p++ = PPC_ADDI(PPC_R3, PPC_R3, d);
+	}
 
 	// changeCPSR() (armcpu_switchMode()): r11 = reschedule already pending.
 	const u32 fp = (u32)(uintptr_t)NDS_RescheduleFlagPtr();
