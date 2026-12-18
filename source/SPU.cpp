@@ -572,6 +572,13 @@ template<SPUInterpolationMode INTERPOLATE_MODE> static FORCEINLINE void Fetch8Bi
 		*data = (s32)chan->buf8[loc] << 8;
 }
 
+// PCM16 sample data sits in emulated (little-endian) memory: a host s16 load
+// byte-swaps every sample on the big-endian Wii.
+static FORCEINLINE s32 ReadPCM16(const channel_struct * const chan, u32 loc)
+{
+	return (s32)(s16)T1ReadWord(chan->buf16, loc << 1);
+}
+
 template<SPUInterpolationMode INTERPOLATE_MODE> static FORCEINLINE void Fetch16BitData(const channel_struct * const chan, s32 *data)
 {
 	if (chan->sampcnt < 0)
@@ -583,16 +590,16 @@ template<SPUInterpolationMode INTERPOLATE_MODE> static FORCEINLINE void Fetch16B
 	if(INTERPOLATE_MODE != SPUInterpolation_None)
 	{
 		u32 loc = sputrunc(chan->sampcnt);
-		s32 a = (s32)chan->buf16[loc], b;
+		s32 a = ReadPCM16(chan, loc), b;
 		if(loc < (chan->totlength << 1) - 1)
 		{
-			b = (s32)chan->buf16[loc + 1];
+			b = ReadPCM16(chan, loc + 1);
 			a = Interpolate<INTERPOLATE_MODE>(a, b, chan->sampcnt);
 		}
 		*data = a;
 	}
 	else
-		*data = (s32)chan->buf16[sputrunc(chan->sampcnt)];
+		*data = ReadPCM16(chan, sputrunc(chan->sampcnt));
 }
 
 template<SPUInterpolationMode INTERPOLATE_MODE> static FORCEINLINE void FetchADPCMData(channel_struct * const chan, s32 * const data)
