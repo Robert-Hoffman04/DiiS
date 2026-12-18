@@ -509,6 +509,16 @@ struct JitTraceCtx {
 	// on return.
 	void emitArm9BlockStore(const u8* regs, u32 n);
 
+	// ARM9 user-bank block transfer (LDM/STM^ without pc). Low guest address
+	// in PPC_R12; regs the ascending list (0..14), guest r13/r14 read from /
+	// written to &cpu.R[0] + usrOfs (+4) -- the R13_usr/R14_usr slots --
+	// instead of their pinned registers. Inline only for a run in one main-RAM
+	// page (a store: no compiled code on either end's page); every other case
+	// is a forward placeholder branch stored to miss[] (at most 8) for the
+	// caller to aim, taken before anything is written. Returns the count.
+	// Clobbers r0, r4..r11 (r9 = &cpu.R[0] on return).
+	int emitArm9UserBlockXfer(const u8* regs, u32 n, bool load, s32 usrOfs, u32** miss);
+
 	// ---- P14 inline RAM load via cached page descriptors ------------------
 	// eaReg MUST be PPC_R12 and holds the runtime EA (any alignment). Emits a
 	// page-window guard, then resolves the EA through JitCpuProfile's

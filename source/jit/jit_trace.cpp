@@ -1441,6 +1441,51 @@ void JitTraceCtx::emitArm9BlockStore(const u8* regs, u32 n)
 	s.back = p;
 }
 
+// ARM9 user-bank block transfer (LDM/STM with the S bit, no pc). See
+// jit_trace.h. The whole run in one main-RAM page (DTCM excluded), and for a
+// store neither span end on a page holding compiled code; anything else is a
+// placeholder branch in miss[] -- nothing is written before the last of them.
+// Main RAM is a flat 4 cycles per word in MMU_timing.h's DS table, so the
+// instruction's cyclesForArm() (4 * n) is the interpreter's count.
+int JitTraceCtx::emitArm9UserBlockXfer(const u8* regs, u32 n, bool load, s32 usrOfs, u32** miss)
+{
+	u32*& p = emitPtr;
+	const u32 span = 4 * (n - 1);
+	JitColdStub s = {};                                            // collects the miss slots only
+	emitArm9Predicted(*this, JIT_MEMP_MAIN, /*alignMe=*/29, span, false, s);
+	int nMiss = 0;
+	for (u32 k = 0; k < s.nMiss; k++) miss[nMiss++] = s.miss[k];
+	if (!load) {
+		JIT_STAT_SCOPE(*this, JCS_SMCGUARD, false);
+		const u32 fp = (u32)cache.smcPageFlags;
+		emitSmcPageTest(p, PPC_R12, PPC_R9, PPC_R8, fp);              // low end
+		miss[nMiss++] = p; *p++ = PPC_BNE(0);
+		if (span) {
+			*p++ = PPC_ADDI(PPC_R9, PPC_R12, (s32)span);
+			emitSmcPageTest(p, PPC_R9, PPC_R9, PPC_R8, fp);
+			miss[nMiss++] = p; *p++ = PPC_BNE(0);
+		}
+	}
+	JIT_STAT_SCOPE(*this, JCS_MEMHIT, false);
+	*p++ = PPC_ADD(PPC_R10, PPC_R10, PPC_R11);                     // host addr of the low word
+	if (!load) emitJournalKeep(*this, 4 * n);
+	*p++ = PPC_LWZ(PPC_R9, 1, 80);                                 // &cpu.R[0]
+	for (u32 k = 0; k < n; k++) {
+		const u8 r = regs[k];
+		if (r >= 13) {                                             // R13_usr / R14_usr
+			const s32 o = usrOfs + 4 * (r - 13);
+			if (load) { *p++ = PPC_LWBRX(PPC_R8, 0, PPC_R10); *p++ = PPC_STW(PPC_R8, PPC_R9, o); }
+			else      { *p++ = PPC_LWZ(PPC_R8, PPC_R9, o); *p++ = PPC_STWBRX(PPC_R8, 0, PPC_R10); }
+		} else if (load) {
+			*p++ = PPC_LWBRX(hostRegFor(r), 0, PPC_R10);
+		} else {
+			*p++ = PPC_STWBRX(hostRegFor(r), 0, PPC_R10);
+		}
+		if (k + 1 < n) *p++ = PPC_ADDI(PPC_R10, PPC_R10, 4);
+	}
+	return nMiss;
+}
+
 // Emitted by jitCompileTrace() after the block's last exit (the yield stub):
 // every cold stub registered during the scan, with its branch slots aimed at
 // it. Fails (sets coldOverflow, the block is then not used) if a slot's

@@ -24,9 +24,10 @@
  *   B4  - block data transfer: LDM / STM, all four addressing modes
  *        (IA/IB/DA/DB), optional writeback. pc in the register list makes an
  *        LDM a block terminator with ARMv5 bit0 interworking (the common
- *        function-return shape); STM with pc, the S (user-bank / CPSR-restore)
- *        form, an empty list, base == pc, and base-in-list + writeback all
- *        end the trace. cond == AL only.
+ *        function-return shape). The S form without pc (user-bank
+ *        transfer, ARM9) compiles in emitBlockTransferUser(); STM with pc,
+ *        LDM{pc}^ (CPSR restore), an empty list, base == pc, and
+ *        base-in-list + writeback all end the trace. cond == AL only.
  *   B5  - multiplies: MUL / MLA (32-bit) and UMULL / SMULL / UMLAL / SMLAL
  *        (64-bit), S bit sets N/Z only. PPC mullw + mulhw/mulhwu; the long
  *        accumulate is an addc/adde pair. cond == AL only; pc operands and the
@@ -1235,10 +1236,101 @@ static void emitLdmPcExit(JitTraceCtx& ctx, u32 op, bool fallthrough = false)
 	}
 }
 
+// LDM/STM with the S bit and no pc (ARM9): the user-bank transfer of an OS
+// context save/restore (HeartGold's IRQ glue `stmdb r0!,{r2-r14}^`, `ldmdb
+// r1,{r0-r14}^`, the SVC `ldmia r0,{r0-r14}^` -- ~3/4 of its ARM9 interpreter
+// fallbacks). OP_{LDM,STM}xx2[_W] exactly, for a privileged non-FIQ mode:
+// they swap to SYS around the transfer, so r13/r14 move to/from R13_usr /
+// R14_usr, r0-r12 are the shared registers, the base is read from the current
+// mode and a writeback (STM, rn < 13) lands in the shared register. The two
+// armcpu_switchMode() calls leave the current mode's R13/R14/SPSR slots
+// refreshed (written here too) and request a reschedule; the exit is
+// jitInterpFallback()'s rule for this handler, so emulated timing is unchanged
+// from the fallback it replaces: back to the dispatcher if the reschedule is
+// new, else continue in-block. USR/SYS (where the handlers do no transfer or
+// a plain one), FIQ (banked r8-r12), invalid modes, a run outside one
+// main-RAM page or a store onto a page with compiled code take the
+// interpreter fallback at run time, before anything is written. Writeback
+// with r13/r14 as the base (the handler writes the USR copy), LDM^ with
+// writeback, predicated forms and ARM7 stay on the compile-time fallback.
+static bool emitBlockTransferUser(JitTraceCtx& ctx, u32 op, u8 cond)
+{
+	const bool P = (op >> 24) & 1;
+	const bool U = (op >> 23) & 1;
+	const bool W = (op >> 21) & 1;
+	const bool L = (op >> 20) & 1;
+	const u8   rn   = (op >> 16) & 0xF;
+	const u32  list = op & 0xFFFF;
+	const u32  n    = (u32)__builtin_popcount(list);
+
+	if (cond != COND_AL || !ctx.cpu.arm9DtcmBase || n == 0 || rn == 15 || (list & 0x8000u)) return false;
+	if (W && (L || rn >= 13 || (list & (1u << rn)))) return false;
+
+	ctx.ensureArena();
+	u32*& p = ctx.emitPtr;
+	u32 lockedMask = 0;
+	const u32 cyc = ctx.cpu.cyclesForArm(op);
+	u32* toSlow[12]; int nSlow = 0;
+
+	ctx.ensureFlagsLoaded();
+	const u8 hRn = ctx.readReg(rn, lockedMask);
+	const s32 lowOff = U ? (P ? 4 : 0)
+	                     : (P ? -(s32)(4 * n) : -(s32)(4 * (n - 1)));
+	if (lowOff) *p++ = PPC_ADDI(PPC_R12, hRn, lowOff);
+	else        *p++ = PPC_OR  (PPC_R12, hRn, hRn);
+	if (W) {
+		*p++ = PPC_ADDI(PPC_R10, hRn, U ? (s32)(4 * n) : -(s32)(4 * n));
+		*p++ = PPC_STW(PPC_R10, 1, 104);
+	}
+	emitLoadImm32(p, PPC_R11, (u32)(uintptr_t)s_jitModeBank);
+	*p++ = PPC_RLWINM(PPC_R8, PPC_REG_FLAGS, 2, 25, 29);     // mode * 4
+	*p++ = PPC_LWZX(PPC_R8, PPC_R11, PPC_R8);
+	*p++ = PPC_RLWINM(PPC_R11, PPC_R8, 24, 24, 31) | 1;      // SPSR slot
+	toSlow[nSlow++] = p; *p++ = PPC_BEQ(0);                  // USR/SYS/FIQ/invalid
+	*p++ = PPC_LWZ(PPC_R10, 1, 80);                          // &cpu.R[0]
+	*p++ = PPC_RLWINM(PPC_R8, PPC_R8, 0, 24, 31);
+	*p++ = PPC_ADD(PPC_R8, PPC_R10, PPC_R8);
+	*p++ = PPC_STW(ctx.hostRegFor(13), PPC_R8, 0);           // current R13/R14/SPSR slots
+	*p++ = PPC_STW(ctx.hostRegFor(14), PPC_R8, 4);
+	*p++ = PPC_LWZ(PPC_R8, PPC_R10, 68);
+	*p++ = PPC_ADD(PPC_R11, PPC_R10, PPC_R11);
+	*p++ = PPC_STW(PPC_R8, PPC_R11, 0);
+
+	u8 regs[15]; u32 nn = 0;
+	for (int i = 0; i < 15; i++) if (list & (1u << i)) regs[nn++] = (u8)i;
+	nSlow += ctx.emitArm9UserBlockXfer(regs, nn, L,
+	             (s32)(offsetof(armcpu_t, R13_usr) - offsetof(armcpu_t, R)), toSlow + nSlow);
+	if (W) *p++ = PPC_LWZ(ctx.hostRegFor(rn), 1, 104);
+
+	// changeCPSR() (armcpu_switchMode()): r11 = reschedule already pending.
+	const u32 fp = (u32)(uintptr_t)NDS_RescheduleFlagPtr();
+	const s32 lo = (s32)(s16)(fp & 0xFFFF);
+	*p++ = PPC_LIS(PPC_R10, (fp - lo) >> 16);
+	*p++ = PPC_LBZ(PPC_R11, PPC_R10, lo);
+	*p++ = PPC_LI(PPC_R8, 1);
+	*p++ = PPC_STB(PPC_R8, PPC_R10, lo);
+	*p++ = PPC_CMPWI(0, PPC_R11, 0);
+	u32* done = p++;                                         // bne done: already pending
+	const u32 next = ctx.currentPC + 4;
+	ctx.emitAddCycles(ctx.cyclesAccum + cyc);
+	ctx.emitResultMetadata(ctx.instrCount + 1, 0);
+	*p++ = PPC_LIS(PPC_R4, next >> 16);
+	*p++ = PPC_ORI(PPC_R4, PPC_R4, next & 0xFFFF);
+	{ s32 o = (s32)((u8*)ctx.cache.linkerReturnAddress - (u8*)p); *p++ = PPC_B(o); }
+
+	for (int k = 0; k < nSlow; k++) *toSlow[k] |= (u32)((p - toSlow[k]) * 4) & 0xFFFC;
+	ctx.emitInterpFallback(op);
+	// The thunk added the handler's cycles to r3; the scanner also counts
+	// this instruction's cyclesForArm() in cyclesAccum -- drop one of them.
+	if (cyc) *p++ = PPC_ADDI(PPC_R3, PPC_R3, -(s32)cyc);
+	*done = PPC_BNE((u32)((p - done) * 4));
+	return true;
+}
+
 // ------------------------------------------------ block data transfer (B4)
 // cond 100 P U S W L Rn register_list[16]
 //   P : 1 pre / 0 post   U : 1 increment / 0 decrement   W : writeback
-//   S : PSR / force-user-bank -> interpreter (B6)         L : load / store
+//   S : user bank (emitBlockTransferUser) / CPSR restore   L : load / store
 // The touched addresses are one contiguous ascending block of `n` words no
 // matter the direction; the lowest-numbered register always maps to the lowest
 // address (register i -> lowAddr + 4*slot). We always walk the list ascending;
@@ -1267,7 +1359,10 @@ void emitBlockDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 	const u32  n    = (u32)__builtin_popcount(list);
 	const bool pcInList = (list & 0x8000u) != 0;
 
-	if (S)                          { ctx.endBlock = true; return; }  // user-bank / SPSR -> B6
+	if (S) {                                                          // user-bank / SPSR
+		if (!emitBlockTransferUser(ctx, op, cond)) ctx.endBlock = true;
+		return;
+	}
 	if (n == 0)                     { ctx.endBlock = true; return; }  // empty list -> interp
 	if (rn == 15)                   { ctx.endBlock = true; return; }  // base = pc, unpredictable
 	if (W && !L && (list & (1u << rn))) { ctx.endBlock = true; return; }  // STM base in list + WB -> interp
