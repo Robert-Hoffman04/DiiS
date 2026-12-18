@@ -111,6 +111,9 @@ while IFS='|' read -r id rom probeflag untilframe timeout jitdefs label; do
 
 	echo ">> gba-conformance $id ($label)"
 	if [ "$DO_BUILD" = 1 ]; then
+		# build_dol only forces main.o to recompile on a TESTDEFS change; the
+		# DSLZ_FRAMECRC rows' flag lives in gba_ppu.cpp, so recompile that too.
+		rm -f "$BENCH_ROOT/build/gba_ppu.o"
 		BENCH_HERE="$HERE" DOLDIR="$DOLDIR" build_dol "gbaconf_$id" \
 			"-DDIIS_FORCE_ROM -DDIIS_HARNESS -DHARNESS_TRANSPORT_NET -DDIIS_PERFZONES -D$probeflag -DDIIS_FORCE_CORE=1" \
 			"$jitdefs" "$makevars"
@@ -139,6 +142,12 @@ while IFS='|' read -r id rom probeflag untilframe timeout jitdefs label; do
 	# only used here to drive --until-frame) and anything else on the wire.
 	actual="$outdir/profile.filtered.log"
 	grep -E "^(irqsoak|apusoak|waitcntsoak|dmasoak|sstest) " "$outdir/profile.log" > "$actual" 2>/dev/null || true
+	# DSLZ_FRAMECRC rows (static test-pattern ROMs): only the settled screen matters, not
+	# how many frames the ROM took to draw it (JIT vs interpreter timing), so keep
+	# the distinct per-frame CRCs of the second half of the run - one line once settled.
+	grep -a -E "^fcrc [0-9]+ [0-9a-f]{8}$" "$outdir/profile.log" 2>/dev/null \
+		| awk -v lo="$((untilframe / 2))" -v hi="$((untilframe - 2))" '$2 >= lo && $2 <= hi { print "fcrc " $3 }' \
+		| uniq >> "$actual"
 
 	if [ ! -s "$actual" ]; then
 		echo "   FAIL $id: no probe output captured (check $outdir/profile.log / dolphin.log)"

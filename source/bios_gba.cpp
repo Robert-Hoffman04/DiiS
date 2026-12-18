@@ -125,6 +125,10 @@ static u32 gba_RegisterRamReset()
 {
 	u32 flags = cpu->R[0];
 
+	// GBATEK: always forces blank (DISPCNT = 0x0080) whatever R0 says; mGBA does the same. Through the
+	// MMU path so the PPU's own DISPCNT write handling (deferred-line barrier, GX dirty state) sees it.
+	_MMU_write16<ARMCPU_ARM7>(0x04000000, 0x0080);
+
 	if (flags & 0x01) memset(MMU.GBA_EWRAM,   0, sizeof(MMU.GBA_EWRAM));
 	// Preserve the top 0x200 bytes (stack/SoftReset flag region) --
 	// matches real hardware's RegisterRamReset, which spares exactly what
