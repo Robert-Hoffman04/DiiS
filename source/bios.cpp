@@ -704,7 +704,7 @@ TEMPLATE static u32 UnCompHuffman()
   source = cpu->R[0];
   dest = cpu->R[1];
 
-  header = _MMU_read08<PROCNUM>(source);
+  header = _MMU_read32<PROCNUM>(source);
   source += 4;
 
   //INFO("swi uncomphuffman\n");
@@ -722,7 +722,7 @@ TEMPLATE static u32 UnCompHuffman()
   len = header >> 8;
 
   mask = 0x80000000;
-  data = _MMU_read08<PROCNUM>(source);
+  data = _MMU_read32<PROCNUM>(source);
   source += 4;
 
   pos = 0;
@@ -737,7 +737,7 @@ TEMPLATE static u32 UnCompHuffman()
     while(len > 0) {
       // take left
       if(pos == 0)
-        pos++;
+        pos = ((currentNode & 0x3F)<<1) + 1; // root sits at an odd address: (addr & ~1) + off*2 + 2
       else
         pos += (((currentNode & 0x3F)+1)<<1);
       
@@ -765,7 +765,7 @@ TEMPLATE static u32 UnCompHuffman()
         if(byteCount == 4) {
           byteCount = 0;
           byteShift = 0;
-          _MMU_write08<PROCNUM>(dest, writeValue);
+          _MMU_write32<PROCNUM>(dest & ~3, writeValue);
           writeValue = 0;
           dest += 4;
           len -= 4;
@@ -774,7 +774,7 @@ TEMPLATE static u32 UnCompHuffman()
       mask >>= 1;
       if(mask == 0) {
         mask = 0x80000000;
-        data = _MMU_read08<PROCNUM>(source);
+        data = _MMU_read32<PROCNUM>(source);
         source += 4;
       }
     }
@@ -784,7 +784,7 @@ TEMPLATE static u32 UnCompHuffman()
     while(len > 0) {
       // take left
       if(pos == 0)
-        pos++;
+        pos = ((currentNode & 0x3F)<<1) + 1; // root sits at an odd address: (addr & ~1) + off*2 + 2
       else
         pos += (((currentNode & 0x3F)+1)<<1);
 
@@ -802,9 +802,9 @@ TEMPLATE static u32 UnCompHuffman()
       
       if(writeData) {
         if(halfLen == 0)
-          value |= currentNode;
+          value |= (currentNode & 0xF);
         else
-          value |= (currentNode<<4);
+          value |= ((currentNode & 0xF)<<4);
 
         halfLen += 4;
         if(halfLen == 8) {
@@ -818,7 +818,7 @@ TEMPLATE static u32 UnCompHuffman()
           if(byteCount == 4) {
             byteCount = 0;
             byteShift = 0;
-            _MMU_write08<PROCNUM>(dest, writeValue);
+            _MMU_write32<PROCNUM>(dest & ~3, writeValue);
             dest += 4;
             writeValue = 0;
             len -= 4;
@@ -831,7 +831,7 @@ TEMPLATE static u32 UnCompHuffman()
       mask >>= 1;
       if(mask == 0) {
         mask = 0x80000000;
-        data = _MMU_read08<PROCNUM>(source);
+        data = _MMU_read32<PROCNUM>(source);
         source += 4;
       }
     }    
@@ -875,7 +875,7 @@ TEMPLATE static u32 BitUnPack()
 
   revbits = 8 - bits; 
   // u32 value = 0;
-  base = _MMU_read08<PROCNUM>(header+4);
+  base = _MMU_read32<PROCNUM>(header+4);
   addBase = (base & 0x80000000) ? 1 : 0;
   base &= 0x7fffffff;
   
@@ -896,13 +896,13 @@ TEMPLATE static u32 BitUnPack()
         break;
       d = b & mask;
       temp = d >> bitcount;
-      if(!temp && addBase) {
+      if(temp || addBase) { // offset goes on every non-zero unit; on zero units only with bit 31
         temp += base;
       }
       data |= temp << bitwritecount;
       bitwritecount += dataSize;
       if(bitwritecount >= 32) {
-        _MMU_write08<PROCNUM>(dest, data);
+        _MMU_write32<PROCNUM>(dest & ~3, data);
         dest += 4;
         data = 0;
         bitwritecount = 0;

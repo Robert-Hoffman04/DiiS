@@ -401,7 +401,7 @@ static u32 gba_BitUnPack()
 	}
 
 	revbits = 8 - bits;
-	base = _MMU_read08<ARMCPU_ARM7>(header + 4);
+	base = _MMU_read32<ARMCPU_ARM7>(header + 4);
 	addBase = (base & 0x80000000) ? 1 : 0;
 	base &= 0x7fffffff;
 
@@ -420,12 +420,12 @@ static u32 gba_BitUnPack()
 			if (bitcount >= 8) break;
 			d = b & mask;
 			temp = d >> bitcount;
-			if (!temp && addBase) temp += base;
+			if (temp || addBase) temp += base;   // offset goes on every non-zero unit; on zero units only with bit 31
 			data |= temp << bitwritecount;
 			bitwritecount += dataSize;
 			if (bitwritecount >= 32)
 			{
-				_MMU_write08<ARMCPU_ARM7>(dest, data);
+				_MMU_write32<ARMCPU_ARM7>(dest & ~3, data);
 				dest += 4;
 				data = 0;
 				bitwritecount = 0;
@@ -609,7 +609,7 @@ static u32 gba_HuffUnComp()
 	source = cpu->R[0];
 	dest = cpu->R[1];
 
-	header = _MMU_read08<ARMCPU_ARM7>(source);
+	header = _MMU_read32<ARMCPU_ARM7>(source);
 	source += 4;
 
 	if (((source & 0xe000000) == 0) ||
@@ -622,7 +622,7 @@ static u32 gba_HuffUnComp()
 
 	len = header >> 8;
 	mask = 0x80000000;
-	data = _MMU_read08<ARMCPU_ARM7>(source);
+	data = _MMU_read32<ARMCPU_ARM7>(source);
 	source += 4;
 
 	pos = 0;
@@ -637,7 +637,7 @@ static u32 gba_HuffUnComp()
 	{
 		while (len > 0)
 		{
-			if (pos == 0) pos++;
+			if (pos == 0) pos = ((currentNode & 0x3F) << 1) + 1;   // root sits at an odd address: (addr & ~1) + off*2 + 2
 			else pos += (((currentNode & 0x3F) + 1) << 1);
 
 			if (data & mask)
@@ -663,7 +663,7 @@ static u32 gba_HuffUnComp()
 				{
 					byteCount = 0;
 					byteShift = 0;
-					_MMU_write08<ARMCPU_ARM7>(dest, writeValue);
+					_MMU_write32<ARMCPU_ARM7>(dest & ~3, writeValue);
 					writeValue = 0;
 					dest += 4;
 					len -= 4;
@@ -673,7 +673,7 @@ static u32 gba_HuffUnComp()
 			if (mask == 0)
 			{
 				mask = 0x80000000;
-				data = _MMU_read08<ARMCPU_ARM7>(source);
+				data = _MMU_read32<ARMCPU_ARM7>(source);
 				source += 4;
 			}
 		}
@@ -684,7 +684,7 @@ static u32 gba_HuffUnComp()
 		int value = 0;
 		while (len > 0)
 		{
-			if (pos == 0) pos++;
+			if (pos == 0) pos = ((currentNode & 0x3F) << 1) + 1;   // root sits at an odd address: (addr & ~1) + off*2 + 2
 			else pos += (((currentNode & 0x3F) + 1) << 1);
 
 			if (data & mask)
@@ -700,8 +700,8 @@ static u32 gba_HuffUnComp()
 
 			if (writeData)
 			{
-				if (halfLen == 0) value |= currentNode;
-				else value |= (currentNode << 4);
+				if (halfLen == 0) value |= (currentNode & 0xF);
+				else value |= ((currentNode & 0xF) << 4);
 				halfLen += 4;
 				if (halfLen == 8)
 				{
@@ -714,7 +714,7 @@ static u32 gba_HuffUnComp()
 					{
 						byteCount = 0;
 						byteShift = 0;
-						_MMU_write08<ARMCPU_ARM7>(dest, writeValue);
+						_MMU_write32<ARMCPU_ARM7>(dest & ~3, writeValue);
 						dest += 4;
 						writeValue = 0;
 						len -= 4;
@@ -728,7 +728,7 @@ static u32 gba_HuffUnComp()
 			if (mask == 0)
 			{
 				mask = 0x80000000;
-				data = _MMU_read08<ARMCPU_ARM7>(source);
+				data = _MMU_read32<ARMCPU_ARM7>(source);
 				source += 4;
 			}
 		}
