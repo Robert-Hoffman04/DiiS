@@ -60,54 +60,58 @@ def parse_profile_log(path):
     jit_cache = {}
     jit_notes = []
     with open(path, errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("frame,wall_us"):
-                cols = line.split(",")[2:]              # drop frame, wall_us
-                # strip "_us"; -DDIIS_PERFZONES_PMC appends pmcset + <zone>_pmcN columns
-                zone_names = [c[:-3] for c in cols if c.endswith("_us")]
-                continue
-            m = FRAMETIME_RE.match(line)
-            if m:
-                frametimes.append({
-                    "frame": int(m.group(1)), "n": int(m.group(2)),
-                    "p50_us": int(m.group(3)), "p95_us": int(m.group(4)),
-                    "p99_us": int(m.group(5)), "worst_us": int(m.group(6)),
-                })
-                continue
-            m = JIT_CACHE_RE.match(line)
-            if m:
-                tag = m.group(1)
-                jit_cache[tag] = {
-                    "lookups": int(m.group(2)), "hit_pct": int(m.group(3)),
-                    "coldmiss": int(m.group(4)), "collmiss": int(m.group(5)),
-                    "reg": int(m.group(6)), "evict": int(m.group(7)),
-                    "evictlife_avg": int(m.group(8)), "flush": int(m.group(9)),
-                    "arena_used": int(m.group(10)), "arena_cap": int(m.group(11)),
-                    "arena_pct": int(m.group(12)),
-                    "arenapeak": int(m.group(13)), "arenapeak_pct": int(m.group(14)),
-                }
-                continue
-            m = JIT_CACHE_NOTE_RE.match(line)
-            if m:
-                jit_notes.append((m.group(1), m.group(2), m.group(3)))
-                continue
-            if not CSV_ROW_RE.match(line):
-                continue                                  # foreign profile line (jit probes etc)
-            parts = line.split(",")
-            if not zone_names or len(parts) not in (2 + 2 * len(zone_names), 3 + 6 * len(zone_names)):
-                continue
-            try:
-                nums = [int(x) for x in parts]
-            except ValueError:
-                continue
-            frame, wall_us = nums[0], nums[1]
-            n = len(zone_names)
-            us = dict(zip(zone_names, nums[2:2 + n]))
-            hits = dict(zip(zone_names, nums[2 + n:2 + 2 * n]))
-            rows.append((frame, wall_us, us, hits))
+        lines = f.read().replace("\0", "").split("\n")
+    # The guest may be killed before the SD image is flushed: the final line
+    # (no trailing newline) can be cut mid-number and still parse, so drop it.
+    lines = lines[:-1]
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("frame,wall_us"):
+            cols = line.split(",")[2:]              # drop frame, wall_us
+            # strip "_us"; -DDIIS_PERFZONES_PMC appends pmcset + <zone>_pmcN columns
+            zone_names = [c[:-3] for c in cols if c.endswith("_us")]
+            continue
+        m = FRAMETIME_RE.match(line)
+        if m:
+            frametimes.append({
+                "frame": int(m.group(1)), "n": int(m.group(2)),
+                "p50_us": int(m.group(3)), "p95_us": int(m.group(4)),
+                "p99_us": int(m.group(5)), "worst_us": int(m.group(6)),
+            })
+            continue
+        m = JIT_CACHE_RE.match(line)
+        if m:
+            tag = m.group(1)
+            jit_cache[tag] = {
+                "lookups": int(m.group(2)), "hit_pct": int(m.group(3)),
+                "coldmiss": int(m.group(4)), "collmiss": int(m.group(5)),
+                "reg": int(m.group(6)), "evict": int(m.group(7)),
+                "evictlife_avg": int(m.group(8)), "flush": int(m.group(9)),
+                "arena_used": int(m.group(10)), "arena_cap": int(m.group(11)),
+                "arena_pct": int(m.group(12)),
+                "arenapeak": int(m.group(13)), "arenapeak_pct": int(m.group(14)),
+            }
+            continue
+        m = JIT_CACHE_NOTE_RE.match(line)
+        if m:
+            jit_notes.append((m.group(1), m.group(2), m.group(3)))
+            continue
+        if not CSV_ROW_RE.match(line):
+            continue                                  # foreign profile line (jit probes etc)
+        parts = line.split(",")
+        if not zone_names or len(parts) not in (2 + 2 * len(zone_names), 3 + 6 * len(zone_names)):
+            continue
+        try:
+            nums = [int(x) for x in parts]
+        except ValueError:
+            continue
+        frame, wall_us = nums[0], nums[1]
+        n = len(zone_names)
+        us = dict(zip(zone_names, nums[2:2 + n]))
+        hits = dict(zip(zone_names, nums[2 + n:2 + 2 * n]))
+        rows.append((frame, wall_us, us, hits))
     return zone_names or [], rows, frametimes, jit_cache, jit_notes
 
 
