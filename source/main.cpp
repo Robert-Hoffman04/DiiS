@@ -1879,6 +1879,8 @@ static void harness_poll_host()
 				const char *_a = _rx + 13;
 				while (*_a == ' ') _a++;
 				harness_frame_request(*_a ? _a : 0);
+			} else if (!strncmp(_rx, "sscheck", 7)) {
+				harness_sscheck_cmd(_rx + 7);
 			} else if (!strncmp(_rx, "movie", 5)) {
 				harness_input_movie_cmd(_rx + 5);
 			} else if (!strncmp(_rx, "rendermode", 10)) {
@@ -2305,6 +2307,9 @@ void DSExec(){
 
 		// §3.4 on-demand video readout (off unless frame_every set or requested).
 		harness_frame_tick(_hb);
+		// Savestate round-trip check (harness_sscheck.h), after the frame
+		// readout so a capture at the same frame shows the pre-check state.
+		harness_sscheck_tick(_hb);
 	}
 #endif
 

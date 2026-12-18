@@ -37,6 +37,9 @@
     #define HARNESS_CRASH 1     // exception handler + assertions (§3.6),
                                // and the JIT heap canary/minefield poll (§3.0)
   #endif
+  #ifndef HARNESS_NO_SSCHECK
+    #define HARNESS_SSCHECK 1   // PKT_CTRL "sscheck <frame>" savestate round-trip
+  #endif
   #ifndef HARNESS_NO_WATCHDOG
     #define HARNESS_WATCHDOG 1  // hang detection (§3.4)
   #endif
@@ -80,5 +83,10 @@
 // (§3.5): PKT_INPUT payloads drive the same tap/edge logic geckoinput uses.
 // Self-stubs without DIIS_HARNESS / with -DHARNESS_NO_INPUT.
 #include "harness_input.h"
+
+// In-memory savestate round-trip check (save A -> load A -> save B == A),
+// armed by PKT_CTRL "sscheck <frame>". Self-stubs without DIIS_HARNESS /
+// with -DHARNESS_NO_SSCHECK.
+#include "harness_sscheck.h"
 
 #endif // DIIS_HARNESS_H

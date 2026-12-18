@@ -129,7 +129,7 @@ if [ "$DO_PERF" = 1 ]; then
 		fi
 	done
 
-	while IFS='|' read -r id rom window label timeout state; do
+	while IFS='|' read -r id rom window label timeout state opts; do   # opts: sscheck.sh only
 		id="$(trim "${id:-}")"
 		[ -z "$id" ] && continue
 		case "$id" in \#*) continue ;; esac
