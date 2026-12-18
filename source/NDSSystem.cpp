@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <algorithm>
 #include <math.h>
+#include <malloc.h>
 #include <zlib.h>
 
 #include "common.h"
@@ -103,15 +104,42 @@ int TotalLagFrames;
 
 TSCalInfo TSCal;
 //----------------- VIRTUAL MEM ----------------------/
-// WAS (0x80000) // 512K
-#define TEMP_ROM_SIZE	(0x800) // 2K - This seems much faster with a smaller cache.  I think the overhead of a large fread is lagging!
-static CACHE_ALIGN u8* temp_vm_buffer = 0; // temp storage of game data
+// The DS card is streamed from the ROM file through one window buffer. A jump
+// (a card read that is not the next bytes of the window) reads TEMP_ROM_SIZE,
+// so scattered small reads stay cheap; each further miss that continues the
+// same stream doubles the read, up to TEMP_ROM_MAX. A continuing miss reads on
+// from where the file already is, with no seek: libfat walks a backward seek
+// from the file's first cluster, so the old fseek(0) + fseek(position) per 2 KB
+// cost a cluster-chain walk proportional to the ROM offset on every refill.
+// That made the SDK's CPU card-read loops (ROMCTRL poll + data port, j9m_io)
+// SD-bound during loads on hardware: Kirby's boot, Pokemon B2's 6 s load.
+#define TEMP_ROM_SIZE	(0x800)		// first read after a jump
+#define TEMP_ROM_MAX	(0x10000)	// read-ahead cap for a sequential stream
+static u8* temp_vm_buffer = 0; // temp storage of game data (TEMP_ROM_MAX bytes)
 static FILE* vmf = 0;
 static u32 last_address = 0;
 static int vmem_read = 0;
+static u32 vmem_chunk = TEMP_ROM_SIZE;	// size of the next read
+
+static void VMem_Fill(u32 keep)
+{
+	int err = 0;
+	int n;
+	while(((n=fread(temp_vm_buffer+keep,1,vmem_chunk-keep,vmf)) <=0))
+	{
+		if (keep) { n = 0; break; }	// end of file: the kept tail is still valid
+		if (err++ > 15) break;
+	}
+
+	if(err>15) exit(0);
+
+	vmem_read = (int)keep + n;
+}
+
 void Init_VMem()
 {
 	vmem_read = last_address = 0;
+	vmem_chunk = TEMP_ROM_SIZE;
 
 	if (vmf) 
 	{
@@ -122,14 +150,10 @@ void Init_VMem()
 	vmf = fopen(path.path.c_str(),"rb");
 	if (!vmf) exit(0);
 
-	if (!temp_vm_buffer) temp_vm_buffer = new u8[TEMP_ROM_SIZE];
+	if (!temp_vm_buffer) temp_vm_buffer = (u8*)memalign(32, TEMP_ROM_MAX);
 
 	// 1st read !
-	int err = 0;
-	while(((vmem_read=fread(temp_vm_buffer,1,TEMP_ROM_SIZE,vmf)) <=0))  if (err++ > 15) break;
-
-	if(err>15) exit(0);
-	
+	VMem_Fill(0);
 };
 
 void Free_VMem()
@@ -148,20 +172,30 @@ u8* MMU_CART_ROM(u32 position)
 		return &temp_vm_buffer[position-last_address];
 	}
 
-	if(fseek(vmf,0,SEEK_SET) == 0)  // to start
+	// The file is at last_address+vmem_read. A miss in the window's last 8 bytes
+	// (or right after it) continues the stream: keep that tail and read on.
+	const u32 end = last_address + (u32)vmem_read;
+	if (position >= last_address && position <= end && vmem_read > 0)
 	{
-		fseek(vmf,position,SEEK_SET);
+		const u32 keep = end - position;
+		memmove(temp_vm_buffer, temp_vm_buffer + (position - last_address), keep);
+		vmem_chunk = (vmem_chunk < TEMP_ROM_MAX) ? vmem_chunk * 2 : TEMP_ROM_MAX;
+		last_address = position;
+		VMem_Fill(keep);
+		return temp_vm_buffer;
+	}
 
-		int err = 0;
-		while(((vmem_read=fread(temp_vm_buffer,1,TEMP_ROM_SIZE,vmf)) <=0))  if (err++ > 15) break;
-
-		if(err>15) exit(0);
+	vmem_chunk = TEMP_ROM_SIZE;
+	if(fseek(vmf,position,SEEK_SET) == 0)
+	{
+		VMem_Fill(0);
 
 		last_address = position;
 	}else{
 		// only here for debugging...we're screwed at this point
 		printf("Error Seeking in VMEM!!!");
 		last_address = 0;
+		vmem_read = 0;
 	}
 
 	return temp_vm_buffer;
