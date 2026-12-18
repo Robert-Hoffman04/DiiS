@@ -1610,6 +1610,28 @@ static void emitMsrSpsr(JitTraceCtx& ctx, u32 op, bool immForm)
 	*cont = PPC_BNE((u32)((p - cont) * 4));
 }
 
+// Banked-register slots for emitMsrCpsrCtl()'s inline mode switch, indexed by
+// the 5-bit CPSR mode: bits 0..7 = byte offset of the mode's R13 slot (R14
+// follows it) from &cpu.R[0], bits 8..15 = offset of its SPSR slot (0: none,
+// USR/SYS). 0 = not handled inline (FIQ also banks R8-R12; invalid modes).
+#define JIT_BANK_OFS(r13, spsr) \
+	((u32)(offsetof(armcpu_t, r13) - offsetof(armcpu_t, R)) | \
+	 ((u32)(offsetof(armcpu_t, spsr) - offsetof(armcpu_t, R)) << 8))
+static const u32 s_jitModeBank[32] = {
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	/* 0x10 USR */ (u32)(offsetof(armcpu_t, R13_usr) - offsetof(armcpu_t, R)),
+	/* 0x11 FIQ */ 0,
+	/* 0x12 IRQ */ JIT_BANK_OFS(R13_irq, SPSR_irq),
+	/* 0x13 SVC */ JIT_BANK_OFS(R13_svc, SPSR_svc),
+	0, 0, 0,
+	/* 0x17 ABT */ JIT_BANK_OFS(R13_abt, SPSR_abt),
+	0, 0, 0,
+	/* 0x1B UND */ JIT_BANK_OFS(R13_und, SPSR_und),
+	0, 0, 0,
+	/* 0x1F SYS */ (u32)(offsetof(armcpu_t, R13_usr) - offsetof(armcpu_t, R)),
+};
+#undef JIT_BANK_OFS
+
 // MSR CPSR_<fields>, <Rm | #imm> with any field but flags-only (HeartGold's
 // OS_DisableInterrupts / OS_RestoreInterrupts `msr cpsr_c, rN` was ~half of
 // all ARM9 interpreter fallbacks). The common case -- a privileged mode, and
@@ -1619,8 +1641,14 @@ static void emitMsrSpsr(JitTraceCtx& ctx, u32 op, bool immForm)
 // jitInterpFallback()'s exit rule for this handler, so emulated timing is
 // unchanged from the fallback it replaces: back to the dispatcher if I went
 // 1 -> 0, or if the reschedule is new and the low byte did not change;
-// otherwise continue in-block. USR mode, a mode switch (banked registers) or
-// a T flip take the interpreter fallback at run time, out of line.
+// otherwise continue in-block. A mode switch between two non-FIQ modes (old
+// mode privileged, no T flip -- HeartGold's IRQ/SWI glue SYS <-> SVC, IRQ ->
+// SVC) does armcpu_switchMode()'s bank swap out of line, from the s_jitModeBank
+// table: pinned R13/R14 (r27/r28) and cpu.SPSR out to the old mode's slots,
+// the new mode's in, then rejoins the same-mode path (its trailing
+// changeCPSR() is the one the common path already issues). USR mode, FIQ or
+// an invalid mode on either side, or a T flip take the interpreter fallback
+// at run time, out of line.
 static void emitMsrCpsrCtl(JitTraceCtx& ctx, u32 op, bool immForm, u8 rm)
 {
 	ctx.ensureArena();
@@ -1630,24 +1658,29 @@ static void emitMsrCpsrCtl(JitTraceCtx& ctx, u32 op, bool immForm, u8 rm)
 	const u32 cyc    = ctx.cpu.cyclesForArm(op);
 
 	ctx.ensureFlagsLoaded();
+	// The swap path clobbers r8..r12 and the pinned R13/R14, so the operand
+	// must live elsewhere: r0 for an immediate or an R13/R14 source.
 	u8 src;
 	if (immForm) {
-		emitLoadImm32(p, PPC_R12, ror32(op & 0xFF, ((op >> 8) & 0xF) * 2));
-		src = PPC_R12;
+		emitLoadImm32(p, 0, ror32(op & 0xFF, ((op >> 8) & 0xF) * 2));
+		src = 0;
 	} else {
 		src = ctx.readReg(rm, lockedMask);
+		if (rm == 13 || rm == 14) { *p++ = PPC_OR(0, src, src); src = 0; }
 	}
-	u32* toSlow[2]; int nSlow = 0;
+	u32* toSlow[6]; u32 slowOp[6]; int nSlow = 0;
+	u32* toSwap = nullptr;
 	if (fields & 7) {
 		*p++ = PPC_RLWINM(PPC_R8, PPC_REG_FLAGS, 0, 27, 31);    // CPSR.mode
 		*p++ = PPC_CMPWI(0, PPC_R8, 0x10);                     // USR
-		toSlow[nSlow++] = p++;                                 // beq slow
+		slowOp[nSlow] = PPC_BEQ(0); toSlow[nSlow++] = p++;     // beq slow
 		if (fields & 1) {
 			*p++ = PPC_XOR(PPC_R8, src, PPC_REG_FLAGS);
 			*p++ = PPC_ANDI_(PPC_R8, PPC_R8, 0x3F);            // mode or T changes
-			toSlow[nSlow++] = p++;                             // bne slow
+			toSwap = p++;                                      // bne swap
 		}
 	}
+	u32* const resume = p;
 	*p++ = PPC_OR(PPC_R9, PPC_REG_FLAGS, PPC_REG_FLAGS);       // old CPSR
 	if (fields & 1) *p++ = PPC_RLWIMI(PPC_REG_FLAGS, src, 0, 24, 31);
 	if (fields & 2) *p++ = PPC_RLWIMI(PPC_REG_FLAGS, src, 0, 16, 23);
@@ -1682,9 +1715,44 @@ static void emitMsrCpsrCtl(JitTraceCtx& ctx, u32 op, bool immForm, u8 rm)
 	*p++ = PPC_ORI(PPC_R4, PPC_R4, next & 0xFFFF);
 	{ s32 o = (s32)((u8*)ctx.cache.linkerReturnAddress - (u8*)p); *p++ = PPC_B(o); }
 
+	if (toSwap) {
+		// ---- mode switch: armcpu_switchMode(cpu, src & 0x1F) ----
+		*toSwap = PPC_BNE((u32)((p - toSwap) * 4));
+		*p++ = PPC_ANDI_(PPC_R8, PPC_R8, 0x20);                // T flips
+		slowOp[nSlow] = PPC_BNE(0); toSlow[nSlow++] = p++;
+		emitLoadImm32(p, PPC_R10, (u32)(uintptr_t)s_jitModeBank);
+		*p++ = PPC_RLWINM(PPC_R9, PPC_REG_FLAGS, 2, 25, 29);   // old mode * 4
+		*p++ = PPC_LWZX(PPC_R9, PPC_R10, PPC_R9);
+		*p++ = PPC_RLWINM(PPC_R11, src, 2, 25, 29);            // new mode * 4
+		*p++ = PPC_LWZX(PPC_R11, PPC_R10, PPC_R11);
+		*p++ = PPC_CMPWI(0, PPC_R9, 0);
+		slowOp[nSlow] = PPC_BEQ(0); toSlow[nSlow++] = p++;     // old FIQ / invalid
+		*p++ = PPC_CMPWI(0, PPC_R11, 0);
+		slowOp[nSlow] = PPC_BEQ(0); toSlow[nSlow++] = p++;     // new FIQ / invalid
+		*p++ = PPC_LWZ(PPC_R10, 1, 80);                        // &cpu.R[0]
+		*p++ = PPC_RLWINM(PPC_R12, PPC_R9, 0, 24, 31);
+		*p++ = PPC_ADD(PPC_R12, PPC_R10, PPC_R12);
+		*p++ = PPC_STW(ctx.hostRegFor(13), PPC_R12, 0);        // old R13/R14 out
+		*p++ = PPC_STW(ctx.hostRegFor(14), PPC_R12, 4);
+		*p++ = PPC_RLWINM(PPC_R9, PPC_R9, 24, 24, 31) | 1;     // old SPSR slot
+		*p++ = PPC_BEQ(16);
+		*p++ = PPC_LWZ(PPC_R12, PPC_R10, 68);
+		*p++ = PPC_ADD(PPC_R9, PPC_R10, PPC_R9);
+		*p++ = PPC_STW(PPC_R12, PPC_R9, 0);
+		*p++ = PPC_RLWINM(PPC_R12, PPC_R11, 0, 24, 31);
+		*p++ = PPC_ADD(PPC_R12, PPC_R10, PPC_R12);
+		*p++ = PPC_LWZ(ctx.hostRegFor(13), PPC_R12, 0);        // new R13/R14 in
+		*p++ = PPC_LWZ(ctx.hostRegFor(14), PPC_R12, 4);
+		*p++ = PPC_RLWINM(PPC_R11, PPC_R11, 24, 24, 31) | 1;   // new SPSR slot
+		*p++ = PPC_BEQ(12);
+		*p++ = PPC_LWZX(PPC_R12, PPC_R10, PPC_R11);
+		*p++ = PPC_STW(PPC_R12, PPC_R10, 68);
+		{ s32 o = (s32)((u8*)resume - (u8*)p); *p++ = PPC_B(o); }
+	}
+
 	if (nSlow) {
 		for (int i = 0; i < nSlow; i++)
-			*toSlow[i] = (i == 0 ? PPC_BEQ(0) : PPC_BNE(0)) | (u32)((p - toSlow[i]) * 4);
+			*toSlow[i] = slowOp[i] | (u32)((p - toSlow[i]) * 4);
 		ctx.emitInterpFallback(op);
 		// The thunk added the handler's cycles to r3; the scanner also counts
 		// this instruction's cyclesForArm() in cyclesAccum -- drop one of them.
