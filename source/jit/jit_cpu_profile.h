@@ -74,8 +74,9 @@ struct JitCpuProfile {
 	u8   (*cyclesForArm)(u32 opcode);
 	// Task ph-arm7: exact interpreter cost of an immediate-offset LDR / LDRB
 	// (OP_LDR / OP_LDRB: MMU_aluMemAccessCycles(3, ea)) at a compile-time EA.
-	// Set on the DS ARM7 only (its timing depends on the address alone); null
-	// elsewhere, which keeps predicated literal loads on the interpreter.
+	// Set on the DS ARM7 and the ARM9 (their timing depends on the address
+	// alone); null on the GBA ARM7, which keeps predicated literal loads on the
+	// interpreter.
 	u32  (*litLoadCycles)(u32 ea, u32 size);
 
 	s32  isaLevel;     // 4 = ARMv4T (ARM7), 5 = ARMv5TE (ARM9)

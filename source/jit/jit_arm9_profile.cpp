@@ -27,6 +27,7 @@
 
 #include "../MMU.h"
 #include "../armcpu.h"
+#include "../MMU_timing.h"
 #include "jit_arm9_region.h"
 #include "jit_trace.h"      // JIT_YIELD_NUMBER
 #include "../perf_zones.h"
@@ -292,6 +293,16 @@ static u8 arm9_cyclesForArm(u32 op)
 	return 1;
 }
 
+// OP_LDR / OP_LDRB's own return for a literal-pool EA (main RAM or ITCM; the
+// emitter never folds a DTCM one). ARM9 data timing is a pure function of the
+// address and MMU.DTCMRegion in this build (no cache controller, no
+// non-sequential tracking), and a DTCM move flushes jitCacheArm9.
+static u32 arm9_litLoadCycles(u32 ea, u32 size)
+{
+	return size == 1 ? MMU_aluMemAccessCycles<ARMCPU_ARM9, 8,  MMU_AD_READ>(3, ea)
+	                 : MMU_aluMemAccessCycles<ARMCPU_ARM9, 32, MMU_AD_READ>(3, ea);
+}
+
 static JitCpuProfile s_arm9Profile;
 
 JitCpuProfile* jitBuildArm9Profile()
@@ -311,6 +322,7 @@ JitCpuProfile* jitBuildArm9Profile()
 	s_arm9Profile.canEnterArm    = arm9_canEnterArm;
 	s_arm9Profile.cyclesForThumb = arm9_cyclesForThumb;
 	s_arm9Profile.cyclesForArm   = arm9_cyclesForArm;
+	s_arm9Profile.litLoadCycles  = arm9_litLoadCycles;
 
 	s_arm9Profile.isaLevel    = 5;                          // ARMv5TE
 	// ARM9 executes from ITCM (mirrored over 0x00000000..0x01FFFFFF: bank 0x00

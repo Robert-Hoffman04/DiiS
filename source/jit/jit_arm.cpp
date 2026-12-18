@@ -1050,10 +1050,10 @@ void emitSingleDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 #endif
 		const bool litFold = L && rd != 15 && !inDtcm && (litMain || litItcm || litEram || litSwram);
 		// Task ph-arm7: a predicated literal load (the ARM7 IRQ code's
-		// LDREQ/LDRNE rX,[pc,#imm]) folds too when the profile gives its exact
-		// interpreter cost: 1 when the condition fails (counted statically), the
-		// OP_LDR/OP_LDRB return when it passes (the rest added to r3 inside the
-		// guarded body). Without it, the interpreter fallback as before.
+		// LDREQ/LDRNE rX,[pc,#imm], SM64's ARM9 game code) folds too when the
+		// profile gives its exact interpreter cost: 1 when the condition fails
+		// (counted statically), the OP_LDR/OP_LDRB return when it passes (the
+		// rest added to r3 inside the guarded body). Without it, the interpreter fallback as before.
 #if !defined(JIT_NO_ARM7_PRED_LIT)
 		const bool predFold = predicated && litFold && ctx.cpu.litLoadCycles != nullptr;
 #else
