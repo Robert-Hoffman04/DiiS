@@ -56,8 +56,9 @@
  *        data-processing writing Rd == 15 (MOV pc,lr / ADD pc,pc,rN -- a plain
  *        ARM-mode jump to the ALU result, no mask, no mode switch, matching
  *        OP_xxx's next_instruction = result path). Both block terminators.
- *        S-form data-proc -> pc (SPSR restore) and any predicated PC write end
- *        the trace.
+ *        S-form data-proc -> pc (SPSR restore) and predicated PC writes ended
+ *        the trace here; later phases compile SUBS/MOVS pc,lr, LDMcc{pc},
+ *        LDRcc pc and predicated non-S ALU pc writes (jump tables) natively.
  *   B6b - data-processing with a register operand2 shifted by a register
  *        (LSL/LSR/ASR/ROR by Rs&0xFF, bit4 == 1 && bit7 == 0). Runtime amount,
  *        so the shifter carry needs runtime branches; the value/carry edges at
@@ -1017,8 +1018,8 @@ void emitSingleDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 		// lands in main RAM. Fold the host address into an immediate and emit one
 		// lwbrx / lhbrx / lbzx straight into Rd's cached host register -- no
 		// memory prologue, no slowRead C call, no reg-cache flush, no runtime
-		// region guard (the region is known now). ARM7 only: mainMemBase is 0 on
-		// the ARM9, whose CP15-relocatable TCM windows overlay this range.
+		// region guard (the region is known now). Both CPUs: the ARM9 profile also
+		// sets mainMemBase; its CP15-relocatable TCM windows are checked below.
 		// Compile-time EA: main RAM, or (ARM9) ITCM -- the ITCM IRQ stub's literal
 		// pool. Not when the ARM9 DTCM window overlays the address (it has
 		// priority in _MMU_read*<ARM9>; its base is baked, any move flushes).
