@@ -993,54 +993,97 @@ static void savestate_WriteChunk(EMUFILE* os, int type, void (*saveproc)(EMUFILE
 
 static void writechunks(EMUFILE* os);
 
+// Write-only EMUFILE that stores nothing and only tracks position/length: a dry
+// writechunks() pass through it gives the exact uncompressed state size.
+class EMUFILE_SIZER : public EMUFILE {
+	s32 pos, len;
+public:
+	EMUFILE_SIZER() : pos(0), len(0) { }
+	virtual FILE *get_fp() { return NULL; }
+	virtual int fprintf(const char *format, ...) {
+		va_list ap;
+		va_start(ap, format);
+		int n = vsnprintf(NULL, 0, format, ap);
+		va_end(ap);
+		if(n > 0) fwrite(NULL, n);
+		return n;
+	}
+	virtual int fgetc() { return EOF; }
+	virtual int fputc(int c) { fwrite(NULL, 1); return c; }
+	virtual size_t _fread(const void *ptr, size_t bytes) { failbit = true; return 0; }
+	virtual void fwrite(const void *ptr, size_t bytes) { pos += bytes; len = std::max(pos, len); }
+	virtual int fseek(int offset, int origin) {
+		switch(origin) {
+			case SEEK_SET: pos = offset; break;
+			case SEEK_CUR: pos += offset; break;
+			case SEEK_END: pos = len + offset; break;
+			default: assert(false);
+		}
+		return 0;
+	}
+	virtual int ftell() { return pos; }
+	virtual int size() { return len; }
+};
+
 bool savestate_save(EMUFILE* outstream, int compressionLevel)
 {
 	#ifndef HAVE_LIBZ
 	compressionLevel = Z_NO_COMPRESSION;
 	#endif
 
-	EMUFILE_MEMORY ms;
-	EMUFILE* os;
-	
 	SSTRACE("savestate_save(EMUFILE*): enter, compressionLevel=%d", compressionLevel);
-	if(compressionLevel != Z_NO_COMPRESSION)
+	if(compressionLevel == Z_NO_COMPRESSION)
 	{
-		//generate the savestate in memory first
-		os = (EMUFILE*)&ms;
-		writechunks(os);
+		outstream->fseek(32,SEEK_SET); //skip the header
+		writechunks(outstream);
+		u32 len = outstream->ftell(); // includes the header, as savestate_load() expects
+		outstream->fseek(0,SEEK_SET);
+		outstream->fwrite(magic,16);
+		write32le(SAVESTATE_VERSION,outstream);
+		write32le(EMU_DESMUME_VERSION_NUMERIC(),outstream); //desmume version
+		write32le(len,outstream); //uncompressed length
+		write32le(0xFFFFFFFF,outstream); //compressed length (-1: not compressed)
+		SSTRACE("savestate_save(EMUFILE*): uncompressed, len=%u", (unsigned)len);
+		return true;
 	}
-	else
-	{
-		os = outstream;
-		os->fseek(32,SEEK_SET); //skip the header
-		writechunks(os);
+
+#ifdef HAVE_LIBZ
+	// Build the uncompressed image in one exactly-sized buffer and deflate it to
+	// outstream in small chunks. Letting the buffer grow by doubling (4 MB -> 8 MB
+	// live at once) and then compress2()-ing into a second full-size buffer peaked
+	// at ~14 MB for a 6.3 MB GBA-mode state: with a 16 MB GBA ROM loaded, the Wii
+	// heap ran out and the failed allocation (-fno-exceptions) hung the save. The
+	// dry sizing pass writes nothing; peak is now the image plus zlib's ~300 KB.
+	EMUFILE_SIZER sizer;
+	writechunks(&sizer);
+	u32 len = sizer.size();
+	SSTRACE("savestate_save(EMUFILE*): sized len=%u", (unsigned)len);
+
+	EMUFILE_MEMORY ms(len);
+	writechunks(&ms);
+	if((u32)ms.size() != len) {
+		SSTRACE("savestate_save(EMUFILE*): size mismatch %u vs %u", (unsigned)ms.size(), (unsigned)len);
+		len = ms.size();
 	}
-	SSTRACE("savestate_save(EMUFILE*): writechunks() returned");
 
-	//save the length of the file
-	u32 len = os->ftell();
-	SSTRACE("savestate_save(EMUFILE*): len=%u", (unsigned)len);
-
-	u32 comprlen = 0xFFFFFFFF;
-	u8* cbuf = 0;
-
-	//compress the data
-	int error = Z_OK;
-	if(compressionLevel != Z_NO_COMPRESSION)
-	{
-		cbuf = ms.buf();
-		uLongf comprlen2;
-		//worst case compression.
-		//zlib says "0.1% larger than sourceLen plus 12 bytes"
-		comprlen = (len>>9)+12 + len;
-		SSTRACE("savestate_save(EMUFILE*): before compress2, worst-case=%u", (unsigned)comprlen);
-		cbuf = new u8[comprlen];
-		// Workaround to make it compile under linux 64bit
-		comprlen2 = comprlen;
-		error = compress2(cbuf,&comprlen2,ms.buf(),len,compressionLevel);
-		comprlen = (u32)comprlen2;
-		SSTRACE("savestate_save(EMUFILE*): after compress2, err=%d comprlen=%u", error, (unsigned)comprlen);
-	}
+	z_stream zs;
+	memset(&zs, 0, sizeof zs);
+	if(deflateInit(&zs, compressionLevel) != Z_OK) return false;
+	std::vector<u8> chunk(16 * 1024);
+	zs.next_in = ms.buf();
+	zs.avail_in = len;
+	outstream->fseek(32,SEEK_SET); //skip the header
+	int error;
+	do {
+		zs.next_out = &chunk[0];
+		zs.avail_out = chunk.size();
+		error = deflate(&zs, Z_FINISH);
+		outstream->fwrite(&chunk[0], chunk.size() - zs.avail_out);
+	} while(error == Z_OK || (error == Z_BUF_ERROR && zs.avail_out == 0));
+	u32 comprlen = zs.total_out;
+	deflateEnd(&zs);
+	SSTRACE("savestate_save(EMUFILE*): deflate err=%d comprlen=%u", error, (unsigned)comprlen);
+	if(error != Z_STREAM_END) return false;
 
 	//dump the header
 	outstream->fseek(0,SEEK_SET);
@@ -1048,18 +1091,12 @@ bool savestate_save(EMUFILE* outstream, int compressionLevel)
 	write32le(SAVESTATE_VERSION,outstream);
 	write32le(EMU_DESMUME_VERSION_NUMERIC(),outstream); //desmume version
 	write32le(len,outstream); //uncompressed length
-	write32le(comprlen,outstream); //compressed length (-1 if it is not compressed)
-
-	if(compressionLevel != Z_NO_COMPRESSION)
-	{
-		SSTRACE("savestate_save(EMUFILE*): before final fwrite of %u bytes", comprlen==(u32)-1?len:comprlen);
-		outstream->fwrite((char*)cbuf,comprlen==(u32)-1?len:comprlen);
-		SSTRACE("savestate_save(EMUFILE*): after final fwrite");
-		delete[] cbuf;
-	}
-
-	SSTRACE("savestate_save(EMUFILE*): returning %d", error == Z_OK);
-	return error == Z_OK;
+	write32le(comprlen,outstream); //compressed length
+	outstream->fseek(32+comprlen,SEEK_SET);
+	return true;
+#else
+	return false;
+#endif
 }
 
 bool savestate_save (const char *file_name)
