@@ -548,12 +548,29 @@ static void emitExceptionReturn(JitTraceCtx& ctx, u32 op)
 	ctx.emitStaticExit(ctx.currentPC + 4, ctx.instrCount + 1, 0);
 }
 
+// Shared tail of emitDataProcToPc() after its exit is emitted. Unpredicated:
+// the block ends here. Predicated (guard set): aim the cond skip past the exit
+// and keep compiling; the caller's per-instruction add then charges the
+// interpreter's cond-false cost (1), not the PC-write path's.
+static void endDataProcToPc(JitTraceCtx& ctx, u32 op, u32* guard)
+{
+	if (guard) {
+		ctx.patchCondSkip(guard);
+		ctx.cyclesAccum += 1u - ctx.cpu.cyclesForArm(op);
+		return;
+	}
+	ctx.instrCount++;
+	ctx.currentPC += 4;
+	ctx.endBlock = true;
+	ctx.blockTerminatedEarly = true;
+}
+
 // ------------------------------------------------- data-processing -> PC (B7c)
 // A non-S data-processing op with Rd == 15: OP_xxx's `next_instruction = result`
 // path -- a plain ARM-mode jump to the ALU result, with NO word-align and NO
 // mode switch (unlike LDR pc / BX). With S (the SPSR -> CPSR exception return)
-// the same operand2 paths feed emitExceptionReturn() instead; any predicated
-// form bails at the dispatch site. Covers `MOV pc,lr`,
+// the same operand2 paths feed emitExceptionReturn() instead; a predicated
+// S-form bails at the dispatch site. Covers `MOV pc,lr`,
 // `ADD pc,pc,rN` jump tables and the like -- a real block-length win in
 // function-return-heavy ARM code. Block terminator.
 //
@@ -565,7 +582,13 @@ static void emitExceptionReturn(JitTraceCtx& ctx, u32 op)
 // survive emitOp2's R8/R11/R12 scratch use) instead of trying to "read" a
 // live PC guest register. Rm is still a runtime value (the table index), so
 // this is still a dynamic exit, not a static one.
-void emitDataProcToPc(JitTraceCtx& ctx, u32 op, bool S)
+//
+// Predicated non-S form (the ARM7 `ADDLS pc,pc,rX,lsl #2` jump table): the
+// exit goes inside the cond skip and the block keeps compiling on the
+// cond-false path, like a predicated LDRcc pc. No ISA split here (no
+// interworking on either ISA level), so the one exit path covers ARM7 and
+// ARM9. Every refusal happens before emitCondSkip().
+void emitDataProcToPc(JitTraceCtx& ctx, u32 op, bool S, u8 cond = COND_AL)
 {
 	const bool immForm   = (op >> 25) & 1;
 	const u8   aluOp     = (op >> 21) & 0xF;
@@ -589,27 +612,29 @@ void emitDataProcToPc(JitTraceCtx& ctx, u32 op, bool S)
 
 	const u32 rot = ((op >> 8) & 0xF) * 2;
 	const u32 k   = ror32(op & 0xFF, rot);
+	const bool predicated = (cond != COND_AL);
+	if (predicated && S) { ctx.endBlock = true; return; }
+	const bool staticTarget = !S && immForm && (aluOp == 13 || aluOp == 15 ||
+	                                            (rn == 15 && (aluOp == 2 || aluOp == 4)));
+	if (!staticTarget && immForm && rn == 15 && !ignoresRn) { ctx.endBlock = true; return; }
 
 	ctx.ensureArena();
 	u32 lockedMask = 0;
 
+	u32* guard = predicated ? ctx.emitCondSkip(cond) : nullptr;
+
 	// compile-time-constant target (MOV/MVN #imm, ADD/SUB pc,#imm) -> static
 	// exit so the block can chain to the successor.
-	if (!S && immForm && (aluOp == 13 || aluOp == 15 ||
-	                      (rn == 15 && (aluOp == 2 || aluOp == 4)))) {
+	if (staticTarget) {
 		u32 val;
 		if      (aluOp == 13) val = k;
 		else if (aluOp == 15) val = ~k;
 		else if (aluOp == 4)  val = ctx.currentPC + 8 + k;
 		else                  val = ctx.currentPC + 8 - k;
 		ctx.emitStaticExit(val, ctx.instrCount + 1, 3);         // OP_xxx(_,3)
-		ctx.instrCount++;
-		ctx.currentPC += 4;
-		ctx.endBlock = true;
-		ctx.blockTerminatedEarly = true;
+		endDataProcToPc(ctx, op, guard);
 		return;
 	}
-	if (immForm && rn == 15 && !ignoresRn) { ctx.endBlock = true; return; }
 
 	u8 hRm = 0;
 	if (!immForm)   hRm = ctx.readReg(rm, lockedMask);
@@ -637,10 +662,7 @@ void emitDataProcToPc(JitTraceCtx& ctx, u32 op, bool S)
 	// (no mask, no T change: stays ARM)
 	if (S) emitExceptionReturn(ctx, op);
 	else ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, ctx.cpu.cyclesForArm(op), /*targetThumb=*/false);
-	ctx.instrCount++;
-	ctx.currentPC += 4;
-	ctx.endBlock = true;
-	ctx.blockTerminatedEarly = true;
+	endDataProcToPc(ctx, op, guard);
 }
 
 // --------------------------------------------------------- data-processing
@@ -663,13 +685,13 @@ void emitDataProc(JitTraceCtx& ctx, u32 op, u8 cond)
 
 	if (testOnly && !S)  { ctx.endBlock = true; return; }   // MRS/MSR reg/imm -> B6
 	if (rd == 15) {
-		// ARMv5 PC write. A predicated PC write is a conditional-branch shape
-		// (deferred). The plain non-S form is a straight ARM-mode jump to the
-		// ALU result (B7c); the S-form (MOVS/SUBS pc,...) also restores CPSR
-		// from SPSR -- an exception return (emitExceptionReturn()). TST/TEQ/
-		// CMP/CMN with Rd == 15 write no register: interpreter.
-		if (predicated || (S && testOnly)) { ctx.endBlock = true; return; }
-		emitDataProcToPc(ctx, op, S);
+		// PC write. The plain non-S form is a straight ARM-mode jump to the
+		// ALU result (B7c), predicated or not (a predicated one exits on the
+		// taken path only); the S-form (MOVS/SUBS pc,...) also restores CPSR
+		// from SPSR -- an exception return (emitExceptionReturn()), AL only.
+		// TST/TEQ/CMP/CMN with Rd == 15 write no register: interpreter.
+		if ((predicated && S) || (S && testOnly)) { ctx.endBlock = true; return; }
+		emitDataProcToPc(ctx, op, S, cond);
 		return;
 	}
 
