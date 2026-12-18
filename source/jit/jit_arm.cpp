@@ -36,7 +36,8 @@
  *        shape as LDM{pc}); SWP / SWPB (ordered load+store at [Rn], word form
  *        rotates); MRS Rd,CPSR (= the packed flags word); MSR CPSR/SPSR (a
  *        CPSR mode switch, T flip or USR-mode control write takes the
- *        interpreter fallback at run time). Coprocessor, SWI and BKPT end the
+ *        interpreter fallback at run time). Coprocessor and BKPT end the trace;
+ *        ARM7 HLE SWIs compile in place (jitEmitArm7Swi), other SWIs end the
  *        trace. cond == AL only.
  *   B7  - ARMv5TE delta, part 1: CLZ (cntlzw), BLX immediate (NV-space, always
  *        ARM->THUMB), PLD (hint, no-op), LDRD / STRD (register pair, two word
@@ -75,6 +76,7 @@
 #include "../NDSSystem.h"
 #include "../cp15.h"
 #include "../armcpu.h"
+#include "../bios.h"
 
 // §16 predicated-branch coverage counters (defined in jit_exec.cpp). Declared at
 // file scope so the reference from the anonymous-namespace emitter below resolves
@@ -2419,6 +2421,76 @@ static void emitWaitForIrq(JitTraceCtx& ctx)
 	*done = PPC_B((u32)((p - done) * 4));
 }
 
+// ARM7 SWI under the built-in HLE BIOS (swi_tab == ARM7_swi_tab; the ARM7's
+// intVector is always 0, so OP_SWI(_THUMB) never takes the exception path):
+// the hot ones compiled in place instead of through the interpreter fallback.
+// The HLE handler returns 1 for all of them and OP_SWI adds 3 (cost 4).
+//   0x1A/0x1B/0x1C  R0 = table[R0] (getSineTab / getPitchTab / getVolumeTab);
+//                   an out-of-range index takes the fallback, which leaves R0
+//                   and prints, exactly as before.
+//   0x06 Halt       wait4IRQ(): first run sets waitIRQ and wirq and repeats the
+//                   SWI; the re-run after the wake-up IRQ (waitIRQ cleared,
+//                   wirq still set) clears wirq and falls through. The halting
+//                   paths exit to the dispatcher with PC = the SWI, as
+//                   jitInterpFallback() does whenever waitIRQ is set.
+// Returns false for anything else (the caller refuses it -> fallback).
+bool jitEmitArm7Swi(JitTraceCtx& ctx, u32 opcode, u32 swinum)
+{
+	if (ctx.cpu.isaLevel >= 5 || NDS_ARM7.swi_tab != ARM7_swi_tab || swinum >= 0x20) return false;
+	u32 n = 0, sz = 0;
+	const void* tab = (swinum == 0x06) ? nullptr : bios_arm7SwiTable(swinum, &n, &sz);
+	if (swinum != 0x06 && !tab) return false;
+
+	ctx.ensureArena();
+	u32*& p = ctx.emitPtr;
+	const u32 cost = 4;
+	if (tab) {
+		u32 lockedMask = 0;
+		const u8 hR0 = ctx.writeReg(0, false, lockedMask);
+		*p++ = PPC_CMPLI(0, hR0, n);
+		u32* slow = p++;                                     // bge: out of range
+		emitLoadImm32(p, PPC_R12, (u32)(uintptr_t)tab);
+		if (sz == 2) {
+			*p++ = PPC_RLWINM(PPC_R11, hR0, 1, 0, 30);
+			*p++ = PPC_LHZX(hR0, PPC_R12, PPC_R11);
+		} else {
+			*p++ = PPC_LBZX(hR0, PPC_R12, hR0);
+		}
+		u32* done = p++;
+		*slow = PPC_BGE((u32)((p - slow) * 4));
+		ctx.emitInterpFallback(opcode);                      // never exits (PC unchanged)
+		*p++ = PPC_ADDI(PPC_R3, PPC_R3, -(s32)cost);         // its 4 cycles are in cyclesAccum below
+		*done = PPC_B((u32)((p - done) * 4));
+	} else {
+		const u32 wa = (u32)(uintptr_t)&NDS_ARM7.waitIRQ;
+		const s32 dWirq = (s32)(offsetof(armcpu_t, wirq) - offsetof(armcpu_t, waitIRQ));
+		emitLoadImm32(p, PPC_R10, wa);
+		*p++ = PPC_LWZ(PPC_R11, PPC_R10, dWirq);
+		*p++ = PPC_CMPWI(0, PPC_R11, 0);
+		u32* first = p++;                                    // beq: first run
+		*p++ = PPC_LWZ(PPC_R12, PPC_R10, 0);                 // waitIRQ
+		*p++ = PPC_CMPWI(0, PPC_R12, 0);
+		u32* wait = p++;                                     // bne: still halted, repeat
+		*p++ = PPC_STW(PPC_R12, PPC_R10, dWirq);             // woken: wirq = 0
+		u32* done = p++;                                     // b: fall through
+
+		*first = PPC_BEQ((u32)((p - first) * 4));
+		*p++ = PPC_LI(PPC_R12, 1);
+		*p++ = PPC_STW(PPC_R12, PPC_R10, 0);                 // waitIRQ = 1
+		*p++ = PPC_STW(PPC_R12, PPC_R10, dWirq);             // wirq = 1
+		*wait = PPC_BNE((u32)((p - wait) * 4));
+		ctx.emitAddCycles(ctx.cyclesAccum + cost);
+		ctx.emitResultMetadata(ctx.instrCount + 1, 0);
+		emitLoadImm32(p, PPC_R4, ctx.currentPC);
+		{ s32 o = (s32)((u8*)ctx.cache.linkerReturnAddress - (u8*)p); *p++ = PPC_B(o); }
+
+		*done = PPC_B((u32)((p - done) * 4));
+	}
+	// the scanner adds the profile's per-opcode cost after this returns
+	ctx.cyclesAccum += cost - (ctx.thumbMode ? ctx.cpu.cyclesForThumb((u16)opcode) : ctx.cpu.cyclesForArm(opcode));
+	return true;
+}
+
 void jitArmEmitOne(JitTraceCtx& ctx, u32 op)
 {
 	const u8 cond = (u8)(op >> 28);
@@ -2557,6 +2629,10 @@ void jitArmEmitOne(JitTraceCtx& ctx, u32 op)
 		emitBlockDataTransfer(ctx, op, cond);
 		return;
 	}
+
+	// SWI (ARM7, cond == AL): jitEmitArm7Swi()
+	if ((op & 0x0F000000u) == 0x0F000000u && cond == COND_AL && jitEmitArm7Swi(ctx, op, (op >> 16) & 0xFF))
+		return;
 
 	ctx.endBlock = true;   // everything else -> interpreter (later B-groups)
 }

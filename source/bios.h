@@ -25,6 +25,7 @@
 
 extern u32 (* ARM9_swi_tab[32])();
 extern u32 (* ARM7_swi_tab[32])();
+const void* bios_arm7SwiTable(u32 swinum, u32* count, u32* size);
 
 #endif
  

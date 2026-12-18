@@ -212,6 +212,7 @@
 #define PPC_LWBRX(rD, rA, rB)			((31 << 26) | ((rD) << 21) | ((rA) << 16) | ((rB) << 11) | (534 << 1)) // Load Word Byte-Reverse
 #define PPC_LHBRX(rD, rA, rB)			((31 << 26) | ((rD) << 21) | ((rA) << 16) | ((rB) << 11) | (790 << 1)) // Load Halfword Byte-Reverse
 #define PPC_LBZX(rD, rA, rB)			((31 << 26) | ((rD) << 21) | ((rA) << 16) | ((rB) << 11) | (87 << 1))  // Load Byte Zero
+#define PPC_LHZX(rD, rA, rB)			((31 << 26) | ((rD) << 21) | ((rA) << 16) | ((rB) << 11) | (279 << 1)) // Load Halfword Zero (host order)
 
 #define PPC_STWBRX(rS, rA, rB)          ((31 << 26) | ((rS) << 21) | ((rA) << 16) | ((rB) << 11) | (662 << 1)) // Store Word Byte-Reverse
 #define PPC_STHBRX(rS, rA, rB)          ((31 << 26) | ((rS) << 21) | ((rA) << 16) | ((rB) << 11) | (918 << 1)) // Store Halfword Byte-Reverse

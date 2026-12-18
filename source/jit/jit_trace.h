@@ -654,6 +654,7 @@ void jitCodeStatsOnFlush(const JITCache* cache);    // jit_cache.cpp flushCache
 void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode);   // jit_thumb.cpp
 void jitThumbEmitCmpFlags(JitTraceCtx& ctx, u16 cmpOpcode);        // jit_thumb.cpp (CMP+Bcc fusion)
 void jitArmEmitOne(JitTraceCtx& ctx, u32 opcode);     // jit_arm.cpp
+bool jitEmitArm7Swi(JitTraceCtx& ctx, u32 opcode, u32 swinum);   // jit_arm.cpp (HLE SWI)
 
 BasicBlock* jitCompileTrace(u32 startPC, JITCache& cache, const JitCpuProfile& cpu, bool thumb);
 

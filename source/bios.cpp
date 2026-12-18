@@ -1130,6 +1130,19 @@ TEMPLATE static u32 getBootProcs()
 	return 1;
 }
 
+// The ARM7 lookup-table SWIs (0x1A GetSineTable, 0x1B GetPitchTable, 0x1C
+// GetVolumeTable), for the JIT's inline form of them (jitEmitArm7Swi(),
+// jit_arm.cpp): the table, its entry count and entry size in bytes.
+const void* bios_arm7SwiTable(u32 swinum, u32* count, u32* size)
+{
+	switch (swinum) {
+	case 0x1A: *count = ARRAY_SIZE(getsinetbl);  *size = 2; return getsinetbl;
+	case 0x1B: *count = ARRAY_SIZE(getpitchtbl); *size = 2; return getpitchtbl;
+	case 0x1C: *count = ARRAY_SIZE(getvoltbl);   *size = 1; return getvoltbl;
+	}
+	return 0;
+}
+
 u32 (* ARM9_swi_tab[32])()={
          bios_nop<ARMCPU_ARM9>,             // 0x00
          bios_nop<ARMCPU_ARM9>,             // 0x01

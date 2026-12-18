@@ -748,7 +748,10 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 
 	// ================================================ F16 : conditional branch
 	case 26: case 27: {
-		if ((opcode & 0x0F00) == 0x0F00) { ctx.endBlock = true; break; }  // SWI
+		if ((opcode & 0x0F00) == 0x0F00) {                                // SWI
+			if (!jitEmitArm7Swi(ctx, opcode, opcode & 0xFF)) ctx.endBlock = true;
+			break;
+		}
 
 		const u8 cond = (opcode >> 8) & 0x0F;
 		const s8 off8 = (s8)(opcode & 0xFF);
