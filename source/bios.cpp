@@ -432,6 +432,10 @@ TEMPLATE static u32 fastCopy()
      return 1;
 }
 
+// DS 0x12/0x13/0x15 are the ReadByCallback variants: R0 is passed to the guest's
+// open/get8/get16/get32/close callbacks (struct at R2, param R3), not read as memory.
+// HLE can't call back into guest code mid-SWI, so R0 is treated as a plain source
+// address; right for games whose callbacks just read memory at R0.
 TEMPLATE static u32 LZ77UnCompVram()
 {
   int i1, i2;
@@ -701,7 +705,7 @@ TEMPLATE static u32 UnCompHuffman()
   int byteCount, byteShift, len, pos;
   int writeData;
 
-  source = cpu->R[0];
+  source = cpu->R[0] & ~3;
   dest = cpu->R[1];
 
   header = _MMU_read32<PROCNUM>(source);
@@ -917,13 +921,13 @@ TEMPLATE static u32 BitUnPack()
 TEMPLATE static u32 Diff8bitUnFilterWram()
 {
   u32 source,dest,header;
-  u8 data,diff;
+  u8 data;
   int len;
 
-  source = cpu->R[0];
+  source = cpu->R[0] & ~3;
   dest = cpu->R[1];
 
-  header = _MMU_read08<PROCNUM>(source);
+  header = _MMU_read32<PROCNUM>(source);
   source += 4;
 
   //INFO("swi diff8bitunfilterwram\n");
@@ -934,13 +938,9 @@ TEMPLATE static u32 Diff8bitUnFilterWram()
 
   len = header >> 8;
 
-  data = _MMU_read08<PROCNUM>(source++);
-  _MMU_write08<PROCNUM>(dest++, data);
-  len--;
-  
+  data = 0;
   while(len > 0) {
-    diff = _MMU_read08<PROCNUM>(source++);
-    data += diff;
+    data += _MMU_read08<PROCNUM>(source++);
     _MMU_write08<PROCNUM>(dest++, data);
     len--;
   }
@@ -953,12 +953,12 @@ TEMPLATE static u32 Diff16bitUnFilter()
   u16 data;
   int len;
 
-  source = cpu->R[0];
+  source = cpu->R[0] & ~3;
   dest = cpu->R[1];
 
   //INFO("swi diff16bitunfilter\n");
 
-  header = _MMU_read08<PROCNUM>(source);
+  header = _MMU_read32<PROCNUM>(source);
   source += 4;
 
   if(((source & 0xe000000) == 0) ||
@@ -967,16 +967,10 @@ TEMPLATE static u32 Diff16bitUnFilter()
   
   len = header >> 8;
 
-  data = _MMU_read16<PROCNUM>(source);
-  source += 2;
-  _MMU_write16<PROCNUM>(dest, data);
-  dest += 2;
-  len -= 2;
-  
-  while(len >= 2) {
-    u16 diff = _MMU_read16<PROCNUM>(source);
+  data = 0;
+  while(len > 0) {
+    data += _MMU_read16<PROCNUM>(source);
     source += 2;
-    data += diff;
     _MMU_write16<PROCNUM>(dest, data);
     dest += 2;
     len -= 2;

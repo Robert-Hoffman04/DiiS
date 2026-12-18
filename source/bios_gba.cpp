@@ -606,7 +606,7 @@ static u32 gba_HuffUnComp()
 	int byteCount, byteShift, len, pos;
 	int writeData;
 
-	source = cpu->R[0];
+	source = cpu->R[0] & ~3;
 	dest = cpu->R[1];
 
 	header = _MMU_read32<ARMCPU_ARM7>(source);
@@ -850,71 +850,80 @@ static u32 gba_RLUnCompWram()
 }
 
 // ----------------------------------------------------------------------
-// 0x16 Diff8bitUnFilterWram / 0x18 Diff16bitUnFilter
-// (0x17 Diff8bitUnFilterVram left as a documented no-op -- bios.cpp's own
-// DS implementation already skips this exact variant too.)
+// 0x16 Diff8bitUnFilterWram / 0x17 Diff8bitUnFilterVram / 0x18 Diff16bitUnFilter
+// Source &~3, 32-bit header, deltas from 0 (mGBA _unFilter). The VRAM variant
+// pairs bytes into 16-bit stores; an odd length writes one extra halfword.
 // ----------------------------------------------------------------------
-static u32 gba_Diff8bitUnFilterWram()
+static bool gba_UnFilterHeader(u32 &source, int &len)
 {
-	u32 source, dest, header;
-	u8 data, diff;
-	int len;
-
-	source = cpu->R[0];
-	dest = cpu->R[1];
-
-	header = _MMU_read08<ARMCPU_ARM7>(source);
+	source = cpu->R[0] & ~3;
+	u32 header = _MMU_read32<ARMCPU_ARM7>(source);
 	source += 4;
 
 	if (((source & 0xe000000) == 0) ||
 		((source + ((header >> 8) & 0x1fffff)) & 0xe000000) == 0)
-		return 0;
+		return false;
 
 	len = header >> 8;
+	return true;
+}
 
-	data = _MMU_read08<ARMCPU_ARM7>(source++);
-	_MMU_write08<ARMCPU_ARM7>(dest++, data);
-	len--;
+static u32 gba_Diff8bitUnFilterWram()
+{
+	u32 source, dest = cpu->R[1];
+	u8 data = 0;
+	int len;
+
+	if (!gba_UnFilterHeader(source, len))
+		return 0;
 
 	while (len > 0)
 	{
-		diff = _MMU_read08<ARMCPU_ARM7>(source++);
-		data += diff;
+		data += _MMU_read08<ARMCPU_ARM7>(source++);
 		_MMU_write08<ARMCPU_ARM7>(dest++, data);
 		len--;
 	}
 	return 1;
 }
 
-static u32 gba_Diff16bitUnFilter()
+static u32 gba_Diff8bitUnFilterVram()
 {
-	u32 source, dest, header;
-	u16 data;
+	u32 source, dest = cpu->R[1];
+	u8 data = 0;
+	u16 half = 0;
 	int len;
 
-	source = cpu->R[0];
-	dest = cpu->R[1];
-
-	header = _MMU_read08<ARMCPU_ARM7>(source);
-	source += 4;
-
-	if (((source & 0xe000000) == 0) ||
-		((source + ((header >> 8) & 0x1fffff)) & 0xe000000) == 0)
+	if (!gba_UnFilterHeader(source, len))
 		return 0;
 
-	len = header >> 8;
-
-	data = _MMU_read16<ARMCPU_ARM7>(source);
-	source += 2;
-	_MMU_write16<ARMCPU_ARM7>(dest, data);
-	dest += 2;
-	len -= 2;
-
-	while (len >= 2)
+	while (len > 0)
 	{
-		u16 diff = _MMU_read16<ARMCPU_ARM7>(source);
+		data += _MMU_read08<ARMCPU_ARM7>(source);
+		half = (half >> 8) | (data << 8);
+		if (source & 1)
+		{
+			_MMU_write16<ARMCPU_ARM7>(dest, half);
+			dest += 2;
+			len -= 2;
+		}
+		source++;
+	}
+	return 1;
+}
+
+static u32 gba_Diff16bitUnFilter()
+{
+	u32 source, dest = cpu->R[1];
+	u16 data = 0;
+	int len;
+
+	if (!gba_UnFilterHeader(source, len))
+		return 0;
+
+	while (len > 0)
+	{
+		data += _MMU_read16<ARMCPU_ARM7>(source);
 		source += 2;
-		data += diff;
 		_MMU_write16<ARMCPU_ARM7>(dest, data);
 		dest += 2;
 		len -= 2;
@@ -968,7 +977,7 @@ u32 (* ARM7GBA_swi_tab[32])() = {
 	gba_RLUnCompWram,          // 0x14
 	gba_RLUnCompVram,          // 0x15
 	gba_Diff8bitUnFilterWram,  // 0x16
-	gba_nop,                   // 0x17 Diff8bitUnFilterVram (unimplemented)
+	gba_Diff8bitUnFilterVram,  // 0x17
 	gba_Diff16bitUnFilter,     // 0x18
 	gba_SoundBias,             // 0x19
 	gba_nop,                   // 0x1A SoundDriverInit (unimplemented)
