@@ -1111,7 +1111,10 @@ template<int procnum, int num> struct TSequenceItem_Timer : public TSequenceItem
 				}
 #ifndef NDEBUG
 				if(ctr>1) {
-					printf("yikes!!!!! please report!\n");
+					// timer period shorter than the sequencer granularity (seen in
+					// Pokemon HG); upstream's per-hit print floods the log, warn once
+					static bool warned = false;
+					if(!warned) { warned = true; printf("timer: %d periods elapsed in one sequencer step (warned once)\n", ctr); }
 				}
 #endif
 			}
