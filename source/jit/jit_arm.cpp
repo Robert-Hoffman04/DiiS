@@ -425,11 +425,134 @@ void emitAlu(JitTraceCtx& ctx, u8 aluOp, bool S, bool testOnly, bool isLogical,
 	}
 }
 
+// Banked-register slots for the inline mode switches of emitMsrCpsrCtl() and
+// emitExceptionReturn(), indexed by the 5-bit CPSR mode: bits 0..7 = byte
+// offset of the mode's R13 slot (R14 follows it) from &cpu.R[0], bits 8..15 =
+// offset of its SPSR slot (0: none, USR/SYS). 0 = not handled inline (FIQ also
+// banks R8-R12; invalid modes).
+#define JIT_BANK_OFS(r13, spsr) \
+	((u32)(offsetof(armcpu_t, r13) - offsetof(armcpu_t, R)) | \
+	 ((u32)(offsetof(armcpu_t, spsr) - offsetof(armcpu_t, R)) << 8))
+static const u32 s_jitModeBank[32] = {
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	/* 0x10 USR */ (u32)(offsetof(armcpu_t, R13_usr) - offsetof(armcpu_t, R)),
+	/* 0x11 FIQ */ 0,
+	/* 0x12 IRQ */ JIT_BANK_OFS(R13_irq, SPSR_irq),
+	/* 0x13 SVC */ JIT_BANK_OFS(R13_svc, SPSR_svc),
+	0, 0, 0,
+	/* 0x17 ABT */ JIT_BANK_OFS(R13_abt, SPSR_abt),
+	0, 0, 0,
+	/* 0x1B UND */ JIT_BANK_OFS(R13_und, SPSR_und),
+	0, 0, 0,
+	/* 0x1F SYS */ (u32)(offsetof(armcpu_t, R13_usr) - offsetof(armcpu_t, R)),
+};
+#undef JIT_BANK_OFS
+
+// Exception return tail of a data-processing S-op with Rd == 15 (`SUBS pc,lr,#4`,
+// `MOVS pc,lr`): the ALU result is in r12, nothing guest-visible written yet.
+// OP_xxxS's PC-write path exactly -- CPSR = SPSR with armcpu_switchMode() to
+// SPSR.mode first, changeCPSR() (reschedule request), PC &= ~3 (~1 if SPSR.T).
+// The bank swap is emitMsrCpsrCtl()'s, from s_jitModeBank: pinned R13/R14 and
+// cpu.SPSR out to the old mode's slots, the new mode's in (skipped when the
+// mode does not change, armcpu_switchMode()'s identity). USR/SYS (no SPSR of
+// their own, OP_xxxS then reads a stale cpu.SPSR), FIQ and invalid modes on
+// either side run the instruction through the interpreter fallback, at run
+// time and before anything is written. The exit is jitInterpFallback()'s rule
+// for this handler, so emulated timing is unchanged from the fallback it
+// replaces: back to the dispatcher if T is set (old T is 0: ARM code), if I
+// went 1 -> 0, or if the reschedule is new and the low byte did not change;
+// otherwise the guarded ARM dynamic exit. Block terminator.
+static void emitExceptionReturn(JitTraceCtx& ctx, u32 op)
+{
+	u32*& p = ctx.emitPtr;
+	const u32 cyc = ctx.cpu.cyclesForArm(op);
+	u32* toSlow[2]; int nSlow = 0;
+
+	*p++ = PPC_OR(0, PPC_R12, PPC_R12);                     // r0 = target
+	*p++ = PPC_LWZ(PPC_R10, 1, 80);                          // &cpu.R[0]
+	*p++ = PPC_LWZ(PPC_R9, PPC_R10, 68);                     // new CPSR = SPSR
+	emitLoadImm32(p, PPC_R11, (u32)(uintptr_t)s_jitModeBank);
+	*p++ = PPC_RLWINM(PPC_R8, PPC_REG_FLAGS, 2, 25, 29);     // old mode * 4
+	*p++ = PPC_LWZX(PPC_R8, PPC_R11, PPC_R8);
+	*p++ = PPC_RLWINM(PPC_R12, PPC_R8, 24, 24, 31) | 1;      // old SPSR slot
+	toSlow[nSlow++] = p++;                                   // beq: USR/SYS/FIQ/invalid
+	*p++ = PPC_XOR(PPC_R12, PPC_R9, PPC_REG_FLAGS);
+	*p++ = PPC_ANDI_(PPC_R12, PPC_R12, 0x1F);
+	u32* noSwap = p++;                                       // beq: same mode
+	*p++ = PPC_RLWINM(PPC_R12, PPC_R9, 2, 25, 29);           // new mode * 4
+	*p++ = PPC_LWZX(PPC_R11, PPC_R11, PPC_R12);
+	*p++ = PPC_CMPWI(0, PPC_R11, 0);
+	toSlow[nSlow++] = p++;                                   // beq: new FIQ / invalid
+	*p++ = PPC_RLWINM(PPC_R12, PPC_R8, 0, 24, 31);
+	*p++ = PPC_ADD(PPC_R12, PPC_R10, PPC_R12);
+	*p++ = PPC_STW(ctx.hostRegFor(13), PPC_R12, 0);          // old R13/R14 out
+	*p++ = PPC_STW(ctx.hostRegFor(14), PPC_R12, 4);
+	*p++ = PPC_RLWINM(PPC_R8, PPC_R8, 24, 24, 31);           // old SPSR slot (non-zero)
+	*p++ = PPC_LWZ(PPC_R12, PPC_R10, 68);
+	*p++ = PPC_ADD(PPC_R8, PPC_R10, PPC_R8);
+	*p++ = PPC_STW(PPC_R12, PPC_R8, 0);
+	*p++ = PPC_RLWINM(PPC_R12, PPC_R11, 0, 24, 31);
+	*p++ = PPC_ADD(PPC_R12, PPC_R10, PPC_R12);
+	*p++ = PPC_LWZ(ctx.hostRegFor(13), PPC_R12, 0);          // new R13/R14 in
+	*p++ = PPC_LWZ(ctx.hostRegFor(14), PPC_R12, 4);
+	*p++ = PPC_RLWINM(PPC_R11, PPC_R11, 24, 24, 31) | 1;     // new SPSR slot
+	*p++ = PPC_BEQ(12);
+	*p++ = PPC_LWZX(PPC_R12, PPC_R10, PPC_R11);
+	*p++ = PPC_STW(PPC_R12, PPC_R10, 68);
+	*noSwap = PPC_BEQ((u32)((p - noSwap) * 4));
+
+	*p++ = PPC_OR(PPC_R8, PPC_REG_FLAGS, PPC_REG_FLAGS);     // old CPSR
+	*p++ = PPC_OR(PPC_REG_FLAGS, PPC_R9, PPC_R9);            // CPSR = SPSR
+	ctx.flagsDirty = true;
+	// changeCPSR(): r11 = reschedule already pending, then request one.
+	const u32 fp = (u32)(uintptr_t)NDS_RescheduleFlagPtr();
+	const s32 lo = (s32)(s16)(fp & 0xFFFF);
+	*p++ = PPC_LIS(PPC_R10, (fp - lo) >> 16);
+	*p++ = PPC_LBZ(PPC_R11, PPC_R10, lo);
+	*p++ = PPC_LI(PPC_R12, 1);
+	*p++ = PPC_STB(PPC_R12, PPC_R10, lo);
+	// PC &= 0xFFFFFFFC | (T << 1)
+	*p++ = PPC_RLWINM(PPC_R12, PPC_REG_FLAGS, 28, 30, 30);   // T -> bit 1
+	*p++ = PPC_AND(PPC_R12, 0, PPC_R12);
+	*p++ = PPC_RLWINM(0, 0, 0, 0, 29);
+	*p++ = PPC_OR(PPC_R12, 0, PPC_R12);                      // r12 = new PC
+
+	*p++ = PPC_ANDC(PPC_R10, PPC_R8, PPC_REG_FLAGS);
+	*p++ = PPC_ANDI_(PPC_R10, PPC_R10, 0x80);                // IRQs unmasked
+	u32* toC0 = p++;                                         // bne toC
+	*p++ = PPC_ANDI_(PPC_R10, PPC_REG_FLAGS, 0x20);          // T set
+	u32* toC1 = p++;                                         // bne toC
+	*p++ = PPC_CMPWI(0, PPC_R11, 0);
+	u32* chain0 = p++;                                       // bne chain: already pending
+	*p++ = PPC_XOR(PPC_R10, PPC_R8, PPC_REG_FLAGS);
+	*p++ = PPC_ANDI_(PPC_R10, PPC_R10, 0xFF);
+	u32* toC2 = p++;                                         // beq toC: low byte unchanged
+	*chain0 = PPC_BNE((u32)((p - chain0) * 4));
+	ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, cyc, /*targetThumb=*/false);
+
+	*toC0 = PPC_BNE((u32)((p - toC0) * 4));
+	*toC1 = PPC_BNE((u32)((p - toC1) * 4));
+	*toC2 = PPC_BEQ((u32)((p - toC2) * 4));
+	ctx.emitAddCycles(ctx.cyclesAccum + cyc);
+	ctx.emitResultMetadata(ctx.instrCount + 1, 0);
+	*p++ = PPC_OR(PPC_R4, PPC_R12, PPC_R12);
+	{ s32 o = (s32)((u8*)ctx.cache.linkerReturnAddress - (u8*)p); *p++ = PPC_B(o); }
+
+	for (int i = 0; i < nSlow; i++)
+		*toSlow[i] = PPC_BEQ((u32)((p - toSlow[i]) * 4));
+	// The handler always leaves PC != pc + 4 in practice, so the fallback takes
+	// its own exit; should it fall through, continue at pc + 4 (its cycles are
+	// already in r3).
+	ctx.emitInterpFallback(op);
+	ctx.emitStaticExit(ctx.currentPC + 4, ctx.instrCount + 1, 0);
+}
+
 // ------------------------------------------------- data-processing -> PC (B7c)
 // A non-S data-processing op with Rd == 15: OP_xxx's `next_instruction = result`
 // path -- a plain ARM-mode jump to the ALU result, with NO word-align and NO
-// mode switch (unlike LDR pc / BX). The S-form (SPSR -> CPSR exception return)
-// and any predicated form bail at the dispatch site. Covers `MOV pc,lr`,
+// mode switch (unlike LDR pc / BX). With S (the SPSR -> CPSR exception return)
+// the same operand2 paths feed emitExceptionReturn() instead; any predicated
+// form bails at the dispatch site. Covers `MOV pc,lr`,
 // `ADD pc,pc,rN` jump tables and the like -- a real block-length win in
 // function-return-heavy ARM code. Block terminator.
 //
@@ -441,7 +564,7 @@ void emitAlu(JitTraceCtx& ctx, u8 aluOp, bool S, bool testOnly, bool isLogical,
 // survive emitOp2's R8/R11/R12 scratch use) instead of trying to "read" a
 // live PC guest register. Rm is still a runtime value (the table index), so
 // this is still a dynamic exit, not a static one.
-void emitDataProcToPc(JitTraceCtx& ctx, u32 op)
+void emitDataProcToPc(JitTraceCtx& ctx, u32 op, bool S)
 {
 	const bool immForm   = (op >> 25) & 1;
 	const u8   aluOp     = (op >> 21) & 0xF;
@@ -459,6 +582,9 @@ void emitDataProcToPc(JitTraceCtx& ctx, u32 op)
 		if (!ignoresRn && rn == 15 && !pcBaseOk) { ctx.endBlock = true; return; }
 		if (regShift && rs == 15)               { ctx.endBlock = true; return; }
 	}
+	// S-form (exception return): no pc operand, no register-shifted operand2
+	// (cyclesForArm() charges it 2, OP_xxxS's PC-write path 4).
+	if (S && ((!ignoresRn && rn == 15) || regShift)) { ctx.endBlock = true; return; }
 
 	const u32 rot = ((op >> 8) & 0xF) * 2;
 	const u32 k   = ror32(op & 0xFF, rot);
@@ -468,8 +594,8 @@ void emitDataProcToPc(JitTraceCtx& ctx, u32 op)
 
 	// compile-time-constant target (MOV/MVN #imm, ADD/SUB pc,#imm) -> static
 	// exit so the block can chain to the successor.
-	if (immForm && (aluOp == 13 || aluOp == 15 ||
-	                (rn == 15 && (aluOp == 2 || aluOp == 4)))) {
+	if (!S && immForm && (aluOp == 13 || aluOp == 15 ||
+	                      (rn == 15 && (aluOp == 2 || aluOp == 4)))) {
 		u32 val;
 		if      (aluOp == 13) val = k;
 		else if (aluOp == 15) val = ~k;
@@ -502,11 +628,14 @@ void emitDataProcToPc(JitTraceCtx& ctx, u32 op)
 		}
 	}
 
+	if (S) ctx.ensureFlagsLoaded();
 	const Op2 o2 = emitOp2(ctx, op, immForm, hRm, hRs, /*wantCarry=*/false);
 	emitAlu(ctx, aluOp, /*S=*/false, /*testOnly=*/false, isLogical, hRn, PPC_R12, o2);
 
-	// result in PPC_R12 -> dynamic exit (no mask, no T change: stays ARM)
-	ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, ctx.cpu.cyclesForArm(op), /*targetThumb=*/false);
+	// result in PPC_R12 -> exception return (CPSR = SPSR), or a dynamic exit
+	// (no mask, no T change: stays ARM)
+	if (S) emitExceptionReturn(ctx, op);
+	else ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, ctx.cpu.cyclesForArm(op), /*targetThumb=*/false);
 	ctx.instrCount++;
 	ctx.currentPC += 4;
 	ctx.endBlock = true;
@@ -533,12 +662,13 @@ void emitDataProc(JitTraceCtx& ctx, u32 op, u8 cond)
 
 	if (testOnly && !S)  { ctx.endBlock = true; return; }   // MRS/MSR reg/imm -> B6
 	if (rd == 15) {
-		// ARMv5 PC write. S-form (MOVS/SUBS pc,...) restores CPSR from SPSR --
-		// an exception return, interpreter only. A predicated PC write is a
-		// conditional-branch shape (deferred). The plain non-S form is a
-		// straight ARM-mode jump to the ALU result (B7c).
-		if (S || predicated) { ctx.endBlock = true; return; }
-		emitDataProcToPc(ctx, op);
+		// ARMv5 PC write. A predicated PC write is a conditional-branch shape
+		// (deferred). The plain non-S form is a straight ARM-mode jump to the
+		// ALU result (B7c); the S-form (MOVS/SUBS pc,...) also restores CPSR
+		// from SPSR -- an exception return (emitExceptionReturn()). TST/TEQ/
+		// CMP/CMN with Rd == 15 write no register: interpreter.
+		if (predicated || (S && testOnly)) { ctx.endBlock = true; return; }
+		emitDataProcToPc(ctx, op, S);
 		return;
 	}
 
@@ -1609,28 +1739,6 @@ static void emitMsrSpsr(JitTraceCtx& ctx, u32 op, bool immForm)
 	{ s32 o = (s32)((u8*)ctx.cache.linkerReturnAddress - (u8*)p); *p++ = PPC_B(o); }
 	*cont = PPC_BNE((u32)((p - cont) * 4));
 }
-
-// Banked-register slots for emitMsrCpsrCtl()'s inline mode switch, indexed by
-// the 5-bit CPSR mode: bits 0..7 = byte offset of the mode's R13 slot (R14
-// follows it) from &cpu.R[0], bits 8..15 = offset of its SPSR slot (0: none,
-// USR/SYS). 0 = not handled inline (FIQ also banks R8-R12; invalid modes).
-#define JIT_BANK_OFS(r13, spsr) \
-	((u32)(offsetof(armcpu_t, r13) - offsetof(armcpu_t, R)) | \
-	 ((u32)(offsetof(armcpu_t, spsr) - offsetof(armcpu_t, R)) << 8))
-static const u32 s_jitModeBank[32] = {
-	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-	/* 0x10 USR */ (u32)(offsetof(armcpu_t, R13_usr) - offsetof(armcpu_t, R)),
-	/* 0x11 FIQ */ 0,
-	/* 0x12 IRQ */ JIT_BANK_OFS(R13_irq, SPSR_irq),
-	/* 0x13 SVC */ JIT_BANK_OFS(R13_svc, SPSR_svc),
-	0, 0, 0,
-	/* 0x17 ABT */ JIT_BANK_OFS(R13_abt, SPSR_abt),
-	0, 0, 0,
-	/* 0x1B UND */ JIT_BANK_OFS(R13_und, SPSR_und),
-	0, 0, 0,
-	/* 0x1F SYS */ (u32)(offsetof(armcpu_t, R13_usr) - offsetof(armcpu_t, R)),
-};
-#undef JIT_BANK_OFS
 
 // MSR CPSR_<fields>, <Rm | #imm> with any field but flags-only (HeartGold's
 // OS_DisableInterrupts / OS_RestoreInterrupts `msr cpsr_c, rN` was ~half of
