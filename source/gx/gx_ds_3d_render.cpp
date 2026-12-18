@@ -4695,23 +4695,30 @@ static void gxDs3dTagCopy(void *dst, u32 fmt)
 	GX_CopyTex(dst, GX_FALSE);
 }
 
-// Task transclear-fogsh: the tag, opaque-ID and shadow-counter passes write integers into the
-// colour channels (a tag byte, ID + 1, counter steps of 1), which an RGBA6 EFB truncates to 6
-// bits. A gxDs3dGeomFrameNeedsAlpha frame runs in RGBA6 (gxDsEngineA3dReadback), so between
-// the RGBA8 save of the EFB colour and its restore those passes switch the EFB to RGB8 (same
-// Z24 plane; the passes overwrite the whole colour plane first, and the RGBA8 save restores
-// the 6-bit colour and alpha exactly). -DDSA_GXGEOM_MUTATE_INTPASS6: left in RGBA6, as before.
+// Task transclear-fogsh: the tag, opaque-ID, shadow-counter and fog-mask passes write integers
+// into the colour channels (a tag byte, ID + 1, counter steps of 1), which an RGBA6 EFB
+// truncates to 6 bits. When the pass runs in RGBA6 (gxDs3dSetPassRgba6: a
+// gxDs3dGeomFrameNeedsAlpha frame or a cover-mode readback, gxDsEngineA3dReadback, and the
+// texture form over a layer with holes, gxDsA3dRenderGeomTex), between the RGBA8 save of the
+// EFB colour and its restore those passes switch the EFB to RGB8 (same Z24 plane; the passes
+// overwrite the whole colour plane first, and the RGBA8 save restores the 6-bit colour and
+// alpha exactly). Task nsmb-flicker: keyed on the alpha frames only, the texture form's RGBA6
+// pass lost the fog mask's tag 1 on hardware (NSMB's Mario drawn fogged; Dolphin's default
+// true-colour EFB kept it). -DDSA_GXGEOM_MUTATE_INTPASS6: left in RGBA6, as before.
+static bool s_passRgba6 = false;
+void gxDs3dSetPassRgba6(bool on) { s_passRgba6 = on; }
+
 static inline void gxDs3dIntPassBegin()
 {
 #ifndef DSA_GXGEOM_MUTATE_INTPASS6
-	if (gxDs3dGeomFrameNeedsAlpha()) GX_SetPixelFmt(GX_PF_RGB8_Z24, GX_ZC_LINEAR);
+	if (s_passRgba6) GX_SetPixelFmt(GX_PF_RGB8_Z24, GX_ZC_LINEAR);
 #endif
 }
 
 static inline void gxDs3dIntPassEnd()
 {
 #ifndef DSA_GXGEOM_MUTATE_INTPASS6
-	if (gxDs3dGeomFrameNeedsAlpha()) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
+	if (s_passRgba6) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
 #endif
 }
 
@@ -5185,6 +5192,7 @@ static struct {
 	u32 seq;
 	const void *list;
 	int count;
+	bool rgba6;   // the integer passes' pixel-format switches are in the list (gxDs3dIntPassBegin)
 } s_dlKey;
 static u32 s_dlGen;   // bumped per successful recording (gxDs3dFastReplayGen)
 
@@ -5192,7 +5200,7 @@ static u32 s_dlGen;   // bumped per successful recording (gxDs3dFastReplayGen)
 // that recording: two passes with the same gen issue the same GX stream (see above).
 bool gxDs3dFastReplayGen(u32 *gen)
 {
-	if (!(s_dlSize && s_dlKey.seq == g_gfx3dRenderSeq && s_dlKey.list == gfx3d.polylist && s_dlKey.count == gfx3d.polylist->count))
+	if (!(s_dlSize && s_dlKey.seq == g_gfx3dRenderSeq && s_dlKey.list == gfx3d.polylist && s_dlKey.count == gfx3d.polylist->count && s_dlKey.rgba6 == s_passRgba6))
 		return false;
 	*gen = s_dlGen;
 	return true;
@@ -5222,11 +5230,11 @@ void gxDs3dRenderFast()
 {
 	const int count = gfx3d.polylist->count;
 #ifdef DIIS_PERFZONES
-	const bool pzHit = s_dlSize && s_dlKey.seq == g_gfx3dRenderSeq && s_dlKey.list == gfx3d.polylist && s_dlKey.count == count;
+	const bool pzHit = s_dlSize && s_dlKey.seq == g_gfx3dRenderSeq && s_dlKey.list == gfx3d.polylist && s_dlKey.count == count && s_dlKey.rgba6 == s_passRgba6;
 	PZ_SUB_SCOPE(pzHit ? PZ_GX3D_REPLAY : PZ_GX3D_REC);
 	PZ_SUB_CLS(pzHit ? 2 : 1);
 #endif
-	if (s_dlSize && s_dlKey.seq == g_gfx3dRenderSeq && s_dlKey.list == gfx3d.polylist && s_dlKey.count == count) {
+	if (s_dlSize && s_dlKey.seq == g_gfx3dRenderSeq && s_dlKey.list == gfx3d.polylist && s_dlKey.count == count && s_dlKey.rgba6 == s_passRgba6) {
 		GXDS3D_TP_BEGIN(tp0);
 		GX_CallDispList(s_dl, s_dlSize);
 #ifdef DSA_GXGEOM_TAGPROF
@@ -5277,7 +5285,7 @@ void gxDs3dRenderFast()
 #endif
 		if (n) {
 			s_dlSize = n;
-			s_dlKey.seq = g_gfx3dRenderSeq; s_dlKey.list = gfx3d.polylist; s_dlKey.count = count; ++s_dlGen;
+			s_dlKey.seq = g_gfx3dRenderSeq; s_dlKey.list = gfx3d.polylist; s_dlKey.count = count; s_dlKey.rgba6 = s_passRgba6; ++s_dlGen;
 			GXDS3D_TP_BEGIN(tp0);
 			GX_CallDispList(s_dl, s_dlSize);
 #ifdef DSA_GXGEOM_TAGPROF

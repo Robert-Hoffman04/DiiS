@@ -5130,6 +5130,7 @@ static void gxDsA3dRenderGeomTex()
 	// the same GX stream) over the same s_3d background and pixel format writes exactly the
 	// texels s_3dGx.texData already holds (nothing else writes it): skip the pass, the copy
 	// and its GX_DrawDone. The EFB corner it would have drawn is repainted by the bands anyway.
+	gxDs3dSetPassRgba6(holes);   // before the replay check: a recording is keyed on it
 	u32 gen = 0;
 	if (s_3dGxKey.valid && gxRenderModeIsFast() && gxDs3dFastReplayGen(&gen) && gen == s_3dGxKey.gen
 	    && s_3dGxKey.bake == s_3dBakeGen && s_3d.valid && s_3dGxKey.holes == holes)
@@ -5697,6 +5698,7 @@ bool gxDsEngineA3dReadback(bool *lazy)
 	LWP_MutexLock(vidmutex);
 	gxDsBSetup2DState();
 	if (cover || alphaRb) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
+	gxDs3dSetPassRgba6(cover || alphaRb);
 	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
 	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
 	// Background: the clear colour (the overlay's clear-only BG0 texel), or alpha 0 for coverage.
@@ -6321,6 +6323,7 @@ static bool gxDsBRenderFrameImpl()
 	harness_profile_emitf("gxds3dgate any3dBand=%d sw=%d", (int)any3dBand, (int)gxRenderModeIsSoftware());
 #endif
 	if (geomOverlay) {
+		gxDs3dSetPassRgba6(false);   // the bands' EFB format
 		gxDsA3dGeomDraw();
 #ifdef DSA_GXGEOM_DEBUGWHY
 		{

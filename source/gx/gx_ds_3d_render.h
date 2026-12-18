@@ -186,6 +186,10 @@ void gxDs3dRenderAccurate();
 // Recorded into a display list once per g_gfx3dRenderSeq and replayed on the repeat
 // frames (Task replay, see the .cpp; -DDSA_GXGEOM_NOREPLAY draws directly every time).
 void gxDs3dRenderFast();
+// The EFB pixel format the caller set for the next gxDs3dRenderFast(): true = GX_PF_RGBA6_Z24. Its
+// integer passes (tags, IDs, shadow counters, the fog mask) then switch to RGB8 around themselves
+// (gxDs3dIntPassBegin); a recording is replayed only under the same value.
+void gxDs3dSetPassRgba6(bool on);
 // Task a3dgeomtex: true when gxDs3dRenderFast() would replay its recorded list now; *gen then
 // identifies that recording (equal gens: the same GX stream, so the same EFB result).
 bool gxDs3dFastReplayGen(u32 *gen);
