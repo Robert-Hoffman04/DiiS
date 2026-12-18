@@ -4687,6 +4687,24 @@ static inline void gxMarkGbaDirty(GBAMemRegion region, u32 offset, u32 size)
 	}
 }
 
+// GBA JIT SMC: every EWRAM/IWRAM write (interpreter stores, DMA, the HLE BIOS
+// copies/decompressors in bios_gba.cpp, JIT slowWrite) lands here, so like the
+// DS main-RAM hook in _MMU_write08 one call covers every writer. A compiled
+// store has already page-tested and bailed; DMA and SWI copies have not.
+// invalidateSMCRange() looks back one trace span (< 1 KB) for blocks that
+// start before adr, so the page flags of adr's page and the one below decide.
+static inline void gbaJitSmc(GBAMemRegion region, u32 adr)
+{
+#ifdef DIIS_JIT
+	if (!g_jitOn || (region != GBA_REGION_EWRAM && region != GBA_REGION_IWRAM)) return;
+	const u8* f = jitCacheArm7.smcPageFlags;
+	const u32 page = (adr >> 10) & 0xFFFF;
+	if (f && (f[page] | f[(page - 1) & 0xFFFF])) jitCacheArm7.invalidateSMCTarget(adr);
+#else
+	(void)region; (void)adr;
+#endif
+}
+
 // Cartridge ROM reads source MMU.CART_ROM/CART_ROM_MASK -- the same fields
 // NDS_LoadROM (NDSSystem.cpp) fills for a real .gba load, dual-purposed
 // from their usual DS card-controller role (see that function's comment).
@@ -4793,6 +4811,7 @@ void FASTCALL _MMU_ARM7GBA_write08(u32 adr, u8 val)
 	gxLazyGbaData(d.region);
 	T1WriteByte(buf, d.offset, val);
 	gxMarkGbaDirty(d.region, d.offset, 1);
+	gbaJitSmc(d.region, adr);
 }
 
 void FASTCALL _MMU_ARM7GBA_write16(u32 adr, u16 val)
@@ -4807,6 +4826,7 @@ void FASTCALL _MMU_ARM7GBA_write16(u32 adr, u16 val)
 	gxLazyGbaData(d.region);
 	T1WriteWord_guaranteedAligned(buf, d.offset, val);
 	gxMarkGbaDirty(d.region, d.offset, 2);
+	gbaJitSmc(d.region, adr);
 }
 
 void FASTCALL _MMU_ARM7GBA_write32(u32 adr, u32 val)
@@ -4821,6 +4841,7 @@ void FASTCALL _MMU_ARM7GBA_write32(u32 adr, u32 val)
 	gxLazyGbaData(d.region);
 	T1WriteLong_guaranteedAligned(buf, d.offset, val);
 	gxMarkGbaDirty(d.region, d.offset, 4);
+	gbaJitSmc(d.region, adr);
 }
 
 //=========================================================================================================
