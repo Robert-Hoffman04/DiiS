@@ -1129,35 +1129,38 @@ static GE_NOINLINE bool ge_laneVertex(){
 	return true;
 }
 #endif
-static void SetVertex(){
+static FORCEINLINE void ge_vtxCoord(float coord[3]){
+	coord[0] = ge_f16m(&u16coord[0]);
+	coord[1] = ge_f16m(&u16coord[1]);
+	coord[2] = ge_f16m(&u16coord[2]);
+}
+
+// TEXCOORD transform mode 3 (from the vertex position), before the vertex is recorded.
+static GE_NOINLINE void ge_vtxTexCoordTrans(){
+	float coord[3];
+	ge_vtxCoord(coord);
+	texCoordTrans(lastTexCoord.st, mtxCurrent[3], coord, currentTexCoord.st);
+	/*
+	lastTexCoord.s =((coord[0]*mtxCurrent[3][0] +
+				coord[1]*mtxCurrent[3][4] +
+				coord[2]*mtxCurrent[3][8]) + currentTexCoord.s * 16.0f) / 16.0f;
+	lastTexCoord.t =((coord[0]*mtxCurrent[3][1] +
+				coord[1]*mtxCurrent[3][5] +
+				coord[2]*mtxCurrent[3][9]) + currentTexCoord.t * 16.0f) / 16.0f;
+	//*/
+}
+
+static GE_NOINLINE void SetVertexFull();
+
+// Task ge-vtxpath: the checks every vertex makes, then the lane (most vertices in GxFast) or
+// the full path. Inline and frameless: the coordinate conversion and the 112-byte frame of
+// the full path used to come first and were paid by every lane vertex too.
+static FORCEINLINE void SetVertex(){
 	GE_PS(1);
-	// Task gedma: a local (it was the file-scope global of the same name, stored to and
-	// reloaded three times per vertex, and read by nothing outside this function).
-	int polygonListCompleted;
-
-	float coord[3] = {
-		ge_f16m(&u16coord[0]),
-		ge_f16m(&u16coord[1]),
-		ge_f16m(&u16coord[2])
-	};
-
-	DS_ALIGN(16) float coordTransformed[4] = { coord[0], coord[1], coord[2], 1.f };
-
-	if (texCoordinateTransform == 3){
-	
-		texCoordTrans(lastTexCoord.st, mtxCurrent[3], coord, currentTexCoord.st);
-		/*
-		lastTexCoord.s =((coord[0]*mtxCurrent[3][0] +
-					coord[1]*mtxCurrent[3][4] +
-					coord[2]*mtxCurrent[3][8]) + currentTexCoord.s * 16.0f) / 16.0f;
-		lastTexCoord.t =((coord[0]*mtxCurrent[3][1] +
-					coord[1]*mtxCurrent[3][5] +
-					coord[2]*mtxCurrent[3][9]) + currentTexCoord.t * 16.0f) / 16.0f;
-		//*/
-	}
+	if (texCoordinateTransform == 3)
+		ge_vtxTexCoordTrans();
 
 	//refuse to do anything if we have too many verts or polys
-	polygonListCompleted = 0;
 	// (+4: one vertex can finish a quad/strip step that indexes up to count+3.)
 	// (Task ge-reject: the dropped polygons count, so the list stops where it always did.)
 	if((vertlist->count + 4 > VERTLIST_SIZE) || (polylist->count + polylist->dropped >= POLYLIST_SIZE))
@@ -1165,6 +1168,18 @@ static void SetVertex(){
 #ifdef GE_LANE
 	if (s_laneRun && ge_laneVertex()) return;
 #endif
+	SetVertexFull();
+}
+
+static GE_NOINLINE void SetVertexFull(){
+	// Task gedma: a local (it was the file-scope global of the same name, stored to and
+	// reloaded three times per vertex, and read by nothing outside this function).
+	int polygonListCompleted;
+
+	float coord[3];
+	ge_vtxCoord(coord);
+
+	DS_ALIGN(16) float coordTransformed[4] = { coord[0], coord[1], coord[2], 1.f };
 
 	//TODO - think about keeping the clip matrix concatenated,
 	//so that we only have to multiply one matrix here
@@ -2024,38 +2039,30 @@ static GE_NOINLINE void gfx3d_glVertex16b(u32 v){
 	return;
 }
 
-static GE_NOINLINE void gfx3d_glVertex10b(u32 v){
-	
-	u16coord[0] = (v&1023)<<6;
-	u16coord[1] = ((v>>10)&1023)<<6;
-	u16coord[2] = ((v>>20)&1023)<<6;
-
-	GFX_DELAY(8);
+// Task ge-vtxpath: VTX_10 / VTX_XY / VTX_XZ / VTX_YZ / VTX_DIFF (0x24..0x28) in one handler,
+// called straight from gfx3d_execute3D()'s loop (and from gfx3d_execute()): conditional
+// branches instead of the jump table plus a per-command wrapper (MKDS: ~4600 of its ~8600
+// vertices a frame are VTX_XY/XZ/YZ/DIFF).
+static GE_NOINLINE void ge_vtxCmd(u8 cmd, u32 v){
+	if (cmd == 0x28) {
+		// VTX_DIFF
+		//coord[0]              += float10RelTable[v&1023];
+		//coord[1]              += float10RelTable[(v>>10)&1023];
+		//coord[2]              += float10RelTable[(v>>20)&1023];
+		u16coord[0] += (u16)(((s16)((v&1023)<<6))>>6);
+		u16coord[1] += (u16)(((s16)(((v>>10)&1023)<<6))>>6);
+		u16coord[2] += (u16)(((s16)(((v>>20)&1023)<<6))>>6);
+	} else if (cmd != 0x24) {
+		// VTX_XY (0, 1), VTX_XZ (0, 2), VTX_YZ (1, 2)
+		u16coord[cmd == 0x27] = v&0xffff;
+		u16coord[cmd == 0x25 ? 1 : 2] = (v>>16)&0xFFFF;
+	} else {
+		// VTX_10
+		u16coord[0] = (v&1023)<<6;
+		u16coord[1] = ((v>>10)&1023)<<6;
+		u16coord[2] = ((v>>20)&1023)<<6;
+	}
 	SetVertex ();
-}
-
-template<u32 ONE, u32 TWO>
-static GE_NOINLINE void gfx3d_glVertex3_cord(u32 v){
-	u16coord[ONE] = v&0xffff;
-	u16coord[TWO] = (v>>16)&0xFFFF;
-
-	SetVertex ();
-
-	GFX_DELAY(8);
-}
-
-static GE_NOINLINE void gfx3d_glVertex_rel(u32 v){
-	//coord[0]              += float10RelTable[v&1023];
-	//coord[1]              += float10RelTable[(v>>10)&1023];
-	//coord[2]              += float10RelTable[(v>>20)&1023];
-
-	u16coord[0] += (u16)(((s16)((v&1023)<<6))>>6);
-	u16coord[1] += (u16)(((s16)(((v>>10)&1023)<<6))>>6);
-	u16coord[2] += (u16)(((s16)(((v>>20)&1023)<<6))>>6);
-
-
-	SetVertex ();
-
 	GFX_DELAY(8);
 }
 
@@ -2563,19 +2570,11 @@ static void gfx3d_execute(u8 cmd, u32 param){
 			gfx3d_glVertex16b(param);
 		break;
 		case 0x24:		// VTX_10 - Set Vertex XYZ Coordinates (W)
-			gfx3d_glVertex10b(param);
-		break;
 		case 0x25:		// VTX_XY - Set Vertex XY Coordinates (W)
-			gfx3d_glVertex3_cord<0, 1>(param);
-		break;
 		case 0x26:		// VTX_XZ - Set Vertex XZ Coordinates (W)
-			gfx3d_glVertex3_cord<0, 2>(param);
-		break;
 		case 0x27:		// VTX_YZ - Set Vertex YZ Coordinates (W)
-			gfx3d_glVertex3_cord<1, 2>(param);
-		break;
 		case 0x28:		// VTX_DIFF - Set Relative Vertex Coordinates (W)
-			gfx3d_glVertex_rel(param);
+			ge_vtxCmd(cmd, param);
 		break;
 		case 0x29:		// POLYGON_ATTR - Set Polygon Attributes (W)
 			gfx3d_glPolygonAttrib(param);
@@ -2729,6 +2728,20 @@ void gfx3d_execute3D(){
 				GE_PS(0);
 				SetVertex();
 				i--;
+				continue;
+			}
+			// Task ge-vtxpath: the per-vertex commands NORMAL .. VTX_DIFF (~4 of 5 command words
+			// in MKDS / SM64DS) go to their handlers by conditional branches, not through
+			// gfx3d_execute()'s jump table (an indirect branch per command).
+			if ((u32)(cmd - 0x21) <= 7u) {
+#ifdef DSA_GXGEOM_POLYSTATS
+				++g_gePs[0];
+				if (cmd == 0x21) ++g_gePs[2];
+#endif
+				if (cmd == 0x22) gfx3d_glTexCoord(param);
+				else if (cmd == 0x21) gfx3d_glNormal(param);
+				else if (cmd != 0x23) ge_vtxCmd(cmd, param);
+				else gfx3d_glVertex16b(param);
 				continue;
 			}
 #ifndef GE_MUTATE_MTXBATCH
