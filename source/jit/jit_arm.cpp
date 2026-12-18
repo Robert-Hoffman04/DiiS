@@ -33,9 +33,10 @@
  *        ARM-unpredictable long-form aliasings end the trace.
  *   B6  - misc: BX / BLX reg (block terminator, ARMv5 bit0 interworking, same
  *        shape as LDM{pc}); SWP / SWPB (ordered load+store at [Rn], word form
- *        rotates); MRS Rd,CPSR (= the packed flags word); MSR CPSR_f (flags
- *        byte only). SPSR forms, any non-flag MSR field, coprocessor, SWI and
- *        BKPT end the trace. cond == AL only.
+ *        rotates); MRS Rd,CPSR (= the packed flags word); MSR CPSR/SPSR (a
+ *        CPSR mode switch, T flip or USR-mode control write takes the
+ *        interpreter fallback at run time). Coprocessor, SWI and BKPT end the
+ *        trace. cond == AL only.
  *   B7  - ARMv5TE delta, part 1: CLZ (cntlzw), BLX immediate (NV-space, always
  *        ARM->THUMB), PLD (hint, no-op), LDRD / STRD (register pair, two word
  *        accesses).
@@ -1609,13 +1610,97 @@ static void emitMsrSpsr(JitTraceCtx& ctx, u32 op, bool immForm)
 	*cont = PPC_BNE((u32)((p - cont) * 4));
 }
 
+// MSR CPSR_<fields>, <Rm | #imm> with any field but flags-only (HeartGold's
+// OS_DisableInterrupts / OS_RestoreInterrupts `msr cpsr_c, rN` was ~half of
+// all ARM9 interpreter fallbacks). The common case -- a privileged mode, and
+// for the c byte the same mode and T bit -- is OP_MSR_CPSR exactly: the bytes
+// are inserted into the pinned CPSR (armcpu_switchMode() to the current mode
+// is an identity) and changeCPSR() requests a reschedule. What happens next is
+// jitInterpFallback()'s exit rule for this handler, so emulated timing is
+// unchanged from the fallback it replaces: back to the dispatcher if I went
+// 1 -> 0, or if the reschedule is new and the low byte did not change;
+// otherwise continue in-block. USR mode, a mode switch (banked registers) or
+// a T flip take the interpreter fallback at run time, out of line.
+static void emitMsrCpsrCtl(JitTraceCtx& ctx, u32 op, bool immForm, u8 rm)
+{
+	ctx.ensureArena();
+	u32*& p = ctx.emitPtr;
+	u32 lockedMask = 0;
+	const u32 fields = (op >> 16) & 0xF;
+	const u32 cyc    = ctx.cpu.cyclesForArm(op);
+
+	ctx.ensureFlagsLoaded();
+	u8 src;
+	if (immForm) {
+		emitLoadImm32(p, PPC_R12, ror32(op & 0xFF, ((op >> 8) & 0xF) * 2));
+		src = PPC_R12;
+	} else {
+		src = ctx.readReg(rm, lockedMask);
+	}
+	u32* toSlow[2]; int nSlow = 0;
+	if (fields & 7) {
+		*p++ = PPC_RLWINM(PPC_R8, PPC_REG_FLAGS, 0, 27, 31);    // CPSR.mode
+		*p++ = PPC_CMPWI(0, PPC_R8, 0x10);                     // USR
+		toSlow[nSlow++] = p++;                                 // beq slow
+		if (fields & 1) {
+			*p++ = PPC_XOR(PPC_R8, src, PPC_REG_FLAGS);
+			*p++ = PPC_ANDI_(PPC_R8, PPC_R8, 0x3F);            // mode or T changes
+			toSlow[nSlow++] = p++;                             // bne slow
+		}
+	}
+	*p++ = PPC_OR(PPC_R9, PPC_REG_FLAGS, PPC_REG_FLAGS);       // old CPSR
+	if (fields & 1) *p++ = PPC_RLWIMI(PPC_REG_FLAGS, src, 0, 24, 31);
+	if (fields & 2) *p++ = PPC_RLWIMI(PPC_REG_FLAGS, src, 0, 16, 23);
+	if (fields & 4) *p++ = PPC_RLWIMI(PPC_REG_FLAGS, src, 0, 8, 15);
+	if (fields & 8) *p++ = PPC_RLWIMI(PPC_REG_FLAGS, src, 0, 0, 7);
+	ctx.flagsDirty = true;
+
+	// changeCPSR(): r11 = reschedule already pending, then request one.
+	const u32 fp = (u32)(uintptr_t)NDS_RescheduleFlagPtr();
+	const s32 lo = (s32)(s16)(fp & 0xFFFF);
+	*p++ = PPC_LIS(PPC_R10, (fp - lo) >> 16);
+	*p++ = PPC_LBZ(PPC_R11, PPC_R10, lo);
+	*p++ = PPC_LI(PPC_R8, 1);
+	*p++ = PPC_STB(PPC_R8, PPC_R10, lo);
+	u32* toC = nullptr;
+	if (fields & 1) {
+		*p++ = PPC_ANDC(PPC_R8, PPC_R9, PPC_REG_FLAGS);
+		*p++ = PPC_ANDI_(PPC_R8, PPC_R8, 0x80);                // IRQs unmasked
+		toC = p++;                                             // bne toC
+	}
+	*p++ = PPC_CMPWI(0, PPC_R11, 0);
+	u32* done0 = p++;                                          // bne done: already pending
+	*p++ = PPC_XOR(PPC_R8, PPC_R9, PPC_REG_FLAGS);
+	*p++ = PPC_ANDI_(PPC_R8, PPC_R8, 0xFF);
+	u32* done1 = p++;                                          // bne done: low byte changed
+
+	if (toC) *toC = PPC_BNE((u32)((p - toC) * 4));
+	const u32 next = ctx.currentPC + 4;
+	ctx.emitAddCycles(ctx.cyclesAccum + cyc);
+	ctx.emitResultMetadata(ctx.instrCount + 1, 0);
+	*p++ = PPC_LIS(PPC_R4, next >> 16);
+	*p++ = PPC_ORI(PPC_R4, PPC_R4, next & 0xFFFF);
+	{ s32 o = (s32)((u8*)ctx.cache.linkerReturnAddress - (u8*)p); *p++ = PPC_B(o); }
+
+	if (nSlow) {
+		for (int i = 0; i < nSlow; i++)
+			*toSlow[i] = (i == 0 ? PPC_BEQ(0) : PPC_BNE(0)) | (u32)((p - toSlow[i]) * 4);
+		ctx.emitInterpFallback(op);
+		// The thunk added the handler's cycles to r3; the scanner also counts
+		// this instruction's cyclesForArm() in cyclesAccum -- drop one of them.
+		if (cyc) *p++ = PPC_ADDI(PPC_R3, PPC_R3, -(s32)cyc);
+	}
+	*done0 = PPC_BNE((u32)((p - done0) * 4));
+	*done1 = PPC_BNE((u32)((p - done1) * 4));
+}
+
 void emitMsr(JitTraceCtx& ctx, u32 op, bool immForm)
 {
 	if ((op >> 22) & 1)            { emitMsrSpsr(ctx, op, immForm); return; }
-	if (((op >> 16) & 0xF) != 0x8) { ctx.endBlock = true; return; }   // not flags-only
 
 	u8 rm = 0;
 	if (!immForm) { rm = op & 0xF; if (rm == 15) { ctx.endBlock = true; return; } }
+	if (((op >> 16) & 0xF) != 0x8) { emitMsrCpsrCtl(ctx, op, immForm, rm); return; }
 
 	ctx.ensureArena();
 	u32*& p = ctx.emitPtr;
