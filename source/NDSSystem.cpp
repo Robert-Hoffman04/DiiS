@@ -50,6 +50,7 @@
 #include "gx/gx_ds_engineb_render.h"
 #include "gx/gx_ds_enginea_render.h"
 #include "gx/gx_ds_present.h"
+#include "gx/gx_gba_render.h"
 #include "firmware.h"
 #include "path.h"
 #ifdef DIIS_JIT
@@ -470,6 +471,23 @@ static const u8 GBA_LOGO[156] = {
 	0xD6,0x25,0xE4,0x8B,0x38,0x0A,0xAC,0x72,0x21,0xD4,0xF8,0x07,
 };
 
+// Switching between a DS and a GBA ROM: free the other mode's GX renderer
+// buffers (each renderer rebuilds them lazily on its first frame). Nothing
+// released them before, so after nine DS games the Engine A/B planes, OBJ and
+// 3D-layer textures (~8 MB) still held the heap that the flat GBA ROM (16 MB
+// for Minish Cap) plus the GBA renderer (~6.4 MB, gxGbaRenderInit) need: the
+// load left ~0.5 MB and the GBA game hung on its next allocation. GBA -> DS
+// releases the GBA renderer the same way.
+static void NDS_ReleaseRenderers(bool toGBA)
+{
+	if (toGBA) {
+		gxDsEngineARenderShutdown();
+		gxDsEngineBRenderShutdown();
+	} else {
+		gxGbaRenderShutdown();
+	}
+}
+
 int NDS_LoadROM(const char *filename, const char *logicalFilename)
 {
 	if (filename == NULL)
@@ -551,6 +569,7 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 			// scheme exists for DS carts up to 512 MB+, not needed here.
 			if (MMU.CART_ROM != MMU.UNUSED_RAM)
 				NDS_FreeROM();
+			NDS_ReleaseRenderers(true);
 
 			u32 gbaMask = size - 1;
 			gbaMask |= gbaMask >> 1;
@@ -651,6 +670,7 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 	// up a ton of ram before the old ROM is freed)
 	if(MMU.CART_ROM != MMU.UNUSED_RAM)
 		NDS_FreeROM();
+	NDS_ReleaseRenderers(false);
 
 	//data = new u8[mask + 1];
 	data = new u8[SMALL_READ];
