@@ -1199,8 +1199,8 @@ static void SoftRastFramebufferProcess()
 			Fragment &destFragment = screen[i];
 			if(!destFragment.fogged) continue;
 			FragmentColor &destFragmentColor = screenColor[i];
-			u32 fogIndex = destFragment.depth>>9;
-			assert(fogIndex<32768);
+			// w-buffer depth (4096*w) can exceed 24 bits: saturate like the 24-bit depth buffer
+			u32 fogIndex = std::min<u32>(destFragment.depth>>9, 32767);
 			u8 fog = fogTable[fogIndex];
 			if(fog==127) fog=128;
 			if(!gfx3d.enableFogAlphaOnly)

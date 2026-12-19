@@ -3773,6 +3773,7 @@ void gfx3d_savestate(EMUFILE* os){
 	for(int i=0;i<polylist->count;i++)
 		polylist->list[i].save(os);
 
+	// every allocated entry: size is 2 for projection/texture, 32 for position/vector (entry 31 included)
 	for(int i=0;i<4;i++){
 		OSWRITE(mtxStack[i].position);
 		for(int j=0;j<mtxStack[i].size*16;j++)
@@ -3979,6 +3980,9 @@ static FORCEINLINE VERT clipPoint(VERT* inside, VERT* outside, int coord, int wh
 #define MAX_SCRATCH_CLIP_VERTS (4*6 + 40)
 static VERT scratchClipVerts [MAX_SCRATCH_CLIP_VERTS];
 static int numScratchClipVerts = 0;
+// A non-planar (skew) quad can cross a clip plane more than twice and outgrow the scratch pool
+// or the 10-vertex output (convex input cannot). The excess vertices are dropped, like
+// gx_ds_3d_render.cpp's gxDs3dClipFast(), instead of overrunning the buffers.
 
 template <int coord, int which, class Next>
 class ClipperPlane{
@@ -4044,7 +4048,7 @@ private:
 		//exiting volume: insert the clipped point
 		if(!out0 && out1){
 			//CLIPLOG(" exiting\n");
-			assert((u32)numScratchClipVerts < MAX_SCRATCH_CLIP_VERTS);
+			if((u32)numScratchClipVerts >= MAX_SCRATCH_CLIP_VERTS) return;
 			scratchClipVerts[numScratchClipVerts] = clipPoint<coord, which>(vert0,vert1);
 			m_next.clipVert(&scratchClipVerts[numScratchClipVerts++]);
 		}
@@ -4052,7 +4056,7 @@ private:
 		//entering volume: insert clipped point and the next (interior) point
 		if(out0 && !out1) {
 			//CLIPLOG(" entering\n");
-			assert((u32)numScratchClipVerts < MAX_SCRATCH_CLIP_VERTS);
+			if((u32)numScratchClipVerts >= MAX_SCRATCH_CLIP_VERTS) return;
 			scratchClipVerts[numScratchClipVerts] = clipPoint<coord, which>(vert1,vert0);
 			m_next.clipVert(&scratchClipVerts[numScratchClipVerts++]);
 			m_next.clipVert(vert1);
@@ -4067,7 +4071,7 @@ public:
 		m_numVerts = 0;
 	}
 	void clipVert(VERT* vert){
-		assert((u32)m_numVerts < MAX_CLIPPED_VERTS);
+		if((u32)m_numVerts >= MAX_CLIPPED_VERTS) return;
 		*m_nextDestVert++ = *vert;
 		m_numVerts++;
 	}
@@ -4100,7 +4104,6 @@ void GFX3D_Clipper::clipPoly(POLY* poly, VERT** verts){
 		clipper.clipVert(verts[i]);
 	int outType = clipper.finish();
 
-	assert((u32)outType < MAX_CLIPPED_VERTS);
 	if(outType < 3)
 	{
 		//a totally clipped poly. discard it.

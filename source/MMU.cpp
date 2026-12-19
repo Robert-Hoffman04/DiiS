@@ -1812,7 +1812,7 @@ static INLINE u16 read_timer(int proc, int timerIndex)
 
 	//for unchained timers, we do not keep the timer up to date. its value will need to be calculated here
 	s32 diff = (s32)(nds.timerCycle[proc][timerIndex] - nds_timer);
-	assert(diff>=0);
+	// (no assert: a read between the overflow time and its pending event lands here)
 	if(diff<0) 
 		printf("NEW EMULOOP BAD NEWS PLEASE REPORT: TIME READ DIFF < 0 (%d) (%d) (%d)\n",diff,timerIndex,MMU.timerMODE[proc][timerIndex]);
 	
@@ -2220,15 +2220,17 @@ void DmaController::doCopy()
 		case EDMASourceUpdate_Increment : srcinc = sz; break;
 		case EDMASourceUpdate_Decrement : srcinc = (u32)-(s32)sz; break;
 		case EDMASourceUpdate_Fixed		: srcinc = 0; break;
-		case EDMASourceUpdate_Invalid   : //Fall through
+		case EDMASourceUpdate_Invalid   :
+			// GBATEK "prohibited"; melonDS and mGBA run it as increment (game-controlled, so no assert)
+			{ static bool warned = false; if(!warned) { warned = true; printf("DMA: source update mode 3, treated as increment\n"); } }
+			srcinc = sz; break;
 		default: bogarted = true; break;
 	}
 
-	//need to figure out what to do about this
+	//need to figure out what to do about this (unreachable: dar is a 2-bit field with 4 cases)
 	if(bogarted) 
 	{
 		printf("YOUR GAME IS BOGARTED!!! PLEASE REPORT!!!\n");
-		assert(false);
 		return;
 	}
 
@@ -3643,6 +3645,7 @@ u8 FASTCALL _MMU_ARM9_read08(u32 adr)
 //================================================= MMU ARM9 read 16
 u16 FASTCALL _MMU_ARM9_read16(u32 adr)
 {    
+	adr &= ~1u; // the bus ignores the low bit; DMA/BIOS-HLE callers may pass guest-unaligned addresses
 
 	mmu_log_debug_ARM9(adr, "(read16) 0x%04X", T1ReadWord_guaranteedAligned(MMU.MMU_MEM[ARMCPU_ARM9][adr >> 20], adr & MMU.MMU_MASK[ARMCPU_ARM9][adr >> 20]));
 
@@ -3721,6 +3724,7 @@ u16 FASTCALL _MMU_ARM9_read16(u32 adr)
 //================================================= MMU ARM9 read 32
 u32 FASTCALL _MMU_ARM9_read32(u32 adr)
 {
+	adr &= ~3u; // see _MMU_ARM9_read16
 
 	mmu_log_debug_ARM9(adr, "(read32) 0x%08X", T1ReadLong_guaranteedAligned(MMU.MMU_MEM[ARMCPU_ARM9][adr >> 20], adr & MMU.MMU_MASK[ARMCPU_ARM9][adr>>20]));
 
@@ -4397,6 +4401,7 @@ u8 FASTCALL _MMU_ARM7_read08(u32 adr)
 //================================================= MMU ARM7 read 16
 u16 FASTCALL _MMU_ARM7_read16(u32 adr)
 {
+	adr &= ~1u; // see _MMU_ARM9_read16
 
 	mmu_log_debug_ARM7(adr, "(read16) 0x%04X", T1ReadWord(MMU.MMU_MEM[ARMCPU_ARM7][(adr>>20)&0xFF], adr & MMU.MMU_MASK[ARMCPU_ARM7][(adr>>20)&0xFF]));
 
@@ -4467,6 +4472,7 @@ u16 FASTCALL _MMU_ARM7_read16(u32 adr)
 //================================================= MMU ARM7 read 32
 u32 FASTCALL _MMU_ARM7_read32(u32 adr)
 {
+	adr &= ~3u; // see _MMU_ARM9_read16
 
 	mmu_log_debug_ARM7(adr, "(read32) 0x%08X", T1ReadLong(MMU.MMU_MEM[ARMCPU_ARM7][(adr>>20)&0xFF], adr & MMU.MMU_MASK[ARMCPU_ARM7][(adr>>20)&0xFF]));
 
