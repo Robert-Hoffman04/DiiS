@@ -1917,8 +1917,9 @@ void TGXSTAT::write32(const u32 val)
 	if(BIT15(val)) 
 	{
 		// Writing "1" to Bit15 does reset the Error Flag (Bit15), 
-		// and additionally resets the Projection Stack Pointer (Bit13)
+		// and additionally resets the Projection Stack Pointer (Bit13) and (as melonDS) the texture one
 		mtxStack[0].position = 0;
+		mtxStack[3].position = 0;
 		se = 0; //clear stack error flag
 	}
 	//printf("gxstat write: %08X while gxfifo.size=%d\n",val,gxFIFO.size);

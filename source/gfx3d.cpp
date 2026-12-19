@@ -455,12 +455,13 @@ CACHE_ALIGN u8 gfx3d_convertedScreen[256*192*4];
 // Matrix stack handling
 CACHE_ALIGN MatrixStack mtxStack[4] = {
 	MatrixStack(1), // Projection stack
-	MatrixStack(31), // Coordinate stack	(Modelview)
+	MatrixStack(31), // Coordinate stack	(Modelview); MatrixStackSetMaxSize allocates size+1 = 32 entries
 	MatrixStack(31), // Directional stack	(For lighting --normals)
 	MatrixStack(1), // Texture stack
 };
 
-int _hack_getMatrixStackLevel(int which) { return mtxStack[which].position; }
+// GXSTAT bits 8-12 / 13: the low 5 / 1 bits of the position / projection stack pointers
+int _hack_getMatrixStackLevel(int which) { return mtxStack[which].position & (which == 0 ? 1 : 31); }
 
 static CACHE_ALIGN float  mtxCurrent [4][16];
 static CACHE_ALIGN float  mtxTemporal[16];
@@ -1501,97 +1502,90 @@ static void gfx3d_glMatrixMode(u32 v){
 	GFX_DELAY(1);
 }
 
+// Matrix stacks (GBATEK "DS 3D Matrix Stack"; same model as melonDS). Projection and texture: one
+// entry, 1-bit pointer. Position + vector (always together): 32 entries addressed with pointer & 31
+// and a 6-bit pointer; entry 31 and pointers 31..63 set the error flag. A command that overflows or
+// underflows still executes: it only sets GXSTAT bit 15. POP's offset applies to position/vector only.
 static GE_NOINLINE void gfx3d_glPushMatrix(){
-	//u32 gxstat = T1ReadLong(MMU.MMU_MEM[ARMCPU_ARM9][0x40], 0x600);
 	//this command always works on both pos and vector when either pos or pos-vector are the current mtx mode
 	short mymode = (mode==1?2:mode);
+	MatrixStack &st = mtxStack[mymode];
 
-	if (mtxStack[mymode].position > mtxStack[mymode].size){
-		MMU_new.gxstat.se = 1;
-		//gxstat |= (1<<15);
-		return;
+	if (mymode != 2) {
+		if (st.position != 0)
+			MMU_new.gxstat.se = 1;
+		MatrixCopy(st.matrix, mtxCurrent[mymode]);
+		st.position = (st.position + 1) & 1;
+	} else {
+		if (st.position > 30)
+			MMU_new.gxstat.se = 1;
+		const u32 i = (st.position & 31) * 16;
+		MatrixCopy(&mtxStack[2].matrix[i], mtxCurrent[2]);
+		MatrixCopy(&mtxStack[1].matrix[i], mtxCurrent[1]);
+		mtxStack[1].position = st.position = (st.position + 1) & 63;
 	}
 
-	//gxstat &= 0xFFFF00FF;
-
-	MatrixStackPushMatrix(&mtxStack[mymode], mtxCurrent[mymode]);
-
 	GFX_DELAY(17);
-
-	if(mymode==2)
-		MatrixStackPushMatrix (&mtxStack[1], mtxCurrent[1]);
-
-	//gxstat |= ((mtxStack[0].position << 13) | (mtxStack[1].position << 8));
 }
 
 static GE_NOINLINE void gfx3d_glPopMatrix(u32 _i){
-	s32 i = _i;
 	//this command always works on both pos and vector when either pos or pos-vector are the current mtx mode
 	short mymode = (mode==1?2:mode);
-	
-	//6 bits, sign extended
-	//this was necessary to fix sims apartment pets
-	i = (i<<26)>>26;
+	MatrixStack &st = mtxStack[mymode];
 
-	MatrixCopy(mtxCurrent[mymode], MatrixStackPopMatrix (&mtxStack[mymode], i));
+	if (mymode != 2) {
+		if (st.position == 0)
+			MMU_new.gxstat.se = 1;
+		st.position = (st.position - 1) & 1;
+		MatrixCopy(mtxCurrent[mymode], st.matrix);
+	} else {
+		//6 bits, sign extended
+		//this was necessary to fix sims apartment pets
+		const s32 n = ((s32)(_i << 26)) >> 26;
+		mtxStack[1].position = st.position = (st.position - n) & 63;
+		if (st.position > 30)
+			MMU_new.gxstat.se = 1;
+		const u32 i = (st.position & 31) * 16;
+		MatrixCopy(mtxCurrent[2], &mtxStack[2].matrix[i]);
+		MatrixCopy(mtxCurrent[1], &mtxStack[1].matrix[i]);
+	}
 
 	GFX_DELAY(36);
-	
-	if (mymode == 2)
-		MatrixCopy(mtxCurrent[1], MatrixStackPopMatrix (&mtxStack[1], i));
-
 }
 
 static GE_NOINLINE void gfx3d_glStoreMatrix(u32 v){
 	//this command always works on both pos and vector when either pos or pos-vector are the current mtx mode
 	short mymode = (mode==1?2:mode);
-	
-	//limit height of these stacks.
-	//without the mymode==3 namco classics galaxian will try to use pos=1 and overrun the stack, corrupting emu
-	if(mymode==0 || mymode==3)
-		v = 0;
 
-	v &= 31;
-
-	//according to gbatek, 31 works but sets the stack overflow flag
-	//spider-man 2 tests this on the spiderman model (and elsewhere)
-	//i am somewhat skeptical of this, but we'll leave it this way for now.
-	//a test shouldnt be too hard
-	if(v==31)
-		MMU_new.gxstat.se = 1;
-
-	MatrixStackLoadMatrix (&mtxStack[mymode], v, mtxCurrent[mymode]);
+	if (mymode != 2) {
+		MatrixCopy(mtxStack[mymode].matrix, mtxCurrent[mymode]);
+	} else {
+		//entry 31 exists but sets the stack error flag (spider-man 2 uses it on the spiderman model)
+		v &= 31;
+		if (v == 31)
+			MMU_new.gxstat.se = 1;
+		MatrixCopy(&mtxStack[2].matrix[v * 16], mtxCurrent[2]);
+		MatrixCopy(&mtxStack[1].matrix[v * 16], mtxCurrent[1]);
+	}
 
 	GFX_DELAY(17);
-	
-	if(mymode==2)
-		MatrixStackLoadMatrix (&mtxStack[1], v, mtxCurrent[1]);
 }
 
 static GE_NOINLINE void gfx3d_glRestoreMatrix(u32 v){
 	//this command always works on both pos and vector when either pos or pos-vector are the current mtx mode
 	short mymode = (mode==1?2:mode);
-	
-	//limit height of these stacks
-	//without the mymode==3 namco classics galaxian will try to use pos=1 and overrun the stack, corrupting emu
-	if(mymode==0 || mymode==3)
-		v = 0;
 
-	v &= 31;
-
-	//according to gbatek, 31 works but sets the stack overflow flag
-	//spider-man 2 tests this on the spiderman model (and elsewhere)
-	//i am somewhat skeptical of this, but we'll leave it this way for now.
-	//a test shouldnt be too hard
-	if(v==31)
-		MMU_new.gxstat.se = 1;
-
-	MatrixCopy (mtxCurrent[mymode], MatrixStackGetPos(&mtxStack[mymode], v));
+	if (mymode != 2) {
+		MatrixCopy(mtxCurrent[mymode], mtxStack[mymode].matrix);
+	} else {
+		v &= 31;
+		if (v == 31)
+			MMU_new.gxstat.se = 1;
+		MatrixCopy(mtxCurrent[2], &mtxStack[2].matrix[v * 16]);
+		MatrixCopy(mtxCurrent[1], &mtxStack[1].matrix[v * 16]);
+	}
 
 	GFX_DELAY(36);
-
-	if (mymode == 2)
-		MatrixCopy (mtxCurrent[1], MatrixStackGetPos(&mtxStack[1], v));
 }
 
 static GE_NOINLINE void gfx3d_glLoadIdentity(){
