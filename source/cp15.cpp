@@ -572,7 +572,10 @@ BOOL armcp15_moveARM2CP(armcp15_t *armcp15, u32 val, u8 CRn, u8 CRm, u8 opcode1,
 					{
 						case 0:
 
-							MMU.DTCMRegion = armcp15->DTCMRegion = val & 0x0FFFF000;
+							// reads back base + virtual size (GBATEK: bits 12-31, 1-5);
+							// the 16 KB window itself is placed at the base only
+							armcp15->DTCMRegion = val & 0xFFFFF03E;
+							MMU.DTCMRegion = val & 0x0FFFF000;
 #ifdef DIIS_JIT
 							// A moved TCM window silently changes which guest
 							// bytes back every cached ARM9 block -- drop the lot.
@@ -580,7 +583,7 @@ BOOL armcp15_moveARM2CP(armcp15_t *armcp15, u32 val, u8 CRn, u8 CRm, u8 opcode1,
 #endif
 							return TRUE;
 						case 1:
-							armcp15->ITCMRegion = val;
+							armcp15->ITCMRegion = val & 0x3E;
 							//ITCM base is not writeable!
 							MMU.ITCMRegion = 0;
 #ifdef DIIS_JIT

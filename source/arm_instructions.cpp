@@ -3383,57 +3383,35 @@ TEMPLATE static u32 FASTCALL  OP_SMLA_T_T(const u32 i)
 //   SMLAL
 //-----------------------------------------------------------------------------
 
+// RdHi:RdLo += (s16)Rm * (s16)Rs as one 64-bit accumulate (GBATEK: no Q flag).
+#define SMLALXY(a, b) \
+	u64 acc = ((u64)cpu->R[REG_POS(i,16)] << 32) | cpu->R[REG_POS(i,12)]; \
+	acc += (u64)(s64)(a(cpu->R[REG_POS(i,0)]) * b(cpu->R[REG_POS(i,8)])); \
+	cpu->R[REG_POS(i,12)] = (u32)acc; \
+	cpu->R[REG_POS(i,16)] = (u32)(acc >> 32); \
+	return 2;
+
 TEMPLATE static u32 FASTCALL  OP_SMLAL_B_B(const u32 i)
 {
-	s64 tmp = (s64)(LWORD(cpu->R[REG_POS(i,0)])* LWORD(cpu->R[REG_POS(i,8)]));
-	u64 res = (u64)tmp + cpu->R[REG_POS(i,12)];
-
-	//INFO("SMLALBB %08X * %08X + %08X%08X = %08X%08X\n", (int)cpu->R[REG_POS(i,0)], (int)cpu->R[REG_POS(i,8)], (int)cpu->R[REG_POS(i,16)], (int)cpu->R[REG_POS(i,12)], (int)(cpu->R[REG_POS(i,16)] + (res + ((tmp<0)*0xFFFFFFFF))), (int)(u32) res);
-
-	cpu->R[REG_POS(i,12)] = (u32) res;
-	cpu->R[REG_POS(i,16)] += (res + ((tmp<0)*0xFFFFFFFF));
-	
-	return 2;
+	SMLALXY(LWORD, LWORD)
 }
 
 TEMPLATE static u32 FASTCALL  OP_SMLAL_B_T(const u32 i)
 {
-	s64 tmp = (s64)(LWORD(cpu->R[REG_POS(i,0)])* HWORD(cpu->R[REG_POS(i,8)]));
-	u64 res = (u64)tmp + cpu->R[REG_POS(i,12)];
-	
-	//INFO("SMLALBT %08X * %08X + %08X%08X = %08X%08X\n", (int)cpu->R[REG_POS(i,0)], (int)cpu->R[REG_POS(i,8)], (int)cpu->R[REG_POS(i,16)], (int)cpu->R[REG_POS(i,12)], (int)(cpu->R[REG_POS(i,16)] + res + ((tmp<0)*0xFFFFFFFF)), (int)(u32) res);
-
-	cpu->R[REG_POS(i,12)] = (u32) res;
-	cpu->R[REG_POS(i,16)] += res + ((tmp<0)*0xFFFFFFFF);
-
-	return 2;
+	SMLALXY(LWORD, HWORD)
 }
 
 TEMPLATE static u32 FASTCALL  OP_SMLAL_T_B(const u32 i)
 {
-	s64 tmp = (s64)(HWORD(cpu->R[REG_POS(i,0)])* (s64)LWORD(cpu->R[REG_POS(i,8)]));
-	u64 res = (u64)tmp + cpu->R[REG_POS(i,12)];
-	
-	//INFO("SMLALTB %08X * %08X + %08X%08X = %08X%08X\n", (int)cpu->R[REG_POS(i,0)], (int)cpu->R[REG_POS(i,8)], (int)cpu->R[REG_POS(i,16)], (int)cpu->R[REG_POS(i,12)], (int)(cpu->R[REG_POS(i,16)] + res + ((tmp<0)*0xFFFFFFFF)), (int)(u32) res);
-
-	cpu->R[REG_POS(i,12)] = (u32) res;
-	cpu->R[REG_POS(i,16)] += res + ((tmp<0)*0xFFFFFFFF);
-
-	return 2;
+	SMLALXY(HWORD, LWORD)
 }
 
 TEMPLATE static u32 FASTCALL  OP_SMLAL_T_T(const u32 i)
 {
-	s64 tmp = (s64)(HWORD(cpu->R[REG_POS(i,0)])* HWORD(cpu->R[REG_POS(i,8)]));
-	u64 res = (u64)tmp + cpu->R[REG_POS(i,12)];
-	
-	//INFO("SMLALTT %08X * %08X + %08X%08X = %08X%08X\n", (int)cpu->R[REG_POS(i,0)], (int)cpu->R[REG_POS(i,8)], (int)cpu->R[REG_POS(i,16)], (int)cpu->R[REG_POS(i,12)], (int)(cpu->R[REG_POS(i,16)] + res + ((tmp<0)*0xFFFFFFFF)), (int)(u32) res);
-	
-	cpu->R[REG_POS(i,12)] = (u32) res;
-	cpu->R[REG_POS(i,16)] += res + ((tmp<0)*0xFFFFFFFF);
-
-	return 2;
+	SMLALXY(HWORD, HWORD)
 }
+
+#undef SMLALXY
 
 //-----------------------------------------------------------------------------
 //   SMULW
@@ -4858,6 +4836,9 @@ TEMPLATE static u32 FASTCALL  OP_LDMDB(const u32 i)
 	return MMU_aluMemCycles<PROCNUM>(2, c);
 }
 
+// LDM writeback with the base in the list: the written-back base wins when a
+// higher-numbered register follows it, or (ARM9, GBATEK ARMv5) when it is the
+// only register; otherwise the loaded value stays.
 TEMPLATE static u32 FASTCALL  OP_LDMIA_W(const u32 i)
 {
 	u32 c = 0;
@@ -4897,8 +4878,10 @@ TEMPLATE static u32 FASTCALL  OP_LDMIA_W(const u32 i)
 		cpu->next_instruction = registres[15];
 	}
 
+	if (!(i & 0xFFFF)) start += 0x40;   // empty list: base + 0x40 (GBATEK)
+
 	if(i & (1 << REG_POS(i,16))) {
-		if(i & bitList)
+		if((i & bitList) || (PROCNUM == ARMCPU_ARM9 && (i & 0xFFFF) == (1u << REG_POS(i,16))))
 			cpu->R[REG_POS(i,16)] = start;
 	}
 	else
@@ -4947,8 +4930,10 @@ TEMPLATE static u32 FASTCALL  OP_LDMIB_W(const u32 i)
 		cpu->next_instruction = registres[15];
 	}
 
+	if (!(i & 0xFFFF)) start += 0x40;   // empty list: base + 0x40 (GBATEK)
+
 	if(i & (1 << REG_POS(i,16))) {
-		if(i & bitList)
+		if((i & bitList) || (PROCNUM == ARMCPU_ARM9 && (i & 0xFFFF) == (1u << REG_POS(i,16))))
 			cpu->R[REG_POS(i,16)] = start;
 	}
 	else
@@ -4999,8 +4984,10 @@ TEMPLATE static u32 FASTCALL  OP_LDMDA_W(const u32 i)
 	OP_L_DA(1, start);
 	OP_L_DA(0, start);
 
+	if (!(i & 0xFFFF)) start -= 0x40;   // empty list: base - 0x40 (GBATEK)
+
 	if(i & (1 << REG_POS(i,16))) {
-		if(i & bitList)
+		if((i & bitList) || (PROCNUM == ARMCPU_ARM9 && (i & 0xFFFF) == (1u << REG_POS(i,16))))
 			cpu->R[REG_POS(i,16)] = start;
 	}
 	else
@@ -5048,8 +5035,10 @@ TEMPLATE static u32 FASTCALL  OP_LDMDB_W(const u32 i)
 	OP_L_DB(1, start);
 	OP_L_DB(0, start);
 
+	if (!(i & 0xFFFF)) start -= 0x40;   // empty list: base - 0x40 (GBATEK)
+
 	if(i & (1 << REG_POS(i,16))) {
-		if(i & bitList)
+		if((i & bitList) || (PROCNUM == ARMCPU_ARM9 && (i & 0xFFFF) == (1u << REG_POS(i,16))))
 			cpu->R[REG_POS(i,16)] = start;
 	}
 	else
@@ -5337,9 +5326,9 @@ TEMPLATE static u32 FASTCALL  OP_LDMIA2_W(const u32 i)
 	
 	if(BIT15(i)==0)
 	{
+		armcpu_switchMode(cpu, oldmode);   // writeback goes to the current mode's base
 		if (!BIT_N(i, REG_POS(i,16)))
 			registres[REG_POS(i,16)] = start;
-		armcpu_switchMode(cpu, oldmode);
 		return MMU_aluMemCycles<PROCNUM>(2, c);
 	}
 
@@ -5396,9 +5385,9 @@ TEMPLATE static u32 FASTCALL  OP_LDMIB2_W(const u32 i)
 	
 	if(BIT15(i)==0)
 	{
+		armcpu_switchMode(cpu, oldmode);   // writeback goes to the current mode's base
 		if (!BIT_N(i, REG_POS(i,16)))
 			registres[REG_POS(i,16)] = start;
-		armcpu_switchMode(cpu, oldmode);
 		
 		return MMU_aluMemCycles<PROCNUM>(2, c);
 	}
@@ -5466,14 +5455,16 @@ TEMPLATE static u32 FASTCALL  OP_LDMDA2_W(const u32 i)
 	OP_L_DA(1, start);
 	OP_L_DA(0, start);
 	
-	if (!BIT_N(i, REG_POS(i,16)))
-		registres[REG_POS(i,16)] = start;
-	
 	if(BIT15(i)==0)
 	{
-		armcpu_switchMode(cpu, oldmode);
+		armcpu_switchMode(cpu, oldmode);   // writeback goes to the current mode's base
+		if (!BIT_N(i, REG_POS(i,16)))
+			registres[REG_POS(i,16)] = start;
 		return MMU_aluMemCycles<PROCNUM>(2, c);
 	}
+
+	if (!BIT_N(i, REG_POS(i,16)))
+		registres[REG_POS(i,16)] = start;
 
 	SPSR = cpu->SPSR;
 	armcpu_switchMode(cpu, SPSR.bits.mode);
@@ -5532,14 +5523,16 @@ TEMPLATE static u32 FASTCALL  OP_LDMDB2_W(const u32 i)
 	OP_L_DB(1, start);
 	OP_L_DB(0, start);
 	
-	if (!BIT_N(i, REG_POS(i,16)))
-		registres[REG_POS(i,16)] = start;
-	
 	if(BIT15(i)==0)
 	{
-		armcpu_switchMode(cpu, oldmode);
+		armcpu_switchMode(cpu, oldmode);   // writeback goes to the current mode's base
+		if (!BIT_N(i, REG_POS(i,16)))
+			registres[REG_POS(i,16)] = start;
 		return MMU_aluMemCycles<PROCNUM>(2, c);
 	}
+
+	if (!BIT_N(i, REG_POS(i,16)))
+		registres[REG_POS(i,16)] = start;
 
 	SPSR = cpu->SPSR;
 	armcpu_switchMode(cpu, SPSR.bits.mode);
@@ -5815,9 +5808,9 @@ TEMPLATE static u32 FASTCALL  OP_STMIA2_W(const u32 i)
 		}
 	}
 	
-	cpu->R[REG_POS(i,16)] = start;
-	
 	armcpu_switchMode(cpu, oldmode);
+	cpu->R[REG_POS(i,16)] = start;   // the current mode's base, as OP_STMIB2_W
+	
 	return MMU_aluMemCycles<PROCNUM>(1, c);
 }
 
@@ -5867,9 +5860,9 @@ TEMPLATE static u32 FASTCALL  OP_STMDA2_W(const u32 i)
 		}
 	}	
 	
-	cpu->R[REG_POS(i,16)] = start;
-	
 	armcpu_switchMode(cpu, oldmode);
+	cpu->R[REG_POS(i,16)] = start;   // the current mode's base, as OP_STMIB2_W
+	
 	return MMU_aluMemCycles<PROCNUM>(1, c);
 }
 
@@ -5895,9 +5888,9 @@ TEMPLATE static u32 FASTCALL  OP_STMDB2_W(const u32 i)
 		}
 	}	
 	
-	cpu->R[REG_POS(i,16)] = start;
-	
 	armcpu_switchMode(cpu, oldmode);
+	cpu->R[REG_POS(i,16)] = start;   // the current mode's base, as OP_STMIB2_W
+	
 	return MMU_aluMemCycles<PROCNUM>(1, c);
 }
 

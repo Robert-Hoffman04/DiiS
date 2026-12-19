@@ -45,7 +45,7 @@
  *   B7b - ARMv5TE delta, part 2: QADD / QSUB / QDADD / QDSUB with saturation and
  *        the sticky CPSR.Q flag (bit 27); the SM* signed-halfword DSP multiplies
  *        (SMUL / SMLA / SMLAL / SMULW / SMLAW <x><y>). Q on overflow is set via
- *        PPC add/subf XER[OV]; SMLAL replicates OP_SMLAL_*'s exact accumulate.
+ *        PPC add/subf XER[OV]; SMLAL is a 64-bit accumulate (as OP_SMLAL_*).
  *        The B1-B6 PC-writer audit: every pc-writing emitter (data-proc -> pc,
  *        LDR -> pc, extra ld/st -> pc, multiply -> pc, QADD -> pc) ends the
  *        trace; only LDM{pc} (B4) and BX/BLX (B6) compile a pc write, both with
@@ -1430,9 +1430,10 @@ void emitBlockDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 	if (W && !L && (list & (1u << rn))) { ctx.endBlock = true; return; }  // STM base in list + WB -> interp
 	if (pcInList && !L)             { ctx.endBlock = true; return; }  // STM{pc} (rare) -> interp
 	// LDM base in list + WB, as OP_LDM*_W does it: the written-back base wins
-	// when a higher-numbered register follows rn in the list, the loaded
-	// value when rn is the last one.
-	const bool doWB = W && !(L && (list & (1u << rn)) && !(list & ~((2u << rn) - 1u)));
+	// when a higher-numbered register follows rn in the list (or, on the ARM9,
+	// rn is the only one), the loaded value when rn is the last one.
+	const bool doWB = W && !(L && (list & (1u << rn)) && !(list & ~((2u << rn) - 1u))
+	                         && !(ctx.cpu.isaLevel >= 5 && list == (1u << rn)));
 
 	ctx.ensureArena();
 	u32*& p = ctx.emitPtr;
@@ -2292,8 +2293,8 @@ inline void emitSHalf(u32*& p, u8 dst, u8 src, bool high)
 //   x = bit5 (Rm half), y = bit6 (Rs half); 0 = low ("B"), 1 = high ("T").
 // half*half fits in 32 bits so PPC mullw's low word is the exact product; the
 // SM*W forms need the 48-bit product (mullw + mulhw) shifted right 16. The
-// SMLAL accumulate matches OP_SMLAL_*'s exact (bug-compatible) arithmetic:
-// RdLo_new = tmpLo + RdLo ; RdHi_new = RdHi + RdLo_new + (tmp<0 ? -1 : 0).
+// SMLAL accumulate is the full 64-bit add of the sign-extended product, as
+// OP_SMLAL_* does.
 // cond == AL only; any pc operand / ARM-unpredictable RdHi==RdLo / Rm-aliases-
 // Rd(Lo|Hi) -> interp.
 void emitDspMul(JitTraceCtx& ctx, u32 op)
@@ -2364,14 +2365,16 @@ void emitDspMul(JitTraceCtx& ctx, u32 op)
 	}
 
 	// kind == 2 : SMLAL<x><y> -- 64-bit accumulate, no flags
-	//   RdLo(ra)_new = tmpLo + RdLo ;  RdHi(rd)_new = RdHi + RdLo_new + sign(tmp)
+	//   {RdHi:RdLo} += sign_ext_64(tmp) : RdLo += tmp (CA) ; RdHi += sign(tmp) + CA
+	// XER[CA] re-primed via MFXER + ADDIC as in emitMultiply's UMLAL/SMLAL accumulate.
 	*p++ = PPC_SRAWI(PPC_R11, PPC_R12, 31);             // R11 = (tmp < 0 ? -1 : 0)
 	const u8 hLo = ctx.writeReg(ra, false, lockedMask); // needs old RdLo
 	const u8 hHi = ctx.writeReg(rd, false, lockedMask); // needs old RdHi
-	*p++ = PPC_ADD(PPC_R10, PPC_R12, hLo);              // R10 = RdLo_new = tmpLo + RdLo_old
-	*p++ = PPC_ADD(hHi, hHi, PPC_R10);                  // RdHi += RdLo_new
-	*p++ = PPC_ADD(hHi, hHi, PPC_R11);                  // RdHi += sign(tmp)
-	*p++ = PPC_OR(hLo, PPC_R10, PPC_R10);               // RdLo = RdLo_new
+	*p++ = PPC_ADDCO(hLo, PPC_R12, hLo);                // RdLo += tmp ; XER[CA]
+	*p++ = PPC_MFXER(PPC_R10);
+	*p++ = PPC_RLWINM(PPC_R10, PPC_R10, 3, 31, 31);     // R10 = CA (0/1)
+	*p++ = PPC_ADDIC(PPC_R10, PPC_R10, -1);             // XER[CA] = R10
+	*p++ = PPC_ADDEO(hHi, PPC_R11, hHi);                // RdHi += sign(tmp) + CA
 }
 
 } // namespace

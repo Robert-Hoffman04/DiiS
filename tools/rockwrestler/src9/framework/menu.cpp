@@ -182,6 +182,22 @@ static const MenuEntry* autorun_find(int want_slot)
     return nullptr;
 }
 
+// The interactive menu gave the ARM7 human-scale time to get back into
+// arm7_waitloop (which starts with a ~1M-cycle wait_busy) between tests; the
+// autorun walk reaches the IPC tests a fraction of a frame after boot. So
+// before each test, wait until the ARM7 answers its waitloop heartbeat
+// (1 -> 1, then 2 -> 2: alternating values, so a stale reply can't match).
+// Bounded: a stuck ARM7 still lets the test run (and fail) instead of hanging.
+static void autorun_wait_arm7()
+{
+    for (int v = 1; v <= 2; v++)
+    {
+        REG_IPCSYNC = v << 8;
+        for (int timeout = 1 << 24; (REG_IPCSYNC & 0xF) != v && timeout; timeout--) { }
+    }
+    REG_IPCSYNC = 0;
+}
+
 extern "C" void cpp_menu()
 {
     static bool cleared = false;
@@ -203,6 +219,7 @@ extern "C" void cpp_menu()
         autorun_running_slot = autorun_slot;
         autorun_slot++; // advance first: a failure below never returns here
 
+        autorun_wait_arm7();
         voidfncptr f = (voidfncptr)entry->ptr;
         call_fncptr(f); // use call_fncptr so compiler doesn't generate blx
 

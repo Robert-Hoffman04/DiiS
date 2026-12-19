@@ -53,6 +53,7 @@ void IPC_FIFOsend(u8 proc, u32 val)
 	}
 	
 	u16 cnt_r = T1ReadWord(MMU.MMU_MEM[proc_remote][0x40], 0x184);
+	const bool wasEmpty = ipc_fifo[proc].size == 0;
 	
 	cnt_l &= 0xBFFC;		// clear send empty bit & full
 	cnt_r &= 0xBCFF;		// set recv empty bit & full
@@ -70,7 +71,9 @@ void IPC_FIFOsend(u8 proc, u32 val)
 	T1WriteWord(MMU.MMU_MEM[proc][0x40], 0x184, cnt_l);
 	T1WriteWord(MMU.MMU_MEM[proc_remote][0x40], 0x184, cnt_r);
 	
-	setIF(proc_remote, ((cnt_l & 0x0400)<<8));              // IRQ18: recv not empty
+	// IRQ18 (recv not empty): the receiver's enable, on the empty -> not-empty
+	// edge (GBATEK/melonDS)
+	if (wasEmpty && (cnt_r & IPCFIFOCNT_RECVIRQEN)) setIF(proc_remote, 1 << 18);
 }
 
 u32 IPC_FIFOrecv(u8 proc)
@@ -83,9 +86,10 @@ u32 IPC_FIFOrecv(u8 proc)
 
 	if ( ipc_fifo[proc_remote].size == 0 )		// remote FIFO error
 	{
+		// reads back the most recently received word (no$gba/hardware)
 		cnt_l |= IPCFIFOCNT_FIFOERROR;
 		T1WriteWord(MMU.MMU_MEM[proc][0x40], 0x184, cnt_l);
-		return (0);
+		return ipc_fifo[proc_remote].buf[(ipc_fifo[proc_remote].head + 15) & 15];
 	}
 
 	u16 cnt_r = T1ReadWord(MMU.MMU_MEM[proc_remote][0x40], 0x184);
@@ -111,27 +115,36 @@ u32 IPC_FIFOrecv(u8 proc)
 	T1WriteWord(MMU.MMU_MEM[proc][0x40], 0x184, cnt_l);
 	T1WriteWord(MMU.MMU_MEM[proc_remote][0x40], 0x184, cnt_r);
 	
-	setIF(proc_remote, ((cnt_l & 0x0004)<<15));             // IRQ17: send empty
+	// IRQ17 (send empty): the sender's enable, when this read empties its FIFO
+	if (ipc_fifo[proc_remote].size == 0 && (cnt_r & IPCFIFOCNT_SENDIRQEN)) setIF(proc_remote, 1 << 17);
 	
 	return (val);
 }
 
+// GBATEK/melonDS: bit 3 flushes this CPU's send FIFO, writing 1 to bit 14
+// acknowledges the error (0 leaves it), the empty/full bits are read-only, and
+// turning an IRQ enable on while its condition holds raises it at once.
 void IPC_FIFOcnt(u8 proc, u16 val)
 {
 	u16 cnt_l = T1ReadWord(MMU.MMU_MEM[proc][0x40], 0x184);
 	u16 cnt_r = T1ReadWord(MMU.MMU_MEM[proc^1][0x40], 0x184);
 
-	if (val & 0x4008)
+	if (val & IPCFIFOCNT_SENDCLEAR)
 	{
 		ipc_fifo[proc].head = 0; ipc_fifo[proc].tail = 0; ipc_fifo[proc].size = 0;
-		T1WriteWord(MMU.MMU_MEM[proc][0x40], 0x184, (cnt_l & 0x0301) | (val & 0x8404) | 1);
-		T1WriteWord(MMU.MMU_MEM[proc^1][0x40], 0x184, (cnt_r & 0x8407) | 0x100);
-		//MMU.reg_IF[proc^1] |= ((val & 0x0004) << 15);
-		setIF(proc^1, ((val & 0x0004)<<15));
-		return;
+		cnt_l = (cnt_l & ~IPCFIFOCNT_SENDFULL) | IPCFIFOCNT_SENDEMPTY;
+		cnt_r = (cnt_r & ~IPCFIFOCNT_RECVFULL) | IPCFIFOCNT_RECVEMPTY;
+		T1WriteWord(MMU.MMU_MEM[proc^1][0x40], 0x184, cnt_r);
 	}
-	
-	T1WriteWord(MMU.MMU_MEM[proc][0x40], 0x184, val);
+	if ((val & IPCFIFOCNT_SENDIRQEN) && !(cnt_l & IPCFIFOCNT_SENDIRQEN) && ipc_fifo[proc].size == 0)
+		setIF(proc, 1 << 17);
+	if ((val & IPCFIFOCNT_RECVIRQEN) && !(cnt_l & IPCFIFOCNT_RECVIRQEN) && ipc_fifo[proc^1].size != 0)
+		setIF(proc, 1 << 18);
+	if (val & IPCFIFOCNT_FIFOERROR) cnt_l &= ~IPCFIFOCNT_FIFOERROR;
+
+	cnt_l = (cnt_l & (IPCFIFOCNT_SENDEMPTY | IPCFIFOCNT_SENDFULL | IPCFIFOCNT_RECVEMPTY | IPCFIFOCNT_RECVFULL | IPCFIFOCNT_FIFOERROR))
+	      | (val & IPCFIFOCNT_WRITEABLE);
+	T1WriteWord(MMU.MMU_MEM[proc][0x40], 0x184, cnt_l);
 }
 
 // ========================================================= GFX FIFO

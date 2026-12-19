@@ -1217,19 +1217,29 @@ static void execdiv() {
 		break;
 	}
 
+	// GBATEK/melonDS: the error bit tracks the full 64-bit DENOM, whatever the
+	// mode; a zero divisor gives +-1 and REM = NUMER (32/32: the quotient's high
+	// word is the inverted sign of the low one); MIN / -1 gives MIN, REM 0.
+	const bool den64Zero = T1ReadQuad(MMU.MMU_MEM[ARMCPU_ARM9][0x40], 0x298) == 0;
 	if(den==0)
 	{
 		res = ((num < 0) ? 1 : -1);
+		if ((cnt&3) == 0) res = (s64)(u32)res | ((num < 0) ? (s64)0xFFFFFFFF00000000ULL : 0);
 		mod = num;
-		cnt |= 0x4000;
-		cnt &= 0x7FFF;
+	}
+	else if (den == -1 && num == (((cnt&3) == 0) ? (s64)(s32)0x80000000 : (s64)0x8000000000000000ULL))
+	{
+		res = ((cnt&3) == 0) ? (s64)0x80000000 : num;
+		mod = 0;
 	}
 	else
 	{
 		res = num / den;
 		mod = num % den;
-		cnt &= 0x3FFF;
 	}
+	if (den64Zero) cnt |= 0x4000;
+	else           cnt &= 0x3FFF;
+	cnt &= 0x7FFF;
 
 	DIVLOG("DIV %08X%08X / %08X%08X = %08X%08X\r\n", (u32)(num>>32), (u32)num, 
 							(u32)(den>>32), (u32)den, 
@@ -3529,6 +3539,9 @@ void FASTCALL _MMU_ARM9_write32(u32 adr, u32 val)
 			case REG_IPCSYNC :
 				MMU_IPCSync(ARMCPU_ARM9, val);
 				return;
+			case REG_IPCFIFOCNT :
+				IPC_FIFOcnt(ARMCPU_ARM9, (u16)val);
+				return;
 
 			case REG_IPCFIFOSEND :
 				IPC_FIFOsend(ARMCPU_ARM9, val);
@@ -4338,6 +4351,9 @@ void FASTCALL _MMU_ARM7_write32(u32 adr, u32 val)
 
 			case REG_IPCSYNC :
 					MMU_IPCSync(ARMCPU_ARM7, val);
+				return;
+			case REG_IPCFIFOCNT :
+				IPC_FIFOcnt(ARMCPU_ARM7, (u16)val);
 				return;
 
 			case REG_IPCFIFOSEND :
