@@ -49,6 +49,7 @@
 #ifdef DSA_RASTERSKIP_STATS
 #include "gx/gx_ds_3d_render.h"   // g_gxDs3dAlphaStats (savestate-save counter)
 #endif
+#include "gx/gx_ds_engineb_render.h"   // gxDsCapResolveAll (a display capture still in its GX copy)
 #include "mic.h"
 #include "MMU_timing.h"
 
@@ -1228,6 +1229,7 @@ static void writechunks(EMUFILE* os) {
 	jitSyncPipeline(JIT_ARM7);
 #endif
 	SF_MEM_rebind();   // heap MMU buffers -> SF_MEM[].v (see SF_MEM above)
+	gxDsCapResolveAll(kGxDsCapWhyOther);   // task ph-capgpu: LCDM must hold every display capture
 #ifdef DIIS_SAVESTATE_DIAG
 	// ftell() delta around each chunk -- works uniformly for both
 	// savestate_WriteChunk() overloads (one returns a byte count, the other

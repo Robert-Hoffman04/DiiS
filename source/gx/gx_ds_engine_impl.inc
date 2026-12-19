@@ -749,6 +749,9 @@ struct GxDsBBgPlaneCache {
 	// size, and only rows [bakeRow0, bakeRow1) of it (gxDsBBakeDirectBitmapRows).
 	u8 cfgBorderless;
 	s16 bakeRow0, bakeRow1;
+	// Task ph-capgpu: texObj is a pending display capture's GX copy (texData untouched), valid for
+	// this frame only: always re-checked on the next use.
+	bool capBound;
 };
 static GxDsBBgPlaneCache s_bgPlane[4];
 static GxDsBBgPlaneCache s_bgPlaneFx[4]; // task 9: brighten/darken variant of each plane (lazily baked)
@@ -788,6 +791,8 @@ struct GxDsBObjTexSlot {
 	u16 bufW, bufH;
 	u8 cfgBordered;
 	u8 cfgBmp;         // task gxfast-engb-ph: a bitmap OBJ (cfgOneDim / cfgBoundary then hold its BMP mode / boundary)
+	bool capBound;     // task ph-capgpu: texObj is a pending capture's 256x192 copy, this sprite's window at (capX, capY); this frame only
+	u8 capX, capY;
 	u16 cfgFx;         // task 9: (fadeMode << 8) | level baked in; 0 for the plain variant
 	GxDsBDeps deps;    // task 10: the VRAM / palette bytes the last bake read
 	// task 11: native CI4 (16-colour) / CI8 (256-colour) + TLUT. ci == false only under -DDSB_NOCI.
@@ -975,6 +980,8 @@ void GXDS_API(RenderShutdown)()
 	free(s_copyBackBufs[0]); free(s_copyBackBufs[1]); s_copyBackBufs[0] = s_copyBackBufs[1] = s_copyBackBuf = NULL;
 	free(s_copyBackLinear); s_copyBackLinear = NULL;
 #if GXDS_CORE == 0
+	gxDsCapResolveAll(kGxDsCapWhyOther);   // task ph-capgpu
+	for (int i = 0; i < kGxDsCapSlots; ++i) { free(g_gxDsCapSlot[i].buf); g_gxDsCapSlot[i].buf = NULL; }
 	free(s_3d.texData); s_3d.texData = NULL; s_3d.texDataCap = 0; s_3d.valid = false;
 	free(s_3dFx.texData); s_3dFx.texData = NULL; s_3dFx.texDataCap = 0; s_3dFx.valid = false;
 	free(s_3dLinear); s_3dLinear = NULL; free(s_3dScratch); s_3dScratch = NULL; s_3dScanValid = false; s_3dLinearLazy = false;
@@ -1150,6 +1157,8 @@ static inline bool gxDsACaptureOnGx(GPU *gpu)
 }
 static bool s_capReady;    // this frame's copy (pre-MASTER_BRIGHT) is readable for the capture
 static bool s_capTiled;    // ... still in s_copyBackBuf's RGB5A3 blocks (else s_copyBackLinear)
+static int s_capCopySlot = -1;   // task ph-capgpu: GxDsCapSlot this frame's composite was copied into (-1: eager capture)
+static int gxDsCapCopySlot();
 #endif
 
 // Everything this file can't reproduce natively. Checked per scanline (not
@@ -2836,6 +2845,15 @@ static void gxDsBDirectTileRow(const u8 *const row[4], u8 *dst, int w)
 // more rows re-bakes, see gxDsBEnsureBgPlane). Converted straight from VRAM into the RGB5A3
 // tiles (gxDsBDirectTileRow) instead of the generic bake's bordered 512x512 scratch + swizzle;
 // same texels, same once-per-row MMU_gpu_map().
+// Task ph-capgpu: per BG, the pending display capture (GxDsCapSlot index) whose GX copy holds
+// exactly rows [s_capBindLo, s_capBindHi) of this direct-colour bitmap, set by gxDsCapPrepareFrame
+// (which also made sure nothing else this frame reads the slot's bank); -1 = none.
+static s8 s_capBind[4] = { -1, -1, -1, -1 };
+static s16 s_capBindLo[4], s_capBindHi[4];
+#ifdef DSB_STATS
+extern u32 g_gxDsCapStat[];
+#endif
+
 static void gxDsBBakeDirectBitmapRows(int bg, GxDsBBgPlaneCache &pc, int rowLo, int rowHi)
 {
 	GPU *gpu = GXDS_SCREEN.gpu;
@@ -2844,12 +2862,31 @@ static void gxDsBBakeDirectBitmapRows(int bg, GxDsBBgPlaneCache &pc, int rowLo, 
 	const int ht = (int)gpu->BGSize[bg][1];
 	pc.valid = false;
 	pc.entriesOk = false;
+	pc.capBound = false;
+	const u32 auxBase = gpu->BG_bmp_ram[bg];
 	const u32 needed = (u32)lg * ht * sizeof(u16);
+	const int cs = s_capBind[bg];
+	if (cs >= 0 && !s_bakeFadeMode && g_gxDsCapSlot[cs].pend && rowLo >= s_capBindLo[bg] && rowHi <= s_capBindHi[bg]) {
+		// Task ph-capgpu: the capture's 256x192 RGB5A3 copy is byte for byte the first 48 block rows
+		// of this 256-wide bake (opaque texels: gxDsACapPair then gxDsBDirect2 is the identity), so
+		// it is the texture, at its own 192-row size (bufH; only rows < 192 are sampled).
+		const GxDsCapSlot &cap = g_gxDsCapSlot[cs];
+		gxDsBRecBegin(&pc.deps);
+		gxDsBRecVram(MMU.ARM9_LCD + cap.lo + (u32)rowLo * 512, (u32)(rowHi - rowLo) * 512);
+		s_rec = NULL;
+		GX_InitTexObj(&pc.texObj, cap.buf, lg, kDsBScreenH, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+		GX_InitTexObjFilterMode(&pc.texObj, GX_NEAR, GX_NEAR);
+		pc.capBound = true;
+		pc.texBytes = needed;
+		pc.ci = false;
+#ifdef DSB_STATS
+		++g_gxDsCapStat[kGxDsCapWhyN + 2];
+#endif
+	} else {
 	if (!gxDsBEnsureCap(&pc.texData, &pc.texDataCap, needed))
 		return;
 	gxDsBRecBegin(&pc.deps);
 	GxDsBRecGuard recGuard;
-	const u32 auxBase = gpu->BG_bmp_ram[bg];
 	u8 *const first = (u8 *)pc.texData + (u32)rowLo * lg * sizeof(u16);   // block row rowLo/4
 	u8 *dst = first;
 	for (int y = rowLo; y < rowHi; y += 4, dst += (u32)lg * 8) {
@@ -2866,10 +2903,11 @@ static void gxDsBBakeDirectBitmapRows(int bg, GxDsBBgPlaneCache &pc, int rowLo, 
 	pc.texBytes = needed;
 	pc.ci = false;
 	gxDsBStatBake(false, (u32)(dst - first), (u32)(dst - first), false);
+	}
 	pc.wpx = (u16)lg;
 	pc.hpx = (u16)ht;
 	pc.bufW = (u16)lg;
-	pc.bufH = (u16)ht;
+	pc.bufH = (u16)(pc.capBound ? kDsBScreenH : ht);
 	pc.cfgTileBase = gpu->BG_tile_ram[bg];
 	pc.cfgMapBase = gpu->BG_map_ram[bg];
 	pc.cfgColorMode = (u8)(cnt.Palette_256 ? 1 : 0);
@@ -2884,6 +2922,18 @@ static void gxDsBBakeDirectBitmapRows(int bg, GxDsBBgPlaneCache &pc, int rowLo, 
 	pc.bakeRow0 = (s16)rowLo;
 	pc.bakeRow1 = (s16)rowHi;
 	pc.valid = true;
+}
+
+// Task ph-capgpu: can [va, va + len) of this engine's BG / OBJ window (MMU_gpu_map wrapping, 16 KB
+// pages) land on LCDC pages [p0, p1]? `runOn`: a read mapped in one page may run on into the
+// physically next one (sprite rows; BG reads map every row / tile / entry on its own).
+static bool gxDsCapVaTouches(u32 va, u32 len, u32 p0, u32 p1, bool runOn = false)
+{
+	for (u32 a = va & ~0x3FFFu; a < va + len; a += 0x4000u) {
+		const u32 lp = vram_arm9_map[(a >> 14) & (VRAM_ARM9_PAGES - 1)];
+		if (lp + (runOn ? 1u : 0u) >= p0 && lp <= p1) return true;
+	}
+	return false;
 }
 
 struct GxDsBObjDraw {
@@ -3167,6 +3217,97 @@ static inline u8 gxDsBObjBmpMode(GPU *gpu)
 	return (u8)(dc.OBJ_BMP_mapping ? 2 : dc.OBJ_BMP_2D_dim ? 1 : 0);
 }
 
+// Task ph-capgpu: plain bitmap OBJ in 256-wide 2D mapping showing a window of a pending capture:
+// GxDsCapSlot index per OAM entry (-1 none) and the window's top-left texel in the capture.
+static s8 s_capBindObj[128];
+static u8 s_capBindObjX[128], s_capBindObjY[128];
+
+// Task ph-capgpu: before this GX frame reads any VRAM (OBJ window mask, the plan's sprite overlap
+// test, bakes; OAM is collected already). A pending capture this engine's windows can see stays
+// pending only if every reader of its pages this frame takes it from the copy: one enabled
+// direct-colour bitmap BG showing exactly it (256 wide, non-wrapping, sampled rows inside the
+// capture's 192, every 16 KB page of those rows mapped onto the capture's own pages) and plain
+// bitmap sprites in 256-wide 2D mapping whose whole window lies inside it (Phantom Hourglass
+// alternates the two every frame), each binding the copy (gxDsBBakeDirectBitmapRows,
+// gxDsBBakeObjBitmap). Any other enabled BG / sprite / extended palette that can reach its pages
+// (conservatively: a BG's 32 KB map and 64 KB tile windows and its bitmap, a tile sprite's 32 KB
+// from its first tile) converts it.
+static void gxDsCapPrepareFrame(const bool *bgEn, int bandCount, const int *bandStarts, const int *bandEnds)
+{
+	for (int bg = 0; bg < 4; ++bg) s_capBind[bg] = -1;
+	for (int i = 0; i < s_objDrawCount; ++i) s_capBindObj[s_objDraws[i].oamIndex] = -1;
+	if (!g_gxDsCapPend) return;
+	GPU *gpu = GXDS_SCREEN.gpu;
+	const u8 bmode = gxDsBObjBmpMode(gpu);
+	for (int i = 0; i < kGxDsCapSlots; ++i) {
+		const GxDsCapSlot &cap = g_gxDsCapSlot[i];
+		if (!cap.pend || !gxDsCapEngineSees(GXDS_CORE, cap)) continue;
+		const u32 p0 = cap.lo >> 14, p1 = (cap.hi - 1) >> 14;
+		int bind = -1, lo = 0, hi = 0;
+		bool other = false;
+		for (int bg = 0; bg < 4 && !other; ++bg) {
+			if (!bgEn[bg]) continue;
+			const u32 lg = gpu->BGSize[bg][0], ht = gpu->BGSize[bg][1];
+			if (bind < 0 && gpu->BGTypes[bg] == BGType_AffineExt_Direct && lg == (u32)kDsBScreenW &&
+			    !gpu->dispx_st->dispx_BGxCNT[bg].bits.PaletteSet_Wrap &&
+			    gxDsBAffineRowsInside(bg, bandCount, bandStarts, bandEnds, &lo, &hi) && lo >= 0 && hi <= kDsBScreenH) {
+				bool same = true;
+				for (int y = lo; y < hi && same; y = (y | 31) + 1)
+					same = (const u8 *)MMU_gpu_map(gpu->BG_bmp_ram[bg] + (u32)y * 512) == MMU.ARM9_LCD + cap.lo + (u32)y * 512;
+				if (same) { bind = bg; continue; }
+			}
+			other = gxDsCapVaTouches(gpu->BG_map_ram[bg], 0x8000u, p0, p1) || gxDsCapVaTouches(gpu->BG_tile_ram[bg], 0x10000u, p0, p1) ||
+			        gxDsCapVaTouches(gpu->BG_bmp_ram[bg], lg * ht * 2, p0, p1) || gxDsCapVaTouches(gpu->BG_bmp_large_ram[bg], lg * ht, p0, p1);
+		}
+		int nObj = 0;
+		for (int k = 0; k < s_objDrawCount && !other; ++k) {
+			const GxDsBObjDraw &d = s_objDraws[k];
+			if (d.bmp && bmode == 1 && !d.affine) {
+				const u32 x0 = (u32)(d.tileIndex & 0x1F) * 8, y0 = (u32)((d.tileIndex >> 5) & 0x1F) * 8;
+				const u32 base = gpu->sprMem + y0 * 512 + x0 * 2;
+				if (x0 + d.w <= (u32)kDsBScreenW && y0 + d.h <= (u32)kDsBScreenH) {
+					bool same = true;
+					for (u32 y = y0; y < y0 + d.h && same; y = (y | 31) + 1)
+						same = (const u8 *)MMU_gpu_map(base + (y - y0) * 512) == MMU.ARM9_LCD + cap.lo + y * 512 + x0 * 2;
+					if (same) {
+						s_capBindObj[d.oamIndex] = (s8)i;
+						s_capBindObjX[d.oamIndex] = (u8)x0;
+						s_capBindObjY[d.oamIndex] = (u8)y0;
+						++nObj;
+						continue;
+					}
+				}
+				other = gxDsCapVaTouches(base, (u32)(d.h - 1) * 512 + d.w * 2, p0, p1, true);
+			} else if (d.bmp) {
+				other = gxDsCapVaTouches(gpu->sprMem, 0x20000u, p0, p1, true);   // (1D / 128-wide: the whole OBJ window)
+			} else {
+				other = gxDsCapVaTouches(gpu->sprMem + ((u32)d.tileIndex << (gpu->spriteRenderMode == GPU::SPRITE_1D ? gpu->sprBoundary : 5)), 0x8000u, p0, p1, true);
+			}
+		}
+		for (int k = 0; k < s_owSprN && !other; ++k)
+			other = gxDsCapVaTouches(gpu->sprMem + ((u32)s_owSpr[k].tileIndex << (gpu->spriteRenderMode == GPU::SPRITE_1D ? gpu->sprBoundary : 5)), 0x8000u, p0, p1, true);
+		for (int k = 0; k < 5 && !other; ++k) {
+			const u8 *p = (k < 4) ? MMU.ExtPal[GXDS_CORE][k] : MMU.ObjExtPal[GXDS_CORE][0];
+			const s32 off = (s32)(p - MMU.ARM9_LCD);
+			if (p >= MMU.ARM9_LCD && off < 0xA4000 && (u32)off < cap.hi && (u32)off + 8192 > cap.lo) other = true;
+		}
+#if GXDS_CORE == 0
+		if (gpu->dispMode == 2) other = true;
+#endif
+		if (other) {
+			for (int k = 0; k < s_objDrawCount; ++k)
+				if (s_capBindObj[s_objDraws[k].oamIndex] == i) s_capBindObj[s_objDraws[k].oamIndex] = -1;
+			gxDsCapResolveSlot(i, kGxDsCapWhyFrame);
+			continue;
+		}
+		if (bind >= 0) {
+			s_capBind[bind] = (s8)i;
+			s_capBindLo[bind] = (s16)lo;
+			s_capBindHi[bind] = (s16)hi;
+		}
+	}
+}
+
 // Task gxfast-engb-ph: one plain (non-affine) alpha-15 bitmap sprite -> one w x h RGB5A3
 // texture, unflipped, bit 15 clear = transparent (render_sprite_BMP's `color & 0x8000`). Row
 // addressing is bmp_sprite_address() per row: 1D = (TileIndex << sprBMPBoundary) + y*w*2;
@@ -3184,6 +3325,27 @@ static void gxDsBBakeObjBitmap(const GxDsBObjDraw &d, GxDsBObjTexSlot &slot)
 	else { base = gpu->sprMem + (((tile & 0x3F0) * 64 + (tile & 0x0F) * 8) << 1); pitch = 256; }
 
 	const u32 needed = (u32)d.w * d.h * sizeof(u16);
+	slot.capBound = false;
+	const int cs = s_capBindObj[d.oamIndex];
+	if (cs >= 0 && !s_bakeFadeMode && g_gxDsCapSlot[cs].pend) {
+		// Task ph-capgpu: the window is texels (capX, capY) + (w, h) of the capture's copy, which holds
+		// exactly what this bake would write there (see gxDsBBakeDirectBitmapRows); the draw maps its
+		// UVs into that window (gxDsBObjUv).
+		const GxDsCapSlot &cap = g_gxDsCapSlot[cs];
+		slot.valid = false;
+		gxDsBRecBegin(&slot.deps);
+		for (int y = 0; y < d.h; ++y)
+			gxDsBRecVram(MMU.ARM9_LCD + cap.lo + (u32)(s_capBindObjY[d.oamIndex] + y) * 512 + (u32)s_capBindObjX[d.oamIndex] * 2, (u32)d.w * 2);
+		s_rec = NULL;
+		GX_InitTexObj(&slot.texObj, cap.buf, kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+		GX_InitTexObjFilterMode(&slot.texObj, GX_NEAR, GX_NEAR);
+		slot.capBound = true;
+		slot.capX = s_capBindObjX[d.oamIndex];
+		slot.capY = s_capBindObjY[d.oamIndex];
+#ifdef DSB_STATS
+		++g_gxDsCapStat[kGxDsCapWhyN + 2];
+#endif
+	} else {
 	if (!gxDsBEnsureCap(&slot.texData, &slot.texDataCap, needed))
 		return;
 	gxDsBRecBegin(&slot.deps);   // read-set: the rows below, no palette
@@ -3200,9 +3362,10 @@ static void gxDsBBakeObjBitmap(const GxDsBObjDraw &d, GxDsBObjTexSlot &slot)
 	DCFlushRange(slot.texData, needed);
 	GX_InitTexObj(&slot.texObj, slot.texData, d.w, d.h, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObjFilterMode(&slot.texObj, GX_NEAR, GX_NEAR); // see gxDsBBakeBgPlane
+	gxDsBStatBake(false, needed, needed, false);
+	}
 	slot.texBytes = needed;
 	slot.ci = false;
-	gxDsBStatBake(false, needed, needed, false);
 	slot.w = d.w;
 	slot.h = d.h;
 	slot.bufW = (u16)d.w;
@@ -3227,8 +3390,20 @@ static void gxDsBBakeObjBitmap(const GxDsBObjDraw &d, GxDsBObjTexSlot &slot)
 // _spriteRender() non-rotozoomed 16/256-colour branches for both SPRITE_1D and
 // SPRITE_2D mapping, including the per-row MMU_gpu_map() call the CPU makes (so a row
 // that straddles a 16KB VRAM page behaves identically to the reference).
+// Task ph-capgpu: a plain sprite's 0/1 UVs -> its window of a bound capture copy (texel centres
+// land half a texel inside, as with the sprite's own texture).
+static inline void gxDsBObjUv(const GxDsBObjTexSlot &slot, const GxDsBObjDraw &d, f32 &s0, f32 &t0, f32 &s1, f32 &t1)
+{
+	if (!slot.capBound) return;
+	s0 = ((f32)slot.capX + s0 * (f32)d.w) / (f32)kDsBScreenW;
+	s1 = ((f32)slot.capX + s1 * (f32)d.w) / (f32)kDsBScreenW;
+	t0 = ((f32)slot.capY + t0 * (f32)d.h) / (f32)kDsBScreenH;
+	t1 = ((f32)slot.capY + t1 * (f32)d.h) / (f32)kDsBScreenH;
+}
+
 static void gxDsBBakeObjTexture(const GxDsBObjDraw &d, GxDsBObjTexSlot &slot)
 {
+	slot.capBound = false;
 	GPU *gpu = GXDS_SCREEN.gpu;
 	const bool oneDim = (gpu->spriteRenderMode == GPU::SPRITE_1D);
 	const int rowBytes = d.depth ? 8 : 4;
@@ -4505,6 +4680,7 @@ static void gxDsBDrawObjLayer(int prio, const GxDsBBandPlan &p, int y0, int y1)
 					} else {
 						f32 s0 = d.hflip ? 1.0f : 0.0f, s1 = d.hflip ? 0.0f : 1.0f;
 						f32 t0 = d.vflip ? 1.0f : 0.0f, t1 = d.vflip ? 0.0f : 1.0f;
+						gxDsBObjUv(slot, d, s0, t0, s1, t1);
 						gxDsBDrawQuad(const_cast<GXTexObj *>(&slot.texObj), (f32)d.x, (f32)d.y,
 						              (f32)(d.x + d.w), (f32)(d.y + d.h), s0, t0, s1, t1);
 					}
@@ -4610,6 +4786,7 @@ static void gxDsBDrawObjLayerForMask(int prio, const GxDsBBandPlan &p, int cfgId
 				if (d.affine) { gxDsBDrawAffineObj(d, slot); continue; }
 				f32 s0 = d.hflip ? 1.0f : 0.0f, s1 = d.hflip ? 0.0f : 1.0f;
 				f32 t0 = d.vflip ? 1.0f : 0.0f, t1 = d.vflip ? 0.0f : 1.0f;
+				gxDsBObjUv(slot, d, s0, t0, s1, t1);
 				gxDsBDrawQuad(const_cast<GXTexObj *>(&slot.texObj), (f32)d.x, (f32)d.y,
 				              (f32)(d.x + d.w), (f32)(d.y + d.h), s0, t0, s1, t1);
 			}
@@ -4856,7 +5033,7 @@ static void gxDsBEnsureBgPlane(int bg, GxDsBBgPlaneCache &pc, int fadeMode, int 
 	if (type == BGType_Large8bpp) auxBase = gpu->BG_bmp_large_ram[bg];
 	else if (type == BGType_AffineExt_256x1 || type == BGType_AffineExt_Direct) auxBase = gpu->BG_bmp_ram[bg];
 	const u16 fx = (u16)((fadeMode << 8) | fadeLvl);
-	bool needBake = !pc.valid || bankChanged || pc.cfgFx != fx ||
+	bool needBake = !pc.valid || bankChanged || pc.capBound || pc.cfgFx != fx ||
 	                pc.wpx != (u16)gpu->BGSize[bg][0] || pc.hpx != (u16)gpu->BGSize[bg][1] ||
 	                pc.cfgTileBase != gpu->BG_tile_ram[bg] || pc.cfgMapBase != gpu->BG_map_ram[bg] ||
 	                pc.cfgColorMode != (u8)(cnt.Palette_256 ? 1 : 0) ||
@@ -4933,6 +5110,7 @@ static void gxDsBEnsureBgPlane(int bg, GxDsBBgPlaneCache &pc, int fadeMode, int 
 	const u64 t0 = gettime();
 #endif
 	PZ_SUB_SCOPE(GXDS_CORE == 0 ? PZ_2DA_BAKE_BG : PZ_2DB_BAKE_BG);
+	pc.capBound = false;
 	if (rowLo >= 0) gxDsBBakeDirectBitmapRows(bg, pc, rowLo, rowHi);
 	else if (affine) { if (!partialBake || !gxDsBBakeAffineBgPlanePartial(bg, pc)) gxDsBBakeAffineBgPlane(bg, pc); }
 	else gxDsBBakeBgPlane(bg, pc, partialBake);
@@ -4949,7 +5127,7 @@ static void gxDsBEnsureObjTex(const GxDsBObjDraw &d, GxDsBObjTexSlot &slot, int 
 	const u8 oneDim = d.bmp ? gxDsBObjBmpMode(gpu) : (u8)((gpu->spriteRenderMode == GPU::SPRITE_1D) ? 1 : 0);
 	const u8 boundary = d.bmp ? gpu->sprBMPBoundary : gpu->sprBoundary;
 	const u16 fx = (u16)((fadeMode << 8) | fadeLvl);
-	bool needBake = !slot.valid || bankChanged || slot.cfgFx != fx ||
+	bool needBake = !slot.valid || bankChanged || slot.capBound || slot.cfgFx != fx ||
 	                slot.cfgBmp != (u8)(d.bmp ? 1 : 0) ||
 	                slot.w != d.w || slot.h != d.h ||
 	                slot.cfgTileIndex != d.tileIndex ||
@@ -5963,6 +6141,15 @@ static bool gxDsBRenderFrameImpl()
 					for (int i = 0; i < 24 && s_dsbWhyHist[i].why && hn < 150; ++i)
 						hn += snprintf(h + hn, sizeof(h) - hn, "%s=%u ", s_dsbWhyHist[i].why, (unsigned)s_dsbWhyHist[i].n);
 					harness_profile_emitf(GXDS_TAG "w n=%u capgx=%u mos=%04x %s", (unsigned)(s_dsbOk + s_dsbBail), (unsigned)s_dsbCapGx, (unsigned)s_dsbMosaicOr, h);
+#if GXDS_CORE == 0
+					{
+						const u32 *c = g_gxDsCapStat;   // task ph-capgpu
+						harness_profile_emitf(GXDS_TAG "cap lazy=%u drop=%u bind=%u eager=%u res mmu=%u mark=%u cpu2d=%u frame=%u remap=%u other=%u",
+						                      (unsigned)c[kGxDsCapWhyN], (unsigned)c[kGxDsCapWhyN + 1], (unsigned)c[kGxDsCapWhyN + 2], (unsigned)c[kGxDsCapWhyN + 3],
+						                      (unsigned)c[kGxDsCapWhyMmu], (unsigned)c[kGxDsCapWhyMark], (unsigned)c[kGxDsCapWhyCpu2d],
+						                      (unsigned)c[kGxDsCapWhyFrame], (unsigned)c[kGxDsCapWhyRemap], (unsigned)c[kGxDsCapWhyOther]);
+					}
+#endif
 				}
 #ifdef DSB_ABCMP
 				harness_profile_emitf(GXDS_TAG "ab n=%u exact=%u alpha=%u bad=%u firstbad=%u mn=%d mp=%d", (unsigned)(s_dsbOk + s_dsbBail),
@@ -6091,6 +6278,8 @@ static bool gxDsBRenderFrameImpl()
 	s_owSprN = 0;
 	if (objEnabledAnyBand && !gxDsBCollectVisibleObj())
 		return false;   // (DSB_WHY: objwrap / objwin / objbmpaff / objmosaic)
+	// Task ph-capgpu: pending display captures this frame could read otherwise go to VRAM first.
+	gxDsCapPrepareFrame(bgEnabledAnyBand, bandCount, bandStarts, bandEnds);
 	// Item 44: before the plan, which only splits a band by the OBJ window if a texel is set.
 	if (!gxDsBObjWinBuildMask()) { DSB_WHY("objwin"); return false; }   // (no memory for the mask)
 
@@ -6230,6 +6419,13 @@ static bool gxDsBRenderFrameImpl()
 	}
 #endif
 
+	// Task ph-capgpu: a bound BG's / sprite's brighten/darken variant bakes from VRAM (nothing else
+	// reads the bank).
+	for (int bg = 0; bg < 4; ++bg)
+		if (s_capBind[bg] >= 0 && ((fadeBgAny >> bg) & 1)) gxDsCapResolveSlot(s_capBind[bg], kGxDsCapWhyFrame);
+	if (fadeObjAny)
+		for (int i = 0; i < s_objDrawCount; ++i)
+			if (s_capBindObj[s_objDraws[i].oamIndex] >= 0) gxDsCapResolveSlot(s_capBindObj[s_objDraws[i].oamIndex], kGxDsCapWhyFrame);
 	for (int bg = 0; bg < 4; ++bg) {
 		GxDsBBgPlaneCache &pl0 = s_bgPlane[bg], &pl1 = s_bgPlaneFx[bg];
 		// Task gxfast-engb-ph: a direct-colour bitmap seen only from inside gets the borderless,
@@ -6407,6 +6603,12 @@ static bool gxDsBRenderFrameImpl()
 			s_copyBackBuf = other;
 	}
 	gxDsPresentReleaseBuffer(s_copyBackBuf, slot);
+#if GXDS_CORE == 0
+	// Task ph-capgpu: a capture that can stay on the GPU gets its own copy of the (pre-MASTER_BRIGHT)
+	// composite, which outlives the present buffers (gxDsCapRegister).
+	s_capCopySlot = capArmed ? gxDsCapCopySlot() : -1;
+	if (s_capCopySlot >= 0) GX_CopyTex(g_gxDsCapSlot[s_capCopySlot].buf, GX_FALSE);
+#endif
 	// clear=GX_TRUE (task 12): wipe the 256x192 EFB corner just drawn into so it
 	// does not ghost under draw_thread's present (visible in the live window).
 	GX_CopyTex(s_copyBackBuf, GX_TRUE);
@@ -6518,7 +6720,10 @@ static bool gxDsBRenderFrameImpl()
 	// Task gxfast-capture: the capture source is this copy (the present path above only hands it
 	// on, so it is waited for here); the capture itself runs once the CPU lines are known to be
 	// discarded, reading the 4x4 blocks directly (or the readback's linear image).
-	if (capArmed) {
+	if (capArmed && s_capCopySlot >= 0) {
+		s_capTiled = true;   // task ph-capgpu: the slot's copy; nothing waits for it here
+		s_capReady = true;
+	} else if (capArmed) {
 		if (!linearDone) {
 			PZ_SUB_SCOPE(PZ_2D_READBACK);
 			gxFenceWait(s_fenceTok);
@@ -6589,17 +6794,14 @@ static inline void gxDsACapPair(u32 *out, u32 a)
 // ownership. Same bookkeeping as GPU_DispCaptureLine (GPU_DispCaptureLineDst, in line order).
 // A block row holding a texel with bit 15 clear (never: the copy is opaque) is redone per texel.
 static inline void gxDsACapDcbt(const void *p) { __asm__ volatile("dcbt 0,%0" : : "r"(p)); }
-static void gxDsACapBlockRow(int br, int l0, int l1, int w)
+// Block row `br` of the tiled copy `src` (256 texels wide) -> the capture form at dst[0..3] (one
+// VRAM line each, NULL = not written), `w` texels per line.
+static void gxDsACapBlockRowTo(const void *src, int br, u8 *const dst[4], int w)
 {
 	enum { kAhead = 4 };
-	u8 *dst[4];
 	bool zero[4];
-	for (int r = 0; r < 4; ++r) {
-		const int l = br * 4 + r;
-		dst[r] = (l >= l0 && l < l1) ? GPU_DispCaptureLineDst((u16)l) : NULL;
-		zero[r] = dst[r] && (((uintptr_t)dst[r] & 31) == 0);
-	}
-	const u32 *blk = (const u32 *)((const u8 *)s_copyBackBuf + (u32)br * (kDsBScreenW * 8));
+	for (int r = 0; r < 4; ++r) zero[r] = dst[r] && (((uintptr_t)dst[r] & 31) == 0);
+	const u32 *blk = (const u32 *)((const u8 *)src + (u32)br * (kDsBScreenW * 8));
 	const u32 *const blkEnd = blk + (u32)(w / 4) * 8;
 	u32 all = 0x80008000u;
 	for (int i = 0; i < kAhead; ++i) gxDsACapDcbt(blk + i * 8);
@@ -6618,27 +6820,234 @@ static void gxDsACapBlockRow(int br, int l0, int l1, int w)
 	if (all == 0x80008000u) return;
 	for (int r = 0; r < 4; ++r) {
 		if (!dst[r]) continue;
-		const u16 *src = (const u16 *)s_copyBackBuf + (u32)br * (kDsBScreenW * 4) + (u32)r * 4;
-		for (int x = 0; x < w; x += 4, src += 16)
-			for (int j = 0; j < 4; ++j) ((u16 *)dst[r])[x + j] = gxDsACapTexel(src[j]);
+		const u16 *s = (const u16 *)src + (u32)br * (kDsBScreenW * 4) + (u32)r * 4;
+		for (int x = 0; x < w; x += 4, s += 16)
+			for (int j = 0; j < 4; ++j) ((u16 *)dst[r])[x + j] = gxDsACapTexel(s[j]);
 	}
 }
+static void gxDsACapBlockRow(const void *src, int br, int l0, int l1, int w)
+{
+	u8 *dst[4];
+	for (int r = 0; r < 4; ++r) {
+		const int l = br * 4 + r;
+		dst[r] = (l >= l0 && l < l1) ? GPU_DispCaptureLineDst((u16)l) : NULL;
+	}
+	gxDsACapBlockRowTo(src, br, dst, w);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Task ph-capgpu: captures left in their GX copy (see gx_ds_engineb_render.h, GxDsCapSlot).
+// The frame-end path copies the composite a second time into a free slot's buffer (before the
+// clearing present copy, same 256x192 RGB5A3 source rectangle), and gxDsACaptureDiscarded
+// registers it instead of converting when the capture writes 192 contiguous 512-byte lines inside
+// one bank. Three slots: Phantom Hourglass keeps two pending (the bank Engine B shows this frame
+// and the one being captured again), the third takes the next copy before the stale one is dropped.
+// ---------------------------------------------------------------------------------------------
+GxDsCapSlot g_gxDsCapSlot[kGxDsCapSlots];
+u32 g_gxDsCapPend;
+static u32 s_capSeq;
+static bool s_capRegistering;   // GPU_DispCaptureLineDst's own gxDsMarkVram calls must not resolve
+static const u32 kCapBytes = (u32)kDsBScreenW * kDsBScreenH * sizeof(u16);
+#ifdef DSB_STATS
+u32 g_gxDsCapStat[kGxDsCapWhyN + 4];   // resolves by reason, then lazy / dropped / bound / eager
+#endif
+
+void gxDsCapResolveSlot(int i, int why)
+{
+	GxDsCapSlot &s = g_gxDsCapSlot[i];
+	if (!s.pend) return;
+	s.pend = false;
+	--g_gxDsCapPend;
+	PZ_SUB_SCOPE(PZ_2D_READBACK);
+	// (16-bit fence tokens wrap: a copy older than a few frames is done, its token may read as not reached)
+	if (ticks_to_millisecs(gettime() - s.when) < 200) gxFenceWait((u16)s.tok);
+	DCInvalidateRange(s.buf, kCapBytes);
+	for (int br = 0; br < kDsBScreenH / 4; ++br) {
+		u8 *dst[4];
+		for (int r = 0; r < 4; ++r) dst[r] = MMU.ARM9_LCD + s.lo + (u32)(br * 4 + r) * 512;
+		gxDsACapBlockRowTo(s.buf, br, dst, kDsBScreenW);
+	}
+#ifdef DSB_STATS
+	++g_gxDsCapStat[why];
+#endif
+	(void)why;
+}
+
+void gxDsCapResolveRange(u32 off, u32 len, int why)
+{
+	if (s_capRegistering) return;
+	for (;;) {   // oldest first: a newer capture overwrites what an older one wrote
+		int best = -1;
+		for (int i = 0; i < kGxDsCapSlots; ++i) {
+			const GxDsCapSlot &s = g_gxDsCapSlot[i];
+			if (s.pend && off < s.hi && off + len > s.lo && (best < 0 || s.seq < g_gxDsCapSlot[best].seq)) best = i;
+		}
+		if (best < 0) return;
+		gxDsCapResolveSlot(best, why);
+	}
+}
+
+void gxDsCapBanksRemapped()
+{
+	for (int i = 0; i < kGxDsCapSlots; ++i) {
+		const GxDsCapSlot &s = g_gxDsCapSlot[i];
+		if (!s.pend) continue;
+		const VramConfiguration::Purpose p = vramConfiguration.banks[s.lo >> 17].purpose;
+		if (p != VramConfiguration::LCDC && p != VramConfiguration::ABG && p != VramConfiguration::BBG &&
+		    p != VramConfiguration::AOBJ && p != VramConfiguration::BOBJ)
+			gxDsCapResolveRange(s.lo, s.hi - s.lo, kGxDsCapWhyRemap);
+	}
+}
+
+void gxDsCapDropAll()
+{
+	for (int i = 0; i < kGxDsCapSlots; ++i) g_gxDsCapSlot[i].pend = false;
+	g_gxDsCapPend = 0;
+	s_capCopySlot = -1;
+}
+
+// Can engine `e`'s 2D windows (BG / OBJ pages, extended palette slots) or Engine A's display
+// mode 2 read any byte of `s`? A read may run on into the physically next 16 KB page.
+bool gxDsCapEngineSees(int e, const GxDsCapSlot &s)
+{
+	const u32 p0 = s.lo >> 14, p1 = (s.hi - 1) >> 14;
+	const int bg = e ? VRAM_PAGE_BBG : VRAM_PAGE_ABG, obj = e ? VRAM_PAGE_BOBJ : VRAM_PAGE_AOBJ;
+	for (int k = 0; k < 128; ++k) {
+		const u32 a = vram_arm9_map[bg + k], b = vram_arm9_map[obj + k];
+		if ((a + 1 >= p0 && a <= p1) || (b + 1 >= p0 && b <= p1)) return true;
+	}
+	for (int k = 0; k < 5; ++k) {
+		const u8 *p = (k < 4) ? MMU.ExtPal[e][k] : MMU.ObjExtPal[e][0];
+		const s32 off = (s32)(p - MMU.ARM9_LCD);
+		if (p >= MMU.ARM9_LCD && off < 0xA4000 && (u32)off < s.hi && (u32)off + 8192 > s.lo) return true;
+	}
+	if (!e && MainScreen.gpu->dispMode == 2 && (u32)MainScreen.gpu->vramBlock == (s.lo >> 17)) return true;
+	return false;
+}
+
+// GPU_RenderLine (gxDsCapCpuLine): the CPU line of engine `core` is about to read VRAM.
+void gxDsCapCpuLineSlow(int core)
+{
+	for (int i = 0; i < kGxDsCapSlots; ++i)
+		if (g_gxDsCapSlot[i].pend && gxDsCapEngineSees(core, g_gxDsCapSlot[i]))
+			gxDsCapResolveRange(g_gxDsCapSlot[i].lo, g_gxDsCapSlot[i].hi - g_gxDsCapSlot[i].lo, kGxDsCapWhyCpu2d);
+}
+
+// Frame end, before the present copy: would this capture be registered lazily (the same tests
+// gxDsCapRegister makes on the real line destinations)? Returns the slot to copy into, or -1.
+static int gxDsCapCopySlot()
+{
+#ifdef DSA_CAP_EAGER   // A/B: the eager conversion of every capture (the pre-ph-capgpu path)
+	return -1;
+#endif
+	const GPU *gpu = MainScreen.gpu;
+	if (GPU_DispCaptureScreenAWidth() != kDsBScreenW || gpu->dispCapCnt.capy != kDsBScreenH) return -1;
+	if (s_lzRendered != 0 || s_lzSeen != kDsBScreenH) return -1;
+	if (gpu->dispCapCnt.writeBlock > 3 || vramConfiguration.banks[gpu->dispCapCnt.writeBlock].purpose != VramConfiguration::LCDC) return -1;
+	if (((u32)gpu->dispCapCnt.writeOffset * 0x8000u & 0x1FFFFu) + kCapBytes > 0x20000u) return -1;
+	int best = -1;
+	for (int i = 0; i < kGxDsCapSlots; ++i)
+		if (!g_gxDsCapSlot[i].pend) { best = i; break; }
+	if (best < 0) {   // all three pending: the oldest goes to VRAM now
+		best = 0;
+		for (int i = 1; i < kGxDsCapSlots; ++i) if (g_gxDsCapSlot[i].seq < g_gxDsCapSlot[best].seq) best = i;
+		gxDsCapResolveRange(g_gxDsCapSlot[best].lo, g_gxDsCapSlot[best].hi - g_gxDsCapSlot[best].lo, kGxDsCapWhyOther);
+		if (g_gxDsCapSlot[best].pend) return -1;
+	}
+	GxDsCapSlot &s = g_gxDsCapSlot[best];
+	if (!s.buf) {
+		s.buf = memalign(32, kCapBytes);
+		if (s.buf) DCInvalidateRange(s.buf, kCapBytes);   // no dirty line may land on the GX copy later
+	}
+	return s.buf ? best : -1;
+}
+
+// The lines the GX frame replaces are [0, 192) (gxDsCapCopySlot). The capture unit's bookkeeping
+// runs now, line by line; its destinations are then either one contiguous run (pending, older
+// captures it fully covers dropped, partly overlapping ones converted first since they are older)
+// or not (converted right away from the slot's copy).
+static void gxDsCapRegister(int cs)
+{
+	GxDsCapSlot &s = g_gxDsCapSlot[cs];
+	u8 *dst[kDsBScreenH];
+	s_capRegistering = true;
+	for (int l = 0; l < kDsBScreenH; ++l) dst[l] = GPU_DispCaptureLineDst((u16)l);
+	s_capRegistering = false;
+	bool lin = dst[0] != NULL;
+	for (int l = 1; l < kDsBScreenH && lin; ++l) lin = dst[l] == dst[0] + (u32)l * 512;
+	const u32 lo = lin ? (u32)(dst[0] - MMU.ARM9_LCD) : 0;
+	if (lin && (lo >= 0x80000u || (lo & 0x1FFFFu) + kCapBytes > 0x20000u)) lin = false;
+	if (!lin) {
+		for (int l = 0; l < kDsBScreenH; ++l)
+			if (dst[l]) gxDsCapResolveRange((u32)(dst[l] - MMU.ARM9_LCD), 512, kGxDsCapWhyMark);
+		gxFenceWait(s_fenceTok);
+		DCInvalidateRange(s.buf, kCapBytes);
+		for (int br = 0; br < kDsBScreenH / 4; ++br) gxDsACapBlockRowTo(s.buf, br, dst + br * 4, kDsBScreenW);
+#ifdef DSB_STATS
+		++g_gxDsCapStat[kGxDsCapWhyN + 3];
+#endif
+		return;
+	}
+	const u32 hi = lo + kCapBytes;
+	for (int i = 0; i < kGxDsCapSlots; ++i) {
+		GxDsCapSlot &o = g_gxDsCapSlot[i];
+		if (i == cs || !o.pend || o.hi <= lo || o.lo >= hi) continue;
+		if (o.lo >= lo && o.hi <= hi) {
+			o.pend = false;
+			--g_gxDsCapPend;
+#ifdef DSB_STATS
+			++g_gxDsCapStat[kGxDsCapWhyN + 1];
+#endif
+		} else {
+			gxDsCapResolveRange(o.lo, o.hi - o.lo, kGxDsCapWhyMark);
+		}
+	}
+	s.lo = lo;
+	s.hi = hi;
+	s.tok = s_fenceTok;
+	s.when = gettime();
+	s.seq = ++s_capSeq;
+	s.pend = true;
+	++g_gxDsCapPend;
+#ifdef DSB_STATS
+	++g_gxDsCapStat[kGxDsCapWhyN];
+#endif
+}
+
 static void gxDsACaptureDiscarded()
 {
+	const int cs = s_capCopySlot;
+	s_capCopySlot = -1;
 	if (!s_capReady) return;
 	s_capReady = false;
-	PZ_SUB_SCOPE(PZ_2D_READBACK);
-	u16 line[256];
 	s_lzFlushing = true;   // the pending lines are being replaced, never flushed (no own-engine barrier can hit an LCDC bank anyway)
+	if (cs >= 0 && s_lzRendered == 0 && s_lzSeen == kDsBScreenH && GPU_DispCaptureScreenAWidth() == kDsBScreenW) {
+		gxDsCapRegister(cs);
+		s_lzFlushing = false;
+#ifdef DSB_STATS
+		++s_dsbCapGx;
+#endif
+		return;
+	}
+	PZ_SUB_SCOPE(PZ_2D_READBACK);
+	// (an armed slot whose capture changed shape since gxDsCapCopySlot holds the same image)
+	const void *src = s_copyBackBuf;
+	if (cs >= 0) {
+		src = g_gxDsCapSlot[cs].buf;
+		gxFenceWait(s_fenceTok);
+		DCInvalidateRange(g_gxDsCapSlot[cs].buf, kCapBytes);
+	}
+	u16 line[256];
 #ifndef DSA_CAP_PERLINE   // A/B: the old per-line path
 	// Task ph-perf: Source A screen (the common case; DISPCAPCNT cannot change during this loop).
 	const int capW = s_capTiled ? GPU_DispCaptureScreenAWidth() : 0;
 	if (capW) {
 		for (int br = s_lzRendered >> 2; br * 4 < s_lzSeen; ++br)
-			gxDsACapBlockRow(br, s_lzRendered, s_lzSeen, capW);
+			gxDsACapBlockRow(src, br, s_lzRendered, s_lzSeen, capW);
 		s_lzFlushing = false;
 #ifdef DSB_STATS
 		++s_dsbCapGx;
+		++g_gxDsCapStat[kGxDsCapWhyN + 3];
 #endif
 		return;
 	}
@@ -6646,20 +7055,21 @@ static void gxDsACaptureDiscarded()
 	for (int l = s_lzRendered; l < s_lzSeen; ++l) {
 		if (s_capTiled) {
 			// RGB5A3 4x4 blocks, 64 per block row: line l is row (l & 3) of block row l >> 2.
-			const u16 *src = (const u16 *)s_copyBackBuf + (u32)(l >> 2) * (kDsBScreenW * 4) + (u32)(l & 3) * 4;
-			for (int x = 0; x < kDsBScreenW; x += 4, src += 16) {
-				line[x] = gxDsACapTexel(src[0]); line[x + 1] = gxDsACapTexel(src[1]);
-				line[x + 2] = gxDsACapTexel(src[2]); line[x + 3] = gxDsACapTexel(src[3]);
+			const u16 *s = (const u16 *)src + (u32)(l >> 2) * (kDsBScreenW * 4) + (u32)(l & 3) * 4;
+			for (int x = 0; x < kDsBScreenW; x += 4, s += 16) {
+				line[x] = gxDsACapTexel(s[0]); line[x + 1] = gxDsACapTexel(s[1]);
+				line[x + 2] = gxDsACapTexel(s[2]); line[x + 3] = gxDsACapTexel(s[3]);
 			}
 		} else {
-			const u16 *src = s_copyBackLinear + (u32)l * kDsBScreenW;
-			for (int x = 0; x < kDsBScreenW; ++x) line[x] = gxDsACapTexel(src[x]);
+			const u16 *s = s_copyBackLinear + (u32)l * kDsBScreenW;
+			for (int x = 0; x < kDsBScreenW; ++x) line[x] = gxDsACapTexel(s[x]);
 		}
 		GPU_DispCaptureLine((u16)l, (const u8 *)line);
 	}
 	s_lzFlushing = false;
 #ifdef DSB_STATS
 	++s_dsbCapGx;
+	++g_gxDsCapStat[kGxDsCapWhyN + 3];
 #endif
 }
 #endif

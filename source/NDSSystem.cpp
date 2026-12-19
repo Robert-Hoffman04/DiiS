@@ -1662,6 +1662,7 @@ static void execHardware_hblank()
 					u32 hm = 2166136261u, hv = 2166136261u;
 					const u32 *pm = (const u32 *)MMU.MAIN_MEM;
 					for (u32 i = 0; i < 0x400000 / 4; ++i) hm = (hm ^ pm[i]) * 16777619u;
+					gxDsCapResolveAll(kGxDsCapWhyOther);   // task ph-capgpu
 					const u32 *pv = (const u32 *)MMU.ARM9_LCD;
 					for (u32 i = 0; i < 0xA4000 / 4; ++i) hv = (hv ^ pv[i]) * 16777619u;
 					harness_profile_emitf("fmem %u %08x %08x", (unsigned)(s_fcrcFrame - 1), (unsigned)hm, (unsigned)hv);

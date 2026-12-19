@@ -2410,6 +2410,8 @@ template<bool SKIP> static void GPU_RenderLine_DispCapture(u16 l, u8 *srcALine =
 			// bypassing the MMU write funnel that feeds Engine B's LCDC-space dirty
 			// tracking, so tag its destination line (<= 512 bytes) here.
 			gxDsMarkVram(cap_dst_adr, 512);
+			if (gpu->dispCapCnt.capSrc != 0 && gpu->dispCapCnt.srcB == 0 && cap_src != MMU.blank_memory)
+				gxDsCapTouch(cap_src_adr, 512, kGxDsCapWhyOther);   // task ph-capgpu: source B reads VRAM
 			switch (gpu->dispCapCnt.capSrc)
 			{
 				case 0:		// Capture source is SourceA
@@ -2796,6 +2798,9 @@ void GPU_RenderLine(NDS_Screen * screen, u16 l, bool skip)
 	// Task directpresent: this line is about to be (re)written or faded in place; bring the
 	// slot's GPU_screen up to date first if it is still only in a GX copy buffer.
 	gxDsPresentResolveOffset(screen->offset);
+	// Task ph-capgpu: the CPU line reads VRAM directly (MMU_gpu_map, display mode 2's bank): a display
+	// capture still in its GX copy that this engine can see is converted into VRAM first.
+	gxDsCapCpuLine(gpu->core);
 
 	//blacken the screen if it is turned off by the user
 	if(!CommonSettings.showGpu.screens[gpu->core])

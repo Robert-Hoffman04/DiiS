@@ -767,6 +767,10 @@ static inline void MMU_VRAMmapControl(u8 block, u8 VRAMBankCnt)
 	MMU_VRAMmapRefreshBank(VRAM_BANK_B);
 	MMU_VRAMmapRefreshBank(VRAM_BANK_A);
 
+	// task ph-capgpu: a bank holding a capture still in its GX copy that is now mapped where no GX
+	// frame check sees it (ARM7, texture, ext palette) is converted into VRAM now.
+	if(g_gxDsCapPend) gxDsCapBanksRemapped();
+
 	//printf(vramConfiguration.describe().c_str());
 	//printf("vram remapped at vcount=%d\n",nds.VCount);
 
@@ -2684,6 +2688,7 @@ void FASTCALL _MMU_ARM9_write08(u32 adr, u8 val)
 	const u32 gxRawAdr = adr;
 	bool unmapped;
 	adr = MMU_LCDmap<ARMCPU_ARM9>(adr, unmapped);
+	if(!unmapped) GXDS_CAP_TOUCH(adr, 1);   // task ph-capgpu: before the same-value compare below reads it
 	if(gxRawAdr >= 0x05000000 && gxRawAdr < 0x08000000) {
 		if(unmapped) { gxDsMarkWrite(gxRawAdr, 1); return; }
 		if(T1ReadByte(MMU.MMU_MEM[ARMCPU_ARM9][adr>>20], adr&MMU.MMU_MASK[ARMCPU_ARM9][adr>>20]) == val) return;
@@ -3193,6 +3198,7 @@ void FASTCALL _MMU_ARM9_write16(u32 adr, u16 val)
 	const u32 gxRawAdr = adr;
 	bool unmapped;
 	adr = MMU_LCDmap<ARMCPU_ARM9>(adr, unmapped);
+	if(!unmapped) GXDS_CAP_TOUCH(adr, 2);   // task ph-capgpu: before the same-value compare below reads it
 	if(gxRawAdr >= 0x05000000 && gxRawAdr < 0x08000000) {
 		if(unmapped) { gxDsMarkWrite(gxRawAdr, 2); return; }
 		if(T1ReadWord(MMU.MMU_MEM[ARMCPU_ARM9][adr>>20], adr&MMU.MMU_MASK[ARMCPU_ARM9][adr>>20]) == val) return;
@@ -3705,6 +3711,7 @@ void FASTCALL _MMU_ARM9_write32(u32 adr, u32 val)
 	const u32 gxRawAdr = adr;
 	bool unmapped;
 	adr = MMU_LCDmap<ARMCPU_ARM9>(adr, unmapped);
+	if(!unmapped) GXDS_CAP_TOUCH(adr, 4);   // task ph-capgpu: before the same-value compare below reads it
 	if(gxRawAdr >= 0x05000000 && gxRawAdr < 0x08000000) {
 		if(unmapped) { gxDsMarkWrite(gxRawAdr, 4); return; }
 		if(T1ReadLong(MMU.MMU_MEM[ARMCPU_ARM9][adr>>20], adr&MMU.MMU_MASK[ARMCPU_ARM9][adr>>20]) == val) return;
@@ -3749,6 +3756,7 @@ u8 FASTCALL _MMU_ARM9_read08(u32 adr)
 	bool unmapped;	
 	adr = MMU_LCDmap<ARMCPU_ARM9>(adr, unmapped);
 	if(unmapped) return 0;
+	GXDS_CAP_TOUCH(adr, 1);   // task ph-capgpu: a capture still in its GX copy
 
 	return MMU.MMU_MEM[ARMCPU_ARM9][(adr>>20)&0xFF][adr&MMU.MMU_MASK[ARMCPU_ARM9][(adr>>20)&0xFF]];
 }
@@ -3827,6 +3835,7 @@ u16 FASTCALL _MMU_ARM9_read16(u32 adr)
 	bool unmapped;
 	adr = MMU_LCDmap<ARMCPU_ARM9>(adr,unmapped);
 	if(unmapped) return 0;
+	GXDS_CAP_TOUCH(adr, 2);
 	
 	// Removed the &0xFF as they are implicit with the adr&0x0FFFFFFF
 	return T1ReadWord_guaranteedAligned(MMU.MMU_MEM[ARMCPU_ARM9][adr >> 20], adr & MMU.MMU_MASK[ARMCPU_ARM9][adr >> 20]); 
@@ -3932,6 +3941,7 @@ u32 FASTCALL _MMU_ARM9_read32(u32 adr)
 	bool unmapped;
 	adr = MMU_LCDmap<ARMCPU_ARM9>(adr,unmapped);
 	if(unmapped) return 0;
+	GXDS_CAP_TOUCH(adr, 4);
 
 	// Removed the &0xFF as they are implicit with the adr&0x0FFFFFFF [zeromus, inspired by shash]
 	return T1ReadLong_guaranteedAligned(MMU.MMU_MEM[ARMCPU_ARM9][(adr >> 20)], adr & MMU.MMU_MASK[ARMCPU_ARM9][(adr >> 20)]);

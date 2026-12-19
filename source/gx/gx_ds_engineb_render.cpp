@@ -169,5 +169,5 @@ static void gxDsLazyVramWrite(u32 off)
 }
 
 void gxDsMarkWrite(u32 adr, u32 size)     { if (g_gxDsLazyOn) gxDsLazyDataWrite(adr); gxDsEngineAMarkWrite(adr, size); gxDsEngineBMarkWrite(adr, size); }
-void gxDsMarkVram(u32 lcdcOffset, u32 size) { if (g_gxDsLazyOn) gxDsLazyVramWrite(lcdcOffset); gxDsEngineAMarkVram(lcdcOffset, size); gxDsEngineBMarkVram(lcdcOffset, size); }
-void gxDsInvalidateAll()                  { gxDsEngineAInvalidateAll(); gxDsEngineBInvalidateAll(); s_lzVisDirty = true; }
+void gxDsMarkVram(u32 lcdcOffset, u32 size) { gxDsCapTouch(lcdcOffset, size, kGxDsCapWhyMark); if (g_gxDsLazyOn) gxDsLazyVramWrite(lcdcOffset); gxDsEngineAMarkVram(lcdcOffset, size); gxDsEngineBMarkVram(lcdcOffset, size); }
+void gxDsInvalidateAll()                  { gxDsCapDropAll(); gxDsEngineAInvalidateAll(); gxDsEngineBInvalidateAll(); s_lzVisDirty = true; }

@@ -601,4 +601,43 @@ void gxDsLazyFlushAll();
 // The 8-bit write function's form (task 2d-bails-2: a byte write to BGxX/BGxY does not reload the latch).
 #define GXDS_LAZY_IO_BARRIER8(adr_) do { if (g_gxDsLazyOn && ((adr_) >> 24) == 4) gxDsLazyIoWriteSlow(adr_, 1); } while (0)
 
+// Task ph-capgpu: a GxFast Source A screen capture (gxDsACaptureOnGx) is left in its own GX copy
+// of Engine A's composite instead of being converted into VRAM ("pending"): the capture's
+// bookkeeping (latch, LCDC check, dirty tags) runs as before, only the bytes stay on the GPU side.
+// A direct-colour bitmap BG or plain 256-wide 2D bitmap sprites showing exactly that image bind the
+// copy as their texture (Phantom Hourglass's dual-screen 3D, every frame, both forms); a later
+// capture covering it drops it. Every other reader converts it into VRAM first (gxDsACapBlockRowTo,
+// the eager path's conversion): ARM9 MMU / DMA reads and writes (MMU_LCDmap tail), gxDsMarkVram
+// (capture and other direct writers), the CPU line renderer of an engine that can see the bank,
+// capture source B, a GX frame in which any other BG / sprite / ext palette can reach the bank
+// (gxDsCapPrepareFrame), a VRAMCNT remap to ARM7 / texture / ext palette, savestate save, renderer
+// shutdown and the frame-CRC hook. Reset / savestate load drop it (VRAM is rewritten wholesale).
+// The ARM7 cannot see a pending bank (only reachable through an ARM7 remap, which resolves).
+struct GxDsCapSlot {
+	u32 lo, hi;        // LCDC byte range the capture wrote (192 lines x 512 bytes, contiguous)
+	void *buf;         // 256x192 RGB5A3 GX copy (96 KB, memalign 32)
+	u32 tok;           // GX fence token after the copy
+	u64 when;          // gettime() at the copy (an old token is not waited on: tokens wrap)
+	u32 seq;           // creation order (resolved oldest first)
+	bool pend;
+};
+enum { kGxDsCapSlots = 3 };
+extern GxDsCapSlot g_gxDsCapSlot[kGxDsCapSlots];
+extern u32 g_gxDsCapPend;          // number of pending slots
+void gxDsCapResolveRange(u32 lcdcOff, u32 len, int why);   // converts every pending slot overlapping the range
+void gxDsCapResolveSlot(int i, int why);
+void gxDsCapBanksRemapped();       // MMU_VRAMmapControl, after the banks are refreshed
+void gxDsCapDropAll();             // reset / savestate load
+enum { kGxDsCapWhyMmu, kGxDsCapWhyMark, kGxDsCapWhyCpu2d, kGxDsCapWhyFrame, kGxDsCapWhyRemap, kGxDsCapWhyOther, kGxDsCapWhyN };
+static inline void gxDsCapTouch(u32 lcdcOff, u32 len, int why)
+{
+	if (g_gxDsCapPend) gxDsCapResolveRange(lcdcOff, len, why);
+}
+static inline void gxDsCapResolveAll(int why) { gxDsCapTouch(0, 0xA4000u, why); }
+bool gxDsCapEngineSees(int e, const GxDsCapSlot &s);   // engine e's 2D windows / ext palettes / display mode 2 can read the slot
+void gxDsCapCpuLineSlow(int core);
+static inline void gxDsCapCpuLine(int core) { if (g_gxDsCapPend) gxDsCapCpuLineSlow(core); }   // GPU_RenderLine
+// ARM9 MMU read / write tail: `adr` already MMU_LCDmap'd (0x06000000-based LCDC address).
+#define GXDS_CAP_TOUCH(adr_, n_) do { if (g_gxDsCapPend && (adr_) - 0x06000000u < 0xA4000u) gxDsCapResolveRange((adr_) - 0x06000000u, n_, kGxDsCapWhyMmu); } while (0)
+
 #endif // GX_DS_ENGINEB_RENDER_H
