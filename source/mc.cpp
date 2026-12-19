@@ -322,47 +322,60 @@ void BackupDevice::reset()
 	}
 }
 
-//Built-in save types for games the byte-count autodetect gets wrong.
-//Keyed by the first 3 chars of the ROM game code (region letter ignored).
-//Phantom Hourglass (AZE*) is 4 Mbit flash with 3-byte addresses; autodetect picks
-//addr_size 2 for it, so one address byte is consumed as data and the game reports
+//Built-in save types, so the byte-count autodetect below (which guesses the address
+//width from the length of the game's first read) is only used for unlisted titles.
+//It gets e.g. Phantom Hourglass (4 Mbit flash, 3-byte addresses) wrong: it picks
+//addr_size 2, so one address byte is consumed as data and the game reports
 //"The data in file 1 is corrupted." on the next boot.
-static const struct { char code[4]; u32 addr_size; u32 size; } kKnownSaveTypes[] = {
-	{ "AZE", 3, 512*1024 }, // The Legend of Zelda: Phantom Hourglass - FLASH 4 Mbit
-};
+#include "mc_savedb.h"
+
+//melonDS SaveMemType 1..7 -> chip size and address width
+static const u32 kSaveDbSize[8] = { 0, 512, 8*1024, 64*1024, 128*1024, 256*1024, 512*1024, 1024*1024 };
+static const u32 kSaveDbAddrSize[8] = { 0, 1, 2, 2, 3, 3, 3, 3 };
+
+static int savedb_lookup(u32 gamecode)
+{
+	u32 lo = 0, hi = kSaveDbCount;
+	while(lo < hi)
+	{
+		u32 mid = (lo + hi) >> 1;
+		if(kSaveDbCodes[mid] == gamecode) return kSaveDbTypes[mid];
+		if(kSaveDbCodes[mid] < gamecode) lo = mid + 1;
+		else hi = mid;
+	}
+	return 0;
+}
 
 void BackupDevice::apply_known_game_save_type()
 {
 	if(CommonSettings.manualBackupType != MC_TYPE_AUTODETECT) return; //user choice wins
 	if(MMU.CART_ROM == NULL || MMU.CART_ROM == MMU.UNUSED_RAM) return;
 	const u8* code = MMU.CART_ROM + 12;
-	for(u32 i=0;i<sizeof(kKnownSaveTypes)/sizeof(kKnownSaveTypes[0]);i++)
+	const int type = savedb_lookup(code[0] | (code[1] << 8) | (code[2] << 16) | ((u32)code[3] << 24));
+	if(type == 0) return; //not listed: autodetect
+	const u32 want_addr = kSaveDbAddrSize[type];
+	const u32 want_size = kSaveDbSize[type];
+	printf("Save type from game list: %.4s -> %u bytes, addr_size %u\n", (const char*)code, want_size, want_addr);
+	if(state == RUNNING && addr_size == want_addr)
+		return; //existing save already has the right geometry (its size is kept)
+	if(state == RUNNING)
 	{
-		if(memcmp(code,kKnownSaveTypes[i].code,3)) continue;
-		const u32 want_addr = kKnownSaveTypes[i].addr_size;
-		const u32 want_size = kKnownSaveTypes[i].size;
-		if(state == RUNNING && addr_size == want_addr)
-			return; //existing save already has the right geometry
-		if(state == RUNNING)
-		{
-			//an existing .dsv made by the old autodetect with the wrong address size:
-			//its contents were written at garbage addresses and the game sees it as corrupt.
-			//keep a copy as <name>.dsv.bad and start from a blank save of the right type.
-			printf("Save file has addr_size %u, game %.4s needs %u; resetting it (old file kept as .bad)\n",
-				addr_size, (const char*)code, want_addr);
-			std::string bad = filename + ".bad";
-			remove(bad.c_str());
-			rename(filename.c_str(), bad.c_str());
-			data.resize(0);
-		}
-		state = RUNNING;
-		addr_size = want_addr;
-		ensure(want_size);
-		data.resize(want_size);
-		data_autodetect.resize(0);
-		if(filename.length()) flush();
-		return;
+		//an existing .dsv made by the old autodetect with the wrong address size:
+		//its contents were written at garbage addresses and the game sees it as corrupt.
+		//keep a copy as <name>.dsv.bad and start from a blank save of the right type.
+		printf("Save file has addr_size %u, game %.4s needs %u; resetting it (old file kept as .bad)\n",
+			addr_size, (const char*)code, want_addr);
+		std::string bad = filename + ".bad";
+		remove(bad.c_str());
+		rename(filename.c_str(), bad.c_str());
+		data.resize(0);
 	}
+	state = RUNNING;
+	addr_size = want_addr;
+	ensure(want_size);
+	data.resize(want_size);
+	data_autodetect.resize(0);
+	if(filename.length()) flush();
 }
 
 void BackupDevice::close_rom()
