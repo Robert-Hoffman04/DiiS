@@ -137,6 +137,7 @@ struct TGXSTAT : public TRegister_32
 };
 
 void triggerDma(EDMAMode mode);
+void triggerDmaGxFifo();   // == triggerDma(EDMAMode_GXFifo), over MMU_new.gxfifoDmaMask only
 
 class DmaController
 {
@@ -176,6 +177,7 @@ public:
 	void doStop();
 	void doSchedule();
 	void tryTrigger(EDMAMode mode);
+	void syncGxFifoMask();
 
 	DmaController() :
 		enable(0), irq(0), repeatMode(0), _startmode(0),
@@ -523,6 +525,9 @@ struct MMU_struct_new
 	BackupDevice backupDevice;
 	DmaController dma[2][4];
 	TGXSTAT gxstat;
+	// Bit procnum*4+chan set iff that channel is enabled with startmode GXFifo: the
+	// only channels triggerDma(EDMAMode_GXFifo) can act on (DmaController::syncGxFifoMask).
+	u8 gxfifoDmaMask;
 
 	void write_dma(const int proc, const int size, const u32 adr, const u32 val);
 	u32 read_dma(const int proc, const int size, const u32 adr);
@@ -654,8 +659,8 @@ template<int PROCNUM, MMU_ACCESS_TYPE AT> void _MMU_write08(u32 addr, u8 val);
 template<int PROCNUM, MMU_ACCESS_TYPE AT> void _MMU_write16(u32 addr, u16 val);
 template<int PROCNUM, MMU_ACCESS_TYPE AT> void _MMU_write32(u32 addr, u32 val);
 // JIT slow-path shortcut for the ARM9 IME / IE / IF registers (MMU.cpp).
-bool MMU_ARM9_irqRead32(u32 adr, u32* out);
-bool MMU_ARM9_irqWrite32(u32 adr, u32 val);
+bool MMU_ARM9_hotRead(u32 adr, u32 size, u32* out);   // JIT slow-path shortcuts, adr in 0x04000xxx
+bool MMU_ARM9_hotWrite(u32 adr, u32 val, u32 size);
 
 template<int PROCNUM> FORCEINLINE u8 _MMU_read08(u32 addr) { return _MMU_read08<PROCNUM, MMU_AT_DATA>(addr); }
 template<int PROCNUM> FORCEINLINE u16 _MMU_read16(u32 addr) { return _MMU_read16<PROCNUM, MMU_AT_DATA>(addr); }

@@ -175,7 +175,7 @@ static void GXF_FIFO_handleEvents()
 			setIF(0, (1<<21)); //the half gxfifo irq
 		
 		//might need to trigger a gxfifo dma
-		triggerDma(EDMAMode_GXFifo);
+		triggerDmaGxFifo();
 	}
 	
 	
@@ -215,7 +215,7 @@ void GFX_FIFObatchEnd()
 	{
 		if(MMU_new.gxstat.gxfifo_irq == 1)
 			setIF(0, (1<<21)); //the half gxfifo irq
-		triggerDma(EDMAMode_GXFifo);
+		triggerDmaGxFifo();
 	}
 	NDS_RescheduleGXFIFO(pushes);
 }

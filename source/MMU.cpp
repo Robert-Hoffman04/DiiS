@@ -2007,6 +2007,7 @@ MMU_struct_new::MMU_struct_new()
 			dma[i][j].procnum = i;
 			dma[i][j].chan = j;
 		}
+	gxfifoDmaMask = 0;   // every channel starts disabled
 }
 
 bool DmaController::loadstate(EMUFILE* f)
@@ -2026,6 +2027,7 @@ bool DmaController::loadstate(EMUFILE* f)
 	read32le(&saddr,f); read32le(&daddr,f);
 	read32le(&dmaCheck,f); read32le(&running,f); read32le(&paused,f); read32le(&triggered,f); 
 	read64le(&nextEvent,f);
+	syncGxFifoMask();
 
 	return true;
 }
@@ -2068,6 +2070,7 @@ void DmaController::write32(const u32 val)
 	if(procnum==ARMCPU_ARM7) _startmode &= 6;
 	irq = BIT14(valhi);
 	enable = BIT15(valhi);
+	syncGxFifoMask();
 
 	/*if(val==0x84400076 && saddr ==0x023BCEC4)
 	{
@@ -2145,6 +2148,7 @@ void DmaController::exec()
 			if(startmode == EDMAMode7_Wifi && (chan==1 || chan==3))
 				startmode = EDMAMode7_GBASlot;
 		}
+		syncGxFifoMask();
 
 		//make it run, if it is triggered
 		//but first, scan for triggering conditions
@@ -2210,7 +2214,7 @@ void DmaController::doCopy()
 		todo = 128; //this is a hack. maybe an alright one though. it should be 4 words at a time. this is a whole scanline
 	
 		//apparently this dma turns off after it finishes a frame
-		if(nds.VCount==191) enable = 0;
+		if(nds.VCount==191) { enable = 0; syncGxFifoMask(); }
 	}
 	if(startmode == EDMAMode_Card) todo *= 0x80;
 	if(startmode == EDMAMode_GXFifo) todo = std::min(todo,(u32)112);
@@ -2309,6 +2313,28 @@ void triggerDma(EDMAMode mode)
 			MMU_new.dma[i][j].tryTrigger(mode);
 }
 
+// GXF_FIFO_handleEvents() runs this on every GXFIFO push / pop that leaves <= 127 entries.
+// tryTrigger(EDMAMode_GXFifo) returns at once unless startmode == GXFifo and enable, i.e.
+// unless the channel's gxfifoDmaMask bit is set; the set ones go in triggerDma()'s order.
+void triggerDmaGxFifo()
+{
+	for(u32 m = MMU_new.gxfifoDmaMask; m; m &= m - 1)
+	{
+		const u32 i = __builtin_ctz(m);
+		MMU_new.dma[i >> 2][i & 3].tryTrigger(EDMAMode_GXFifo);
+	}
+}
+
+// Keep this channel's MMU_new.gxfifoDmaMask bit in step with enable / startmode (called
+// wherever either changes: control write, exec()'s startmode latch, doCopy(), doStop(),
+// loadstate).
+void DmaController::syncGxFifoMask()
+{
+	const u8 bit = (u8)(1u << (procnum * 4 + chan));
+	if (enable && startmode == EDMAMode_GXFifo) MMU_new.gxfifoDmaMask |= bit;
+	else                                        MMU_new.gxfifoDmaMask &= (u8)~bit;
+}
+
 void DmaController::tryTrigger(EDMAMode mode)
 {
 	if(startmode != mode) return;
@@ -2339,7 +2365,7 @@ void DmaController::doStop()
 {
 	//if(procnum==0) printf("%08lld stop type %d dma#%d\n",nds_timer,startmode,chan);
 	running = FALSE;
-	if(!repeatMode) enable = FALSE;
+	if(!repeatMode) { enable = FALSE; syncGxFifoMask(); }
 	if(irq) {
 		NDS_makeIrq(procnum,IRQ_BIT_DMA_0 + chan);
 	}
@@ -3162,7 +3188,7 @@ void FASTCALL _MMU_ARM9_write16(u32 adr, u16 val)
 
 //================================================= MMU ARM9 write 32
 // The ARM9 IRQ-register writes, shared by _MMU_ARM9_write32() and the JIT's
-// slow-path shortcut MMU_ARM9_irqWrite32() below.
+// slow-path shortcut MMU_ARM9_hotWrite() below.
 static FORCEINLINE void arm9WriteIME32(u32 val)
 {
 	NDS_Reschedule();
@@ -3205,15 +3231,32 @@ static FORCEINLINE void arm9WriteIF32(u32 val)
 	validateIF_arm9();
 }
 
-// JIT slow-path shortcut (jit_arm9_profile.cpp): 32-bit ARM9 accesses to IME /
-// IE / IF -- the libnds IRQ dispatcher makes ~8 per IRQ -- handled exactly as
-// _MMU_read32/_MMU_write32<ARMCPU_ARM9>() would (DTCM overlay first, then the
-// lazy-2D I/O barrier for writes, then the same register code), skipping the
-// generic region and I/O decode. Return false (nothing done) for anything
-// else; the caller then takes the normal path.
-bool MMU_ARM9_irqRead32(u32 adr, u32* out)
+// JIT slow-path shortcuts (jit_arm9_profile.cpp) for the hot ARM9 I/O registers, adr in
+// 0x04000000-0x04000FFF: IME / IE / IF (the libnds IRQ dispatcher makes ~8 per IRQ, plus
+// 16-bit IME), the GXFIFO port 0x04000400-0x0400043F (32-bit; MKDS's MI_CpuSend32 loop makes
+// ~2260 a frame) and the divider / sqrt block 0x04000280-0x040002BF (~1300 a frame). Each
+// is handled exactly as _MMU_read*/_MMU_write*<ARMCPU_ARM9>() would: DTCM overlay first,
+// then the same register code, skipping the generic region and I/O decode. Size-aligned
+// accesses only. The lazy-2D I/O barrier those writes pass is a no-op for all of these
+// addresses (gxDsLazyIoWriteSlow acts on 0x04000000-7F, 0x04001000-7F and POWCNT1 only), so
+// it is left out. Return false (nothing done) for anything else; the caller then takes the
+// normal path.
+bool MMU_ARM9_hotRead(u32 adr, u32 size, u32* out)
 {
+	if (adr & (size - 1)) return false;
 	if ((adr & ~0x3FFFu) == MMU.DTCMRegion) return false;
+	const u32 off = adr & 0xFFF;
+	if (off - 0x280u < 0x40u) {          // divider / sqrt: plain I/O page reads
+		if (size == 4) { *out = T1ReadLong_guaranteedAligned(MMU.MMU_MEM[ARMCPU_ARM9][0x40], adr & MMU.MMU_MASK[ARMCPU_ARM9][0x40]); return true; }
+		if (size == 2) { *out = T1ReadWord_guaranteedAligned(MMU.MMU_MEM[ARMCPU_ARM9][0x40], adr & MMU.MMU_MASK[ARMCPU_ARM9][0x40]); return true; }
+		return false;
+	}
+	if (size == 2) {
+		if (adr != REG_IME) return false;
+		*out = (u16)MMU.reg_IME[ARMCPU_ARM9];
+		return true;
+	}
+	if (size != 4) return false;
 	switch (adr) {
 		case REG_IME: *out = MMU.reg_IME[ARMCPU_ARM9]; return true;
 		case REG_IE:  *out = MMU.reg_IE[ARMCPU_ARM9];  return true;
@@ -3222,14 +3265,40 @@ bool MMU_ARM9_irqRead32(u32 adr, u32* out)
 	}
 }
 
-bool MMU_ARM9_irqWrite32(u32 adr, u32 val)
+bool MMU_ARM9_hotWrite(u32 adr, u32 val, u32 size)
 {
-	if (adr != REG_IME && adr != REG_IE && adr != REG_IF) return false;
+	if (adr & (size - 1)) return false;
+	const u32 off = adr & 0xFFF;
+	if (size == 4) {
+		if (off - 0x400u < 0x40u) {          // GXFIFO
+			if ((adr & ~0x3FFFu) == MMU.DTCMRegion) return false;
+			T1WriteLong(MMU.ARM9_REG, off, val);
+			gfx3d_sendCommandToFIFO(val);
+			return true;
+		}
+		if (off - 0x280u < 0x40u) {          // divider / sqrt
+			if ((adr & ~0x3FFFu) == MMU.DTCMRegion) return false;
+			T1WriteLong(MMU.MMU_MEM[ARMCPU_ARM9][0x40], adr & MMU.MMU_MASK[ARMCPU_ARM9][0x40], val);
+			if ((off & ~4u) == 0x298) execdiv();         // DIVDENOM low / high
+			else if ((off & ~4u) == 0x2B8) execsqrt();   // SQRTPARAM low / high
+			return true;
+		}
+		if (adr != REG_IME && adr != REG_IE && adr != REG_IF) return false;
+		if ((adr & ~0x3FFFu) == MMU.DTCMRegion) return false;
+		if (adr == REG_IME)     arm9WriteIME32(val);
+		else if (adr == REG_IE) arm9WriteIE32(val);
+		else                    arm9WriteIF32(val);
+		return true;
+	}
+	if (size != 2) return false;
+	if (off - 0x280u < 0x40u) {              // divider / sqrt: 16-bit stores start nothing
+		if ((adr & ~0x3FFFu) == MMU.DTCMRegion) return false;
+		T1WriteWord(MMU.MMU_MEM[ARMCPU_ARM9][0x40], adr & MMU.MMU_MASK[ARMCPU_ARM9][0x40], (u16)val);
+		return true;
+	}
+	if (adr != REG_IME) return false;
 	if ((adr & ~0x3FFFu) == MMU.DTCMRegion) return false;
-	GXDS_LAZY_IO_BARRIER(adr);
-	if (adr == REG_IME)     arm9WriteIME32(val);
-	else if (adr == REG_IE) arm9WriteIE32(val);
-	else                    arm9WriteIF32(val);
+	arm9WriteIME32((u16)val);                // _MMU_ARM9_write16's REG_IME case, same code
 	return true;
 }
 
