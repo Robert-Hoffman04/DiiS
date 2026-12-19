@@ -116,17 +116,17 @@ TSCalInfo TSCal;
 // SD-bound during loads on hardware: Kirby's boot, Pokemon B2's 6 s load.
 #define TEMP_ROM_SIZE	(0x800)		// first read after a jump
 #define TEMP_ROM_MAX	(0x10000)	// read-ahead cap for a sequential stream
-static u8* temp_vm_buffer = 0; // temp storage of game data (TEMP_ROM_MAX bytes)
+u8* vmem_buf = 0; // the window: ROM bytes vmem_base..vmem_base+vmem_read (TEMP_ROM_MAX bytes)
 static FILE* vmf = 0;
-static u32 last_address = 0;
-static int vmem_read = 0;
+u32 vmem_base = 0;
+int vmem_read = 0;
 static u32 vmem_chunk = TEMP_ROM_SIZE;	// size of the next read
 
 static void VMem_Fill(u32 keep)
 {
 	int err = 0;
 	int n;
-	while(((n=fread(temp_vm_buffer+keep,1,vmem_chunk-keep,vmf)) <=0))
+	while(((n=fread(vmem_buf+keep,1,vmem_chunk-keep,vmf)) <=0))
 	{
 		if (keep) { n = 0; break; }	// end of file: the kept tail is still valid
 		if (err++ > 15) break;
@@ -139,7 +139,7 @@ static void VMem_Fill(u32 keep)
 
 void Init_VMem()
 {
-	vmem_read = last_address = 0;
+	vmem_read = vmem_base = 0;
 	vmem_chunk = TEMP_ROM_SIZE;
 
 	if (vmf) 
@@ -151,7 +151,7 @@ void Init_VMem()
 	vmf = fopen(path.path.c_str(),"rb");
 	if (!vmf) exit(0);
 
-	if (!temp_vm_buffer) temp_vm_buffer = (u8*)memalign(32, TEMP_ROM_MAX);
+	if (!vmem_buf) vmem_buf = (u8*)memalign(32, TEMP_ROM_MAX);
 
 	// 1st read !
 	VMem_Fill(0);
@@ -161,6 +161,7 @@ void Free_VMem()
 {
 	fclose(vmf);
 	vmf = 0;
+	vmem_read = 0;	// MMU_CART_ROM_window() misses from here on
 };
 
 /* Cart Rom from File */
@@ -168,22 +169,22 @@ u8* MMU_CART_ROM(u32 position)
 {
 	if (!vmf) exit(0); // ahhhhhh
 
-	if ((position >= last_address) && (position < (last_address+vmem_read)-8)/*safety*/)
+	if ((position >= vmem_base) && (position < (vmem_base+vmem_read)-8)/*safety*/)
 	{
-		return &temp_vm_buffer[position-last_address];
+		return &vmem_buf[position-vmem_base];
 	}
 
-	// The file is at last_address+vmem_read. A miss in the window's last 8 bytes
+	// The file is at vmem_base+vmem_read. A miss in the window's last 8 bytes
 	// (or right after it) continues the stream: keep that tail and read on.
-	const u32 end = last_address + (u32)vmem_read;
-	if (position >= last_address && position <= end && vmem_read > 0)
+	const u32 end = vmem_base + (u32)vmem_read;
+	if (position >= vmem_base && position <= end && vmem_read > 0)
 	{
 		const u32 keep = end - position;
-		memmove(temp_vm_buffer, temp_vm_buffer + (position - last_address), keep);
+		memmove(vmem_buf, vmem_buf + (position - vmem_base), keep);
 		vmem_chunk = (vmem_chunk < TEMP_ROM_MAX) ? vmem_chunk * 2 : TEMP_ROM_MAX;
-		last_address = position;
+		vmem_base = position;
 		VMem_Fill(keep);
-		return temp_vm_buffer;
+		return vmem_buf;
 	}
 
 	vmem_chunk = TEMP_ROM_SIZE;
@@ -191,15 +192,15 @@ u8* MMU_CART_ROM(u32 position)
 	{
 		VMem_Fill(0);
 
-		last_address = position;
+		vmem_base = position;
 	}else{
 		// only here for debugging...we're screwed at this point
 		printf("Error Seeking in VMEM!!!");
-		last_address = 0;
+		vmem_base = 0;
 		vmem_read = 0;
 	}
 
-	return temp_vm_buffer;
+	return vmem_buf;
 };
 
 void Desmume_InitOnce()

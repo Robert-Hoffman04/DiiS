@@ -1581,6 +1581,29 @@ u32 MMU_readFromGC()
 	return val;
 }
 
+// MMU_readFromGC's common case, inline: a data-read word (command 0x00, or 0xB7 at or above
+// 0x8000) that does not end the transfer and lies in MMU_CART_ROM()'s current streaming
+// window. Same data, address and counter update. The last word of a transfer (ROMCTRL
+// busy/ready clear, transfer-complete IRQ), window misses and every other command take
+// MMU_readFromGC().
+template<int PROCNUM>
+static FORCEINLINE u32 MMU_readFromGCFast()
+{
+	nds_dscard& card = MMU.dscard[PROCNUM];
+	const u8 cmd = card.command[0];
+	if (card.transfer_count > 1 && (cmd == 0x00 || (cmd == 0xB7 && card.address >= 0x8000)))
+	{
+		u8* const p = MMU_CART_ROM_window(card.address & MMU.CART_ROM_MASK);
+		if (p)
+		{
+			card.address += 4;
+			card.transfer_count--;
+			return T1ReadLong(p, 0);
+		}
+	}
+	return MMU_readFromGC<PROCNUM>();
+}
+
 //does some validation on the game's choice of IF value, correcting it if necessary
 static void validateIF_arm9()
 {
@@ -3234,7 +3257,10 @@ static FORCEINLINE void arm9WriteIF32(u32 val)
 // JIT slow-path shortcuts (jit_arm9_profile.cpp) for the hot ARM9 I/O registers, adr in
 // 0x04000000-0x04000FFF: IME / IE / IF (the libnds IRQ dispatcher makes ~8 per IRQ, plus
 // 16-bit IME), the GXFIFO port 0x04000400-0x0400043F (32-bit; MKDS's MI_CpuSend32 loop makes
-// ~2260 a frame) and the divider / sqrt block 0x04000280-0x040002BF (~1300 a frame). Each
+// ~2260 a frame) and the divider / sqrt block 0x04000280-0x040002BF (~1300 a frame). Reads
+// also take ROMCTRL (0x040001A4, 16/32-bit) and the card data port 0x04100010 (32-bit): the
+// SDK's CPU card-read loop polls one and reads the other per word (~170k each per load
+// burst in Kirby's and Pokemon B2's boots). Each
 // is handled exactly as _MMU_read*/_MMU_write*<ARMCPU_ARM9>() would: DTCM overlay first,
 // then the same register code, skipping the generic region and I/O decode. Size-aligned
 // accesses only. The lazy-2D I/O barrier those writes pass is a no-op for all of these
@@ -3252,12 +3278,15 @@ bool MMU_ARM9_hotRead(u32 adr, u32 size, u32* out)
 		return false;
 	}
 	if (size == 2) {
+		if ((adr & ~2u) == REG_GCROMCTRL) { *out = T1ReadWord_guaranteedAligned(MMU.MMU_MEM[ARMCPU_ARM9][0x40], adr & MMU.MMU_MASK[ARMCPU_ARM9][0x40]); return true; }
 		if (adr != REG_IME) return false;
 		*out = (u16)MMU.reg_IME[ARMCPU_ARM9];
 		return true;
 	}
 	if (size != 4) return false;
 	switch (adr) {
+		case REG_GCDATAIN:  *out = MMU_readFromGCFast<ARMCPU_ARM9>(); return true;
+		case REG_GCROMCTRL: *out = T1ReadLong_guaranteedAligned(MMU.MMU_MEM[ARMCPU_ARM9][0x40], adr & MMU.MMU_MASK[ARMCPU_ARM9][0x40]); return true;
 		case REG_IME: *out = MMU.reg_IME[ARMCPU_ARM9]; return true;
 		case REG_IE:  *out = MMU.reg_IE[ARMCPU_ARM9];  return true;
 		case REG_IF:  *out = MMU.reg_IF[ARMCPU_ARM9];  return true;
@@ -3895,7 +3924,7 @@ u32 FASTCALL _MMU_ARM9_read32(u32 adr)
 				}	
 
 			case REG_GCDATAIN:
-				return MMU_readFromGC<ARMCPU_ARM9>();
+				return MMU_readFromGCFast<ARMCPU_ARM9>();
 		}
 		return T1ReadLong_guaranteedAligned(MMU.MMU_MEM[ARMCPU_ARM9][0x40], adr & MMU.MMU_MASK[ARMCPU_ARM9][(adr >> 20)]);
 	}
@@ -4604,7 +4633,7 @@ u32 FASTCALL _MMU_ARM7_read32(u32 adr)
 				break;
 			}
             case REG_GCDATAIN:
-				return MMU_readFromGC<ARMCPU_ARM7>();
+				return MMU_readFromGCFast<ARMCPU_ARM7>();
 
 		}
 		return T1ReadLong_guaranteedAligned(MMU.MMU_MEM[ARMCPU_ARM7][(adr >> 20)], adr & MMU.MMU_MASK[ARMCPU_ARM7][(adr >> 20)]);

@@ -659,7 +659,7 @@ template<int PROCNUM, MMU_ACCESS_TYPE AT> void _MMU_write08(u32 addr, u8 val);
 template<int PROCNUM, MMU_ACCESS_TYPE AT> void _MMU_write16(u32 addr, u16 val);
 template<int PROCNUM, MMU_ACCESS_TYPE AT> void _MMU_write32(u32 addr, u32 val);
 // JIT slow-path shortcut for the ARM9 IME / IE / IF registers (MMU.cpp).
-bool MMU_ARM9_hotRead(u32 adr, u32 size, u32* out);   // JIT slow-path shortcuts, adr in 0x04000xxx
+bool MMU_ARM9_hotRead(u32 adr, u32 size, u32* out);   // JIT slow-path shortcuts, adr in 0x04000xxx or 0x04100010
 bool MMU_ARM9_hotWrite(u32 adr, u32 val, u32 size);
 
 template<int PROCNUM> FORCEINLINE u8 _MMU_read08(u32 addr) { return _MMU_read08<PROCNUM, MMU_AT_DATA>(addr); }

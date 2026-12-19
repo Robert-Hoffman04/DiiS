@@ -60,9 +60,10 @@ static u32 arm9_slowRead(u32 addr, u32 size)
 {
 	PZ_SCOPE(arm9MemZone(addr));
 #if !defined(JIT_DIFFERENTIAL_TESTING)
-	// IME / IE / IF and the divider / sqrt block skip the generic decode.
+	// IME / IE / IF, the divider / sqrt block, ROMCTRL and the card data port skip the
+	// generic decode.
 	u32 v;
-	if ((addr >> 12) == 0x04000 && MMU_ARM9_hotRead(addr, size, &v)) return v;
+	if (((addr >> 12) == 0x04000 || addr == 0x04100010u) && MMU_ARM9_hotRead(addr, size, &v)) return v;
 #endif
 	switch (size) {
 		case 1:  return _MMU_read08<ARMCPU_ARM9>(addr);
