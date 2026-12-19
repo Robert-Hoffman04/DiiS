@@ -1025,6 +1025,93 @@ public:
 	virtual int size() { return len; }
 };
 
+#ifdef HAVE_LIBZ
+// Read-only EMUFILE that inflates a savestate payload from `src` as it is read,
+// so savestate_load() never holds the whole uncompressed state (5.8-7.2 MB) in
+// the heap. After a DS session plus a 16 MB GBA cart the heap has ~2.5 MB left,
+// and the failed std::vector of the old full-buffer load aborted silently with
+// -fno-exceptions (open-items F.41). The chunk readers only use fread, ftell
+// and forward SEEK_CUR skips; anything else sets failbit.
+class EMUFILE_INFLATE : public EMUFILE {
+	EMUFILE *src;
+	z_stream zs;
+	std::vector<u8> in;    // compressed input window
+	std::vector<u8> out;   // inflated look-ahead: the chunk readers do many 1-4 byte reads
+	u32 inRemain;          // compressed bytes not yet read from src
+	u32 outPos, outLen;    // unread bytes of `out` are [outPos, outLen)
+	s32 pos, len;
+	bool zok, zend;
+
+	size_t inflateTo(u8 *dst, size_t bytes) {
+		zs.next_out = dst;
+		zs.avail_out = (uInt)bytes;
+		while(zs.avail_out > 0 && zok && !zend) {
+			if(zs.avail_in == 0) {
+				if(inRemain == 0) { zok = false; break; }
+				u32 n = inRemain < (u32)in.size() ? inRemain : (u32)in.size();
+				src->fread((char*)&in[0], n);
+				if(src->fail()) { zok = false; break; }
+				inRemain -= n;
+				zs.next_in = &in[0];
+				zs.avail_in = n;
+			}
+			int zerr = inflate(&zs, Z_NO_FLUSH);
+			if(zerr == Z_STREAM_END) zend = true;
+			else if(zerr != Z_OK && zerr != Z_BUF_ERROR) zok = false;
+		}
+		return bytes - zs.avail_out;
+	}
+
+	// Reads `bytes` into dst, or discards them when dst is NULL.
+	size_t readOrSkip(u8 *dst, size_t bytes) {
+		size_t done = 0;
+		while(done < bytes) {
+			if(outPos == outLen) {
+				if(dst && bytes - done >= out.size()) {   // big read: inflate straight into dst
+					size_t n = inflateTo(dst + done, bytes - done);
+					done += n;
+					break;
+				}
+				outPos = 0;
+				outLen = (u32)inflateTo(&out[0], out.size());
+				if(outLen == 0) break;
+			}
+			u32 n = std::min<u32>(outLen - outPos, (u32)(bytes - done));
+			if(dst) memcpy(dst + done, &out[outPos], n);
+			outPos += n;
+			done += n;
+		}
+		pos += (s32)done;
+		if(done < bytes) failbit = true;
+		return done;
+	}
+
+public:
+	EMUFILE_INFLATE(EMUFILE *src, u32 comprlen, u32 len)
+		: src(src), in(16 * 1024), out(16 * 1024), inRemain(comprlen), outPos(0), outLen(0),
+		  pos(0), len((s32)len), zend(false) {
+		memset(&zs, 0, sizeof zs);
+		zok = inflateInit(&zs) == Z_OK;
+		if(!zok) failbit = true;
+	}
+	~EMUFILE_INFLATE() { inflateEnd(&zs); }
+	virtual FILE *get_fp() { return NULL; }
+	virtual int fprintf(const char *format, ...) { failbit = true; return 0; }
+	virtual int fgetc() { u8 c; return _fread(&c, 1) == 1 ? c : EOF; }
+	virtual int fputc(int c) { failbit = true; return EOF; }
+	virtual size_t _fread(const void *ptr, size_t bytes) { return readOrSkip((u8*)ptr, bytes); }
+	virtual void fwrite(const void *ptr, size_t bytes) { failbit = true; }
+	virtual int fseek(int offset, int origin) {
+		s32 skip = origin == SEEK_CUR ? offset : origin == SEEK_SET ? offset - pos : len + offset - pos;
+		if(skip < 0) { failbit = true; return -1; }
+		readOrSkip(NULL, (size_t)skip);
+		return failbit ? -1 : 0;
+	}
+	virtual int ftell() { return pos; }
+	virtual int size() { return len; }
+};
+#endif
+
 bool savestate_save(EMUFILE* outstream, int compressionLevel)
 {
 	#ifndef HAVE_LIBZ
@@ -1296,46 +1383,11 @@ bool savestate_load(EMUFILE* is)
 
 	if(ssversion != SAVESTATE_VERSION) return false;
 
-	std::vector<u8> buf(len);
-
 	if(comprlen != 0xFFFFFFFF) {
 #ifndef HAVE_LIBZ
 		//without libz, we can't decompress this savestate
 		return false;
 #endif
-#ifdef HAVE_LIBZ
-		// Inflate straight from the stream in small chunks instead of reading
-		// the whole compressed payload into a second buffer first: on the Wii
-		// the full `buf` (~5.8MB for SM64DS) plus a whole-file `cbuf` (~2.4MB)
-		// no longer fit in the heap once the GX geometry pass grew VERT
-		// (Task 13e's objcoord: +2.4MB across the two VERTLISTs), and a failed
-		// std::vector allocation with -fno-exceptions aborts silently -- the
-		// autoload "hang". Same zlib stream format as compress2()/uncompress().
-		z_stream zs;
-		memset(&zs, 0, sizeof zs);
-		if(inflateInit(&zs) != Z_OK) return false;
-		std::vector<u8> chunk(16 * 1024);
-		u32 remaining = comprlen;
-		int zerr = Z_OK;
-		zs.next_out = &buf[0];
-		zs.avail_out = len;
-		while(remaining > 0 && zerr == Z_OK) {
-			u32 n = remaining < (u32)chunk.size() ? remaining : (u32)chunk.size();
-			is->fread((char*)&chunk[0], n);
-			if(is->fail()) { inflateEnd(&zs); return false; }
-			remaining -= n;
-			zs.next_in = &chunk[0];
-			zs.avail_in = n;
-			zerr = inflate(&zs, Z_NO_FLUSH);
-			if(zerr == Z_BUF_ERROR) zerr = Z_OK;   // no progress possible this round; more input follows
-		}
-		uLong uncomprlen = zs.total_out;
-		inflateEnd(&zs);
-		if(zerr != Z_STREAM_END || uncomprlen != len)
-			return false;
-#endif
-	} else {
-		is->fread((char*)&buf[0],len-32);
 	}
 
 	//GO!! READ THE SAVESTATE
@@ -1350,7 +1402,7 @@ bool savestate_load(EMUFILE* is)
 	NDS_Reset();
 	_HACK_DONT_STOPMOVIE = false;
 #ifdef DSHEAP_STATS
-	// Test hook (Task heap): heap headroom at the savestate-load peak (`buf` live, after NDS_Reset()).
+	// Test hook (Task heap): heap headroom at the savestate-load peak (after NDS_Reset()).
 	{ extern void dsHeapStats(const char*); dsHeapStats("ssload"); }
 #endif
 
@@ -1362,8 +1414,19 @@ bool savestate_load(EMUFILE* is)
 
 	SF_MEM_rebind();   // NDS_Reset() above may have realloc'd the MMU buffers
 
-	EMUFILE_MEMORY mstemp(&buf);
-	bool x = ReadStateChunks(&mstemp,(s32)len);
+	bool x;
+#ifdef HAVE_LIBZ
+	if(comprlen != 0xFFFFFFFF) {
+		// Inflated while the chunks are read (EMUFILE_INFLATE): no whole
+		// uncompressed copy of the state in the heap.
+		EMUFILE_INFLATE zin(is, comprlen, len);
+		x = ReadStateChunks(&zin,(s32)len) && !zin.fail();
+	} else
+#endif
+	{
+		// Uncompressed payload: the chunks are read straight from the stream.
+		x = ReadStateChunks(is,(s32)len);
+	}
 
 	if(!x && !SAV_silent_fail_flag)
 	{

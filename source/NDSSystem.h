@@ -276,11 +276,8 @@ struct GameInfo
 
 	// roadmap #20 (GBA compat), §12.3 step 1: the boot-mode gate.
 	// NDS_Reset()/NDS_exec() consult this to decide whether ARM9 boots at
-	// all -- see NDS_DebugForceGBAMode() below. Nothing in NDS_LoadROM sets
-	// this yet (ROMTYPE_GBA still hard-rejects, unchanged from the previous
-	// pass): wiring real detection to this flag is deferred until the GBA
-	// memory map + BIOS strategy (§12.3 steps 3-6) exist to make an accepted
-	// load meaningful instead of ARM7 running against the wrong memory map.
+	// all -- see NDS_DebugForceGBAMode() below. NDS_LoadROM sets it for a
+	// GBA cart and clears it for a DS ROM, so either can follow the other.
 	bool isGBA;
 };
 
@@ -368,12 +365,10 @@ int NDS_LoadROM(const char *filename, const char* logicalFilename=0);
 void NDS_FreeROM(void);
 void NDS_Reset();
 
-// roadmap #20 (GBA compat), §12.3 step 2: test/debug-only entry point for
-// the ARM9-halt mechanism. Sets gameInfo.isGBA, which NDS_Reset() and
-// NDS_exec() consult to skip ARM9 init/execution entirely. Do NOT call this
-// from ROM-loading code -- nothing yet backs it with a real GBA memory map
-// or BIOS, so ARM7 would just run against the DS memory map. Exists solely
-// so this mechanism can be exercised/verified ahead of that wiring.
+// roadmap #20 (GBA compat): sets gameInfo.isGBA (+ MMU.isGBA and the ARM7
+// JIT profile), which NDS_Reset() and NDS_exec() consult to skip ARM9
+// init/execution entirely. NDS_LoadROM calls it with true for a GBA cart and
+// false for a DS ROM, before its NDS_Reset().
 void NDS_DebugForceGBAMode(bool enable);
 int NDS_ImportSave(const char *filename);
 bool NDS_ExportSave(const char *filename);

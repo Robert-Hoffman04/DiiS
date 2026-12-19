@@ -679,6 +679,11 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 	//	cheatSearch->close();
 	MMU_unsetRom();
 	NDS_SetROM(data, mask);
+
+	// A DS ROM loaded after a GBA cart in the same session: drop GBA mode
+	// (gameInfo.isGBA/MMU.isGBA/ARM7 JIT profile) before NDS_Reset() reads it,
+	// or the DS game boots with ARM9 held and ARM7 on the GBA memory map.
+	NDS_DebugForceGBAMode(false);
 	
 	Init_VMem(); // Virtual ROM Memory
 
@@ -2780,10 +2785,9 @@ void NDS_Reset()
 	initSchedule();
 }
 
-// roadmap #20 (GBA compat), §12.3 step 2: test/debug-only entry point -- see
-// NDSSystem.h. Sets the flag NDS_Reset()/NDS_exec() consult to hold ARM9
-// out of the boot/execution path entirely. Not called from NDS_LoadROM or
-// any other real ROM-loading path yet.
+// roadmap #20 (GBA compat) -- see NDSSystem.h. Sets the flag NDS_Reset()/
+// NDS_exec() consult to hold ARM9 out of the boot/execution path entirely.
+// NDS_LoadROM sets it per loaded ROM (GBA true, DS false).
 void NDS_DebugForceGBAMode(bool enable)
 {
 	gameInfo.isGBA = enable;
