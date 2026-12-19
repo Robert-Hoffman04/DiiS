@@ -1524,6 +1524,29 @@ int JitTraceCtx::emitArm9UserBlockXfer(const u8* regs, u32 n, bool load, s32 usr
 	return nMiss;
 }
 
+// ARM9 SWP / SWPB. See jit_trace.h. The same main-RAM decision and SMC page
+// test as emitArm9Store; the old value is read before the store, so Rd == Rm
+// or Rd == Rn needs no care. An unaligned SWP (rotated load) stays slow.
+int JitTraceCtx::emitArm9Swap(u32 size, u8 hRd, u8 hRm, u32** miss)
+{
+	u32*& p = emitPtr;
+	JitColdStub s = {};                                            // collects the miss slots only
+	emitArm9Predicted(*this, JIT_MEMP_MAIN, jitAlignBit(size), 0, size == 4, s);
+	int nMiss = 0;
+	for (u32 k = 0; k < s.nMiss; k++) miss[nMiss++] = s.miss[k];
+	{
+	JIT_STAT_SCOPE(*this, JCS_SMCGUARD, false);
+	emitSmcPageTest(p, PPC_R12, PPC_R9, PPC_R8, (u32)cache.smcPageFlags);
+	miss[nMiss++] = p; *p++ = PPC_BNE(0);
+	}
+	JIT_STAT_SCOPE(*this, JCS_MEMHIT, false);
+	emitJournalKeep(*this, size);
+	emitLoadOp(p, PPC_R9, PPC_R10, PPC_R11, size, false);
+	emitStoreOp(p, hRm, PPC_R10, PPC_R11, size);
+	*p++ = PPC_OR(hRd, PPC_R9, PPC_R9);
+	return nMiss;
+}
+
 // ARM7 user-bank block transfer. See jit_trace.h. ARM7 private WRAM is what
 // slowRead/slowWrite reach through the ARM7's static page table for
 // 0x038..0x03F (T1Read/WriteLong(MMU.ARM7_ERAM, adr & 0xFFFC)); the ARM9 cannot

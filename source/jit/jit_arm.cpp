@@ -1776,6 +1776,18 @@ void emitSwap(JitTraceCtx& ctx, u32 op)
 
 	const u8 hRn = ctx.readReg(rn, lockedMask);
 	const u8 hRm = ctx.readReg(rm, lockedMask);
+
+	// ARM9 main RAM: inline (B2's LZ decoder stores every output byte with a
+	// SWPB -- ~33k C-call pairs a frame while it runs). The rest falls through
+	// to the C-call sequence below.
+	u32* toSlow[4]; int nSlow = 0; u32* done = nullptr;
+	if (ctx.cpu.arm9DtcmBase) {
+		*p++ = PPC_OR(PPC_R12, hRn, hRn);
+		nSlow = ctx.emitArm9Swap(size, ctx.hostRegFor(rd), hRm, toSlow);
+		done = p++;
+		for (int k = 0; k < nSlow; k++) *toSlow[k] |= (u32)((p - toSlow[k]) * 4) & 0xFFFC;
+	}
+
 	*p++ = PPC_STW(hRn, 1, 96);                              // EA
 	*p++ = PPC_STW(hRm, 1, 100);                             // store value
 
@@ -1801,6 +1813,7 @@ void emitSwap(JitTraceCtx& ctx, u32 op)
 
 	ctx.emitMemEpilogue();
 	*p++ = PPC_LWZ(ctx.hostRegFor(rd), 1, 104);              // Rd = loaded value (pinned)
+	if (done) *done = PPC_B((u32)((p - done) * 4));
 }
 
 // ------------------------------------------------------------- MRS / MSR (B6)
