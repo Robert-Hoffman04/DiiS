@@ -186,56 +186,77 @@ public:
 	// diagnostic can't fire and the ring index only wraps.
 	// FIXED_DST: dstinc == 0, so every I/O-page store hits the same word and only the last
 	// one is visible (nothing reads it in between).
-	template<bool FIXED_DST>
+	// Task mkds-dma: the front command's byte and countdown live in registers (c, rem =
+	// countdown - 1 as the u8 decrement sees it) and go back to commandsPending when it
+	// completes (countdown 0, as the per-word decrement leaves it) or the block ends; the
+	// pushes go through two pointers and the FIFO tail / size are worked out from them at the
+	// end. WRAP: the ring index may reach the end inside this block (tail + 4*todo >=
+	// HACK_GXIFO_SIZE), else the per-push wrap test is left out. Same pushes, same
+	// commandsPending / size / cursor after the block.
+	template<bool FIXED_DST, bool WRAP>
 	FORCEINLINE void receiveBlock(u32 src, u32 srcinc, u32 dst, u32 dstinc, u32 todo, u32 *io){
 		const u8 *const mem = MMU.MAIN_MEM;
 		const u32 mask = _MMU_MAIN_MEM_MASK32;
-		u8 *const cmdArr = gxFIFO.cmd;
-		u32 *const parArr = gxFIFO.param;
 		CommandItem *const pend = commandsPending;
-		u32 tail = gxFIFO.tail, fsize = gxFIFO.size;
-		u32 sz = size, cur = commandCursor;
-		u32 last = 0;
-#define GXF_BLOCK_PUSH(c, p) do { cmdArr[tail] = (u8)(c); parArr[tail] = (p); fsize++; \
-			if (++tail > HACK_GXIFO_SIZE-1) tail = 0; } while (0)
-		for (u32 i = 0; i < todo; i++)
+		u8 *cp = gxFIFO.cmd + gxFIFO.tail;
+		u32 *pp = gxFIFO.param + gxFIFO.tail;
+		u32 wraps = 0;
+		u32 sz = size;
+		CommandItem *pc = pend + commandCursor;
+		u32 c = 0, rem = 0;
+		if (sz > 0) { c = pc->command; rem = (u8)(pc->countdown - 1); }
+#define GXF_BLOCK_PUSH(cc, p) do { *cp++ = (u8)(cc); *pp++ = (p); \
+			if (WRAP && cp == gxFIFO.cmd + HACK_GXIFO_SIZE) { cp = gxFIFO.cmd; pp = gxFIFO.param; wraps++; } } while (0)
+		for (u32 i = todo; i != 0; i--)
 		{
 			const u32 val = ldle32(mem, src & mask);
-			if (!FIXED_DST) io[(dst & 0xFFF) >> 2] = val;
-			last = val;
-			src += srcinc; dst += dstinc;
+			src += srcinc;
+			if (!FIXED_DST) { io[(dst & 0xFFF) >> 2] = val; dst += dstinc; }
 			if (sz > 0)
 			{
 				// a parameter of the front command (receive<true>() + frontDone<true>())
-				CommandItem &f = pend[cur];
-				GXF_BLOCK_PUSH(f.command, val);
-				if (--f.countdown == 0)
+				GXF_BLOCK_PUSH(c, val);
+				if (rem != 0) { rem--; continue; }
+				pc->countdown = 0;
+				if (--sz == 0) continue;
+				pc++;
+				// push the no-parameter commands that follow it in the packed word
+				while (gfx3d_commandTypes[pc->command] == GFX_NOARG_COMMAND)
 				{
-					if (--sz == 0) continue;
-					cur++;
-					// push the no-parameter commands that follow it in the packed word
-					while (gfx3d_commandTypes[pend[cur].command] == GFX_NOARG_COMMAND)
-					{
-						GXF_BLOCK_PUSH(pend[cur].command, 0);
-						if (--sz == 0) break;
-						cur++;
-					}
+					GXF_BLOCK_PUSH(pc->command, 0);
+					if (--sz == 0) break;
+					pc++;
 				}
+				if (sz > 0) { c = pc->command; rem = (u8)(pc->countdown - 1); }
 			}
 			else if (val != 0)
 			{
 				// a packed command word (unpack()); a 0 word is a nop
-				cur = 0; sz = 0;
+				pc = pend; sz = 0;
+				const u32 c0 = val & 0xFF, c1 = (val >> 8) & 0xFF, c2 = (val >> 16) & 0xFF, c3 = val >> 24;
+				const u32 t0 = gfx3d_commandTypes[c0], t1 = gfx3d_commandTypes[c1];
+				const u32 t2 = gfx3d_commandTypes[c2], t3 = gfx3d_commandTypes[c3];
+				if (((t0 - 1) | (t1 - 1) | (t2 - 1) | (t3 - 1)) < 0x20)
+				{
+					// (Task mkds-dma) four commands that all take parameters (1..0x20 each):
+					// the loop below queues all four and pushes nothing
+					pend[0].command = (u8)c0; pend[0].countdown = (u8)t0;
+					pend[1].command = (u8)c1; pend[1].countdown = (u8)t1;
+					pend[2].command = (u8)c2; pend[2].countdown = (u8)t2;
+					pend[3].command = (u8)c3; pend[3].countdown = (u8)t3;
+					sz = 4; c = c0; rem = t0 - 1;
+					continue;
+				}
 				for (u32 k = 0; k < 4; k++)
 				{
-					const u32 c = (val >> (8*k)) & 0xFF;
-					const u32 t = gfx3d_commandTypes[c];
+					const u32 cb = (val >> (8*k)) & 0xFF;
+					const u32 t = gfx3d_commandTypes[cb];
 					if (t > 0x20) continue;	// GFX_INVALID_COMMAND / GFX_UNDEFINED_COMMAND (the rest are parameter counts)
-					pend[sz].command = (u8)c;
+					pend[sz].command = (u8)cb;
 					pend[sz].countdown = (u8)t;
 					if (t == 0 && sz == 0)	// no parameters and nothing ahead of it: straight into the FIFO
 					{
-						GXF_BLOCK_PUSH(c, 0);
+						GXF_BLOCK_PUSH(cb, 0);
 						while (k < 3)
 						{
 							const u32 n = (val >> (8*(k+1))) & 0xFF;
@@ -247,12 +268,17 @@ public:
 					else
 						sz++;
 				}
+				if (sz > 0) { c = pend[0].command; rem = (u8)(pend[0].countdown - 1); }
 			}
 		}
 #undef GXF_BLOCK_PUSH
-		gxFIFO.tail = tail; gxFIFO.size = fsize;
-		size = sz; commandCursor = cur;
-		if (FIXED_DST && todo != 0) io[(dst & 0xFFF) >> 2] = last;
+		if (sz > 0) pc->countdown = (u8)(rem + 1);
+		const u32 tail = (u32)(cp - gxFIFO.cmd);
+		gxFIFO.size += tail + wraps * HACK_GXIFO_SIZE - gxFIFO.tail;
+		gxFIFO.tail = tail;
+		size = sz; commandCursor = (u32)(pc - pend);
+		// (the last word read: every I/O-page store hit this one word)
+		if (FIXED_DST && todo != 0) io[(dst & 0xFFF) >> 2] = ldle32(mem, (src - srcinc) & mask);
 	}
 
 	__attribute__((noinline)) void unpack(u32 val){
@@ -3506,14 +3532,21 @@ void gfx3d_sendCommandToFIFO(u32 val){
 // Task gespeed: DmaController::doCopy()'s GXFIFO fast path (Task fifobatch), moved here so the
 // per-word unpack and FIFO push inline into the copy loop. Same reads, I/O page stores and
 // FIFO pushes, in the same order, as calling gfx3d_sendCommandToFIFO() per word.
-void gfx3d_sendCommandBlockToFIFO(u32 src, u32 srcinc, u32 dst, u32 dstinc, s32 todo){
+// (Task mkds-dma: out of line and not unrolled, so the block loop gets its own registers;
+// inlined into the DMA sequencer item under LTO, or with the packed-word loop unrolled, GCC
+// kept the front command and the FIFO pointers in CTR / LR and on the stack)
+__attribute__((noinline, optimize("no-unroll-loops"))) void gfx3d_sendCommandBlockToFIFO(u32 src, u32 srcinc, u32 dst, u32 dstinc, s32 todo){
 	u32 *io = (u32 *)MMU.MMU_MEM[ARMCPU_ARM9][0x40];
 	GFX_FIFObatchBegin();
 	if (gxFIFO.size + 4u*(u32)todo < HACK_GXIFO_SIZE)
 	{
 		// Task gedma: the block loop is GXF_Hardware::receiveBlock() (see there).
-		if (dstinc == 0) gxf_hardware.receiveBlock<true>(src, srcinc, dst, dstinc, (u32)todo, io);
-		else             gxf_hardware.receiveBlock<false>(src, srcinc, dst, dstinc, (u32)todo, io);
+		// (Task mkds-dma: without a ring wrap inside the block, the pushes skip the wrap test)
+		const bool wrap = gxFIFO.tail + 4u*(u32)todo >= HACK_GXIFO_SIZE;
+		if (dstinc == 0) { if (wrap) gxf_hardware.receiveBlock<true, true>(src, srcinc, dst, dstinc, (u32)todo, io);
+		                   else      gxf_hardware.receiveBlock<true, false>(src, srcinc, dst, dstinc, (u32)todo, io); }
+		else             { if (wrap) gxf_hardware.receiveBlock<false, true>(src, srcinc, dst, dstinc, (u32)todo, io);
+		                   else      gxf_hardware.receiveBlock<false, false>(src, srcinc, dst, dstinc, (u32)todo, io); }
 	}
 	else
 	for(s32 i=todo; i>0; i--)
