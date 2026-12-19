@@ -505,9 +505,10 @@ struct GxDsBBandRegs {
 	// --- NOT memcmp'd: task 8 affine state for BG2 (index 0) / BG3 (index 1).
 	// Meaningful only for an enabled, non-text BG; zero otherwise. These are
 	// the values *at this band's first scanline* (the CPU reference's running
-	// BGxX/BGxY latch, which advances by PB/PD per rendered line) -- a boundary
-	// is recorded when the per-line prediction X+PB / Y+PD or PA..PD stop
-	// matching, i.e. on a reference-point/matrix rewrite, not on every line.
+	// BGxX/BGxY latch, which advances by PB/PD per rendered line). A
+	// reference-point/matrix rewrite inside a band is not a boundary: it starts
+	// an affine sub-run (gx_ds_engine_impl.inc s_affLine / s_affBreak), which the
+	// affine draw reads instead of these fields.
 	s32 affX[2], affY[2];
 	s16 affPA[2], affPB[2], affPC[2], affPD[2];
 };

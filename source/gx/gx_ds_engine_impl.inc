@@ -1022,13 +1022,24 @@ void GXDS_API(RenderShutdown)()
 // affineInfo[] at the start of line 0 / on any reference-point register
 // write. A frame whose affine BGs simply follow that recurrence is one band;
 // a mid-frame reference-point or matrix rewrite (the classic HDMA
-// wave/mode-7 effect) breaks the prediction and starts a new band.
+// wave/mode-7 effect) breaks the prediction and starts a new affine sub-run
+// (task mkds-2dbails: no longer a band boundary -- MKDS Engine B rewrites the
+// matrix on every line for ~20 frames, which overflowed the 64-boundary band
+// list). The latch of every line is kept in s_affLine and the lines whose
+// prediction broke in s_affBreak; gxDsBDrawAffineBgQuad splits a band's affine
+// quad at those lines, which draws exactly what one band per sub-run drew.
 struct GxDsBAffPred {
 	bool valid;
 	s32 x, y;
 	s16 pa, pb, pc, pd;
 };
 static GxDsBAffPred s_affPred[2];
+struct GxDsBAffLine {
+	s32 x[2], y[2];
+	s16 pa[2], pb[2], pc[2], pd[2];
+};
+static GxDsBAffLine s_affLine[kDsBScreenH];   // BG2/BG3 latch + matrix of every traced line
+static u8 s_affBreak[kDsBScreenH];            // bit w: BG(2+w)'s prediction broke at this line
 
 static inline bool gxDsBIsAffineType(u8 t)
 {
@@ -1094,6 +1105,7 @@ static void gxDsBSnapshotBandRegs(GPU *gpu, GxDsBBandRegs *r, int line, bool *af
 {
 	memset(r, 0, sizeof(*r));
 	*affChanged = false;
+	s_affBreak[line] = 0;
 	const _DISPCNT &d = gpu->dispx_st->dispx_DISPCNT.bits;
 	r->bgEnable = (u8)((d.BG0_Enable) | (d.BG1_Enable << 1) | (d.BG2_Enable << 2) | (d.BG3_Enable << 3));
 	r->objEnable = (u8)d.OBJ_Enable;
@@ -1149,8 +1161,12 @@ static void gxDsBSnapshotBandRegs(GPU *gpu, GxDsBBandRegs *r, int line, bool *af
 		const s32 x = s_lzAffRun[w][0], y = s_lzAffRun[w][1];
 		r->affX[w] = x; r->affY[w] = y;
 		r->affPA[w] = pa; r->affPB[w] = pb; r->affPC[w] = pc; r->affPD[w] = pd;
-		if (line != 0 && (!pr.valid || pr.x != x || pr.y != y || pr.pa != pa || pr.pb != pb || pr.pc != pc || pr.pd != pd))
+		GxDsBAffLine &al = s_affLine[line];
+		al.x[w] = x; al.y[w] = y; al.pa[w] = pa; al.pb[w] = pb; al.pc[w] = pc; al.pd[w] = pd;
+		if (line != 0 && (!pr.valid || pr.x != x || pr.y != y || pr.pa != pa || pr.pb != pb || pr.pc != pc || pr.pd != pd)) {
 			*affChanged = true;
+			s_affBreak[line] |= (u8)(1u << w);
+		}
 		pr.valid = true;
 		pr.x = (s32)((u32)x + (u32)(s32)pb);
 		pr.y = (s32)((u32)y + (u32)(s32)pd);
@@ -1393,7 +1409,9 @@ static void gxDsBScanlineTrace(int line)
 		s_lastBandRegs = cur;
 		return;
 	}
-	if (!affChanged && memcmp(&cur, &s_lastBandRegs, GX_DSB_BANDREGS_CMP_BYTES) == 0)
+	// An affine-only change is an s_affBreak sub-run inside the band, not a boundary.
+	(void)affChanged;
+	if (memcmp(&cur, &s_lastBandRegs, GX_DSB_BANDREGS_CMP_BYTES) == 0)
 		return;
 
 	GXDS_PLAN.bands.recordChangeAtLine(line);
@@ -2804,15 +2822,19 @@ static bool gxDsBAffineRowsInside(int bg, int bandCount, const int *bandStarts, 
 	for (int b = 0; b < bandCount; ++b) {
 		const GxDsBBandRegs &r = GXDS_REGS[b];
 		if (!((r.bgEnable >> bg) & 1)) continue;
-		const s64 X0 = (s32)((u32)r.affX[w] << 4) >> 4, Y0 = (s32)((u32)r.affY[w] << 4) >> 4;
-		const s64 rr = bandEnds[b] - bandStarts[b] - 1;
-		for (int k = 0; k < 4; ++k) {
-			const s64 i = (k & 1) ? kDsBScreenW - 1 : 0, ro = (k & 2) ? rr : 0;
-			const s64 tx = (X0 + i * r.affPA[w] + ro * r.affPB[w]) >> 8;
-			const s64 ty = (Y0 + i * r.affPC[w] + ro * r.affPD[w]) >> 8;
-			if (tx < 0 || tx >= lg || ty < 0 || ty >= ht) return false;
-			if (ty < vmin) vmin = ty;
-			if (ty > vmax) vmax = ty;
+		for (int s0 = bandStarts[b], s1; s0 < bandEnds[b]; s0 = s1) {   // each affine sub-run (s_affBreak)
+			for (s1 = s0 + 1; s1 < bandEnds[b] && !((s_affBreak[s1] >> w) & 1); ++s1) {}
+			const GxDsBAffLine &al = s_affLine[s0];
+			const s64 X0 = (s32)((u32)al.x[w] << 4) >> 4, Y0 = (s32)((u32)al.y[w] << 4) >> 4;
+			const s64 rr = s1 - s0 - 1;
+			for (int k = 0; k < 4; ++k) {
+				const s64 i = (k & 1) ? kDsBScreenW - 1 : 0, ro = (k & 2) ? rr : 0;
+				const s64 tx = (X0 + i * al.pa[w] + ro * al.pb[w]) >> 8;
+				const s64 ty = (Y0 + i * al.pc[w] + ro * al.pd[w]) >> 8;
+				if (tx < 0 || tx >= lg || ty < 0 || ty >= ht) return false;
+				if (ty < vmin) vmin = ty;
+				if (ty > vmax) vmax = ty;
+			}
 		}
 	}
 	if (vmax < 0) return false;
@@ -4441,17 +4463,35 @@ static void gxDsBDrawBgQuad(const GxDsBBgPlaneCache &pcc, const GxDsBBandRegs &r
 // with i the screen column and r the line offset within the band; texel =
 // (floor(U/256), floor(V/256)), wrapped by `& (size-1)` if BGxCNT's overflow
 // bit is set, skipped (transparent) otherwise. The 4 band corners are (i,r) =
-// (0,0) (256,0) (256,H) (0,H).
+// (0,0) (256,0) (256,H) (0,H). A band is drawn as one such quad per affine
+// sub-run (s_affBreak: a mid-band reference-point / matrix rewrite), each
+// starting from that sub-run's first-line latch (s_affLine).
+static void gxDsBDrawAffineSubQuad(GxDsBBgPlaneCache &pc, int bg, int y0, int y1);
 static void gxDsBDrawAffineBgQuad(const GxDsBBgPlaneCache &pcc, const GxDsBBandRegs &r, int bg, int y0, int y1)
 {
 	GxDsBBgPlaneCache &pc = const_cast<GxDsBBgPlaneCache &>(pcc);
 	if (!pc.valid) return;
+	(void)r;   // == s_affLine[y0] (the band's first-line snapshot)
 	const int w = bg - 2;
+	for (int s0 = y0, s1; s0 < y1; s0 = s1) {
+#ifdef DSB_MUTATE_AFFSUB   // mutation: one quad per band (aff_c6 / afa_c6 must then differ)
+		s1 = y1;
+#else
+		for (s1 = s0 + 1; s1 < y1 && !((s_affBreak[s1] >> w) & 1); ++s1) {}
+#endif
+		gxDsBDrawAffineSubQuad(pc, bg, s0, s1);
+	}
+}
+
+static void gxDsBDrawAffineSubQuad(GxDsBBgPlaneCache &pc, int bg, int y0, int y1)
+{
+	const int w = bg - 2;
+	const GxDsBAffLine &al = s_affLine[y0];
 	// ROTOCOORD's Integer field is 20 bits above 8 fraction bits (a 28-bit
 	// signed fixed-point value); the top 4 bits are ignored by GPU.cpp.
-	s32 X0 = (s32)((u32)r.affX[w] << 4) >> 4;
-	s32 Y0 = (s32)((u32)r.affY[w] << 4) >> 4;
-	const s32 pa = r.affPA[w], pb = r.affPB[w], pcm = r.affPC[w], pd = r.affPD[w];
+	s32 X0 = (s32)((u32)al.x[w] << 4) >> 4;
+	s32 Y0 = (s32)((u32)al.y[w] << 4) >> 4;
+	const s32 pa = al.pa[w], pb = al.pb[w], pcm = al.pc[w], pd = al.pd[w];
 	if (pc.cfgWrap) {
 		// Wrapping: only the position modulo the map size matters, and the
 		// wrapped value keeps the float UVs small (GX_REPEAT with a huge
