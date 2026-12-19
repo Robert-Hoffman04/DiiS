@@ -43,8 +43,8 @@ static u32 arm7_slowRead(u32 addr, u32 size)
 	A7P_T0
 	u32 v;
 #if !defined(JIT_DIFFERENTIAL_TESTING) && !defined(JIT_NO_ARM7_IRQ_SHORTCUT)
-	// Task ph-arm7: IME / IE / IF skip the generic decode (as the ARM9 does).
-	if (size == 4 && (addr >> 12) == 0x04000 && MMU_ARM7_irqRead32(addr, &v)) { A7P_MEM(addr, size, false); return v; }
+	// IME / IE / IF and SPICNT / SPIDATA skip the generic decode (as the ARM9 does).
+	if ((addr >> 12) == 0x04000 && MMU_ARM7_hotRead(addr, size, &v)) { A7P_MEM(addr, size, false); return v; }
 #endif
 	switch (size) {
 		case 1:  v = _MMU_read08<ARMCPU_ARM7>(addr); break;
@@ -60,7 +60,7 @@ static void arm7_slowWrite(u32 addr, u32 val, u32 size)
 	PZ_SCOPE(PZ_JIT7_MEM);
 	A7P_T0
 #if !defined(JIT_DIFFERENTIAL_TESTING) && !defined(JIT_NO_ARM7_IRQ_SHORTCUT)
-	if (size == 4 && (addr >> 12) == 0x04000 && MMU_ARM7_irqWrite32(addr, val)) { A7P_MEM(addr, size, true); return; }
+	if ((addr >> 12) == 0x04000 && MMU_ARM7_hotWrite(addr, val, size)) { A7P_MEM(addr, size, true); return; }
 #endif
 	switch (size) {
 		case 1:  _MMU_write08<ARMCPU_ARM7>(addr, (u8)val);  break;

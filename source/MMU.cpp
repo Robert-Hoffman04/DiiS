@@ -4029,6 +4029,159 @@ void FASTCALL _MMU_ARM7_write08(u32 adr, u8 val)
 }
 
 //================================================= MMU ARM7 write 16
+// SPICNT / SPIDATA (power manager, firmware, touchscreen / microphone), shared by
+// _MMU_ARM7_write16() and the JIT slow-path shortcut MMU_ARM7_hotWrite().
+static FORCEINLINE void arm7WriteSPI16(u32 adr, u16 val)
+{
+	switch(adr)
+	{
+	case REG_SPICNT :
+		{
+			int reset_firmware = 1;
+
+			if ( ((MMU.SPI_CNT >> 8) & 0x3) == 1) 
+			{
+				if ( ((val >> 8) & 0x3) == 1) 
+				{
+					if ( BIT11(MMU.SPI_CNT)) 
+					{
+						// select held
+						reset_firmware = 0;
+					}
+				}
+			}
+
+				//MMU.fw.com == 0; // reset fw device communication
+			if ( reset_firmware) 
+			{
+			  // reset fw device communication
+			  fw_reset_com(&MMU.fw);
+			}
+			MMU.SPI_CNT = val;
+			
+			T1WriteWord(MMU.MMU_MEM[ARMCPU_ARM7][(REG_SPICNT >> 20) & 0xff], REG_SPICNT & 0xfff, val);
+		}
+		return;
+		
+	case REG_SPIDATA :
+		{
+			u16 spicnt;
+
+			if(val!=0)
+				MMU.SPI_CMD = val;
+	
+			spicnt = T1ReadWord(MMU.MMU_MEM[ARMCPU_ARM7][(REG_SPICNT >> 20) & 0xff], REG_SPICNT & 0xfff);
+
+			switch((spicnt >> 8) & 0x3)
+			{
+				case 0 :
+					{
+						if(!MMU.powerMan_CntRegWritten)
+						{
+							MMU.powerMan_CntReg = (val & 0xFF);
+							MMU.powerMan_CntRegWritten = TRUE;
+						}
+						else
+						{
+							//(let's start with emulating a DS lite, since it is the more complex case)
+							if(MMU.powerMan_CntReg & 0x80)
+							{
+								//read
+								val = MMU.powerMan_Reg[MMU.powerMan_CntReg & 0x3];
+							}
+							else
+							{
+								//write
+								MMU.powerMan_Reg[MMU.powerMan_CntReg & 0x3] = (u8)val;
+							}
+
+							MMU.powerMan_CntRegWritten = FALSE;
+						}
+					}
+				break;
+				
+				case 1 : /* firmware memory device */
+					if((spicnt & 0x3) != 0)      /* check SPI baudrate (must be 4mhz) */
+					{
+						T1WriteWord(MMU.MMU_MEM[ARMCPU_ARM7][(REG_SPIDATA >> 20) & 0xff], REG_SPIDATA & 0xfff, 0);
+						break;
+					}
+					T1WriteWord(MMU.MMU_MEM[ARMCPU_ARM7][(REG_SPIDATA >> 20) & 0xff], REG_SPIDATA & 0xfff, fw_transfer(&MMU.fw, (u8)val));
+				return;
+				
+				case 2 :
+					//printf("%08X\n",MMU.SPI_CMD);
+					switch(MMU.SPI_CMD & 0x70)
+					{
+						case 0x00 :
+							val = 0;
+							break;
+						case 0x10 :
+							//emu_halt();
+							if(spicnt & 0x800)
+							{
+								if(partie)
+								{
+									val = ((nds.touchY<<3)&0x7FF);
+									partie = 0;
+									//emu_halt();
+									break;
+								}
+								val = (nds.touchY>>5);
+								partie = 1;
+								break;
+							}
+						val = ((nds.touchY<<3)&0x7FF);
+						partie = 1;
+						break;
+						case 0x20 :
+							val = 0;
+							break;
+						case 0x30 : //Z1
+							val = 0;
+							break;
+						case 0x40 : //Z2
+							val = 0;
+							break;
+						case 0x50 :
+							if(spicnt & 0x800)
+							{
+								if(partie)
+								{
+									val = ((nds.touchX<<3)&0x7FF);
+									partie = 0;
+									break;
+								}
+								val = (nds.touchX>>5);
+								partie = 1;
+								break;
+							}
+							val = ((nds.touchX<<3)&0x7FF);
+							partie = 1;
+							break;
+						case 0x60 :
+							if(!(val & 0x80))
+								val = (Mic_ReadSample() & 0xFF);
+							else
+								val = 0;
+							break;
+						case 0x70 :
+							val = 0;
+							break;
+				}
+				break;
+				
+				case 3 :
+				/* NOTICE: Device 3 of SPI is reserved (unused and unusable) */
+				break;
+			}
+		}
+
+		T1WriteWord(MMU.MMU_MEM[ARMCPU_ARM7][(REG_SPIDATA >> 20) & 0xff], REG_SPIDATA & 0xfff, val);
+		return;
+	}
+}
+
 void FASTCALL _MMU_ARM7_write16(u32 adr, u16 val)
 {
 
@@ -4088,148 +4241,8 @@ void FASTCALL _MMU_ARM7_write16(u32 adr, u16 val)
 			return;
 
 			case REG_SPICNT :
-				{
-					int reset_firmware = 1;
-
-					if ( ((MMU.SPI_CNT >> 8) & 0x3) == 1) 
-					{
-						if ( ((val >> 8) & 0x3) == 1) 
-						{
-							if ( BIT11(MMU.SPI_CNT)) 
-							{
-								// select held
-								reset_firmware = 0;
-							}
-						}
-					}
-
-						//MMU.fw.com == 0; // reset fw device communication
-					if ( reset_firmware) 
-					{
-					  // reset fw device communication
-					  fw_reset_com(&MMU.fw);
-					}
-					MMU.SPI_CNT = val;
-					
-					T1WriteWord(MMU.MMU_MEM[ARMCPU_ARM7][(REG_SPICNT >> 20) & 0xff], REG_SPICNT & 0xfff, val);
-				}
-				return;
-				
 			case REG_SPIDATA :
-				{
-					u16 spicnt;
-
-					if(val!=0)
-						MMU.SPI_CMD = val;
-			
-					spicnt = T1ReadWord(MMU.MMU_MEM[ARMCPU_ARM7][(REG_SPICNT >> 20) & 0xff], REG_SPICNT & 0xfff);
-
-					switch((spicnt >> 8) & 0x3)
-					{
-						case 0 :
-							{
-								if(!MMU.powerMan_CntRegWritten)
-								{
-									MMU.powerMan_CntReg = (val & 0xFF);
-									MMU.powerMan_CntRegWritten = TRUE;
-								}
-								else
-								{
-									//(let's start with emulating a DS lite, since it is the more complex case)
-									if(MMU.powerMan_CntReg & 0x80)
-									{
-										//read
-										val = MMU.powerMan_Reg[MMU.powerMan_CntReg & 0x3];
-									}
-									else
-									{
-										//write
-										MMU.powerMan_Reg[MMU.powerMan_CntReg & 0x3] = (u8)val;
-									}
-
-									MMU.powerMan_CntRegWritten = FALSE;
-								}
-							}
-						break;
-						
-						case 1 : /* firmware memory device */
-							if((spicnt & 0x3) != 0)      /* check SPI baudrate (must be 4mhz) */
-							{
-								T1WriteWord(MMU.MMU_MEM[ARMCPU_ARM7][(REG_SPIDATA >> 20) & 0xff], REG_SPIDATA & 0xfff, 0);
-								break;
-							}
-							T1WriteWord(MMU.MMU_MEM[ARMCPU_ARM7][(REG_SPIDATA >> 20) & 0xff], REG_SPIDATA & 0xfff, fw_transfer(&MMU.fw, (u8)val));
-						return;
-						
-						case 2 :
-							//printf("%08X\n",MMU.SPI_CMD);
-							switch(MMU.SPI_CMD & 0x70)
-							{
-								case 0x00 :
-									val = 0;
-									break;
-								case 0x10 :
-									//emu_halt();
-									if(spicnt & 0x800)
-									{
-										if(partie)
-										{
-											val = ((nds.touchY<<3)&0x7FF);
-											partie = 0;
-											//emu_halt();
-											break;
-										}
-										val = (nds.touchY>>5);
-										partie = 1;
-										break;
-									}
-								val = ((nds.touchY<<3)&0x7FF);
-								partie = 1;
-								break;
-								case 0x20 :
-									val = 0;
-									break;
-								case 0x30 : //Z1
-									val = 0;
-									break;
-								case 0x40 : //Z2
-									val = 0;
-									break;
-								case 0x50 :
-									if(spicnt & 0x800)
-									{
-										if(partie)
-										{
-											val = ((nds.touchX<<3)&0x7FF);
-											partie = 0;
-											break;
-										}
-										val = (nds.touchX>>5);
-										partie = 1;
-										break;
-									}
-									val = ((nds.touchX<<3)&0x7FF);
-									partie = 1;
-									break;
-								case 0x60 :
-									if(!(val & 0x80))
-										val = (Mic_ReadSample() & 0xFF);
-									else
-										val = 0;
-									break;
-								case 0x70 :
-									val = 0;
-									break;
-						}
-						break;
-						
-						case 3 :
-						/* NOTICE: Device 3 of SPI is reserved (unused and unusable) */
-						break;
-					}
-				}
-
-				T1WriteWord(MMU.MMU_MEM[ARMCPU_ARM7][(REG_SPIDATA >> 20) & 0xff], REG_SPIDATA & 0xfff, val);
+				arm7WriteSPI16(adr, val);
 				return;
 
 				/* NOTICE: Perhaps we have to use gbatek-like reg names instead of libnds-like ones ...*/
@@ -4377,12 +4390,26 @@ static FORCEINLINE void arm7WriteIF32(u32 val)
 	MMU.reg_IF[ARMCPU_ARM7] &= (~val);
 }
 
-// JIT slow-path shortcut (jit_arm7_profile.cpp): 32-bit ARM7 accesses to IME /
-// IE / IF -- the game's ARM7 IRQ dispatcher makes several per IRQ -- handled
-// exactly as _MMU_read32/_MMU_write32<ARMCPU_ARM7>() would (none of the three
-// is a DMA register, so _MMU_ARM7_*32's is_dma() test never matches them).
-bool MMU_ARM7_irqRead32(u32 adr, u32* out)
+// JIT slow-path shortcuts (jit_arm7_profile.cpp) for the hot ARM7 I/O registers, adr in
+// 0x04000000-0x04000FFF: 32-bit IME / IE / IF (the game's ARM7 IRQ dispatcher makes several
+// per IRQ), 16-bit IME, and 16-bit SPICNT / SPIDATA (the SDK's touchscreen / microphone
+// sampling: Spirit Tracks' 8 kHz mic timer IRQ makes ~10 SPI accesses per sample, ~1500 a
+// frame). Each is handled exactly as _MMU_read*/_MMU_write*<ARMCPU_ARM7>() would (none is a
+// DMA register, so the is_dma() test never matches them), skipping the generic region and
+// I/O decode. Size-aligned accesses only. Return false (nothing done) for anything else;
+// the caller then takes the normal path.
+bool MMU_ARM7_hotRead(u32 adr, u32 size, u32* out)
 {
+	if (size == 2) {
+		if (adr == REG_SPICNT || adr == REG_SPIDATA) {
+			*out = T1ReadWord_guaranteedAligned(MMU.MMU_MEM[ARMCPU_ARM7][0x40], adr & MMU.MMU_MASK[ARMCPU_ARM7][0x40]);
+			return true;
+		}
+		if (adr != REG_IME) return false;
+		*out = (u16)MMU.reg_IME[ARMCPU_ARM7];
+		return true;
+	}
+	if (size != 4) return false;
 	switch (adr) {
 		case REG_IME: *out = MMU.reg_IME[ARMCPU_ARM7]; return true;
 		case REG_IE:  *out = MMU.reg_IE[ARMCPU_ARM7];  return true;
@@ -4391,8 +4418,15 @@ bool MMU_ARM7_irqRead32(u32 adr, u32* out)
 	}
 }
 
-bool MMU_ARM7_irqWrite32(u32 adr, u32 val)
+bool MMU_ARM7_hotWrite(u32 adr, u32 val, u32 size)
 {
+	if (size == 2) {
+		if (adr == REG_SPICNT || adr == REG_SPIDATA) { arm7WriteSPI16(adr, (u16)val); return true; }
+		if (adr != REG_IME) return false;
+		arm7WriteIME32((u16)val);                // _MMU_ARM7_write16's REG_IME case, same code
+		return true;
+	}
+	if (size != 4) return false;
 	if (adr == REG_IME)     arm7WriteIME32(val);
 	else if (adr == REG_IE) arm7WriteIE32(val);
 	else if (adr == REG_IF) arm7WriteIF32(val);
