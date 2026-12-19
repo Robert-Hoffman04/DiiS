@@ -443,6 +443,15 @@ static GxDsA3dTex s_3d, s_3dFx;
 // when the 3D layer is not frontmost/untargeted (gxDsA3dRenderGeomTex). texData is the copy
 // target (memalign'd, never CPU-written after init); only texObj/texData are used.
 static GxDsA3dTex s_3dGx;
+#ifndef DSA_GXTEX_DIRECTCOPY
+// Task gxtex-direct: on hardware the copy goes straight into s_3dGxBack (the buffer nothing
+// samples) and the two swap, instead of a staging copy + 96 KB CPU move (gxDsA3dRenderGeomTex).
+// s_3dGxDirect: decided once (gxDsA3dEnsureGeomTex): off under Dolphin (/dev/dolphin), whose
+// GPU-side copy is not the quantized RAM. s_3dGxPending: the front buffer's copy was queued
+// with no wait yet (its one CPU reader, gxDsA3dEnsureGeomTexFx, waits first).
+static GxDsA3dTex s_3dGxBack;
+static bool s_3dGxDirect, s_3dGxDirectSet, s_3dGxPending;
+#endif
 static bool s_3dTexMode;   // this frame draws s_3dGx in BG0's slot
 // Task a3dgeomtex: what s_3dGx.texData holds, so a repeat frame of the same 3D frame skips the
 // pass and its copy (gxDsA3dRenderGeomTex). gen: the replayed recording (gxDs3dFastReplayGen);
@@ -995,6 +1004,7 @@ void GXDS_API(RenderShutdown)()
 	free(s_3dLinear); s_3dLinear = NULL; free(s_3dScratch); s_3dScratch = NULL; s_3dScanValid = false; s_3dLinearLazy = false;
 	free(s_3dGx.texData); s_3dGx.texData = NULL; s_3dGx.valid = false; s_3dGxKey.valid = false;
 #ifndef DSA_GXTEX_DIRECTCOPY
+	free(s_3dGxBack.texData); s_3dGxBack.texData = NULL; s_3dGxBack.valid = false; s_3dGxPending = false;
 	free(s_3dEarlyBuf); s_3dEarlyBuf = NULL; s_3dEarly.valid = false; s_3dEarlyWant = false;
 #endif
 	free(s_3dGxFx.texData); s_3dGxFx.texData = NULL; s_3dGxFx.texDataCap = 0; s_3dGxFx.valid = false;
@@ -5243,21 +5253,53 @@ static bool gxDsA3dOverlaySafe(int bandCount)
 // 5 the RGB5A3 copy takes, and no blending happens in that case (translucent polygons need a
 // hole-free clear). docs/ARCHITECTURE.md deviation: Stage 3 renders to texture, but the
 // target is the Engine A EFB corner itself, copied before the 2D bands overwrite it.
+static bool gxDsA3dInitGeomTexBuf(GxDsA3dTex &t, u32 bytes)
+{
+	t.texData = memalign(32, bytes);
+	if (!t.texData) return false;
+	memset(t.texData, 0, bytes);   // rows 192.. stay transparent padding (never copied into)
+	DCFlushRange(t.texData, bytes);
+	GX_InitTexObj(&t.texObj, t.texData, k3dW, k3dTexH, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	GX_InitTexObjFilterMode(&t.texObj, GX_NEAR, GX_NEAR);
+	t.valid = true;
+	return true;
+}
+
 static bool gxDsA3dEnsureGeomTex()
 {
 	const u32 bytes = (u32)k3dW * k3dTexH * sizeof(u16);
 	if (!s_3dScratch) s_3dScratch = (u16 *)memalign(32, bytes);   // the copy's staging buffer
 	if (!s_3dScratch) return false;
+#ifndef DSA_GXTEX_DIRECTCOPY
+	if (!s_3dGxDirectSet) {
+		// Task gxtex-direct: Dolphin (which has /dev/dolphin) keeps the staging copy;
+		// -DDSA_GXGEOMTEX_DIRECT forces the direct copy there too (verify it with
+		// Graphics.Hacks.DisableCopyToVRAM=True), -DDSA_GXGEOMTEX_STAGED forces staging.
+		s_3dGxDirectSet = true;
+#if defined(DSA_GXGEOMTEX_STAGED) || defined(DSA_GXGEOM_A3DDIAG)
+		s_3dGxDirect = false;
+#elif defined(DSA_GXGEOMTEX_DIRECT)
+		s_3dGxDirect = true;
+#else
+		const s32 fd = IOS_Open("/dev/dolphin", 0);
+		if (fd >= 0) IOS_Close(fd);
+		s_3dGxDirect = fd < 0;
+#endif
+		harness_profile_emitf(GXDS_TAG "geomtex copy=%s", s_3dGxDirect ? "direct" : "staged");
+	}
+	if (s_3dGxDirect && !s_3dGxBack.texData && !gxDsA3dInitGeomTexBuf(s_3dGxBack, bytes)) return false;
+#endif
 	if (s_3dGx.texData) return true;
-	s_3dGx.texData = memalign(32, bytes);
-	if (!s_3dGx.texData) return false;
-	memset(s_3dGx.texData, 0, bytes);   // rows 192.. stay transparent padding (never copied into)
-	DCFlushRange(s_3dGx.texData, bytes);
-	GX_InitTexObj(&s_3dGx.texObj, s_3dGx.texData, k3dW, k3dTexH, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObjFilterMode(&s_3dGx.texObj, GX_NEAR, GX_NEAR);
-	s_3dGx.valid = true;
-	return true;
+	return gxDsA3dInitGeomTexBuf(s_3dGx, bytes);
 }
+
+#ifndef DSA_GXTEX_DIRECTCOPY
+// Task gxtex-direct: the just-copied back buffer becomes the one the bands sample.
+static void gxDsA3dFlipGeomTex()
+{
+	std::swap(s_3dGx, s_3dGxBack);
+}
+#endif
 
 // The geometry pass itself (overlay and texture forms). Leaves the 2D state set up.
 static void gxDsA3dGeomDraw()
@@ -5422,7 +5464,12 @@ static void gxDsA3dRenderGeomTex()
 	                   && s_3dEarly.bake == s_3dBakeGen && s_3d.valid && s_3dEarly.holes == holes;
 	s_3dEarly.valid = false;
 	if (early) {
-		gxDsA3dMoveCopy(s_3dGx.texData, s_3dEarlyBuf, (u32)k3dW * k3dH * sizeof(u16));
+		if (s_3dGxDirect) {
+			gxDsA3dFlipGeomTex();   // the early copy went straight into s_3dGxBack
+			s_3dGxPending = false;  // and is complete (the entry wait, above)
+		} else {
+			gxDsA3dMoveCopy(s_3dGx.texData, s_3dEarlyBuf, (u32)k3dW * k3dH * sizeof(u16));
+		}
 		gxDsA3dStampPad(s_3dGx.texData, sizeof(u16));
 		s_3dGxKey.valid = true;
 		s_3dGxKey.gen = gen; s_3dGxKey.bake = s_3dBakeGen; s_3dGxKey.holes = holes;
@@ -5452,11 +5499,20 @@ static void gxDsA3dRenderGeomTex()
 	// users, never run in texture mode) and the CPU moves it into the texture: exact in both, at the
 	// cost of a GX_DrawDone and a 96 KB copy. -DDSA_GXTEX_DIRECTCOPY copies straight into the
 	// texture instead (right on hardware, not in Dolphin).
+	// Task gxtex-direct: on hardware (s_3dGxDirect) the copy goes into s_3dGxBack, which nothing
+	// samples any more (the FIFO runs it after every earlier draw that did), and the buffers swap:
+	// no wait, no move. The bands sample it later in the same FIFO (GX_InvalidateTexAll below).
 #ifdef DSA_GXTEX_DIRECTCOPY
 	GX_CopyTex(s_3dGx.texData, GX_FALSE);   // the bands' backdrop quads repaint every pixel
 	GX_PixModeSync();
 #else
-	{
+	if (s_3dGxDirect) {
+		GX_CopyTex(s_3dGxBack.texData, GX_FALSE);   // the bands' backdrop quads repaint every pixel
+		GX_PixModeSync();
+		gxDsA3dFlipGeomTex();
+		gxDsA3dStampPad(s_3dGx.texData, sizeof(u16));
+		s_3dGxPending = true;
+	} else {
 		const u32 cb = (u32)k3dW * k3dH * sizeof(u16);
 		// No dirty bake line may be written back over the copy; its contents are dead (s_3d is
 		// baked), so they are dropped rather than written back.
@@ -5490,6 +5546,8 @@ static void gxDsA3dRenderGeomTex()
 // the same result. Non-opaque texels (holes, alpha 0) stay as they are; s_3dFx bakes them
 // transparent too. s_3dGx.texData was written by the CPU (gxDsA3dMoveCopy), so its cached
 // view is the copy; the DIRECTCOPY build (GPU-written, not synced) keeps the old fallback.
+// Task gxtex-direct: written by the GPU (s_3dGxDirect), so it waits for a copy still queued and
+// drops whatever lines of it an earlier read left in the cache.
 static void gxDsA3dEnsureGeomTexFx(int fadeMode, int fadeLvl)
 {
 	const u16 fx = (u16)((fadeMode << 8) | fadeLvl);
@@ -5508,6 +5566,10 @@ static void gxDsA3dEnsureGeomTexFx(int fadeMode, int fadeLvl)
 	// The opaque RGB5A3 sub-format is 1:R5:G5:B5, three independent 5-bit channels like the
 	// NDS colour the fade tables were built for (gxDsBFadeColor), so one table serves all three.
 	const u8 *t = (fadeMode == 2) ? s_fadeUp[fadeLvl] : s_fadeDown[fadeLvl];
+	if (s_3dGxDirect) {
+		if (s_3dGxPending) { PZ_SUB_SCOPE(PZ_GX_WAIT); GX_DrawDone(); s_3dGxPending = false; }
+		DCInvalidateRange(s_3dGx.texData, (u32)k3dW * k3dH * sizeof(u16));
+	}
 	const u32 *src = (const u32 *)s_3dGx.texData;
 	u8 *d = (u8 *)s_3dGxFx.texData;
 	const u32 cb = (u32)k3dW * k3dH * sizeof(u16);   // rows 0..191; 16 texels per 32-byte line, two per word
@@ -5916,8 +5978,10 @@ void gxDsEngineA3dEarlyTex()
 	if (!s_3d.valid || !s_3dGx.texData || !s_3dScratch) return;
 	if (!gxDs3dGeomFrameSupported() || gxDs3dGeomFrameNeedsAlpha()) return;   // the compositor's gate (pzGate)
 	const u32 cb = (u32)k3dW * k3dH * sizeof(u16);
-	if (!s_3dEarlyBuf) s_3dEarlyBuf = (u16 *)memalign(32, cb);
-	if (!s_3dEarlyBuf) { s_3dEarlyWant = false; return; }
+	if (!s_3dGxDirect && !s_3dEarlyBuf) s_3dEarlyBuf = (u16 *)memalign(32, cb);
+	if (!s_3dGxDirect && !s_3dEarlyBuf) { s_3dEarlyWant = false; return; }
+	// Task gxtex-direct: on hardware straight into the s_3dGx buffer nothing samples.
+	void *const dst = s_3dGxDirect ? s_3dGxBack.texData : (void *)s_3dEarlyBuf;
 	PZ_SUB_SCOPE(PZ_2DA_3DGEOMTEX);
 	bool holes = false;
 	for (int y = 0; y < k3dH && !holes; ++y) holes = s_3dLineHole[y] != 0;
@@ -5942,8 +6006,8 @@ void gxDsEngineA3dEarlyTex()
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
 	GX_SetTexCopySrc(0, 0, kDsBScreenW, kDsBScreenH);
 	GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
-	DCInvalidateRange(s_3dEarlyBuf, cb);   // no dirty line may be written back over the copy
-	GX_CopyTex(s_3dEarlyBuf, holes ? GX_FALSE : GX_TRUE);   // clear: the corner must not ghost under draw_thread
+	DCInvalidateRange(dst, cb);   // no dirty line may be written back over the copy
+	GX_CopyTex(dst, holes ? GX_FALSE : GX_TRUE);   // clear: the corner must not ghost under draw_thread
 	GX_PixModeSync();
 	if (holes) {
 		// The RGBA6 pass is cleared by a second copy once the format is back (as the readback's):
