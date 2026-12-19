@@ -2007,7 +2007,13 @@ void DSExec(){
 	// The "held" side folds in GECKO_ButtonsHeld() so the chord is drivable
 	// over the USB-Gecko debug-input channel (z byte held 6 frames, then L/R)
 	// -- that's how the headless benchmark harness jumps a run to a savestate.
-	if ((PAD_ButtonsHeld(0) | GECKO_ButtonsHeld()) & PAD_TRIGGER_Z) {
+	// Z+L+R quits: all three held, one of them pressed this frame (`pad` holds only
+	// this frame's presses, so requiring all three in it never fired). The R or L press
+	// that completes the chord must not also quickload.
+	const u32 padHeld = PAD_ButtonsHeld(0) | GECKO_ButtonsHeld();
+	const u32 quitChord = PAD_TRIGGER_Z | PAD_TRIGGER_L | PAD_TRIGGER_R;
+	const bool padQuit = (padHeld & quitChord) == quitChord && (pad & quitChord);
+	if ((padHeld & PAD_TRIGGER_Z) && !padQuit) {
 		if (pad & PAD_TRIGGER_L)
 			savestate_slot(0);
 		else if (pad & PAD_TRIGGER_R)
@@ -2079,8 +2085,7 @@ void DSExec(){
 			SkipFrame = 0;
 	}
 
-	if(	(wpad & WPAD_BUTTON_HOME) || ((pad & PAD_TRIGGER_Z) && (pad  & PAD_TRIGGER_R) && (pad & PAD_TRIGGER_L)) || 
-		(wpad & WPAD_CLASSIC_BUTTON_HOME))
+	if ((wpad & WPAD_BUTTON_HOME) || padQuit || (wpad & WPAD_CLASSIC_BUTTON_HOME))
 		quit_game = true;
 
 #ifdef DIIS_BENCH
