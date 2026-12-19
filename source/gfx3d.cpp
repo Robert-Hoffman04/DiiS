@@ -3517,6 +3517,7 @@ void gfx3d_VBlankEndSignal(bool skipFrame){
 			                      (unsigned)g_gfx3dRenderSeq, (unsigned)s_rsDeferred, (unsigned)s_rsDropped, (unsigned)s_rsResolved, (unsigned)s_rsLazy,
 			                      (unsigned)s_rsWhy[7], (unsigned)s_rsWhy[8], (unsigned)s_rsWhy[9], (unsigned)s_rsWhy[6]);
 #endif
+		gxDsEngineA3dEarlyTex();   // Task sm64s-early: the texture-form pass, drawn now
 		return;
 	}
 

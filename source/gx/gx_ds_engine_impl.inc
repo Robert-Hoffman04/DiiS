@@ -448,6 +448,14 @@ static bool s_3dTexMode;   // this frame draws s_3dGx in BG0's slot
 // pass and its copy (gxDsA3dRenderGeomTex). gen: the replayed recording (gxDs3dFastReplayGen);
 // bake: s_3dBakeGen of the s_3d background drawn under it.
 static struct { bool valid, holes; u32 gen, bake; } s_3dGxKey;
+#ifndef DSA_GXTEX_DIRECTCOPY
+// Task sm64s-early: the texture-form pass of a new 3D frame drawn at VBlank end instead
+// (gxDsEngineA3dEarlyTex), copied into s_3dEarlyBuf; keyed like s_3dGxKey (gen, bake, holes).
+// Want: the last compositor frame was a texture-mode frame (gxDsA3dRenderGeomTex ran).
+static struct { bool valid, holes; u32 gen, bake; } s_3dEarly;
+static u16 *s_3dEarlyBuf;
+static bool s_3dEarlyWant;
+#endif
 // Task a3dtex-slow: s_3dGx with the BLDCNT brighten/darken of the bands' fade3d runs applied
 // (gxDsA3dEnsureGeomTexFx). seq = s_3dGxSerial of the s_3dGx texels it was made from.
 static GxDsA3dTex s_3dGxFx;
@@ -986,6 +994,9 @@ void GXDS_API(RenderShutdown)()
 	free(s_3dFx.texData); s_3dFx.texData = NULL; s_3dFx.texDataCap = 0; s_3dFx.valid = false;
 	free(s_3dLinear); s_3dLinear = NULL; free(s_3dScratch); s_3dScratch = NULL; s_3dScanValid = false; s_3dLinearLazy = false;
 	free(s_3dGx.texData); s_3dGx.texData = NULL; s_3dGx.valid = false; s_3dGxKey.valid = false;
+#ifndef DSA_GXTEX_DIRECTCOPY
+	free(s_3dEarlyBuf); s_3dEarlyBuf = NULL; s_3dEarly.valid = false; s_3dEarlyWant = false;
+#endif
 	free(s_3dGxFx.texData); s_3dGxFx.texData = NULL; s_3dGxFx.texDataCap = 0; s_3dGxFx.valid = false;
 #endif
 	s_bankMapCopyValid = false;
@@ -5403,6 +5414,23 @@ static void gxDsA3dRenderGeomTex()
 	    && s_3dGxKey.bake == s_3dBakeGen && s_3d.valid && s_3dGxKey.holes == holes)
 		return;
 	s_3dGxKey.valid = false;
+#ifndef DSA_GXTEX_DIRECTCOPY
+	// Task sm64s-early: the same pass already drawn at VBlank end (gxDsEngineA3dEarlyTex), from
+	// the same recording over the same s_3d and pixel format, so the same texels; its copy is
+	// complete (the compositor's entry wait was on its fence or a later one). Only the move left.
+	const bool early = s_3dEarly.valid && gxRenderModeIsFast() && gxDs3dFastReplayGen(&gen) && gen == s_3dEarly.gen
+	                   && s_3dEarly.bake == s_3dBakeGen && s_3d.valid && s_3dEarly.holes == holes;
+	s_3dEarly.valid = false;
+	if (early) {
+		gxDsA3dMoveCopy(s_3dGx.texData, s_3dEarlyBuf, (u32)k3dW * k3dH * sizeof(u16));
+		gxDsA3dStampPad(s_3dGx.texData, sizeof(u16));
+		s_3dGxKey.valid = true;
+		s_3dGxKey.gen = gen; s_3dGxKey.bake = s_3dBakeGen; s_3dGxKey.holes = holes;
+		++s_3dGxSerial;
+		GX_InvalidateTexAll();
+		return;
+	}
+#endif
 	if (holes) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
 	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
 	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
@@ -5863,6 +5891,77 @@ static void gxDsA3dFlagsFromAlpha()
 			s_3dLineHole[by + r] = hole[r];
 		}
 	}
+}
+
+// Task sm64s-early (gx_ds_3d_render.h): the texture-form pass (gxDsA3dRenderGeomTex) of the 3D
+// frame VBlank end just latched, drawn now instead of at line 191 of the next frame, so the GPU
+// renders it while the CPU emulates that frame. At line 191 the compositor waited for the whole
+// pass (GX_DrawDone, zone gxwait: 4.4 ms per 3D frame on a real Wii in SM64DS's slow stage, which
+// Dolphin's threaded GPU shows as 0.4). Only after a texture-mode compositor frame (the 2D layout
+// rarely changes between two frames) and in GxFast, where the pass is a replayable recording:
+// the compositor takes the copy when the recording (gen), the s_3d background (bake) and the
+// pixel format (holes) are still those drawn here -- the same GX stream over the same inputs,
+// so the same texels, the a3dgeomtex repeat-frame argument -- and otherwise draws the pass
+// itself as before (a wasted GPU pass, nothing else). The pass's preamble is the compositor's
+// (gxDsBSetup2DState, then the same calls), the EFB corner is left cleared in the present's
+// format like gxDsEngineA3dReadback leaves it, and the fence covers the recording, the 3D
+// buffers and s_3d (s_fenceTok: the compositor's entry wait, g_gxFence3d: the next Prepare).
+// The live 3D state the recording reads (fog table, enables) is sampled at VBlank end, when
+// rasterize.cpp renders it too, rather than at line 191.
+void gxDsEngineA3dEarlyTex()
+{
+#if !defined(GXDS_FORCE_CPU) && !defined(DSA_GXTEX_DIRECTCOPY) && !defined(DSA_GXGEOM_A3DDIAG) && !defined(DSA_EARLYTEX_OFF)
+	s_3dEarly.valid = false;
+	if (!s_3dEarlyWant || !s_initDone || !gxRenderModeIsFast() || s_inVidLock || vidmutex == LWP_MUTEX_NULL) return;
+	if (!s_3d.valid || !s_3dGx.texData || !s_3dScratch) return;
+	if (!gxDs3dGeomFrameSupported() || gxDs3dGeomFrameNeedsAlpha()) return;   // the compositor's gate (pzGate)
+	const u32 cb = (u32)k3dW * k3dH * sizeof(u16);
+	if (!s_3dEarlyBuf) s_3dEarlyBuf = (u16 *)memalign(32, cb);
+	if (!s_3dEarlyBuf) { s_3dEarlyWant = false; return; }
+	PZ_SUB_SCOPE(PZ_2DA_3DGEOMTEX);
+	bool holes = false;
+	for (int y = 0; y < k3dH && !holes; ++y) holes = s_3dLineHole[y] != 0;
+#ifdef DSA_GXTEX_MUTATE_RGB8
+	holes = false;
+#endif
+	gxFenceWait(s_fenceTok);   // the recording below may rewrite s_dl, which the GPU may still read
+	LWP_MutexLock(vidmutex);
+	gxDsBSetup2DState();
+	s_tevK = -1;
+	gxDs3dSetPassRgba6(holes);
+	if (holes) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
+	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
+	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
+	GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+	GX_SetTevOp(GX_TEVSTAGE0, GX_REPLACE);
+	s_tevK = -1;
+	gxDsA3dDrawBand(s_3d, 0, 0, k3dH);
+	gxDsA3dGeomDraw();
+	u32 gen = 0;
+	const bool keyed = gxDs3dFastReplayGen(&gen);   // false: the recording overflowed (drawn directly)
+	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
+	GX_SetTexCopySrc(0, 0, kDsBScreenW, kDsBScreenH);
+	GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
+	DCInvalidateRange(s_3dEarlyBuf, cb);   // no dirty line may be written back over the copy
+	GX_CopyTex(s_3dEarlyBuf, holes ? GX_FALSE : GX_TRUE);   // clear: the corner must not ghost under draw_thread
+	GX_PixModeSync();
+	if (holes) {
+		// The RGBA6 pass is cleared by a second copy once the format is back (as the readback's):
+		// an I4 copy into s_3dScratch, whose every user rewrites it after the compositor's entry wait.
+		GX_SetPixelFmt(rmode->aa ? GX_PF_RGB565_Z16 : GX_PF_RGB8_Z24, GX_ZC_LINEAR);   // main.cpp InitVideo's choice
+		const u32 cbClr = (u32)k3dW * k3dH / 2;
+		GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_I4, GX_FALSE);
+		DCFlushRange(s_3dScratch, cbClr);
+		GX_CopyTex(s_3dScratch, GX_TRUE);
+		GX_PixModeSync();
+	}
+	s_fenceTok = g_gxFence3d = gxFenceIssue();
+	GX_InvalidateTexAll();
+	GxRestorePresentState();
+	LWP_MutexUnlock(vidmutex);
+	s_3dEarly.valid = keyed;
+	s_3dEarly.gen = gen; s_3dEarly.bake = s_3dBakeGen; s_3dEarly.holes = holes;
+#endif
 }
 
 // Task P1-6a-flicker (gx_ds_3d_render.h): a deferred GxFast raster resolved by the GX
@@ -6570,6 +6669,9 @@ static bool gxDsBRenderFrameImpl()
 #endif
 #if GXDS_CORE == 0
 	if (s_3dTexMode) { PZ_SUB_SCOPE(PZ_2DA_3DGEOMTEX); gxDsA3dRenderGeomTex(); }   // the pass first, as BG0's texture (s_3dGx)
+#ifndef DSA_GXTEX_DIRECTCOPY
+	s_3dEarlyWant = s_3dTexMode;   // Task sm64s-early: draw the next 3D frame's pass at VBlank end
+#endif
 #if !defined(DSA_GXTEX_DIRECTCOPY) && !defined(DSA_GXTEX_MUTATE_NOFADE)
 	if (s_3dTexMode && fade3dAny) { PZ_SUB_SCOPE(PZ_2DA_3DTEX); gxDsA3dEnsureGeomTexFx(fadeMode, fadeLvl); }
 #endif

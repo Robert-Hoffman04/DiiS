@@ -217,4 +217,10 @@ void gxDs3dApplyFogFast();
 // then stays deferred and the next gfx3d_ensureRendered calls this again for the full readback.
 bool gxDsEngineA3dReadback(bool *lazy);
 
+// Task sm64s-early (Engine A, gx_ds_engine_impl.inc): at VBlank end of a deferred GxFast 3D frame,
+// after a texture-mode compositor frame, draws the next frame's texture-form 3D pass now so the
+// GPU renders it while the CPU emulates the frame; the compositor then only takes its copy.
+// Does nothing otherwise (and outside GxFast, under vidmutex, or when the gate refuses).
+void gxDsEngineA3dEarlyTex();
+
 #endif // GX_DS_3D_RENDER_H
