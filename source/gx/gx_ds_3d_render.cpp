@@ -1776,9 +1776,12 @@ static inline int gxDs3dTagRunHead(int r)
 	return r;
 }
 
-static bool gxDs3dShadowPlan()
+// planOk: gxDs3dTransIdPlan has just run to completion on this list (its s_planSlot entries are
+// current for the translucent polygons).
+static bool gxDs3dShadowPlan(bool planOk)
 {
-	static GxDs3dTransShape s_dsh[kMaxTrans];
+	static GxDs3dTransShape s_dsh[kMaxTrans];            // the open group's rebuilt draw shapes
+	static const GxDs3dTransShape *s_dshp[kMaxTrans];    // its draws' shapes (s_dsh or s_planSh)
 	struct DrawBox { int n, g; float b[4]; };   // an on-screen draw's outline box (shwhy 12 check)
 	static DrawBox s_db[kMaxTrans];
 	int ndb = 0;
@@ -1874,19 +1877,44 @@ static bool gxDs3dShadowPlan()
 		// (an opaque-list draw of alpha 31 is an opaque write: Task shadow-cases, see the section)
 		if (trans && (gxDs3dPolyAlpha(p) == 31 || s_tagRun[i])) { GXDS3D_SHWHY(s_tagRun[i] ? 11 : 4); return false; }
 		if (g && g->d1 == g->d0) nd = 0;        // the group's first draw
-		const VERT *cv[MAX_CLIPPED_VERTS];
-		bool clipped;
-		const int nv = gxDs3dPolyVerts(p, cv, clipped);
-		GxDs3dTransShape &sh = s_dsh[g ? nd : 0];
-		const bool shOk = gxDs3dTransShapeBuild(p, cv, nv, sh);
+		// Task mkds-g3prep: a translucent draw the ID plan visited has its gxDs3dTransShapeBuild
+		// result there already (culled, or an on-screen shape in s_planSh); an off-screen one is
+		// rebuilt from the plan's clipped vertices. Same function, same input: the same shape.
+		GxDs3dTransShape &shb = s_dsh[g ? nd : 0];
+		const GxDs3dTransShape *shp = &shb;
+		bool shOk;
+#ifndef DSA_GXGEOM_NOPLANCACHE
+		const int slot = planOk && trans ? s_planSlot[i] : 0;
+#else
+		const int slot = 0;
+#endif
+		if (slot && s_planPoly[slot - 1].state == kPlanCulled) shOk = false;
+		else if (slot && s_planPoly[slot - 1].sh) { shOk = true; shp = &s_planSh[s_planPoly[slot - 1].sh - 1]; }
+		else {
+			const VERT *cv[MAX_CLIPPED_VERTS];
+			int nv;
+			if (slot) {
+				const GxDs3dPlanPoly &e = s_planPoly[slot - 1];
+				const bool clipped = e.state == kPlanPooled;
+				nv = clipped ? e.n : p.type;
+				for (int j = 0; j < nv; ++j)
+					cv[j] = clipped ? &s_planVerts[e.vert + j] : &gfx3d.vertlist->list[p.vertIndexes[j]];
+			} else {
+				bool clipped;
+				nv = gxDs3dPolyVerts(p, cv, clipped);
+			}
+			shOk = gxDs3dTransShapeBuild(p, cv, nv, shb);
+		}
 		bool split = false;
-		for (int k = 0; shOk && g && k < nd && !split; ++k) split = !gxDs3dTransShapesDisjoint(s_dsh[k], sh);
+		for (int k = 0; shOk && g && k < nd && !split; ++k) split = !gxDs3dTransShapesDisjoint(*s_dshp[k], *shp);
 		if (split) {
 			// overlaps an earlier draw of its group: a group of its own (no masks) from here,
 			// which sees the counter those draws left (exactly what the CPU's order gives)
-			s_dsh[0] = sh;
+			if (shp == &shb) { s_dsh[0] = shb; shp = &s_dsh[0]; }   // (s_dsh[nd] is reused)
 			g = NULL;
 		}
+		s_dshp[g ? nd : 0] = shp;
+		const GxDs3dTransShape &sh = *shp;
 		const bool onScreen = shOk && sh.x1 > 0 && sh.x0 < 16.0f * kScreenW && sh.y1 > 0 && sh.y0 < 16.0f * kScreenH;
 #ifdef DSA_GXGEOM_MUTATE_SHMARK12
 		// mutation: the pre-change rule (with a marked run, every on-screen draw must be in it)
@@ -2768,7 +2796,7 @@ static int gxDs3dFrameGate(bool requireTex)
 		s_tagCarryAny = s_tagCarrySh = false;
 		s_shMarkRuns = 0;
 	}
-	if (anyShadow && !gxDs3dShadowPlan()) return kGateShadow;
+	if (anyShadow && !gxDs3dShadowPlan(anyTrans)) return kGateShadow;   // (anyTrans: the plan ran, nt >= 0)
 	s_shKeepCount = 0;
 	if (s_tagCarrySh && !gxDs3dCarryShadowKeep()) {
 #ifdef DSA_GXGEOM_TEXSTATS
@@ -3014,7 +3042,7 @@ bool gxDs3dGeomFramePrepare()
 	if (gfx3d.polylist && gfx3d.vertlist && (s_frames & 31) == 1) {
 		char sb[1024];
 		s_shWhy = 0;
-		const int shPlan = gxDs3dShadowPlan();
+		const int shPlan = gxDs3dShadowPlan(false);
 		int sn = 0, ops = 0, rs = -1;
 		u32 rk = 0xFFFFFFFF;
 		u64 opIds = 0;
