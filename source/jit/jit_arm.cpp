@@ -950,6 +950,18 @@ void emitLoadPcTail(JitTraceCtx& ctx, bool writeback, u8 rn, u32 op, bool fallth
 		emitLdrPcExit(ctx, ctx.hostRegFor(15), op, fallthrough);
 		return;
 	}
+	// DS ARM7: the P14 page-window inline load, slowRead through the LD thunk
+	// off the window. ST's 8 kHz mic IRQ ran two of these per sample through
+	// slowRead: the BIOS vector `LDR pc,[r0,#-4]` (0x03FFFFFC, ERAM mirror)
+	// and the OS handler's return `LDR pc,[sp],#4` (IRQ stack, ERAM).
+	if (ctx.arm7Thunks() && ctx.cpu.pageDescBase) {
+		u32 lockedMask = 0;
+		if (writeback) *p++ = PPC_STW(PPC_R10, 1, 104);
+		ctx.emitInlineLoad(15, PPC_R12, 4, /*signExt=*/false, /*wordRotate=*/true, lockedMask);
+		if (writeback) *p++ = PPC_LWZ(ctx.hostRegFor(rn), 1, 104);   // base writeback (pinned)
+		emitLdrPcExit(ctx, ctx.hostRegFor(15), op, fallthrough);
+		return;
+	}
 	*p++ = PPC_STW(PPC_R12, 1, 96);                 // EA
 	if (writeback) *p++ = PPC_STW(PPC_R10, 1, 104); // WB
 

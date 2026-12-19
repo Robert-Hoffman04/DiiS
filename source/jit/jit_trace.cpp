@@ -1033,6 +1033,55 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 				emitSmcPageTest(p, PPC_R12, PPC_R9, PPC_R10, flags);
 				*p++ = PPC_BNELR();
 			}
+#if !defined(JIT_NO_ARM7_MAIN_STORE)
+			// Task st-perf: an ARM7 store into main RAM at 0x02xxxxxx (the
+			// SDK mic sampler's 0x027FFF90 words, 134/frame in ST) is written
+			// straight to MMU.MAIN_MEM when slowWrite's jitInvalidateSMC()
+			// would find nothing to do: _MMU_write* stores at
+			// adr & _MMU_MAIN_MEM_MASK (fixed 4 MB) and then
+			// invalidateSMCRange() walks pages (EA - 132) >> 10 ..
+			// (EA + 36) >> 10 -- at most two, never wrapping for a 0x02 top
+			// byte -- in both caches; a page whose flag is clear has an empty
+			// registry. Any flagged page (either cache), a not-yet-built
+			// ARM9 cache, and every other top byte keep the C call.
+			if (cpu.mainMemBase) {
+				const u32 flags9Ptr = (u32)(uintptr_t)&jitCacheArm9.smcPageFlags;
+				const s32 back = -(s32)((JIT_TRACE_MAX_INSTRUCTIONS + 1) * 4);
+				u32* toSlow[6]; int nSlow = 0;
+				*p++ = PPC_RLWINM(PPC_R9, PPC_R12, 8, 24, 31);       // EA >> 24
+				*p++ = PPC_CMPLI(0, PPC_R9, 0x02);
+				toSlow[nSlow++] = p++;                                // BNE: not 0x02xxxxxx
+				*p++ = PPC_ADDI(PPC_R9, PPC_R12, back);
+				emitSmcPageTest(p, PPC_R9, PPC_R9, PPC_R10, flags);
+				toSlow[nSlow++] = p++;                                // BNE: ARM7 code, low page
+				*p++ = PPC_ADDI(PPC_R9, PPC_R12, 36);
+				emitSmcPageTest(p, PPC_R9, PPC_R9, PPC_R10, flags);
+				toSlow[nSlow++] = p++;                                // BNE: ARM7 code, high page
+				*p++ = PPC_LIS(PPC_R10, (flags9Ptr + 0x8000) >> 16);
+				*p++ = PPC_LWZ(PPC_R10, PPC_R10, (s32)(s16)(flags9Ptr & 0xFFFF));
+				*p++ = PPC_CMPWI(0, PPC_R10, 0);
+				u32* noArm9 = p++;                                    // BEQ: ARM9 cache not built
+				*p++ = PPC_ADDI(PPC_R9, PPC_R12, back);
+				*p++ = PPC_RLWINM(PPC_R9, PPC_R9, 22, 16, 31);
+				*p++ = PPC_LBZX(PPC_R9, PPC_R10, PPC_R9);
+				*p++ = PPC_CMPWI(0, PPC_R9, 0);
+				toSlow[nSlow++] = p++;                                // BNE: ARM9 code, low page
+				*p++ = PPC_ADDI(PPC_R9, PPC_R12, 36);
+				*p++ = PPC_RLWINM(PPC_R9, PPC_R9, 22, 16, 31);
+				*p++ = PPC_LBZX(PPC_R9, PPC_R10, PPC_R9);
+				*p++ = PPC_CMPWI(0, PPC_R9, 0);
+				toSlow[nSlow++] = p++;                                // BNE: ARM9 code, high page
+				journal(size);
+				jitImm32(p, PPC_R10, cpu.mainMemBase);
+				*p++ = PPC_RLWINM(PPC_R9, PPC_R12, 0, 10, jitAlignBit(size));   // EA & 0x3FFFFF, aligned
+				emitStoreOp(p, PPC_R11, PPC_R10, PPC_R9, size);
+				if (k != JTH_STSLOW_U32) *p++ = PPC_CMPW(0, PPC_R12, PPC_R12);
+				*p++ = PPC_BLR();
+				*noArm9 = PPC_BEQ((u32)((p - noArm9) * 4));
+				for (int i = 0; i < nSlow; i++) *toSlow[i] = PPC_BNE((u32)((p - toSlow[i]) * 4));
+				// (falls into the WRAM test, which rejects a 0x02 EA, then the C call)
+			}
+#endif
 #if !defined(JIT_NO_ARM7_WRAM_STORE)
 			// Task ph-arm7: an aligned store into ARM7 private WRAM
 			// (0x03800000..0x03FFFFFF, 64 KB mirrored) is written straight to
