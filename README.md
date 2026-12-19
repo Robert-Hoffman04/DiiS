@@ -102,6 +102,10 @@ controller's equivalent, where mapped).
 | Toggle cursor display | Wiimote B / D-pad Right |
 | Adjust frame skip | Wiimote Plus / Minus |
 | Quit to loader | HOME, or Z + L + R together (GameCube controller) |
+
+Quick-save/load happen when L/R is released, and are skipped if R/L is also
+pressed first (completing the Z + L + R quit chord), so quitting never touches
+slot 0.
  
 ### Notes
  

@@ -2000,7 +2000,7 @@ void DSExec(){
 		drawcursor ^= 1;
 	}
 
-	// DS-level quicksave/quickload (saves.cpp): Z held + L/R edge, fixed
+	// DS-level quicksave/quickload (saves.cpp): Z held + L/R tap, fixed
 	// slot 0. Deliberately NOT a rewind buffer -- this is a single on-demand
 	// synchronous savestate_slot()/loadstate_slot() file write/read when the
 	// chord fires, nothing runs every frame, so there's no per-frame cost.
@@ -2008,16 +2008,28 @@ void DSExec(){
 	// over the USB-Gecko debug-input channel (z byte held 6 frames, then L/R)
 	// -- that's how the headless benchmark harness jumps a run to a savestate.
 	// Z+L+R quits: all three held, one of them pressed this frame (`pad` holds only
-	// this frame's presses, so requiring all three in it never fired). The R or L press
-	// that completes the chord must not also quickload.
+	// this frame's presses, so requiring all three in it never fired). Z+L / Z+R are
+	// prefixes of that chord, so the L/R press only arms the save/load; it fires when
+	// that trigger is released, and is dropped if the chord became Z+L+R meanwhile
+	// (otherwise Z, L, R in sequence would overwrite slot 0 on the way to quitting).
+	static u32 pendingQuickState = 0;	// PAD_TRIGGER_L (save) / PAD_TRIGGER_R (load) / 0
 	const u32 padHeld = PAD_ButtonsHeld(0) | GECKO_ButtonsHeld();
 	const u32 quitChord = PAD_TRIGGER_Z | PAD_TRIGGER_L | PAD_TRIGGER_R;
 	const bool padQuit = (padHeld & quitChord) == quitChord && (pad & quitChord);
-	if ((padHeld & PAD_TRIGGER_Z) && !padQuit) {
-		if (pad & PAD_TRIGGER_L)
+	if ((padHeld & quitChord) == quitChord)
+		pendingQuickState = 0;
+	else if (pendingQuickState && !(padHeld & pendingQuickState)) {
+		if (pendingQuickState == PAD_TRIGGER_L)
 			savestate_slot(0);
-		else if (pad & PAD_TRIGGER_R)
+		else
 			loadstate_slot(0);
+		pendingQuickState = 0;
+	}
+	else if (!pendingQuickState && (padHeld & PAD_TRIGGER_Z)) {
+		if (pad & PAD_TRIGGER_L)
+			pendingQuickState = PAD_TRIGGER_L;
+		else if (pad & PAD_TRIGGER_R)
+			pendingQuickState = PAD_TRIGGER_R;
 	}
 #ifdef DIIS_AUTOLOADSTATE
 	// Headless benchmark savestate jump (-DDIIS_AUTOLOADSTATE): rather than

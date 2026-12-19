@@ -69,11 +69,13 @@ static lwpq_t audioqueue = LWP_TQUEUE_NULL;
 static lwp_t audiothread = LWP_THREAD_NULL;
 static mutex_t audiomutex = LWP_MUTEX_NULL;
 static int sndogcvolume = 100;
+static volatile bool audiostop = false;	// DeInit -> audio_thread: leave the loop
+static volatile bool audiodone = false;	// audio_thread -> DeInit: loop left
 
 static void *audio_thread(void*)
 {
 	u8 *sdata, *soundbuf;
-	while(1)
+	while(!audiostop)
 	{
 		SPU_Emulate_user();
 		usleep(10);
@@ -94,9 +96,11 @@ static void *audio_thread(void*)
 
 		LWP_MutexUnlock(audiomutex);
 
-		LWP_ThreadSleep(audioqueue);
+		if (!audiostop)
+			LWP_ThreadSleep(audioqueue);
 	}
 
+	audiodone = true;
 	return NULL;
 }
 
@@ -163,8 +167,11 @@ int SNDOGCInit(int buffersize)
 	if (audioqueue == LWP_TQUEUE_NULL)
 		LWP_InitQueue(&audioqueue);
 	
-	if (audiothread == LWP_THREAD_NULL)
+	if (audiothread == LWP_THREAD_NULL) {
+		audiostop = false;
+		audiodone = false;
 		LWP_CreateThread(&audiothread, audio_thread, NULL, NULL, 0, 67);
+	}
 
 	SNDOGCUnMuteAudio();
 
@@ -178,12 +185,33 @@ void SNDOGCDeInit()
 	SNDOGCMuteAudio();
 	AUDIO_StopDMA();
 
+	// audio_thread runs SPU_Emulate_user() and reads the buffers below; stop and
+	// join it before they (and SPU_user, freed by SPU_DeInit right after) go away.
+	// A signal sent while it is not yet asleep is lost, so keep waking it until it
+	// reports out of the loop; it sleeps on audioqueue between DMA callbacks, and
+	// the callback is already unregistered.
+	if (audiothread != LWP_THREAD_NULL) {
+		audiostop = true;
+		while (!audiodone) {
+			LWP_ThreadSignal(audioqueue);
+			usleep(100);
+		}
+		LWP_JoinThread(audiothread, NULL);
+		audiothread = LWP_THREAD_NULL;
+	}
+	if (audioqueue != LWP_TQUEUE_NULL) {
+		LWP_CloseQueue(audioqueue);
+		audioqueue = LWP_TQUEUE_NULL;
+	}
+
 	if (stereodata16[0])
 		free(stereodata16[0]);
 	if (stereodata16[1])
 		free(stereodata16[1]);
 	if (tmpbuffer)
 		free(tmpbuffer);
+	stereodata16[0] = stereodata16[1] = NULL;
+	tmpbuffer = NULL;
 
 	LWP_MutexDestroy(audiomutex);
 	audiomutex = LWP_MUTEX_NULL;
