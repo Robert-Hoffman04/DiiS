@@ -5296,6 +5296,95 @@ static void gxDsA3dMoveCopy(void *dst, const void *src, u32 cb)
 }
 #endif
 
+#if defined(DSA_GXGEOM_A3DDIAG) && !defined(DSA_GXTEX_DIRECTCOPY)
+// Task nsmb-flicker (hardware diagnosis, -DDSA_GXGEOM_A3DDIAG): one gxstats line per texture-form
+// pass, "a3ddiag seq=<3D frame> op=<opaque texels> h=<FNV-1a of the copied texels>
+// lane=<runs>/<polys> polys=<stored> rgba6=<holes> [MISMATCH h2=<...>]". The pass is then drawn a
+// second time from its recorded display list (GxFast) and copied again: the same GX stream over
+// the same inputs must give the same texels, so MISMATCH means the GPU's result is not a function
+// of the stream (something it reads changed or was read mid-write: a CPU/GPU race, a stale cache
+// line, a missing pipe sync). The first four mismatches dump both copies (RGB5A3 tiles, 256x192)
+// as <rom>_a3dd<seq>r.log / p.log; so does every 30th seq up to ten (r only), for a pixel A/B
+// against a Dolphin run of the same state and input (op= per seq likewise: triangles missing on
+// hardware only show as a drop there). Costs a second GPU pass and two hashes per 3D frame.
+// -DDSA_GXGEOM_MUTATE_A3DDIAG: the second copy gets one texel flipped (the check must fire).
+#include "../sd_log_path.h"
+static u32 s_a3dDiagDumps, s_a3dDiagSeqDumps;
+
+static u32 gxDsA3dDiagHash(const u16 *tex, u32 *opOut)
+{
+	const u32 *w = (const u32 *)tex;
+	u32 h = 2166136261u, op = 0;
+	for (u32 i = 0; i < (u32)k3dW * k3dH / 2; ++i) {
+		const u32 v = w[i];
+		op += (v >> 31) + ((v >> 15) & 1);
+		h = (h ^ v) * 16777619u;
+	}
+	if (opOut) *opOut = op;
+	return h;
+}
+
+static void gxDsA3dDiagDump(const u16 *tex, char tag)
+{
+	char kind[32], path[160];
+	snprintf(kind, sizeof kind, "a3dd%u%c", (unsigned)g_gfx3dRenderSeq, tag);
+	FILE *f = fopen(sdLogPath(path, sizeof path, kind), "wb");
+	if (!f) return;
+	fwrite(tex, 1, (u32)k3dW * k3dH * sizeof(u16), f);
+	fclose(f);
+}
+
+// After gxDsA3dRenderGeomTex's copy reached s_3dGx; the pass's pixel format still in force.
+static void gxDsA3dDiagCheck(bool holes)
+{
+	// NSMB only (game code A2D*), so an autotest build can carry the diagnostic without
+	// adding a second GPU pass + GX_DrawDone to every other game's measurements.
+	if (memcmp(gameInfo.header.gameCode, "A2D", 3) != 0) return;
+	const u32 cb = (u32)k3dW * k3dH * sizeof(u16);
+	u32 op;
+	const u32 h = gxDsA3dDiagHash((const u16 *)s_3dGx.texData, &op);
+	u32 gen, h2 = h;
+	if (gxRenderModeIsFast() && gxDs3dFastReplayGen(&gen)) {
+		GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+		GX_SetTevOp(GX_TEVSTAGE0, GX_REPLACE);
+		s_tevK = -1;
+		gxDsA3dDrawBand(s_3d, 0, 0, k3dH);
+		gxDsA3dGeomDraw();   // a replay of the list just recorded
+		GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
+		GX_SetTexCopySrc(0, 0, kDsBScreenW, kDsBScreenH);
+		GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
+		DCInvalidateRange(s_3dScratch, cb);
+		GX_CopyTex(s_3dScratch, GX_FALSE);
+		GX_PixModeSync();
+		GX_DrawDone();
+		DCInvalidateRange(s_3dScratch, cb);
+#ifdef DSA_GXGEOM_MUTATE_A3DDIAG
+		s_3dScratch[777] ^= 0x8000;
+#endif
+		h2 = gxDsA3dDiagHash(s_3dScratch, NULL);
+	}
+	const GeLaneRun *lr;
+	const GeLaneVtx *lv;
+	const int nlr = gfx3d_laneRuns(gfx3d.polylist, &lr, &lv);
+	int lp = 0;
+	for (int k = 0; k < nlr; ++k) lp += lr[k].npolys;
+	if (h2 != h)
+		harness_profile_emitf("a3ddiag seq=%u op=%u h=%08x lane=%d/%d polys=%d rgba6=%d MISMATCH h2=%08x", (unsigned)g_gfx3dRenderSeq,
+		                      (unsigned)op, (unsigned)h, nlr, lp, gfx3d.polylist->count, (int)holes, (unsigned)h2);
+	else
+		harness_profile_emitf("a3ddiag seq=%u op=%u h=%08x lane=%d/%d polys=%d rgba6=%d", (unsigned)g_gfx3dRenderSeq,
+		                      (unsigned)op, (unsigned)h, nlr, lp, gfx3d.polylist->count, (int)holes);
+	if (h2 != h && s_a3dDiagDumps < 4) {
+		++s_a3dDiagDumps;
+		gxDsA3dDiagDump((const u16 *)s_3dGx.texData, 'r');
+		gxDsA3dDiagDump(s_3dScratch, 'p');
+	} else if (g_gfx3dRenderSeq % 30 == 0 && s_a3dDiagSeqDumps < 10) {
+		++s_a3dDiagSeqDumps;
+		gxDsA3dDiagDump((const u16 *)s_3dGx.texData, 'r');
+	}
+}
+#endif
+
 // Under vidmutex, before the bands. See gxDsA3dEnsureGeomTex's comment.
 static void gxDsA3dRenderGeomTex()
 {
@@ -5349,6 +5438,9 @@ static void gxDsA3dRenderGeomTex()
 		{ PZ_SUB_SCOPE(PZ_GX_WAIT); GX_DrawDone(); }
 		gxDsA3dMoveCopy(s_3dGx.texData, s_3dScratch, cb);
 		gxDsA3dStampPad(s_3dGx.texData, sizeof(u16));
+#ifdef DSA_GXGEOM_A3DDIAG
+		gxDsA3dDiagCheck(holes);
+#endif
 	}
 #endif
 	// The repeat-frame key (above): only a replayable GxFast pass has one.
@@ -6524,6 +6616,9 @@ static bool gxDsBRenderFrameImpl()
 	if (geomOverlay) {
 		gxDs3dSetPassRgba6(false);   // the bands' EFB format
 		gxDsA3dGeomDraw();
+#if defined(DSA_GXGEOM_A3DDIAG) && !defined(DSA_GXTEX_DIRECTCOPY)
+		harness_profile_emitf("a3ddiag seq=%u ovl", (unsigned)g_gfx3dRenderSeq);
+#endif
 #ifdef DSA_GXGEOM_DEBUGWHY
 		{
 			{ PZ_SUB_SCOPE(PZ_GX_WAIT); GX_DrawDone(); }
