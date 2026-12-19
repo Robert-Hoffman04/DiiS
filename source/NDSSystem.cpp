@@ -105,101 +105,215 @@ int TotalLagFrames;
 
 TSCalInfo TSCal;
 //----------------- VIRTUAL MEM ----------------------/
-// The DS card is streamed from the ROM file through one window buffer. A jump
-// (a card read that is not the next bytes of the window) reads TEMP_ROM_SIZE,
-// so scattered small reads stay cheap; each further miss that continues the
-// same stream doubles the read, up to TEMP_ROM_MAX. A continuing miss reads on
-// from where the file already is, with no seek: libfat walks a backward seek
-// from the file's first cluster, so the old fseek(0) + fseek(position) per 2 KB
-// cost a cluster-chain walk proportional to the ROM offset on every refill.
-// That made the SDK's CPU card-read loops (ROMCTRL poll + data port, j9m_io)
-// SD-bound during loads on hardware: Kirby's boot, Pokemon B2's 6 s load.
+// The DS card is streamed from the ROM file through VMEM_SLOTS cached windows.
+// A jump (a card read in no window) reads TEMP_ROM_SIZE into the least
+// recently used window, so scattered small reads stay cheap; each further miss
+// that continues a window's stream doubles its read, up to TEMP_ROM_MAX. Games
+// re-read the same few regions during loads (FAT/overlay tables, B2's archive
+// headers), and those reads hit an older window without touching the file.
+// Reads go through up to VMEM_FILES handles on the ROM, each remembering its
+// file position. libfat's seek walks the cluster chain forward from the
+// handle's position, or from the file's first cluster when seeking backward,
+// so the cost is the distance walked: a read takes the handle that sits
+// nearest at-or-below the target (none moves for a continuing stream), and a
+// handle parked deep in a big ROM stays there for the next read nearby.
+// Pokemon B2 (512 MB) bounces between a dozen regions while it loads; with one
+// handle each jump back cost a walk of up to ~90 MB of chain.
+// vmem_buf/vmem_base/vmem_read mirror the window last used (the inline hit
+// test MMU_CART_ROM_window()).
 #define TEMP_ROM_SIZE	(0x800)		// first read after a jump
 #define TEMP_ROM_MAX	(0x10000)	// read-ahead cap for a sequential stream
-u8* vmem_buf = 0; // the window: ROM bytes vmem_base..vmem_base+vmem_read (TEMP_ROM_MAX bytes)
-static FILE* vmf = 0;
+#define VMEM_SLOTS	16		// cached windows, TEMP_ROM_MAX each (allocated once)
+#define VMEM_FILES	8		// ROM file handles (opened on demand)
+u8* vmem_buf = 0; // the current window: ROM bytes vmem_base..vmem_base+vmem_read
 u32 vmem_base = 0;
 int vmem_read = 0;
-static u32 vmem_chunk = TEMP_ROM_SIZE;	// size of the next read
 
-static void VMem_Fill(u32 keep)
+struct VMemSlot { u8* buf; u32 base; int read; u32 chunk; u32 used; };
+struct VMemFile { FILE* f; u32 pos; u32 used; };	// pos: file position, ~0u unknown
+static VMemSlot vmem_slot[VMEM_SLOTS];
+static VMemFile vmem_file[VMEM_FILES];
+static int vmem_cur = 0;	// slot mirrored in vmem_buf/vmem_base/vmem_read
+static u32 vmem_clock = 0;	// LRU stamps
+
+static void VMem_Select(int i)
 {
+	VMemSlot& s = vmem_slot[i];
+	s.used = ++vmem_clock;
+	vmem_cur = i;
+	vmem_buf = s.buf;
+	vmem_base = s.base;
+	vmem_read = s.read;
+}
+
+// The handle to read ROM offset pos with: one already there, else the one with
+// the shortest cluster walk (forward from its position, or from the start of
+// the file when it is past pos), least recently used on a tie. A handle not
+// yet opened is opened when all open handles are past pos (it walks from the
+// start like any of them would, but they keep their positions).
+static VMemFile* VMem_File(u32 pos)
+{
+	VMemFile* best = 0;
+	u32 bestCost = 0;
+	bool below = false;
+	for (int i = 0; i < VMEM_FILES; i++)
+	{
+		VMemFile& h = vmem_file[i];
+		if (!h.f) continue;
+		if (h.pos == pos) return &h;
+		const u32 cost = (h.pos < pos) ? pos - h.pos : pos;
+		below |= h.pos < pos;
+		if (!best || cost < bestCost || (cost == bestCost && h.used < best->used)) { best = &h; bestCost = cost; }
+	}
+	if (below) return best;
+	for (int i = 0; i < VMEM_FILES; i++)
+	{
+		VMemFile& h = vmem_file[i];
+		if (h.f) continue;
+		h.f = fopen(path.path.c_str(), "rb");
+		if (!h.f) break;
+		h.pos = 0;
+		return &h;
+	}
+	return best;
+}
+
+// Reads ROM bytes pos..pos+len-1 into dst; returns the count read (0 at end of
+// file when allowEof, else retries like the old fill and gives up the same way).
+static int VMem_ReadAt(u32 pos, u8* dst, u32 len, bool allowEof, bool* seekFailed)
+{
+	VMemFile* h = VMem_File(pos);
+	if (!h) exit(0);
+	h->used = ++vmem_clock;
+	if (h->pos != pos)
+	{
+		if (fseek(h->f, pos, SEEK_SET) != 0)
+		{
+			h->pos = ~0u;
+			*seekFailed = true;
+			return 0;
+		}
+		h->pos = pos;
+	}
 	int err = 0;
 	int n;
-	while(((n=fread(vmem_buf+keep,1,vmem_chunk-keep,vmf)) <=0))
+	while(((n=fread(dst,1,len,h->f)) <=0))
 	{
-		if (keep) { n = 0; break; }	// end of file: the kept tail is still valid
+		if (allowEof) { n = 0; break; }	// end of file: the kept tail is still valid
 		if (err++ > 15) break;
 	}
 
 	if(err>15) exit(0);
 
-	vmem_read = (int)keep + n;
+	h->pos = pos + (u32)n;
+	return n;
 }
+
+void Free_VMem();
 
 void Init_VMem()
 {
-	vmem_read = vmem_base = 0;
-	vmem_chunk = TEMP_ROM_SIZE;
+	Free_VMem();
 
-	if (vmf) 
+	if (!vmem_slot[0].buf)
+		for (int i = 0; i < VMEM_SLOTS; i++)
+			vmem_slot[i].buf = (u8*)memalign(32, TEMP_ROM_MAX);
+	for (int i = 0; i < VMEM_SLOTS; i++)
 	{
-		fclose(vmf);
-		vmf = 0;
+		vmem_slot[i].base = 0;
+		vmem_slot[i].read = 0;
+		vmem_slot[i].chunk = TEMP_ROM_SIZE;
+		vmem_slot[i].used = 0;
 	}
 
-	vmf = fopen(path.path.c_str(),"rb");
-	if (!vmf) exit(0);
-
-	if (!vmem_buf) vmem_buf = (u8*)memalign(32, TEMP_ROM_MAX);
+	vmem_file[0].f = fopen(path.path.c_str(),"rb");
+	if (!vmem_file[0].f) exit(0);
+	vmem_file[0].pos = 0;
 
 	// 1st read !
-	VMem_Fill(0);
+	bool seekFailed = false;
+	vmem_slot[0].read = VMem_ReadAt(0, vmem_slot[0].buf, TEMP_ROM_SIZE, false, &seekFailed);
+	VMem_Select(0);
 };
 
 void Free_VMem()
 {
-	fclose(vmf);
-	vmf = 0;
+	for (int i = 0; i < VMEM_FILES; i++)
+	{
+		if (vmem_file[i].f) fclose(vmem_file[i].f);
+		vmem_file[i].f = 0;
+		vmem_file[i].used = 0;
+	}
+	for (int i = 0; i < VMEM_SLOTS; i++)
+		vmem_slot[i].read = 0;
 	vmem_read = 0;	// MMU_CART_ROM_window() misses from here on
 };
 
 /* Cart Rom from File */
 u8* MMU_CART_ROM(u32 position)
 {
-	if (!vmf) exit(0); // ahhhhhh
+	if (!vmem_file[0].f) exit(0); // ahhhhhh
 
 	if ((position >= vmem_base) && (position < (vmem_base+vmem_read)-8)/*safety*/)
 	{
 		return &vmem_buf[position-vmem_base];
 	}
 
-	// The file is at vmem_base+vmem_read. A miss in the window's last 8 bytes
-	// (or right after it) continues the stream: keep that tail and read on.
-	const u32 end = vmem_base + (u32)vmem_read;
-	if (position >= vmem_base && position <= end && vmem_read > 0)
+	// Another window holds it.
+	for (int i = 0; i < VMEM_SLOTS; i++)
 	{
-		const u32 keep = end - position;
-		memmove(vmem_buf, vmem_buf + (position - vmem_base), keep);
-		vmem_chunk = (vmem_chunk < TEMP_ROM_MAX) ? vmem_chunk * 2 : TEMP_ROM_MAX;
-		vmem_base = position;
-		VMem_Fill(keep);
-		return vmem_buf;
+		const VMemSlot& s = vmem_slot[i];
+		if (s.read > 8 && position >= s.base && position - s.base < (u32)s.read - 8)
+		{
+			VMem_Select(i);
+			return &vmem_buf[position-vmem_base];
+		}
 	}
 
-	vmem_chunk = TEMP_ROM_SIZE;
-	if(fseek(vmf,position,SEEK_SET) == 0)
+	// A miss in a window's last 8 bytes (or right after it) continues that
+	// stream: keep the tail and read on from where it ends.
+	for (int i = 0; i < VMEM_SLOTS; i++)
 	{
-		VMem_Fill(0);
+		VMemSlot& s = vmem_slot[i];
+		const u32 end = s.base + (u32)s.read;
+		if (s.read > 0 && position >= s.base && position <= end)
+		{
+			const u32 keep = end - position;
+			memmove(s.buf, s.buf + (position - s.base), keep);
+			s.chunk = (s.chunk < TEMP_ROM_MAX) ? s.chunk * 2 : TEMP_ROM_MAX;
+			s.base = position;
+			bool seekFailed = false;
+			s.read = (int)keep + VMem_ReadAt(end, s.buf + keep, s.chunk - keep, keep != 0, &seekFailed);
+			if (seekFailed)
+			{
+				printf("Error Seeking in VMEM!!!");
+				s.base = 0;
+				s.read = 0;
+			}
+			VMem_Select(i);
+			return vmem_buf;
+		}
+	}
 
-		vmem_base = position;
+	// A jump: the least recently used window (an empty one first).
+	int v = 0;
+	for (int i = 1; i < VMEM_SLOTS; i++)
+		if (vmem_slot[i].used < vmem_slot[v].used) v = i;
+	VMemSlot& s = vmem_slot[v];
+	s.chunk = TEMP_ROM_SIZE;
+	bool seekFailed = false;
+	const int n = VMem_ReadAt(position, s.buf, TEMP_ROM_SIZE, false, &seekFailed);
+	if (!seekFailed)
+	{
+		s.base = position;
+		s.read = n;
 	}else{
 		// only here for debugging...we're screwed at this point
 		printf("Error Seeking in VMEM!!!");
-		vmem_base = 0;
-		vmem_read = 0;
+		s.base = 0;
+		s.read = 0;
 	}
-
+	VMem_Select(v);
 	return vmem_buf;
 };
 
