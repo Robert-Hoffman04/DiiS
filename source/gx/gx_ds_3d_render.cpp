@@ -3137,23 +3137,25 @@ struct GxDs3dTexState {
 	bool toonLut;   // GxFast toon LUT coordinate (GX_VA_TEX1) in the vertex format
 	bool decal;     // stage 0 is the decal lerp (gxDs3dDecalTex), not GX_MODULATE
 	bool lane;      // Task ge-lane: the lane format (GX_VTXFMT2, per-vertex matrix index; gxDs3dLaneDraw)
+	bool noClr;     // Task mkds-shcull: no GX_VA_CLR0 (the lane's tag passes, gxDs3dLaneDraw)
 	u32 texParam, texPal, amode;
 	const void *tlutData;
 	u16 mtxW, mtxH;   // Task rec-prep-opt: the texture size GX_TEXMTX0's scale was loaded for (0: none)
 };
 
-static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, bool first, bool toonLut = false, bool lane = false)
+static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, bool first, bool toonLut = false, bool lane = false,
+                           bool noClr = false)
 {
 	const bool textured = gxDs3dTexFormat(p) != 0;
 	const bool decal = !accurate && gxDs3dDecalTex(p);
 	if (first) st.tlutData = NULL;
-	if (first || textured != st.textured || toonLut != st.toonLut || decal != st.decal || lane != st.lane) {
+	if (first || textured != st.textured || toonLut != st.toonLut || decal != st.decal || lane != st.lane || noClr != st.noClr) {
 		GXDS3D_PS(kPsDesc);
 		GX_ClearVtxDesc();
 		if (lane) GX_SetVtxDesc(GX_VA_PTNMTXIDX, GX_DIRECT);
 		GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
 		if (textured && accurate) GX_SetVtxDesc(GX_VA_NRM, GX_DIRECT);
-		GX_SetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+		if (!noClr) GX_SetVtxDesc(GX_VA_CLR0, GX_DIRECT);
 		if (textured && !accurate) GX_SetVtxDesc(GX_VA_TEX0, GX_DIRECT);
 		if (toonLut) GX_SetVtxDesc(GX_VA_TEX1, GX_DIRECT);
 		if (textured) {
@@ -3179,6 +3181,7 @@ static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, boo
 		st.toonLut = toonLut;
 		st.decal = decal;
 		st.lane = lane;
+		st.noClr = noClr;
 		st.texParam = 0xFFFFFFFF;
 	}
 	const u32 amode = gxDs3dTexAMode(p);
@@ -4542,6 +4545,16 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 	memset(&p, 0, sizeof(p));
 	p.type = 3;
 	p.viewport = 0xBFFF0000u;
+	// Task mkds-shcull: the tag passes (kLaneId, kLaneFogMask: tag TEV mode 1) take their colour
+	// from KONST and their alpha from stage 0, texel alpha times the raster alpha, which is 255 for
+	// every lane vertex: the channel gives that from its material register instead, and the
+	// vertices go without colour (MKDS: the ID pass redraws every lane run, ~6k vertices a frame).
+	const int mode = (kind == kLaneId || kind == kLaneFogMask) ? 1 : 0;
+	const bool clr = mode == 0;
+	if (!clr) {
+		GX_SetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_REG, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);
+		GX_SetChanMatColor(GX_COLOR0A0, (GXColor){ 255, 255, 255, 255 });
+	}
 	for (int kk = 0; kk < nlr; ++kk) {
 		const GeLaneRun &r = lr[kind == kLaneId ? nlr - 1 - kk : kk];
 		const u32 cm = (r.polyAttr >> 6) & 3;
@@ -4549,10 +4562,9 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 		if ((kind == kLaneFogMask || kind == kLaneFogRedraw) && (r.polyAttr & 0x8000)) continue;
 		p.polyAttr = r.polyAttr; p.texParam = r.texParam; p.texPalette = r.texPalette;
 		const bool textured = gxDs3dTexFormat(p) != 0;
-		const bool rebound = c.first || textured != c.st.textured || c.st.toonLut || c.st.decal || !c.st.lane;
-		gxDs3dBindPoly(p, false, c.st, c.first, false, true);
+		const bool rebound = c.first || textured != c.st.textured || c.st.toonLut || c.st.decal || !c.st.lane || c.st.noClr == clr;
+		gxDs3dBindPoly(p, false, c.st, c.first, false, true, !clr);
 		c.first = false;
-		const int mode = (kind == kLaneId || kind == kLaneFogMask) ? 1 : 0;
 		if (rebound || mode != c.tagMode || (mode && textured != c.tagTextured) || c.toonKey) {
 			gxDs3dTagTev(mode, textured, false);
 			c.tagMode = mode;
@@ -4618,13 +4630,14 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 				const GeLaneVtx &e = v[qs ? (j >> 2) * 2 + kQsOff[j & 3] : whole ? j : vi[j]];
 				GX_MatrixIndex1x8((u8)(3 * (2 + (e.slot & 7))));
 				GX_Position3s16((s16)e.x, (s16)e.y, (s16)e.z);
-				GX_Color1u32(((u32)k8[e.rgb[0]] << 24) | ((u32)k8[e.rgb[1]] << 16) | ((u32)k8[e.rgb[2]] << 8) | 0xFF);
+				if (clr) GX_Color1u32(((u32)k8[e.rgb[0]] << 24) | ((u32)k8[e.rgb[1]] << 16) | ((u32)k8[e.rgb[2]] << 8) | 0xFF);
 				if (textured) GX_TexCoord2f32(e.s, e.t);
 			}
 			GX_End();
 		}
 	}
 	GX_SetCullMode(GX_CULL_NONE);
+	if (!clr) GX_SetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);   // (the pass's own)
 	c.first = true; c.haveLast = false; c.curMtx = -1;
 }
 
