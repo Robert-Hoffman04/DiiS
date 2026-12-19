@@ -70,6 +70,7 @@ in this function: */
 static void gfx3d_doFlush();
 static void gfx3d_normEpochBump();   // see s_normEpoch
 static bool s_dirMtxCheck = true;     // Task ge-opt: see gfx3d_dirMtxCheck
+static u32 s_shinGen;                 // Task ge-norm: shininess table generation, see gfx3d_normSig
 static inline void gfx3d_lightProductsDirty();
 static void gfx3d_resolveDeferredRender(bool beforeVBlankFlush);
 static bool s_rasterDeferred = false;    // see gfx3d_VBlankEndSignal
@@ -916,6 +917,7 @@ void gfx3d_reset(){
 	gfx3d = GFX3D();
 	gfx3d_normEpochBump();
 	s_dirMtxCheck = true;
+	++s_shinGen;
 	gfx3d_lightProductsDirty();
 
 	gxf_hardware.reset();
@@ -1902,34 +1904,88 @@ static GE_NOINLINE void gfx3d_glNormalCompute(u32 v){
 // Task gelight: the colour a NORMAL produces is a pure function of the normal word and of the
 // lighting inputs (the directional matrix, the light vectors / colours, the material and
 // shininess registers, and the enabled-lights mask), and a mesh sends the same normal word many
-// times over (flat faces, shared vertices: ~3 of 4 NORMALs in a frame here). So a small direct
-// mapped table remembers the last result per normal word, valid for one "epoch": s_normEpoch is
-// bumped by everything that writes one of those inputs (the matrix commands that can change the
-// directional matrix, LIGHT_VECTOR / LIGHT_COLOR / DIF_AMB / SPE_EMI / SHININESS, reset, state
-// load); the lights mask is compared in the entry. TEXCOORD-from-normal mode (2) also updates
-// the texture coordinate, so it never uses the table. A hit stores the very bytes the
-// computation stored.
+// times over (flat faces, shared vertices). So a direct mapped table remembers results per
+// normal word, valid for one "epoch": an id naming one set of lighting inputs. Everything that
+// writes one of those inputs (the matrix commands that can change the directional matrix,
+// LIGHT_VECTOR / LIGHT_COLOR / DIF_AMB / SPE_EMI / SHININESS, reset, state load) marks the
+// inputs dirty (gfx3d_normEpochBump); the lights mask is compared in the entry. TEXCOORD-from-
+// normal mode (2) also updates the texture coordinate, so it never uses the table. A hit stores
+// the very bytes the computation stored.
+// Task ge-norm: the epoch is found by the inputs' value, not by when they were written: the
+// next cached NORMAL after a change builds the inputs' signature (gfx3d_normSig) and looks it
+// up among the last GE_NSTATES ones (s_nState), reusing that state's epoch, so going back to a
+// directional matrix / light setup seen before (every kart, object and frame re-sends the same
+// few) finds its entries still in the table; a new signature gets a new epoch. The table is
+// 1024 entries (12 KB), indexed by normal and epoch. MKDS gameplay: hits 40% -> 65% of
+// NORMALs, SM64DS gameplay 11% -> 58% (64 entries / epoch ended on every input change: ~200
+// epochs a frame; ~1 new signature a frame in MKDS). -DGE_MUTATE_NRMEPOCH: a new epoch on
+// every input change (no reuse).
 struct GfxNormalCacheEntry { u32 key, epoch; u8 rgb[3], lightMask; };
-#define GFX_NORMAL_CACHE_SIZE 64
+#define GFX_NORMAL_CACHE_SIZE 1024
+#define GE_NSIG 30      // words in a lighting-input signature, see gfx3d_normSig
+#define GE_NSTATES 16
 static GfxNormalCacheEntry s_normCache[GFX_NORMAL_CACHE_SIZE];
 static u32 s_normEpoch = 1;   // (the zeroed entries have epoch 0: they never match)
+static u32 s_normEpochNext = 2;
+static bool s_normDirty = true;
 static u32 s_dirMtxSnap[9];   // Task ge-opt: see gfx3d_dirMtxCheck
+static struct { u32 hash, epoch, sig[GE_NSIG]; } s_nState[GE_NSTATES];
+static u32 s_nStateN, s_nStateNext;
 
 static void gfx3d_normEpochBump(){
-	if (++s_normEpoch == 0) {
-		memset(s_normCache, 0, sizeof(s_normCache));
-		s_normEpoch = 1;
-	}
+	s_normDirty = true;
 }
 
-// Task ge-opt: a matrix command in mode 1/2 no longer ends the epoch by itself; it only sets
-// s_dirMtxCheck, and the next cached NORMAL compares the directional matrix's 3x3 (the nine
-// floats MatrixMultVec3x3 reads), bit for bit, with the one the epoch's entries were computed
-// with (s_dirMtxSnap), ending the epoch only if it differs. Translations, position-only (mode 1)
-// commands, STORE, and restores / reloads of the same rotation keep the table (SM64DS stage:
-// ~87% of NORMALs missed). Invariant: s_dirMtxCheck == false => mtxCurrent[2] == s_dirMtxSnap.
+// Task ge-norm: every input gfx3d_glNormalCompute reads besides the normal and the lights mask,
+// bit for bit: the directional matrix's 3x3 (s_dirMtxSnap: gfx3d_dirMtxCheck has run), the
+// transformed light vectors (the half vectors are derived from them), the light colours, the
+// material registers and the shininess table (by generation).
+static FORCEINLINE void gfx3d_normSig(u32 *sig){
+	for (int i = 0; i < 9; i++) sig[i] = s_dirMtxSnap[i];
+	for (int i = 0; i < 4; i++)
+		for (int c = 0; c < 3; c++) memcpy(&sig[9 + i*3 + c], &cacheLightDirection[i][c], 4);
+	for (int i = 0; i < 4; i++) sig[21 + i] = lightColor[i];
+	sig[25] = dsDiffuse; sig[26] = dsAmbient; sig[27] = dsSpecular; sig[28] = dsEmission;
+	sig[29] = s_shinGen;
+}
+
+static GE_NOINLINE void gfx3d_normStateLookup(){
+	s_normDirty = false;
+	u32 sig[GE_NSIG];
+	gfx3d_normSig(sig);
+	u32 h = 0;
+	for (int i = 0; i < GE_NSIG; i++) h = ((h << 5) | (h >> 27)) ^ sig[i];   // (a filter: the compare decides)
+#ifndef GE_MUTATE_NRMEPOCH
+	for (u32 i = 0; i < s_nStateN; i++) {
+		if (s_nState[i].hash != h) continue;
+		u32 d = 0;
+		for (int j = 0; j < GE_NSIG; j++) d |= s_nState[i].sig[j] ^ sig[j];
+		if (d == 0) {
+			s_normEpoch = s_nState[i].epoch;
+			return;
+		}
+	}
+#endif
+	if (s_normEpochNext == 0) {
+		// (ids wrapped: forget every entry and state)
+		memset(s_normCache, 0, sizeof(s_normCache));
+		s_nStateN = s_nStateNext = 0;
+		s_normEpochNext = 1;
+	}
+	s_normEpoch = s_normEpochNext++;
+	u32 k;
+	if (s_nStateN < GE_NSTATES) k = s_nStateN++;
+	else { k = s_nStateNext; s_nStateNext = (k + 1) & (GE_NSTATES - 1); }
+	s_nState[k].hash = h;
+	s_nState[k].epoch = s_normEpoch;
+	for (int j = 0; j < GE_NSIG; j++) s_nState[k].sig[j] = sig[j];
+}
+
+// Task ge-opt: a matrix command in mode 1/2 only sets s_dirMtxCheck, and the next cached NORMAL
+// compares the directional matrix's 3x3 (the nine floats MatrixMultVec3x3 reads), bit for bit,
+// with the one the current epoch was computed with (s_dirMtxSnap), marking the inputs dirty
+// only if it differs. Invariant: s_dirMtxCheck == false => mtxCurrent[2] == s_dirMtxSnap.
 // Reset / state load set the flag (they write mtxCurrent without a matrix command).
-// -DGE_MUTATE_NRMEPOCH: every mode 1/2 matrix command ends the epoch, as before.
 static GE_NOINLINE void gfx3d_dirMtxCheck(){
 	static const u8 k3x3[9] = { 0, 1, 2, 4, 5, 6, 8, 9, 10 };
 	s_dirMtxCheck = false;
@@ -1949,11 +2005,12 @@ static GE_NOINLINE void gfx3d_glNormal(u32 v){
 		gfx3d_glNormalCompute(v);
 		return;
 	}
-#ifndef GE_MUTATE_NRMEPOCH
 	if (s_dirMtxCheck) gfx3d_dirMtxCheck();
-#endif
-	GfxNormalCacheEntry &e = s_normCache[(v ^ (v >> 10) ^ (v >> 20)) & (GFX_NORMAL_CACHE_SIZE-1)];
-	if (e.key == v && e.epoch == s_normEpoch && e.lightMask == (u8)lightMask) {
+	if (s_normDirty) gfx3d_normStateLookup();
+	const u32 ep = s_normEpoch;
+	const u32 hv = v ^ ((ep * 0x9E3779B1u) >> 8);
+	GfxNormalCacheEntry &e = s_normCache[(hv ^ (hv >> 10) ^ (hv >> 20)) & (GFX_NORMAL_CACHE_SIZE-1)];
+	if (e.key == v && e.epoch == ep && e.lightMask == (u8)lightMask) {
 		colorRGB[0] = e.rgb[0];
 		colorRGB[1] = e.rgb[1];
 		colorRGB[2] = e.rgb[2];
@@ -1962,12 +2019,28 @@ static GE_NOINLINE void gfx3d_glNormal(u32 v){
 	GE_PS(3);
 	gfx3d_glNormalCompute(v);
 	e.key = v;
-	e.epoch = s_normEpoch;
+	e.epoch = ep;
 	e.lightMask = (u8)lightMask;
 	e.rgb[0] = colorRGB[0];
 	e.rgb[1] = colorRGB[1];
 	e.rgb[2] = colorRGB[2];
 }
+
+#if defined(__PPC__) && defined(ENABLE_PAIRED_SINGLE) && !defined(GE_MUTATE_TEXCOORD)
+#define GE_TEXCOORD0_INLINE
+// TEXCOORD in mode 0 (no transform) from the parameter word at p (see gfx3d_glTexCoord). Task
+// ge-norm: gfx3d_execute3D()'s loop runs it straight from the FIFO slot (MKDS: ~7.7k a frame).
+static FORCEINLINE void ge_texCoord0(const u32 *p){
+	float t;
+	__asm__("psq_l %0,0(%3),0,7\n\t"
+	        "ps_muls0 %0,%0,%4\n\t"
+	        "ps_merge10 %0,%0,%0\n\t"
+	        "psq_st %0,0(%5),0,0\n\t"
+	        "psq_st %0,0(%6),0,0"
+	        : "=&f"(t), "=m"(currentTexCoord), "=m"(lastTexCoord)
+	        : "b"(p), "f"(256.0f), "b"(currentTexCoord.st), "b"(lastTexCoord.st), "m"(*p));
+}
+#endif
 
 static GE_NOINLINE void gfx3d_glTexCoord(u32 val){
 
@@ -1982,13 +2055,7 @@ static GE_NOINLINE void gfx3d_glTexCoord(u32 val){
 		u32 w = val;
 		float p;
 		if (texCoordinateTransform == 0) {
-			__asm__("psq_l %0,0(%3),0,7\n\t"
-			        "ps_muls0 %0,%0,%4\n\t"
-			        "ps_merge10 %0,%0,%0\n\t"
-			        "psq_st %0,0(%5),0,0\n\t"
-			        "psq_st %0,0(%6),0,0"
-			        : "=&f"(p), "=m"(currentTexCoord), "=m"(lastTexCoord)
-			        : "b"(&w), "f"(256.0f), "b"(currentTexCoord.st), "b"(lastTexCoord.st), "m"(w));
+			ge_texCoord0(&w);
 			return;
 		}
 		__asm__("psq_l %0,0(%2),0,7\n\t"
@@ -2190,10 +2257,11 @@ static GE_NOINLINE void gfx3d_glLightColor (u32 v){
 
 static GE_NOINLINE void gfx3d_glShininess (u32 val){
 	gfx3d_normEpochBump();
-	shininessTable[shininessInd++] = ((val & 0xFF) / 256.0f);
-	shininessTable[shininessInd++] = (((val >> 8) & 0xFF) / 256.0f);
-	shininessTable[shininessInd++] = (((val >> 16) & 0xFF) / 256.0f);
-	shininessTable[shininessInd++] = (((val >> 24) & 0xFF) / 256.0f);
+	const float t[4] = { (val & 0xFF) / 256.0f, ((val >> 8) & 0xFF) / 256.0f,
+	                     ((val >> 16) & 0xFF) / 256.0f, ((val >> 24) & 0xFF) / 256.0f };
+	if (memcmp(&shininessTable[shininessInd], t, sizeof(t)) != 0) ++s_shinGen;   // see gfx3d_normSig
+	memcpy(&shininessTable[shininessInd], t, sizeof(t));
+	shininessInd += 4;
 
 	if (shininessInd < 128) return;
 	shininessInd = 0;
@@ -2502,7 +2570,7 @@ static void gfx3d_execute(u8 cmd, u32 param){
 #ifndef GE_MUTATE_NRMEPOCH
 #define GE_MTX_CMD() do { s_polyMtxDirty = true; if (mode != 3) { ++s_mtxEpoch; GE_LANE_MTXDIRTY(); } if (mode - 1 <= 1u) s_dirMtxCheck = true; } while (0)
 #else
-#define GE_MTX_CMD() do { s_polyMtxDirty = true; if (mode != 3) { ++s_mtxEpoch; GE_LANE_MTXDIRTY(); } if (mode - 1 <= 1u) gfx3d_normEpochBump(); } while (0)
+#define GE_MTX_CMD() do { s_polyMtxDirty = true; if (mode != 3) { ++s_mtxEpoch; GE_LANE_MTXDIRTY(); } if (mode - 1 <= 1u) { s_dirMtxCheck = true; gfx3d_normEpochBump(); } } while (0)
 #endif
 
 	switch (cmd)
@@ -2708,6 +2776,9 @@ void gfx3d_execute3D(){
 		u32 head = gxFIFO.head;
 		do {
 			cmd = gxFIFO.cmd[head];
+#ifdef GE_TEXCOORD0_INLINE
+			const u32 *pp = &gxFIFO.param[head];
+#endif
 			param = gxFIFO.param[head];
 			if (++head > HACK_GXIFO_SIZE-1) head = 0;
 
@@ -2738,7 +2809,13 @@ void gfx3d_execute3D(){
 				++g_gePs[0];
 				if (cmd == 0x21) ++g_gePs[2];
 #endif
-				if (cmd == 0x22) gfx3d_glTexCoord(param);
+				if (cmd == 0x22) {
+#ifdef GE_TEXCOORD0_INLINE
+					if (texCoordinateTransform == 0) ge_texCoord0(pp);
+					else
+#endif
+					gfx3d_glTexCoord(param);
+				}
 				else if (cmd == 0x21) gfx3d_glNormal(param);
 				else if (cmd != 0x23) ge_vtxCmd(cmd, param);
 				else gfx3d_glVertex16b(param);
@@ -3613,6 +3690,7 @@ void gfx3d_preloadstate()
 {
 	gfx3d_normEpochBump();
 	s_dirMtxCheck = true;
+	++s_shinGen;
 	gfx3d_lightProductsDirty();
 	// Marks the flush args so gfx3d_loadstate() can tell a state without GFAF/GFPF.
 	gfx3d.activeFlushCommand = gfx3d.pendingFlushCommand = GFX3D_FLUSH_UNSAVED;
@@ -3650,6 +3728,7 @@ void gfx3d_savestate(EMUFILE* os){
 bool gfx3d_loadstate(EMUFILE* is, int size){
 	gfx3d_normEpochBump();
 	s_dirMtxCheck = true;
+	++s_shinGen;
 	gfx3d_lightProductsDirty();
 	++s_texVramGen;   // the state brings its own VRAM
 #ifndef DSA_GXGEOM_NOCLIPCODES
