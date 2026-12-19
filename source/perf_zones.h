@@ -33,7 +33,7 @@ enum PerfZone {
 	PZ_ARM7_JIT,      // jitRunArm7()
 	PZ_ARM7_BUILD,    // jitCompileTrace() for the ARM7 cache
 	PZ_GPU_GE,        // gfx3d_execute3D() - geometry-engine command FIFO
-	PZ_GPU_RENDER,    // gpu3D->NDS_3D_Render() - software rasterizer
+	PZ_GPU_RENDER,    // gpu3D->NDS_3D_Render() - software rasterizer (the GX readback that resolves a deferred raster is a_3drb)
 	PZ_GPU_2D,        // hblank 2D residual: DS Stage-0 scanline hooks (CPU lines are a_cpu/b_cpu); GBA PPU
 	PZ_SPU,           // SPU_Emulate_core()
 	PZ_DRAW,          // Draw() residual - VI present / vidmutex (convert+present split out below)
@@ -66,6 +66,7 @@ enum PerfZone {
 	PZ_EFB_COPY,      // compositor EFB->texture copy + present-state restore
 	PZ_MBRIGHT,       // gxDsPresentMasterBright() GPU MASTER_BRIGHT pass
 	PZ_2DA_3DGEOMTEX, // gxDsA3dRenderGeomTex(): GX 3D pass drawn to a texture (a3 bake)
+	PZ_2DA_3DRB,      // gxDsEngineA3dReadback(): GX 3D pass drawn off-screen for the 3D layer (alpha frames: GPU texture copies; else readback + decode); its recording is g3rec
 	PZ_SCHED,         // NDS_exec() loop: IRQ dispatch, findNext(), hstart/hblank glue, armInnerLoop() residual
 	PZ_HOST,          // frame-loop glue outside NDS_exec()/Draw(): input, harness, bench tick
 	// JIT split: carved out of arm9_jit / arm7_jit, which keep only the dispatcher

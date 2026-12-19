@@ -5860,8 +5860,11 @@ bool gxDsEngineA3dReadback(bool *lazy)
 #endif
 	if (cover || alphaRb) {
 		GX_SetPixelFmt(rmode->aa ? GX_PF_RGB565_Z16 : GX_PF_RGB8_Z24, GX_ZC_LINEAR);   // main.cpp InitVideo's choice
-		GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
-		DCFlushRange(s_3dScratch, cb);
+		// Only the clear matters (nothing reads this copy's texels; every later user of s_3dScratch
+		// rewrites it first), so it is an I4 copy: 24 KB written and flushed instead of 96 KB.
+		const u32 cbClr = (u32)k3dW * k3dH / 2;
+		GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_I4, GX_FALSE);
+		DCFlushRange(s_3dScratch, cbClr);
 		GX_CopyTex(s_3dScratch, GX_TRUE);
 		GX_PixModeSync();
 		// Task gpu-overlap: was a GX_DrawDone "before the CPU reuses s_3dScratch"; the only CPU

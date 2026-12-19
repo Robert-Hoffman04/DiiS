@@ -133,7 +133,7 @@ static const char* k_name[PZ_COUNT] = {
 	"a_cpu", "b_cpu", "a_gx", "b_gx", "a_bakebg", "a_bakeobj", "b_bakebg", "b_bakeobj", "bakebd",
 	"readback", "gxwait", "gxfence", "vidlock", "g3rec", "g3replay", "g3acc", "g3prep", "g3tex",
 	"g3gate", "a_3dscan", "a_3dtex",
-	"efb_copy", "mbright", "a_3dgeomtex", "sched", "host",
+	"efb_copy", "mbright", "a_3dgeomtex", "a_3drb", "sched", "host",
 	"j9_exec", "j9m_io", "j9m_gxfifo", "j9m_vram", "j9m_palobj", "j9m_wram", "j9m_other", "j9_fb",
 	"j7_exec", "j7_mem", "j7_fb",
 };

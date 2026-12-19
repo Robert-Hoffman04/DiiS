@@ -3390,7 +3390,7 @@ void gfx3d_ensureRendered(){
 #ifndef DSA_RASTER_NOGXREADBACK
 	{
 		bool gx, lazy;
-		{ PZ_SCOPE(PZ_GPU_RENDER); PZ_SUB_CLS(4); gx = gxDsEngineA3dReadback(&lazy); }
+		{ PZ_SCOPE(PZ_2DA_3DRB); gx = gxDsEngineA3dReadback(&lazy); }   // not the CPU raster: own zone, no frame class 4
 		if (gx && lazy) {
 			// docs/3d-alpha-gx.md step 4: Engine A got its 3D layer from the pass without
 			// gfx3d_convertedScreen; the next reader resolves it.
