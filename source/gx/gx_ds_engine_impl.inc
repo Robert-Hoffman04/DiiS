@@ -6575,6 +6575,54 @@ static inline u16 gxDsACapTexel(u16 v)
 	const u16 c = (v & 0x8000) ? (u16)(0x8000 | ((v >> 10) & 0x1F) | (v & 0x03E0) | ((v & 0x1F) << 10)) : (u16)(0x8000 | gxDsBRgb5a3ToNds(v));
 	return (u16)LOCAL_TO_LE_16(c);
 }
+// Task ph-perf: two opaque copy texels (one big-endian word) -> their capture form, stored
+// little-endian: 1 R5 G5 B5 -> 1 B5 G5 R5 per halfword, bytes lo(p0) hi(p0) lo(p1) hi(p1).
+static inline void gxDsACapPair(u32 *out, u32 a)
+{
+	const u32 c = 0x80008000u | (a & 0x03E003E0u) | ((a >> 10) & 0x001F001Fu) | ((a & 0x001F001Fu) << 10);
+	*out = __builtin_bswap32((c << 16) | (c >> 16));
+}
+// Task ph-perf: the Source A screen capture of block row `br` (lines br*4 .. +3, clipped to
+// [l0, l1)) straight from the tiled copy into VRAM, in block order: each 32-byte block (one
+// cache line, 4 texels of 4 lines) is read once, prefetched a few blocks ahead, and every
+// 16-pixel run of a VRAM line (one cache line) is claimed with dcbz instead of read for
+// ownership. Same bookkeeping as GPU_DispCaptureLine (GPU_DispCaptureLineDst, in line order).
+// A block row holding a texel with bit 15 clear (never: the copy is opaque) is redone per texel.
+static inline void gxDsACapDcbt(const void *p) { __asm__ volatile("dcbt 0,%0" : : "r"(p)); }
+static void gxDsACapBlockRow(int br, int l0, int l1, int w)
+{
+	enum { kAhead = 4 };
+	u8 *dst[4];
+	bool zero[4];
+	for (int r = 0; r < 4; ++r) {
+		const int l = br * 4 + r;
+		dst[r] = (l >= l0 && l < l1) ? GPU_DispCaptureLineDst((u16)l) : NULL;
+		zero[r] = dst[r] && (((uintptr_t)dst[r] & 31) == 0);
+	}
+	const u32 *blk = (const u32 *)((const u8 *)s_copyBackBuf + (u32)br * (kDsBScreenW * 8));
+	const u32 *const blkEnd = blk + (u32)(w / 4) * 8;
+	u32 all = 0x80008000u;
+	for (int i = 0; i < kAhead; ++i) gxDsACapDcbt(blk + i * 8);
+	for (int x = 0; blk < blkEnd; x += 4, blk += 8) {
+		if (blk + kAhead * 8 < blkEnd) gxDsACapDcbt(blk + kAhead * 8);
+		for (int r = 0; r < 4; ++r) {
+			if (!dst[r]) continue;
+			u32 *out = (u32 *)dst[r] + (x >> 1);
+			if (zero[r] && !(x & 15)) gxDsBDcbz(out);
+			const u32 a = blk[r * 2], b = blk[r * 2 + 1];
+			all &= a & b;
+			gxDsACapPair(out, a);
+			gxDsACapPair(out + 1, b);
+		}
+	}
+	if (all == 0x80008000u) return;
+	for (int r = 0; r < 4; ++r) {
+		if (!dst[r]) continue;
+		const u16 *src = (const u16 *)s_copyBackBuf + (u32)br * (kDsBScreenW * 4) + (u32)r * 4;
+		for (int x = 0; x < w; x += 4, src += 16)
+			for (int j = 0; j < 4; ++j) ((u16 *)dst[r])[x + j] = gxDsACapTexel(src[j]);
+	}
+}
 static void gxDsACaptureDiscarded()
 {
 	if (!s_capReady) return;
@@ -6582,6 +6630,19 @@ static void gxDsACaptureDiscarded()
 	PZ_SUB_SCOPE(PZ_2D_READBACK);
 	u16 line[256];
 	s_lzFlushing = true;   // the pending lines are being replaced, never flushed (no own-engine barrier can hit an LCDC bank anyway)
+#ifndef DSA_CAP_PERLINE   // A/B: the old per-line path
+	// Task ph-perf: Source A screen (the common case; DISPCAPCNT cannot change during this loop).
+	const int capW = s_capTiled ? GPU_DispCaptureScreenAWidth() : 0;
+	if (capW) {
+		for (int br = s_lzRendered >> 2; br * 4 < s_lzSeen; ++br)
+			gxDsACapBlockRow(br, s_lzRendered, s_lzSeen, capW);
+		s_lzFlushing = false;
+#ifdef DSB_STATS
+		++s_dsbCapGx;
+#endif
+		return;
+	}
+#endif
 	for (int l = s_lzRendered; l < s_lzSeen; ++l) {
 		if (s_capTiled) {
 			// RGB5A3 4x4 blocks, 64 per block row: line l is row (l & 3) of block row l >> 2.

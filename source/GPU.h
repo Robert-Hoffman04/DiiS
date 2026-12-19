@@ -854,6 +854,12 @@ void GPU_DiscardDeferredLines(NDS_Screen * screen, int first, int last);
 // form the capture stores (guest little-endian X-B5-G5-R5, bit 15 set). Used for lines whose
 // CPU pass the GX compositor discarded.
 void GPU_DispCaptureLine(u16 l, const u8 *srcA);
+// Task ph-perf: the same for a caller that writes the line itself. GPU_DispCaptureScreenAWidth:
+// the pixels per captured line (128 / 256) while DISPCAPCNT selects the Source A screen, else 0
+// (then use GPU_DispCaptureLine). GPU_DispCaptureLineDst: GPU_DispCaptureLine without the copy;
+// returns where line l's capture goes (VRAM, already tagged), or NULL if it captures nothing.
+int GPU_DispCaptureScreenAWidth();
+u8 *GPU_DispCaptureLineDst(u16 l);
 #ifdef GPU_DISPCAP_DEBUG_LOG
 // Dumps the last ~1024 frames' worth of DISPCAPCNT/offset ring-buffer history
 // to sd:/dispring.log. Cheap to keep recording every frame (RAM only, no
