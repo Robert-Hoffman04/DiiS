@@ -778,7 +778,7 @@ static void patchMissSlots(u32* const* missSlots, int nMiss, const u32* target)
 
 // The ARM9 region decode baked at emit time (a TCM move flushes the cache).
 namespace {
-struct Arm9Regions { u32 region; s32 tag; bool reach, inMain, inItcm; u32 mainMb; };
+struct Arm9Regions { u32 region; s32 tag; bool reach, inMain, inItcm, narrowMain; u32 mainMb; };
 }
 static Arm9Regions jitArm9Regions(const JitCpuProfile& cpu)
 {
@@ -791,6 +791,11 @@ static Arm9Regions jitArm9Regions(const JitCpuProfile& cpu)
 	g.inMain = g.reach && (g.region & 0x0F000000u) == 0x02000000u;
 	g.inItcm = g.reach && g.region < 0x02000000u;
 	g.mainMb = (u32)__builtin_clz(cpu.arm9MainMask);   // top set bit of the mirror mask
+	// The window sits in a main-RAM mirror (the SDK's 0x027E0000), not in the
+	// RAM's own 0x02000000 + size: a main-RAM site tests that range alone and
+	// needs no DTCM exclusion (see emitArm9Predicted()).
+	g.narrowMain = g.inMain && g.tag <= 0x7FFF &&
+	               (g.region - 0x02000000u) > cpu.arm9MainMask;
 	return g;
 }
 
@@ -866,6 +871,33 @@ static int emitArm9Predicted(JitTraceCtx& c, int pred, u8 alignMe, u32 span, boo
 		*p++ = PPC_CMPWI(0, PPC_R10, 0);
 		miss(PPC_BNE(0));
 		base = c.cpu.arm9ItcmBase; mb = 17;
+	} else if (g.narrowMain) {
+		// The DTCM window lies in a mirror: an EA in 0x02000000 .. + size (mask
+		// + 1, a power of two) can't be DTCM. One rotate keeps EA >> log2(size)
+		// and, for a word load, EA bits 0..1 above it. Mirrors and the window
+		// go out: a single access's stub tries the window inline first
+		// (s.dtcmAlt, emitColdStubs()), the thunk does the rest in the old
+		// order. A run's 1 MB page test keeps both ends in the range.
+		const s32 want = (s32)(0x02000000u >> (32 - g.mainMb));
+		if (!span && (s.type == JCOLD_LOAD || s.type == JCOLD_STORE)) {
+			s.dtcmAlt = 1; s.altAlign = alignMe; s.altChk = alignTest;
+		}
+		if (alignTest && !span) {
+			*p++ = PPC_RLWINM(PPC_R10, PPC_R12, g.mainMb, 30 - g.mainMb, 31);
+			alignTest = false;
+		} else {
+			*p++ = PPC_RLWINM(PPC_R10, PPC_R12, g.mainMb, 32 - g.mainMb, 31);
+		}
+		*p++ = PPC_CMPWI(0, PPC_R10, want);
+		miss(PPC_BNE(0));
+		if (span) {
+			*p++ = PPC_SRWI(PPC_R10, PPC_R12, 20);                  // one 1 MB page
+			*p++ = PPC_ADDI(PPC_R11, PPC_R12, (s32)span);
+			*p++ = PPC_SRWI(PPC_R11, PPC_R11, 20);
+			*p++ = PPC_CMPW(0, PPC_R10, PPC_R11);
+			miss(PPC_BNE(0));
+		}
+		base = c.cpu.mainMemBase; mb = (u8)g.mainMb;
 	} else {
 		if (g.inMain) { emitDtcmTest(p, g, PPC_R12); miss(PPC_BEQ(0)); }
 		if (alignTest && !span) {
@@ -1177,6 +1209,7 @@ void JitTraceCtx::emitArm9Load(u8 rd, u32 size, bool signExt, bool wordRotate, b
 	s.thunk = (u8)jitLoadThunk(size, signExt, wordRotate);
 	s.reg   = hRd;
 	emitArm9Predicted(*this, pred, jitAlignBit(size), 0, size == 4 && wordRotate, s);
+	s.op = p;
 	{
 	JIT_STAT_SCOPE(*this, JCS_MEMHIT, false);
 	emitLoadOp(p, hRd, PPC_R10, PPC_R11, size, signExt);
@@ -1393,6 +1426,7 @@ void JitTraceCtx::emitArm9Store(u32 size, bool writeback, u8 rn, u8 hVal)
 		emitSmcPageTest(p, PPC_R12, PPC_R9, PPC_R8, (u32)cache.smcPageFlags);
 		s.smc[s.nSmc++] = p; *p++ = PPC_BNE(0);
 	}
+	s.op = p;                                                      // DTCM: no SMC test
 	{
 	JIT_STAT_SCOPE(*this, JCS_MEMHIT, false);
 	emitJournalKeep(*this, size);
@@ -1571,6 +1605,20 @@ void JitTraceCtx::emitColdStubs()
 		JitColdStub& s = cold[i];
 		JIT_STAT_SCOPE(*this, JCS_MEMSLOW, true);
 		for (u32 k = 0; k < s.nMiss; k++) aim(s.miss[k]);
+		if (s.dtcmAlt) {
+			// A main-RAM site's EA in the DTCM window: the predicted DTCM
+			// path's base / offset, then back to the site's access op (a store
+			// skips the SMC test there, as the thunk does for DTCM).
+			const Arm9Regions g = jitArm9Regions(cpu);
+			u32* toThunk[2]; int nT = 0;
+			emitDtcmTest(p, g, PPC_R12);
+			toThunk[nT++] = p++;
+			if (s.altChk) { *p++ = PPC_ANDI_(PPC_R10, PPC_R12, 3); toThunk[nT++] = p++; }
+			jitImm32(p, PPC_R10, cpu.arm9DtcmBase);
+			*p++ = PPC_RLWINM(PPC_R11, PPC_R12, 0, 18, s.altAlign);
+			branchTo(PPC_B(0), s.op);
+			for (int k = 0; k < nT; k++) *toThunk[k] = PPC_BNE((u32)((p - toThunk[k]) * 4));
+		}
 		switch (s.type) {
 		case JCOLD_LOAD:
 			call(s.thunk);

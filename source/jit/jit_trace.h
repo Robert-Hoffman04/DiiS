@@ -275,6 +275,9 @@ struct JitColdStub {
 	u32* smc[3];           // -> SMC bail, r12 = the refused EA (block store: hot 1 + cold 2)
 	u32* smcHigh[3];       // -> SMC bail reporting r12 + span (block store: hot 1 + cold 2)
 	u32* back;             // resume point in the hot path
+	u32* op;               // dtcmAlt: the site's access op (r10 = base, r11 = offset)
+	u8   dtcmAlt;          // main-RAM single access: try the DTCM window before the thunk
+	u8   altAlign, altChk; //   its alignMe / whether an unaligned EA must take the thunk
 	u32  cycles, icount, pc;   // the bail's exit metadata
 };
 
