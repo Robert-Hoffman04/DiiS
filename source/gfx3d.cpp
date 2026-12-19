@@ -1047,7 +1047,7 @@ u32 g_gePs[8];   // Task 3d-percost (measurement): see gx_ds_3d_render.cpp's gxd
 #ifdef GE_LANE
 // Task ge-lane: a lane slot for the current matrices (see the stream lane section); false when
 // the list's POLYMTX pool is full.
-static bool ge_laneSlotNew(){
+static GE_NOINLINE bool ge_laneSlotNew(){
 	if (polylist->mtxCount >= POLYMTX_SIZE) return false;
 	POLYMTX &m = polylist->mtx[polylist->mtxCount];
 	GE_ZEROFRESH_TO(s_mHw, &m + 1, s_mLim);
@@ -1057,78 +1057,73 @@ static bool ge_laneSlotNew(){
 	s_laneMtxDirty = false;
 	return true;
 }
-static FORCEINLINE void ge_lanePolyDone(GeLaneRun &r){
+// A lane vertex that completes a polygon (tempVertInfo.count reached 3 / 4; vc: VERTLIST::count
+// before it, cont: the strip continuation): the index bookkeeping of SetVertexFull's switch and
+// the polygon counted. Task ge-lanevtx: tail-called from ge_setVertex (out of line, it keeps that
+// frameless).
+static GE_NOINLINE void ge_lanePolyDone(u32 fmt, int vc, int cont){
+	switch (fmt) {
+		case 0: vc += 3; tempVertInfo.count = 0; break;
+		case 1: vc += 4; tempVertInfo.count = 0; break;
+		case 2: {
+			const int tog = triStripToggle;
+			tempVertInfo.map[tog ? 1 : 0] = vc + 2 - cont;
+			vc += tempVertInfo.first ? 3 : 1;
+			triStripToggle = tog ^ 1;
+			tempVertInfo.first = false;
+			tempVertInfo.count = 2;
+			break;
+		}
+		default:
+			tempVertInfo.map[0] = vc + 2 - cont;
+			tempVertInfo.map[1] = vc + 3 - cont;
+			vc += tempVertInfo.first ? 4 : 2;
+			tempVertInfo.first = false;
+			tempVertInfo.count = 2;
+			break;
+	}
+	VERTLIST *const vl = vertlist;
+	vl->count = vc;
 	++polylist->dropped;   // (RAM_COUNT and the list limit count it, as a stored one)
-	++r.npolys;
+	++s_laneCur->npolys;
 	++s_lane->polys;
 #ifdef GE_ZEROFRESH
 	// the reserved vertex slots are dead bytes (never written unless materialized, which
 	// writes them with zeroing off), so the zero-fresh mark skips them instead of zeroing them
-	char *const h = ge_lineDown(vertlist->list + vertlist->count);
+	char *const h = ge_lineDown(vl->list + vc);
 	if (h > s_vHw && h <= s_vLim) s_vHw = h;
 #endif
 }
 // SetVertex for a vertex of an open lane run: its inputs into the arena and the list's index
-// bookkeeping exactly as below, without the transform or any VERT / POLY store. False: the run
-// can't go on (a vertex after END_VTXS, which DeSmuME restarts over the strip's last two vertex
-// slots; the arena or POLYMTX pool full): the list is materialized and the vertex takes the
-// full path, as does the rest of the run.
-static GE_NOINLINE bool ge_laneVertex(){
-	GeLane &L = *s_lane;
+// bookkeeping exactly as below, without the transform or any VERT / POLY store. The run can't
+// go on (ge_setVertexSlow) after END_VTXS (a vertex there DeSmuME restarts over the strip's last
+// two vertex slots) or when the arena or POLYMTX pool is full: the list is materialized and the
+// vertex takes the full path, as does the rest of the run.
+// Task ge-lanevtx: inline in ge_setVertex with the position in registers (x, y, z) and the list
+// count (vc, loaded once by the list-limit check); the strip state is read once and written once
+// (-fno-strict-aliasing: every store used to force reloads).
+static FORCEINLINE void ge_laneVertex(u32 x, u32 y, u32 z, GeLane &L, int nv, int vc){
 	GeLaneRun &r = *s_laneCur;
-	if (!inBegin || L.nv >= GE_LANE_VCAP || (s_laneMtxDirty && !ge_laneSlotNew())) {
-		ge_laneMaterialize(listTwiddle, true);
-#ifdef GE_LANESTATS
-		++s_lsMat[2];
-#endif
-		return false;
-	}
-	GeLaneVtx &v = L.vtx[L.nv++];
-	v.x = u16coord[0]; v.y = u16coord[1]; v.z = u16coord[2];
-	v.slot = (u16)s_laneSlot;
+	const u32 slot = (u16)s_laneSlot;
+	GeLaneVtx &v = L.vtx[nv];
+	L.nv = nv + 1;
+	v.x = (u16)x; v.y = (u16)y; v.z = (u16)z;
+	v.slot = (u16)slot;
 	memcpy(v.rgb, colorRGB, 4);   // (colorRGB[3] into pad)
 	v.s = lastTexCoord.s; v.t = lastTexCoord.t;
 	++r.nv;
-	if (r.slotLo > r.slotHi) r.slotLo = (u16)s_laneSlot;
-	r.slotHi = (u16)s_laneSlot;
+	if (r.slotLo > r.slotHi) r.slotLo = (u16)slot;
+	r.slotHi = (u16)slot;
 
-	const int continuation = ((vtxFormat & 2) && !tempVertInfo.first) ? 2 : 0;   // (strips, as SetVertex)
-	tempVertInfo.map[tempVertInfo.count] = vertlist->count + tempVertInfo.count - continuation;
-	tempVertInfo.count++;
-	switch (vtxFormat) {
-		case 0:
-			if (tempVertInfo.count != 3) break;
-			vertlist->count += 3;
-			tempVertInfo.count = 0;
-			ge_lanePolyDone(r);
-			break;
-		case 1:
-			if (tempVertInfo.count != 4) break;
-			vertlist->count += 4;
-			tempVertInfo.count = 0;
-			ge_lanePolyDone(r);
-			break;
-		case 2:
-			if (tempVertInfo.count != 3) break;
-			if (triStripToggle) tempVertInfo.map[1] = vertlist->count + 2 - continuation;
-			else tempVertInfo.map[0] = vertlist->count + 2 - continuation;
-			vertlist->count += tempVertInfo.first ? 3 : 1;
-			triStripToggle ^= 1;
-			tempVertInfo.first = false;
-			tempVertInfo.count = 2;
-			ge_lanePolyDone(r);
-			break;
-		case 3:
-			if (tempVertInfo.count != 4) break;
-			tempVertInfo.map[0] = vertlist->count + 2 - continuation;
-			tempVertInfo.map[1] = vertlist->count + 3 - continuation;
-			vertlist->count += tempVertInfo.first ? 4 : 2;
-			tempVertInfo.first = false;
-			tempVertInfo.count = 2;
-			ge_lanePolyDone(r);
-			break;
+	const u32 fmt = vtxFormat;
+	const int cnt = tempVertInfo.count;
+	const int continuation = ((fmt & 2) && !tempVertInfo.first) ? 2 : 0;   // (strips, as SetVertex)
+	tempVertInfo.map[cnt] = vc + cnt - continuation;
+	if (cnt + 1 == ((fmt & 1) ? 4 : 3)) {
+		ge_lanePolyDone(fmt, vc, continuation);
+		return;
 	}
-	return true;
+	tempVertInfo.count = cnt + 1;
 }
 #endif
 static FORCEINLINE void ge_vtxCoord(float coord[3]){
@@ -1154,23 +1149,68 @@ static GE_NOINLINE void ge_vtxTexCoordTrans(){
 
 static GE_NOINLINE void SetVertexFull();
 
-// Task ge-vtxpath: the checks every vertex makes, then the lane (most vertices in GxFast) or
-// the full path. Inline and frameless: the coordinate conversion and the 112-byte frame of
-// the full path used to come first and were paid by every lane vertex too.
-static FORCEINLINE void SetVertex(){
-	GE_PS(1);
+// ge_setVertex's checks and everything that calls out: texcoord mode 3, a lane vertex that
+// needs a POLYMTX slot or can't be recorded (materializes), the full path.
+static GE_NOINLINE void ge_setVertexSlow(u32 x, u32 y, u32 z){
 	if (texCoordinateTransform == 3)
 		ge_vtxTexCoordTrans();
 
 	//refuse to do anything if we have too many verts or polys
 	// (+4: one vertex can finish a quad/strip step that indexes up to count+3.)
 	// (Task ge-reject: the dropped polygons count, so the list stops where it always did.)
-	if((vertlist->count + 4 > VERTLIST_SIZE) || (polylist->count + polylist->dropped >= POLYLIST_SIZE))
+	VERTLIST *const vl = vertlist;
+	const int vc = vl->count;
+	if((vc + 4 > VERTLIST_SIZE) || (polylist->count + polylist->dropped >= POLYLIST_SIZE))
 		return;
 #ifdef GE_LANE
-	if (s_laneRun && ge_laneVertex()) return;
+	if (s_laneRun) {
+		GeLane &L = *s_lane;
+		if (!inBegin || L.nv >= GE_LANE_VCAP || (s_laneMtxDirty && !ge_laneSlotNew())) {
+			ge_laneMaterialize(listTwiddle, true);
+#ifdef GE_LANESTATS
+			++s_lsMat[2];
+#endif
+		} else {
+			ge_laneVertex(x, y, z, L, L.nv, vc);
+			return;
+		}
+	}
 #endif
 	SetVertexFull();
+}
+
+// Task ge-vtxpath: the checks every vertex makes, then the lane (most vertices in GxFast) or
+// the full path. Task ge-lanevtx: one out-of-line call per vertex with the new position (x, y, z:
+// u16coord[0..2], stored here) from the command handlers (was ge_vtxCmd -> SetVertex ->
+// ge_laneVertex), the lane recording inline and frameless (only tail calls: anything that calls
+// out goes to ge_setVertexSlow, which repeats the checks).
+static GE_NOINLINE void ge_setVertex(u32 x, u32 y, u32 z){
+	u16coord[0] = (u16)x; u16coord[1] = (u16)y; u16coord[2] = (u16)z;
+	GE_PS(1);
+	if (texCoordinateTransform == 3) {
+		ge_setVertexSlow(x, y, z);
+		return;
+	}
+	VERTLIST *const vl = vertlist;
+	const int vc = vl->count;
+	if((vc + 4 > VERTLIST_SIZE) || (polylist->count + polylist->dropped >= POLYLIST_SIZE))
+		return;
+#ifdef GE_LANE
+	if (s_laneRun) {
+		GeLane &L = *s_lane;
+		const int nv = L.nv;
+		if (inBegin && nv < GE_LANE_VCAP && !s_laneMtxDirty) {
+			ge_laneVertex(x, y, z, L, nv, vc);
+			return;
+		}
+		ge_setVertexSlow(x, y, z);
+		return;
+	}
+#endif
+	SetVertexFull();
+}
+static FORCEINLINE void SetVertex(){
+	ge_setVertex(u16coord[0], u16coord[1], u16coord[2]);
 }
 
 static GE_NOINLINE void SetVertexFull(){
@@ -2000,6 +2040,30 @@ static GE_NOINLINE void gfx3d_dirMtxCheck(){
 	gfx3d_normEpochBump();
 }
 
+static FORCEINLINE GfxNormalCacheEntry &gfx3d_normEntry(u32 v, u32 ep){
+	const u32 hv = v ^ ((ep * 0x9E3779B1u) >> 8);
+	return s_normCache[(hv ^ (hv >> 10) ^ (hv >> 20)) & (GFX_NORMAL_CACHE_SIZE-1)];
+}
+// Task ge-lanevtx: a cached NORMAL's colour when the lookup needs no state check (the epoch is
+// current); gfx3d_execute3D()'s loop runs it inline (MKDS: ~4.5k NORMALs a frame, ~65% hits),
+// anything else goes to gfx3d_glNormal. colorRGB[0..2] from the entry's rgb[] by one word merge
+// (colorRGB[3] kept).
+static FORCEINLINE bool gfx3d_normHit(u32 v){
+	if (texCoordinateTransform == 2 || s_dirMtxCheck || s_normDirty) return false;
+	const GfxNormalCacheEntry &e = gfx3d_normEntry(v, s_normEpoch);
+	if (e.key != v || e.epoch != s_normEpoch || e.lightMask != (u8)lightMask) return false;
+	u32 c, n;
+	memcpy(&c, colorRGB, 4);
+	memcpy(&n, e.rgb, 4);
+#ifdef __BIG_ENDIAN__
+	c = (n & 0xFFFFFF00u) | (c & 0xFFu);
+#else
+	c = (n & 0x00FFFFFFu) | (c & 0xFF000000u);
+#endif
+	memcpy(colorRGB, &c, 4);
+	return true;
+}
+
 static GE_NOINLINE void gfx3d_glNormal(u32 v){
 	if (texCoordinateTransform == 2) {
 		gfx3d_glNormalCompute(v);
@@ -2008,8 +2072,7 @@ static GE_NOINLINE void gfx3d_glNormal(u32 v){
 	if (s_dirMtxCheck) gfx3d_dirMtxCheck();
 	if (s_normDirty) gfx3d_normStateLookup();
 	const u32 ep = s_normEpoch;
-	const u32 hv = v ^ ((ep * 0x9E3779B1u) >> 8);
-	GfxNormalCacheEntry &e = s_normCache[(hv ^ (hv >> 10) ^ (hv >> 20)) & (GFX_NORMAL_CACHE_SIZE-1)];
+	GfxNormalCacheEntry &e = gfx3d_normEntry(v, ep);
 	if (e.key == v && e.epoch == ep && e.lightMask == (u8)lightMask) {
 		colorRGB[0] = e.rgb[0];
 		colorRGB[1] = e.rgb[1];
@@ -2097,10 +2160,8 @@ static GE_NOINLINE void gfx3d_glVertex16b(u32 v){
 		return;
 	}
 
-	u16coord[2] = v&0xFFFF;
-
 	coordind = 0;
-	SetVertex ();
+	ge_setVertex(u16coord[0], u16coord[1], v&0xFFFF);
 
 	GFX_DELAY(9);
 	return;
@@ -2109,27 +2170,34 @@ static GE_NOINLINE void gfx3d_glVertex16b(u32 v){
 // Task ge-vtxpath: VTX_10 / VTX_XY / VTX_XZ / VTX_YZ / VTX_DIFF (0x24..0x28) in one handler,
 // called straight from gfx3d_execute3D()'s loop (and from gfx3d_execute()): conditional
 // branches instead of the jump table plus a per-command wrapper (MKDS: ~4600 of its ~8600
-// vertices a frame are VTX_XY/XZ/YZ/DIFF).
-static GE_NOINLINE void ge_vtxCmd(u8 cmd, u32 v){
+// vertices a frame are VTX_XY/XZ/YZ/DIFF). Task ge-lanevtx: inline; the new position goes to
+// ge_setVertex in registers.
+static FORCEINLINE void ge_vtxCmd(u8 cmd, u32 v){
+	u32 x, y, z;
 	if (cmd == 0x28) {
 		// VTX_DIFF
 		//coord[0]              += float10RelTable[v&1023];
 		//coord[1]              += float10RelTable[(v>>10)&1023];
 		//coord[2]              += float10RelTable[(v>>20)&1023];
-		u16coord[0] += (u16)(((s16)((v&1023)<<6))>>6);
-		u16coord[1] += (u16)(((s16)(((v>>10)&1023)<<6))>>6);
-		u16coord[2] += (u16)(((s16)(((v>>20)&1023)<<6))>>6);
-	} else if (cmd != 0x24) {
-		// VTX_XY (0, 1), VTX_XZ (0, 2), VTX_YZ (1, 2)
-		u16coord[cmd == 0x27] = v&0xffff;
-		u16coord[cmd == 0x25 ? 1 : 2] = (v>>16)&0xFFFF;
+		x = (u16)(u16coord[0] + (u16)(((s16)((v&1023)<<6))>>6));
+		y = (u16)(u16coord[1] + (u16)(((s16)(((v>>10)&1023)<<6))>>6));
+		z = (u16)(u16coord[2] + (u16)(((s16)(((v>>20)&1023)<<6))>>6));
+	} else if (cmd == 0x25) {
+		// VTX_XY
+		x = v&0xFFFF; y = (v>>16)&0xFFFF; z = u16coord[2];
+	} else if (cmd == 0x26) {
+		// VTX_XZ
+		x = v&0xFFFF; y = u16coord[1]; z = (v>>16)&0xFFFF;
+	} else if (cmd == 0x27) {
+		// VTX_YZ
+		x = u16coord[0]; y = v&0xFFFF; z = (v>>16)&0xFFFF;
 	} else {
 		// VTX_10
-		u16coord[0] = (v&1023)<<6;
-		u16coord[1] = ((v>>10)&1023)<<6;
-		u16coord[2] = ((v>>20)&1023)<<6;
+		x = (u16)((v&1023)<<6);
+		y = (u16)(((v>>10)&1023)<<6);
+		z = (u16)(((v>>20)&1023)<<6);
 	}
-	SetVertex ();
+	ge_setVertex(x, y, z);
 	GFX_DELAY(8);
 }
 
@@ -2793,11 +2861,8 @@ void gfx3d_execute3D(){
 			if (cmd == 0x23 && i > 1 && coordind == 0 && gxFIFO.cmd[head] == 0x23) {
 				const u32 param2 = gxFIFO.param[head];
 				if (++head > HACK_GXIFO_SIZE-1) head = 0;
-				u16coord[0] = (u16)param;
-				u16coord[1] = (u16)(param >> 16);
-				u16coord[2] = (u16)param2;
 				GE_PS(0);
-				SetVertex();
+				ge_setVertex((u16)param, (u16)(param >> 16), (u16)param2);
 				i--;
 				continue;
 			}
@@ -2816,7 +2881,9 @@ void gfx3d_execute3D(){
 #endif
 					gfx3d_glTexCoord(param);
 				}
-				else if (cmd == 0x21) gfx3d_glNormal(param);
+				else if (cmd == 0x21) {
+					if (!gfx3d_normHit(param)) gfx3d_glNormal(param);
+				}
 				else if (cmd != 0x23) ge_vtxCmd(cmd, param);
 				else gfx3d_glVertex16b(param);
 				continue;
