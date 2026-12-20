@@ -316,6 +316,25 @@ static bool s_lzLastSkip = false; // ... the last deferred line was one
 // Exact: between two hooks no line is rendered and nothing else reads these halves.
 static u8 s_lzSnap[2][0x400];     // [0] palette (BG + OBJ), [1] OAM, this engine's half
 static u8 s_lzSnapPend = 0;       // bit r: s_lzSnap[r] holds the region as of the last hook
+// Task midframewrite-oam: an OAM change found at a hook is not a bail when it only touches attr0-2
+// (bytes 0-5; bytes 6-7 are affine parameters other sprites read). Each changed entry is logged as
+// an event (the hook's line L: lines < L saw `old`, lines >= L see `nu`). A flush renders every
+// pending line with the entry values of its own line. At frame end gxDsLzOamPick chooses, per
+// logged entry, the one value E whose GX drawing equals what the lines showed: each value v_m held
+// over lines I_m either equals E or has no row in I_m while E has none there either (LEGO Indiana
+// Jones blinks a sprite's alpha at line ~187 after its rows 24-39 are drawn: E = the old value).
+// The GX pass draws with E swapped into OAM; no E = the old midframewrite bail. Exact: a sprite
+// only reaches the lines its rows cover, and these entries feed nothing else.
+struct GxDsLzOamEv {
+	u8 line, idx;                      // the hook's line L, the OAM entry (0-127)
+	u8 old[6], nu[6];                  // attr0-2 before / from line L
+};
+enum { kLzMaxOamEvs = 32 };
+static GxDsLzOamEv s_lzOamEv[kLzMaxOamEvs];
+static int s_lzOamEvN = 0;
+static u8 s_lzOamSave[kLzMaxOamEvs][6];   // the live values while gxDsLzOamPick's are swapped in
+static u8 s_lzOamPickIdx[kLzMaxOamEvs];
+static int s_lzOamPickN = 0;
 // Task 2d-bails-1: a write to BGxCNT (IO 0x08-0x0F) or to the colour-effect registers (BLDCNT /
 // BLDALPHA / BLDY, 0x50-0x57) does NOT flush. SM64DS's stage sub screen rewrites BLDCNT+BLDALPHA
 // and BG2CNT once per game frame around line 55-65, which used to render ~60 deferred lines on the
@@ -400,6 +419,8 @@ static u32 s_lzStFrames, s_lzStDeferredLines, s_lzStFlushRegLines, s_lzStFlushDa
            s_lzStFlushOosLines, s_lzStDiscardFrames, s_lzStEagerLines, s_lzStBarrierIo, s_lzStBarrierData, s_lzStDataBail, s_lzStRegSeg;
 // Task midframewrite: palette / OAM snapshots taken, and how many of them the next hook found unchanged.
 static u32 s_lzStSnap, s_lzStSnapSame;
+// Task midframewrite-oam: OAM entry changes logged as events, frames GX drew with picked values.
+static u32 s_lzStOamEv, s_lzStOamPick;
 // Task 2d-bails-2: register barriers with pending lines by IO offset (0x7C = POWCNT1), and segment-cap hits.
 static u32 s_lzStIoOff[0x80], s_lzStIoOffLines[0x80], s_lzStSegCap;
 // Task 2d-bails-3: DISPCNT writes with lines pending: count, same-value count, OR of the changed bits.
@@ -1573,6 +1594,137 @@ static void gxDsLzSnapSwap(u8 m)
 #endif
 }
 
+// Task midframewrite-oam: whether OAM entry attr0-2 `e` can draw on a line of [lo, hi), by GPU.cpp's
+// sprite pass test ((line - Y) & 255 < height, doubled for double-size rot/scale; X ignored).
+static bool gxDsLzObjRowsIn(const u8 *e, int lo, int hi)
+{
+	const u16 a0 = T1ReadWord((u8 *)e, 0), a1 = T1ReadWord((u8 *)e, 2);
+	const int rs = (a0 >> 8) & 3;
+	if (rs == 2) return false;          // disabled
+	const size &ss = sprSizeTab[(a1 >> 14) & 3][(a0 >> 14) & 3];
+	const int h = rs == 3 ? ss.y * 2 : ss.y, y = a0 & 0xFF;
+	for (int l = lo; l < hi; ++l)
+		if (((l - y) & 255) < h) return true;
+	return false;
+}
+
+// Logs the OAM half's changes since the last hook (s_lzSnap[1] holds the old values) as events at
+// line s_lzSeen. false = not loggable (an affine parameter changed, or the log is full).
+static bool gxDsLzOamLog()
+{
+	const u8 *a = s_lzSnap[1], *b = gxDsLzSnapBase(1);
+	int n = s_lzOamEvN;
+	for (int i = 0; i < 128; ++i) {
+		const u8 *o = a + i * 8, *c = b + i * 8;
+		if (memcmp(o, c, 8) == 0) continue;
+		if (o[6] != c[6] || o[7] != c[7] || n >= kLzMaxOamEvs) return false;
+		GxDsLzOamEv &ev = s_lzOamEv[n++];
+		ev.line = (u8)s_lzSeen; ev.idx = (u8)i;
+		memcpy(ev.old, o, 6); memcpy(ev.nu, c, 6);
+	}
+#ifdef DSLZ_STATS
+	s_lzStOamEv += (u32)(n - s_lzOamEvN);
+#endif
+	s_lzOamEvN = n;
+	return true;
+}
+
+// gxDsLzSnapChanged, with a loggable OAM change consumed as events (no bail).
+static u8 gxDsLzSnapCheck()
+{
+	u8 m = gxDsLzSnapChanged();
+	if ((m & 2) && gxDsLzOamLog()) {
+		s_lzSnapPend &= (u8)~2u;
+		m &= (u8)~2u;
+	}
+	return m;
+}
+
+// Flush helpers: put the logged entries back to their values at line `from` (returns the first
+// event that line does not see yet), then step them forward as lines render.
+static int gxDsLzOamRewind(int from)
+{
+	u8 *oam = gxDsLzSnapBase(1);
+	int k = s_lzOamEvN;
+	while (k > 0 && s_lzOamEv[k - 1].line > from) {
+		--k;
+		memcpy(oam + s_lzOamEv[k].idx * 8, s_lzOamEv[k].old, 6);
+	}
+	return k;
+}
+static inline void gxDsLzOamStep(int &k, int y)
+{
+	u8 *oam = gxDsLzSnapBase(1);
+	for (; k < s_lzOamEvN && s_lzOamEv[k].line <= y; ++k)
+		memcpy(oam + s_lzOamEv[k].idx * 8, s_lzOamEv[k].nu, 6);
+}
+
+// Frame end: picks each logged entry's GX value (see GxDsLzOamEv) and swaps the picks into OAM for
+// the GX pass (gxDsLzOamUnpick puts the live values back). No pick for an entry = bail.
+static void gxDsLzOamPick()
+{
+	s_lzOamPickN = 0;
+	if (!s_lzOamEvN || s_lzDataHit) return;
+	u8 *oam = gxDsLzSnapBase(1);
+	u8 pv[kLzMaxOamEvs][6];
+	for (int e = 0; e < s_lzOamEvN; ++e) {
+		const int idx = s_lzOamEv[e].idx;
+		bool dup = false;
+		for (int k = 0; k < e && !dup; ++k) dup = s_lzOamEv[k].idx == idx;
+		if (dup) continue;
+		u8 *live = oam + idx * 8;
+		// the values this entry held, v_m over lines [lo, hi): each event's `old`, then the live one
+		const u8 *pick = NULL;
+		for (int pass = 0; pass < 2; ++pass) {
+			int lo = 0;
+			for (int k = e; k <= s_lzOamEvN; ++k) {
+				if (k < s_lzOamEvN && s_lzOamEv[k].idx != idx) continue;
+				const u8 *v = k < s_lzOamEvN ? s_lzOamEv[k].old : live;
+				const int hi = k < s_lzOamEvN ? s_lzOamEv[k].line : kDsBScreenH;
+				if (pass == 0) {
+					if (gxDsLzObjRowsIn(v, lo, hi)) { pick = v; break; }
+				} else if (memcmp(v, pick, 6) != 0 && (gxDsLzObjRowsIn(v, lo, hi) || gxDsLzObjRowsIn(pick, lo, hi))) {
+					s_lzDataHit = true;   // two different values drawn: the CPU result
+					s_lzOamPickN = 0;
+					return;
+				}
+				lo = hi;
+			}
+			if (!pick) break;
+		}
+		u8 *dst = pv[s_lzOamPickN];
+		if (pick) {
+			if (memcmp(pick, live, 6) == 0) continue;
+			memcpy(dst, pick, 6);
+		} else {
+			// no value drew a line: a disabled entry (RotScale 2)
+			if (!gxDsLzObjRowsIn(live, 0, kDsBScreenH)) continue;
+			memcpy(dst, live, 6);
+			T1WriteWord(dst, 0, (u16)((T1ReadWord(dst, 0) & ~0x0300u) | 0x0200u));
+		}
+		s_lzOamPickIdx[s_lzOamPickN++] = (u8)idx;
+	}
+#ifndef DSLZ_MUTATE_OAMPICK   // mutation: the GX pass draws the live (frame-final) entries (LEGO frames must differ)
+	for (int k = 0; k < s_lzOamPickN; ++k) {
+		u8 *live = oam + s_lzOamPickIdx[k] * 8;
+		memcpy(s_lzOamSave[k], live, 6);
+		memcpy(live, pv[k], 6);
+	}
+#else
+	s_lzOamPickN = 0;
+#endif
+#ifdef DSLZ_STATS
+	if (s_lzOamPickN) ++s_lzStOamPick;
+#endif
+}
+static void gxDsLzOamUnpick()
+{
+	u8 *oam = gxDsLzSnapBase(1);
+	for (int k = 0; k < s_lzOamPickN; ++k)
+		memcpy(oam + s_lzOamPickIdx[k] * 8, s_lzOamSave[k], 6);
+	s_lzOamPickN = 0;
+}
+
 // Renders every pending line on the CPU, in order (exactly the GPU_RenderLine call the eager path
 // would have made at that line's hblank, with the state constant since then: see the header
 // comment on s_lzOn). `why`: 0 register write, 1 data write, 2 frame-end bail, 3 out-of-scope line.
@@ -1582,7 +1734,7 @@ static void gxDsLzFlush(int why)
 		return;
 	// Task midframewrite: a palette / OAM half that really changed since the last hook makes the frame
 	// bail, and the pending lines (all deferred before the write) render with its snapshot.
-	const u8 sw = s_lzSnapPend ? gxDsLzSnapChanged() : 0;
+	const u8 sw = s_lzSnapPend ? gxDsLzSnapCheck() : 0;
 	s_lzSnapPend = 0;
 	if (sw) s_lzDataHit = true;
 	if (s_lzSeen <= s_lzRendered)
@@ -1593,6 +1745,7 @@ static void gxDsLzFlush(int why)
 		return;
 	s_lzFlushing = true;
 	if (sw) gxDsLzSnapSwap(sw);
+	int ek = s_lzOamEvN ? gxDsLzOamRewind(s_lzRendered) : 0;   // task midframewrite-oam
 	{
 		PZ_SCOPE(PZ_GPU_2D);
 		PZ_SUB_SCOPE(GXDS_CORE == 0 ? PZ_2DA_CPU : PZ_2DB_CPU);
@@ -1604,6 +1757,7 @@ static void gxDsLzFlush(int why)
 		(void)why; (void)n;
 		if (s_lzEntN == 0) {
 			while (s_lzRendered < s_lzSeen) {
+				gxDsLzOamStep(ek, s_lzRendered);
 				GPU_RenderLine(&GXDS_SCREEN, (u16)s_lzRendered, false);
 				++s_lzRendered;
 			}
@@ -1635,6 +1789,7 @@ static void gxDsLzFlush(int why)
 #endif
 					applied = si;
 				}
+				gxDsLzOamStep(ek, s_lzRendered);
 				GPU_RenderLine(&GXDS_SCREEN, (u16)s_lzRendered, false);
 				++s_lzRendered;
 			}
@@ -1646,6 +1801,7 @@ static void gxDsLzFlush(int why)
 			s_lzSegN = 0; s_lzEntN = 0;
 		}
 	}
+	gxDsLzOamStep(ek, kDsBScreenH);
 	if (sw) gxDsLzSnapSwap(sw);
 	s_lzSegReloadPend = 0; s_lzAffReloadHook = 0;   // nothing pending: the hook reads the live latch
 	s_lzFullPend = s_lzSkipPend = s_lzLastSkip = false;
@@ -1799,7 +1955,7 @@ bool GXDS_API(LazyPending)()
 static void gxDsLzReset()
 {
 	s_lzOn = false; s_lzRendered = 0; s_lzSeen = 0; s_lzFlushing = false; s_lzDataHit = false; s_lzSegN = 0; s_lzEntN = 0;
-	s_lzSnapPend = 0;
+	s_lzSnapPend = 0; s_lzOamEvN = 0;
 	s_lzSegReloadPend = 0; s_lzAffReloadHook = 0;
 	s_lzFullPend = s_lzSkipPend = s_lzLastSkip = false;
 	g_gxDsLazyPend &= ~(1u << GXDS_CORE);
@@ -1841,7 +1997,7 @@ bool GXDS_API(Scanline)(int line)
 #endif
 #if GXDS_LAZY_COMPILED
 	// Task midframewrite: palette / OAM writes since the last hook that changed the data (else nothing to do).
-	if (s_lzSnapPend && gxDsLzSnapChanged())
+	if (s_lzSnapPend && gxDsLzSnapCheck())
 		gxDsLzFlush(1);
 #endif
 	if (line == 0)
@@ -7500,7 +7656,7 @@ static void gxDsACaptureDiscarded()
 bool GXDS_API(RenderFrame)()
 {
 #if GXDS_LAZY_COMPILED
-	if (s_lzSnapPend && gxDsLzSnapChanged())
+	if (s_lzSnapPend && gxDsLzSnapCheck())
 		gxDsLzFlush(1);
 #ifdef DSB_ABCMP
 	// The in-process A/B compare needs the CPU compositor's result in GPU_screen before the GX pass
@@ -7509,7 +7665,9 @@ bool GXDS_API(RenderFrame)()
 	// forced-lazy replay build (see DSLZ_FORCE_LAZY) validates the deferral itself.
 	gxDsLzFlush(2);
 #endif
+	gxDsLzOamPick();
 	const bool handled = gxDsBRenderFrameImpl();
+	gxDsLzOamUnpick();
 #if GXDS_CORE == 0
 	if (handled) gxDsACaptureDiscarded();
 #endif
@@ -7518,11 +7676,11 @@ bool GXDS_API(RenderFrame)()
 	++s_lzStFrames;
 	if ((s_lzStFrames % 30) == 0) {
 #ifdef HARNESS_PROFILE_SINK
-		harness_profile_emitf(GXDS_TAG "lz n=%u defer=%u eager=%u disc=%u flushreg=%u flushdata=%u flushbail=%u flushoos=%u barrio=%u barrdata=%u databail=%u regseg=%u snap=%u snapsame=%u",
+		harness_profile_emitf(GXDS_TAG "lz n=%u defer=%u eager=%u disc=%u flushreg=%u flushdata=%u flushbail=%u flushoos=%u barrio=%u barrdata=%u databail=%u regseg=%u snap=%u snapsame=%u oamev=%u oampick=%u",
 		                      (unsigned)s_lzStFrames, (unsigned)s_lzStDeferredLines, (unsigned)s_lzStEagerLines, (unsigned)s_lzStDiscardFrames,
 		                      (unsigned)s_lzStFlushRegLines, (unsigned)s_lzStFlushDataLines, (unsigned)s_lzStFlushBailLines, (unsigned)s_lzStFlushOosLines,
 		                      (unsigned)s_lzStBarrierIo, (unsigned)s_lzStBarrierData, (unsigned)s_lzStDataBail, (unsigned)s_lzStRegSeg,
-		                      (unsigned)s_lzStSnap, (unsigned)s_lzStSnapSame);
+		                      (unsigned)s_lzStSnap, (unsigned)s_lzStSnapSame, (unsigned)s_lzStOamEv, (unsigned)s_lzStOamPick);
 		// Task 2d-bails-2: top register-barrier offsets (offset:barriers/lines) and segment-cap hits.
 		char buf[160]; int len = 0;
 		u8 used[0x80] = {0};
