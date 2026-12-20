@@ -430,9 +430,10 @@
        the `blend1`/`currBgNum` leftovers the CPU's stale-state windowed
        backdrop path reads on the next CPU frame, disp FIFO reset,
        currLine). Lines the CPU pass cannot be skipped for stay eager: MOSAIC
-       register != 0 (per-pixel state carried across lines and frames) and a
-       saturated MASTER_BRIGHT (GPU_RenderLine skips the render, and its
-       parms advance). Engine A / B are independent (their own pending sets
+       register != 0 (per-pixel state carried across lines and frames). A
+       saturated MASTER_BRIGHT line is deferred too (task mbsat: its discard
+       replays no layer pass; an all-saturated frame is drawn as constant
+       lines, gxDsBSatFrame). Engine A / B are independent (their own pending sets
        and visibility maps). Measured on SM64DS: zero barriers per frame,
        so engaged frames cost no CPU compositor time at all. Test hooks: -DDS2D_NOLAZY (pre-13j
        eager behaviour), -DDSLZ_FORCE_LAZY (with -DDSA/DSB_FORCE_CPU: defer

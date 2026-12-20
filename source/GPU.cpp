@@ -2920,7 +2920,7 @@ u8 *GPU_DispCaptureLineDst(u16 l)
 	return dst;
 }
 
-void GPU_DiscardDeferredLines(NDS_Screen * screen, int first, int last)
+void GPU_DiscardDeferredLines(NDS_Screen * screen, int first, int last, bool layerPass)
 {
 	if (last < first)
 		return;
@@ -2932,6 +2932,9 @@ void GPU_DiscardDeferredLines(NDS_Screen * screen, int first, int last)
 		gpu->refreshAffineStartRegs(-1,-1);
 
 	gpu->currLine = (u16)last;
+	//only saturated MASTER_BRIGHT lines (no layer pass, see GPU_RenderLine): nothing else to replay
+	if (!layerPass)
+		return;
 	gpu->currentFadeInColors = &fadeInColors[gpu->BLDY_EVY][0];
 	gpu->currentFadeOutColors = &fadeOutColors[gpu->BLDY_EVY][0];
 	for(int j=0;j<8;j++)

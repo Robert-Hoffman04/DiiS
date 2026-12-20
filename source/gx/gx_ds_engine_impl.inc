@@ -91,6 +91,7 @@ static int s_abMn, s_abMp;
 static u16 s_abCpu[256 * 192];
 #endif
 static u32 s_dsbCapGx;   // Task gxfast-capture: frames whose capture ran on the GX composite (Engine A)
+static u32 s_dsbMbSat;   // Task mbsat: frames drawn as constant saturated-MASTER_BRIGHT lines (gxDsBSatFrame)
 static u16 s_dsbMosaicOr;      // task 44: OR of every MOSAIC value seen on a traced line (emitted as `mos=`)
 static char s_dsbNote[192];   // free-form detail for the last bail (blendunder: the layer/target sets)
 static u32 s_dsb3dOk = 0, s_dsb3dEnabled = 0;   // engaged frames drawing the 3D layer / frames with BG0_3D+BG0 enabled (any outcome)
@@ -261,6 +262,11 @@ static bool s_frameBaseBlocksKnown = false;
 #endif
 // Task 9: per-scanline MASTER_BRIGHT mode (0 none, 1 up, 2 down) and factor (0..16).
 static u8 s_mbMode[192], s_mbFac[192];
+// Task mbsat: lines [0, s_mbSatN) of this frame had a saturated MASTER_BRIGHT, on the screen
+// offset line 0 had (s_mbSatOff), with the screen shown and (Engine A) no capture enabled; a
+// frame where it reaches 192 is drawn as constant lines (gxDsBSatFrame).
+static int s_mbSatN = 0;
+static u16 s_mbSatOff = 0;
 // Task winfade: per scanline, the `blend1` GPU.cpp's WINDOWED backdrop path tests at that line
 // (stale state, see gxDsBLineEndBlend1), and the running value the next line will see.
 static u8 s_bdB1[192];
@@ -288,13 +294,20 @@ static bool s_b1Run = false;
 // few persistent side effects a CPU line pass has (GPU_DiscardDeferredLines: affine reference
 // point latch/advance, `blend1` leftover, disp FIFO reset, currLine).
 // Lines that cannot be deferred exactly (MOSAIC register != 0: it carries per-pixel state across
-// lines/frames; MASTER_BRIGHT saturated: GPU_RenderLine skips the render and its parms advance)
-// are rendered eagerly, in order, after flushing whatever is pending.
+// lines/frames) are rendered eagerly, in order, after flushing whatever is pending.
+// Task mbsat: a saturated MASTER_BRIGHT line whose GPU_RenderLine skips the layer pass (all but
+// Engine A's lines 0 / 191 and capture lines: a "skip line") is deferred too, even once the
+// frame is out of scope (as long as no layer-pass line is pending): it has no side effect but
+// currLine, so it neither advances s_lzAffRun nor counts for GPU_DiscardDeferredLines' layer
+// replay (s_lzFullPend / s_lzSkipPend say which kinds the pending range holds).
 static bool s_lzOn = false;       // this frame defers its CPU lines
 static int s_lzRendered = 0;      // lines [0, s_lzRendered) are CPU-rendered (eager or flushed) this frame
 static int s_lzSeen = 0;          // lines [0, s_lzSeen) have passed the hook; pending = [s_lzRendered, s_lzSeen)
 static bool s_lzFlushing = false; // re-entrancy guard (a flushed line's capture write hits the barrier again)
 static bool s_lzDataHit = false;  // a data write (VRAM/palette/OAM) hit this engine's read set during the frame
+static bool s_lzFullPend = false; // task mbsat: a pending line runs the layer pass
+static bool s_lzSkipPend = false; // ... a pending line is a saturated-MASTER_BRIGHT skip line
+static bool s_lzLastSkip = false; // ... the last deferred line was one
 // Task midframewrite: a palette / OAM write does not flush when it lands. The first one since the
 // last line hook saves this engine's 1 KB half of that region (the data every pending line was
 // deferred with) and later writes before the next hook land freely. At the next hook (or any flush
@@ -1372,6 +1385,10 @@ static void gxDsBScanlineTrace(int line)
 		const int m = gpu->MasterBrightMode;
 		s_mbMode[line] = (u8)((m == 1 || m == 2) ? m : 0);
 		s_mbFac[line] = (u8)((m == 1 || m == 2) ? f : 0);
+		if (line == 0) { s_mbSatN = 0; s_mbSatOff = GXDS_SCREEN.offset; }
+		if (s_mbSatN == line && f == 16 && (m == 1 || m == 2) && GXDS_SCREEN.offset == s_mbSatOff &&
+		    CommonSettings.showGpu.screens[GXDS_CORE] && !(GXDS_CORE == 0 && gpu->dispCapCnt.enabled))
+			++s_mbSatN;
 	}
 
 	// Task winfade: GPU_RenderLine_layer fills a windowed backdrop BEFORE its layer loop, so the
@@ -1572,6 +1589,10 @@ static void gxDsLzFlush(int why)
 	if (sw) s_lzDataHit = true;
 	if (s_lzSeen <= s_lzRendered)
 		return;
+	// Task mbsat: skip lines read no VRAM / palette / OAM (only MASTER_BRIGHT, DISPCAPCNT, the screen
+	// offset: register barriers), so a data write leaves them pending.
+	if (why == 1 && !s_lzFullPend)
+		return;
 	s_lzFlushing = true;
 	if (sw) gxDsLzSnapSwap(sw);
 	{
@@ -1629,6 +1650,7 @@ static void gxDsLzFlush(int why)
 	}
 	if (sw) gxDsLzSnapSwap(sw);
 	s_lzSegReloadPend = 0; s_lzAffReloadHook = 0;   // nothing pending: the hook reads the live latch
+	s_lzFullPend = s_lzSkipPend = s_lzLastSkip = false;
 	g_gxDsLazyPend &= ~(1u << GXDS_CORE);
 	s_lzFlushing = false;
 }
@@ -1689,6 +1711,11 @@ bool GXDS_API(LazySegWrite)(u32 reload, bool scroll)
 #if GXDS_LAZY_COMPILED && !defined(DSLZ_MUTATE_NOBARRIER)
 	if (s_lzFlushing || s_lzSeen <= s_lzRendered)
 		return false;                                  // nothing pending: the barrier is a no-op anyway
+	// Task mbsat: GPU_DiscardDeferredLines replays the layer pass leftovers (blend1, currBgNum) from
+	// the frame-final state, which is that of the last layer-pass line only if nothing is absorbed
+	// after it while skip lines follow it.
+	if (s_lzFullPend && s_lzLastSkip)
+		return false;
 	if (s_lzEntN > 0 && s_lzEnt[s_lzEntN - 1].line == s_lzSeen) {
 		GxDsLzSegEnt &e = s_lzEnt[s_lzEntN - 1];
 		if (!scroll && e.full < 0) {
@@ -1776,6 +1803,7 @@ static void gxDsLzReset()
 	s_lzOn = false; s_lzRendered = 0; s_lzSeen = 0; s_lzFlushing = false; s_lzDataHit = false; s_lzSegN = 0; s_lzEntN = 0;
 	s_lzSnapPend = 0;
 	s_lzSegReloadPend = 0; s_lzAffReloadHook = 0;
+	s_lzFullPend = s_lzSkipPend = s_lzLastSkip = false;
 	g_gxDsLazyPend &= ~(1u << GXDS_CORE);
 	g_gxDsLazyOn &= ~(1u << GXDS_CORE);
 }
@@ -1792,8 +1820,10 @@ static void gxDsLzDiscard()
 #ifndef DSLZ_MUTATE_NODISCARD   // mutation check: skip the side-effect replay (lz_c24 must then differ)
 	BGxPARMS *pp[2] = { &GXDS_SCREEN.gpu->dispx_st->dispx_BG2PARMS, &GXDS_SCREEN.gpu->dispx_st->dispx_BG3PARMS };
 	const s32 live[2][2] = { { pp[0]->BGxX, pp[0]->BGxY }, { pp[1]->BGxX, pp[1]->BGxY } };
-	const bool segs = s_lzEntN > 0 || s_lzSegReloadPend != 0;
-	GPU_DiscardDeferredLines(&GXDS_SCREEN, s_lzRendered, s_lzSeen - 1);
+	// Task mbsat: skip lines do not advance the latch (s_lzAffRun follows them); a range of skip lines
+	// only leaves the live latch (re-latched at line 0), whatever was absorbed.
+	const bool segs = s_lzFullPend && (s_lzEntN > 0 || s_lzSegReloadPend != 0 || s_lzSkipPend);
+	GPU_DiscardDeferredLines(&GXDS_SCREEN, s_lzRendered, s_lzSeen - 1, s_lzFullPend);
 	if (segs) {
 		// Task 2d-bails-2: the latch the eager pass would have left (a reload after the last line wins).
 		for (int w = 0; w < 2; ++w) {
@@ -1833,21 +1863,31 @@ bool GXDS_API(Scanline)(int line)
 		g_gxDsLazyOn &= ~(1u << GXDS_CORE);
 	}
 	bool defer = s_lzOn && s_frameSawLine0;
+	// Task mbsat: GPU_RenderLine's saturated MASTER_BRIGHT shortcut (no layer pass, a white / black fill).
+	bool mbSkip = false;
+	if (defer) {
+		const GPU *gpu = GXDS_SCREEN.gpu;
+		mbSkip = gpu->MasterBrightFactor >= 16 && (gpu->MasterBrightMode == 1 || gpu->MasterBrightMode == 2) &&
+		         !(GXDS_CORE == 0 && (gpu->dispCapCnt.enabled || line == 0 || line == 191));
+	}
 #ifndef DSLZ_MUTATE_IGNOREOOS
-	if (s_frameOutOfScope)
-		defer = false;   // GX cannot handle this frame any more: the rest is CPU work, done now
+	// GX cannot handle this frame any more: the rest is CPU work, done now -- except skip lines, which
+	// an all-saturated frame (gxDsBSatFrame) still replaces.
+	if (s_frameOutOfScope && !(mbSkip && !s_lzFullPend))
+		defer = false;
 #endif
 	if (defer) {
 		GPU *gpu = GXDS_SCREEN.gpu;
 		// Lines whose CPU pass has state that outlives it and cannot be replayed cheaply stay eager.
 		const u16 mosaic = T1ReadWord((u8 *)&gpu->dispx_st->dispx_MISC.MOSAIC, 0);
-		const bool brightSat = gpu->MasterBrightFactor >= 16 && (gpu->MasterBrightMode == 1 || gpu->MasterBrightMode == 2);
-		if (mosaic != 0 || brightSat)
+		if (mosaic != 0)
 			defer = false;
 	}
 	if (defer) {
 		++s_lzSeen;
-		gxDsLzAffAdvance(GXDS_SCREEN.gpu);
+		s_lzLastSkip = mbSkip;
+		if (mbSkip) s_lzSkipPend = true;
+		else { s_lzFullPend = true; gxDsLzAffAdvance(GXDS_SCREEN.gpu); }
 		g_gxDsLazyPend |= (1u << GXDS_CORE);
 #ifdef DSLZ_STATS
 		++s_lzStDeferredLines;
@@ -6368,6 +6408,79 @@ bool gxDsEngineA3dReadback(bool *lazy)
 }
 #endif
 
+// Task mbsat: every line of the frame had a saturated MASTER_BRIGHT (brighten / darken, factor >= 16;
+// s_mbSatN). GPU_RenderLine writes such a line as pure white / black whatever the layers, display
+// mode, forced blank, windows or 3D say (Engine A's lines 0 / 191 run the layer pass first, then the
+// same fill), so the frame is that constant per line: no bail check, bake, 3D layer or composite is
+// needed. One vertex-colour quad per run of equal lines, then the composite's copy and direct
+// present. Not with a display capture armed (it reads the composite before MASTER_BRIGHT). Exact in
+// every mode: the copy of 255 / 0 is 0x7FFF / 0 as GPU_RenderLine_MasterBrightness writes them.
+static bool gxDsBSatFrame()
+{
+	if (!GXDS_SCREEN.gpu || GXDS_SCREEN.offset != s_mbSatOff)
+		return false;
+#if GXDS_CORE == 0
+	s_capReady = false;
+	s_capCopySlot = -1;
+	if (GXDS_SCREEN.gpu->dispCapCnt.enabled || (GXDS_SCREEN.gpu->dispCapCnt.val & 0x80000000u))
+		return false;
+#endif
+	if (!GXDS_API(RenderInit)() || vidmutex == LWP_MUTEX_NULL)
+		return false;
+	{ PZ_SUB_SCOPE(PZ_VIDLOCK); LWP_MutexLock(vidmutex); }
+#if GXDS_CORE == 0
+	s_inVidLock = true;
+#endif
+	gxDsBSetup2DState();
+	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
+	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
+	GX_ClearVtxDesc();
+	GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
+	GX_SetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+	GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+	GX_SetNumTexGens(0);
+	GX_SetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);
+	GX_SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORDNULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+	GX_SetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
+	GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+	for (int y0 = 0; y0 < kDsBScreenH; ) {
+		int y1 = y0 + 1;
+		while (y1 < kDsBScreenH && s_mbMode[y1] == s_mbMode[y0]) ++y1;
+		const u8 v = (s_mbMode[y0] == 1) ? 255 : 0;
+		GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
+			GX_Position2f32(0, (f32)y0);                    GX_Color4u8(v, v, v, 255);
+			GX_Position2f32((f32)kDsBScreenW, (f32)y0);     GX_Color4u8(v, v, v, 255);
+			GX_Position2f32((f32)kDsBScreenW, (f32)y1);     GX_Color4u8(v, v, v, 255);
+			GX_Position2f32(0, (f32)y1);                    GX_Color4u8(v, v, v, 255);
+		GX_End();
+		y0 = y1;
+	}
+	s_tevK = -2;   // stage 0 wiring left non-standard -- force a resync next use
+	// The composite's copy (see the end of gxDsBRenderFrameImpl).
+	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
+	GX_SetTexCopySrc(0, 0, kDsBScreenW, kDsBScreenH);
+	GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
+	PZ_SUB_SCOPE(PZ_EFB_COPY);
+	const int slot = GXDS_SCREEN.offset ? 1 : 0;
+	if ((s_copyBackBuf == g_gxDsPresentBound[0] || s_copyBackBuf == g_gxDsPresentBound[1]) && s_copyBackBufs[1]) {
+		void *other = (s_copyBackBuf == s_copyBackBufs[0]) ? s_copyBackBufs[1] : s_copyBackBufs[0];
+		if (other != g_gxDsPresentBound[0] && other != g_gxDsPresentBound[1])
+			s_copyBackBuf = other;
+	}
+	gxDsPresentReleaseBuffer(s_copyBackBuf, slot);
+	GX_CopyTex(s_copyBackBuf, GX_TRUE);
+	GX_PixModeSync();
+	GX_InvalidateTexAll();
+	s_fenceTok = gxFenceIssue();
+	GxRestorePresentState();
+#if GXDS_CORE == 0
+	s_inVidLock = false;
+#endif
+	LWP_MutexUnlock(vidmutex);
+	gxDsPresentSet(slot, s_copyBackBuf, s_fenceTok);
+	return true;
+}
+
 static bool gxDsBRenderFrameImpl()
 {
 	// Task gpu-overlap: last frame's draws of this engine may still be reading the textures the
@@ -6435,7 +6548,7 @@ static bool gxDsBRenderFrameImpl()
 					char h[192]; int hn = 0;
 					for (int i = 0; i < 24 && s_dsbWhyHist[i].why && hn < 150; ++i)
 						hn += snprintf(h + hn, sizeof(h) - hn, "%s=%u ", s_dsbWhyHist[i].why, (unsigned)s_dsbWhyHist[i].n);
-					harness_profile_emitf(GXDS_TAG "w n=%u capgx=%u mos=%04x %s", (unsigned)(s_dsbOk + s_dsbBail), (unsigned)s_dsbCapGx, (unsigned)s_dsbMosaicOr, h);
+					harness_profile_emitf(GXDS_TAG "w n=%u capgx=%u mbsat=%u mos=%04x %s", (unsigned)(s_dsbOk + s_dsbBail), (unsigned)s_dsbCapGx, (unsigned)s_dsbMbSat, (unsigned)s_dsbMosaicOr, h);
 #if GXDS_CORE == 0
 					{
 						const u32 *c = g_gxDsCapStat;   // task ph-capgpu
@@ -6484,6 +6597,17 @@ static bool gxDsBRenderFrameImpl()
 			}
 		}
 	} statsEmit = { &statsOk };
+#endif
+#ifndef DSB_ABCMP
+	// Task mbsat: before every bail check (dispmode, forceblank, midframewrite, bandoverflow, ...).
+	if (s_frameSawLine0 && s_mbSatN == kDsBScreenH && gxDsBSatFrame()) {
+#ifdef DSB_STATS
+		++s_dsbMbSat;
+		statsOk = true;
+		s_dsbFrMb = true;
+#endif
+		return true;
+	}
 #endif
 	if (!s_frameSawLine0 || s_frameOutOfScope)
 		return false;

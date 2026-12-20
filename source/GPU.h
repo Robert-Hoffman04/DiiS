@@ -846,8 +846,9 @@ void GPU_RenderLine(NDS_Screen * screen, u16 l, bool skip = false) ;
 // reference-point latch/advance, blend1/currBgNum leftovers, disp FIFO reset, currLine) so the
 // emulation state is identical to having rendered them. The state read is the current one, which
 // is the state those lines would have used (deferral is only legal across a stretch with no
-// register/VRAM/palette/OAM write, see gx_ds_engine_impl.inc).
-void GPU_DiscardDeferredLines(NDS_Screen * screen, int first, int last);
+// register/VRAM/palette/OAM write, see gx_ds_engine_impl.inc). layerPass = false: every line
+// took the saturated MASTER_BRIGHT shortcut (no layer pass), so only the line-0 latch and currLine.
+void GPU_DiscardDeferredLines(NDS_Screen * screen, int first, int last, bool layerPass = true);
 // Task gxfast-capture: the display-capture unit's work for Engine A line `l` (latch at line 0,
 // the capture write, the end-of-capture clear at line 191), as GPU_RenderLine would do it,
 // with `srcA` as the Source A screen line: 256 pixels before MASTER_BRIGHT, already in the
