@@ -30,6 +30,7 @@
 #include <wiiuse/wpad.h>
 #include <sys/dir.h>
 #include <ogc/lwp_watchdog.h>
+#include <ogc/machine/processor.h>   // _CPU_ISR_Disable/Restore (present handshake)
 #include <sys/param.h>
 #include "MMU.h"
 #include "NDSSystem.h"
@@ -278,8 +279,54 @@ static bool DsUseDirectTex[2] = { false, false };
 // found the hold set (a bound buffer refilled since Draw(); `wrong`: for the other screen),
 // and that were held (skipped) because of it.
 static u32 s_swPresents, s_swStale, s_swWrong, s_swHeld;
+#endif
+#if defined(DSP_SWAPLOG) || defined(DIIS_GXSTATS)
 #include "harness/harness_profile.h"
 #endif
+
+// Present handshake (open-items E.30). draw_thread used to redraw whatever Draw() last bound
+// once per vsync, on its own clock: the emulation's frame limiter (gettime, 59.83 Hz) and the
+// VI (59.94 / 50 Hz) drift against each other, so whenever Draw() landed near a retrace two
+// frames fell in one vsync interval (the first never scanned out) and none in the next (the
+// previous one shown twice). Now draw_thread renders each frame Draw() produces into the back
+// XFB as soon as that XFB is free, and the VI pre-retrace callback flips to it. The back XFB
+// stays reserved until a retrace takes it, and Draw()'s current bindings act as a third
+// buffer, so when the emulation keeps up every frame is scanned out for >= 1 vsync; when it
+// runs ahead (two Draw()s while a finished frame still waits for its retrace) the frame in
+// between is dropped whole, never torn; the emulation thread never waits for vsync.
+// No third XFB (675 KB, MEM1).
+static lwpq_t s_presentQueue = LWP_TQUEUE_NULL;   // draw_thread sleeps here; Draw() and the retrace wake it
+static volatile u32 s_presentSeq;      // frames produced (Draw()), written under vidmutex
+static volatile u32 s_presentRetraces; // retrace count (pre-retrace callback)
+static volatile int s_presentDispFb;   // XFB the VI scans out
+static volatile int s_presentReadyFb = -1;   // finished XFB waiting for the next retrace, -1 none
+static volatile bool s_presentReadyNew;      // ...and it holds a frame not scanned out before
+// Re-present with no new frame after this many retraces (emulation stalled or paused: cursor,
+// FPS overlay, layout change keep updating).
+#define PRESENT_IDLE_RETRACES 6
+#ifdef DIIS_GXSTATS
+// Debug counters, emitted by Draw() every 60 produced frames (gxstats "present" line): frames
+// produced, rendered to an XFB, scanned out (new frames latched), dropped (produced, never
+// rendered), retraces that repeated the shown XFB, idle refreshes, hold skips, retraces.
+static volatile u32 s_psRendered, s_psShown, s_psDropped, s_psRepeat, s_psRefresh, s_psHeld;
+#endif
+
+static void presentRetraceCb(u32)
+{
+	if (s_presentReadyFb >= 0) {
+		VIDEO_SetNextFramebuffer(xfb[s_presentReadyFb]);
+		VIDEO_Flush();   // applied by this same retrace handler, right after this callback
+		s_presentDispFb = s_presentReadyFb;
+		s_presentReadyFb = -1;
+#ifdef DIIS_GXSTATS
+		if (s_presentReadyNew) s_psShown++; else s_psRefresh++;
+	} else {
+		s_psRepeat++;
+#endif
+	}
+	s_presentRetraces++;
+	LWP_ThreadBroadcast(s_presentQueue);
+}
 
 #include "cursor_tex.h"   // Wii pointer + shadow (res/Wii_homebrew_cursors)
 static int drawcursor = 1;
@@ -973,7 +1020,31 @@ static void Draw(void) {
 		GX_InvalidateTexAll();
 	} // PZ_DRAW_CONVERT
 
+	s_presentSeq = s_presentSeq + 1;   // a new frame for draw_thread (handshake above)
 	LWP_MutexUnlock(vidmutex);
+	if (s_presentQueue != LWP_TQUEUE_NULL)
+		LWP_ThreadSignal(s_presentQueue);
+
+#ifdef DIIS_GXSTATS
+	{
+		static u64 s_psT0;
+		static u32 s_psRetr0;
+		if (s_presentSeq % 60 == 0) {
+			const u64 now = gettime();
+			u32 level;
+			_CPU_ISR_Disable(level);
+			const u32 rd = s_psRendered, sh = s_psShown, dr = s_psDropped, rp = s_psRepeat,
+				rf = s_psRefresh, hd = s_psHeld, rt = s_presentRetraces;
+			s_psRendered = s_psShown = s_psDropped = s_psRepeat = s_psRefresh = s_psHeld = 0;
+			_CPU_ISR_Restore(level);
+			if (s_psT0)
+				harness_profile_emitf("present prod=60 rendered=%u shown=%u dropped=%u repeat=%u refresh=%u held=%u vsync=%u ms=%u",
+					rd, sh, dr, rp, rf, hd, rt - s_psRetr0, (unsigned)ticks_to_millisecs(now - s_psT0));
+			s_psT0 = now;
+			s_psRetr0 = rt;
+		}
+	}
+#endif
 
 	return;
 }
@@ -1062,8 +1133,19 @@ static void do_screen_layout()
 };
 
 static void *draw_thread(void*){
+	u32 lastSeq = s_presentSeq, lastRetrace = s_presentRetraces;
 
 	while(1){
+		// Present handshake: wait until the back XFB is free (the last finished one was taken by
+		// a retrace) and there is something to present.
+		{
+			u32 level;
+			_CPU_ISR_Disable(level);   // no lost wakeup (Draw() and the retrace callback signal)
+			while (!abort_thread && !(s_presentReadyFb < 0 && (s_presentSeq != lastSeq || change_screen_layout
+			                                                   || s_presentRetraces - lastRetrace >= PRESENT_IDLE_RETRACES)))
+				LWP_ThreadSleep(s_presentQueue);
+			_CPU_ISR_Restore(level);
+		}
 		if (abort_thread)
 			break;
 
@@ -1073,6 +1155,7 @@ static void *draw_thread(void*){
 		GXDBG_MAIN("draw_thread: waiting for vidmutex");
 		LWP_MutexLock(vidmutex);
 		GXDBG_MAIN("draw_thread: vidmutex acquired");
+		const u32 seq = s_presentSeq;   // the frame the current bindings hold
 
 		// Task ph-swapflicker (gx_ds_present.h): an engine has refilled a bound copy buffer with
 		// the next frame (maybe the other screen's content) and Draw() has not rebound yet.
@@ -1087,8 +1170,16 @@ static void *draw_thread(void*){
 #ifdef DSP_SWAPLOG
 			s_swHeld += 1;
 #endif
+#ifdef DIIS_GXSTATS
+			s_psHeld++;
+#endif
 			LWP_MutexUnlock(vidmutex);
-			VIDEO_WaitVSync();
+			// That frame is lost; wait for the Draw() that rebinds (or the idle refresh).
+#ifdef DIIS_GXSTATS
+			s_psDropped += seq - lastSeq;
+#endif
+			lastSeq = seq;
+			lastRetrace = s_presentRetraces;
 			continue;
 		}
 #endif
@@ -1219,7 +1310,9 @@ static void *draw_thread(void*){
 		// pass) for the whole GPU backlog. The FIFO runs the copy after the quads; a fence
 		// covers the CPU-side reuse (Draw() waits on g_gxFencePresent before rewriting the
 		// present textures) and the XFB flip waits for it below, outside the lock.
-		currfb ^= 1;
+		// The back XFB: free (s_presentReadyFb < 0, which only this thread sets), and the VI
+		// left it at the retrace that flipped to the other one.
+		currfb = s_presentDispFb ^ 1;
 
 		// The XFBs' edge columns (xfb.h) hold whatever the menu left there
 		// (black after its launch fade, not if it quit another way): the
@@ -1244,20 +1337,28 @@ static void *draw_thread(void*){
 		LWP_MutexUnlock(vidmutex);
 
 		gxFenceWaitSleep(presentTok);   // the XFB must be complete before VI scans it out
-		VIDEO_SetNextFramebuffer(xfb[currfb]);
-		VIDEO_Flush();
-		GXDBG_MAIN("draw_thread: VIDEO_Flush done");
-
-		VIDEO_WaitVSync();
-		GXDBG_MAIN("draw_thread: VIDEO_WaitVSync done, loop end");
+#ifdef DIIS_GXSTATS
+		if (seq != lastSeq) { s_psRendered++; s_psDropped += seq - lastSeq - 1; }
+#endif
+		s_presentReadyNew = seq != lastSeq;
+		lastSeq = seq;
+		lastRetrace = s_presentRetraces;
+		s_presentReadyFb = currfb;   // presentRetraceCb flips to it at the next retrace
+		GXDBG_MAIN("draw_thread: XFB ready, loop end");
 	}
 
 	return NULL;
 }
 
 void Execute() {
-	if(vidthread == LWP_THREAD_NULL)
+	if(vidthread == LWP_THREAD_NULL) {
+		if (s_presentQueue == LWP_TQUEUE_NULL)
+			LWP_InitQueue(&s_presentQueue);
+		s_presentDispFb = currfb;   // the menu's last flip (gui_draw.cpp) is on screen
+		s_presentReadyFb = -1;
+		VIDEO_SetPreRetraceCallback(presentRetraceCb);
 		LWP_CreateThread(&vidthread, draw_thread, NULL, NULL, 0, 67);
+	}
 
 #if defined(DIIS_HARNESS) && defined(HARNESS_BOOT)
 	// §3.4 multi-ROM playlist: advance after frames_per_rom or a host "next_rom",
@@ -1339,6 +1440,8 @@ void Execute() {
 	vidmutex = LWP_MUTEX_NULL;
 	LWP_JoinThread(vidthread, NULL);
 	vidthread = LWP_THREAD_NULL;
+	VIDEO_SetPreRetraceCallback(NULL);
+	currfb = s_presentDispFb;   // later flips (gui_draw.cpp) draw into the other one
 
 	NDS_DeInit();
 
