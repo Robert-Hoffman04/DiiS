@@ -3818,12 +3818,17 @@ void gxDs3dRenderAccurate()
 // between the vertices of a strip) has only its LAST matrix pair in mvMatrix/projMatrix,
 // so redrawing every objcoord through that snapshot puts the earlier vertices in the wrong
 // place (limbs drawn as scattered slivers). Their object positions are re-derived for the
-// snapshot from the clip coordinates the CPU computed: obj = (P*MV)^-1 * coord, divided by
-// its w. The snapshot's own vertices (the newest epoch) keep their objcoord exactly, so
+// snapshot from the clip coordinates the CPU computed. gxDs3dFastPoly only uses this with an
+// affine MV (else the polygon is drawn from clip space), so Q = P*MV maps (obj, 1) to the clip
+// coordinate exactly: obj solves the 4x3 system A obj = coord - q3 (A: Q's first three columns,
+// q3: its last), by the pseudo-inverse (A^T A)^-1 A^T. Q itself need not be invertible: HG's
+// W-buffered title scene uses a P whose depth row equals its w row (Task hg-hooh: inverting Q
+// failed there and the wing vertices kept the last bone's objcoord, drawn as long spikes).
+// The snapshot's own vertices (the newest epoch) keep their objcoord exactly, so
 // depth against neighbouring polygons on the same matrix is
 // bit-identical to the unmixed path. Returns false (use objcoord) for an unmixed polygon.
 static const float *s_mixInvKey = NULL;
-static double s_mixInv[16];
+static double s_mixInv[3][4], s_mixQ3[4];
 static bool s_mixInvOk = false;
 static bool gxDs3dMixedObj(const POLY &p, float out[4][3])
 {
@@ -3841,41 +3846,56 @@ static bool gxDs3dMixedObj(const POLY &p, float out[4][3])
 	}
 	if (!mixed) return false;
 	if (s_mixInvKey != p.mvMatrix) {
-		// Q = P * MV (column-major, vec' = Q * vec as MatrixMultVec4x4), then its inverse.
-		double a[4][8];
+		// Q = P * MV (column-major, vec' = Q * vec as MatrixMultVec4x4); A = Q[:, 0..2].
+		double q[4][4];
 		for (int r = 0; r < 4; ++r)
 			for (int c = 0; c < 4; ++c) {
-				double q = 0;
-				for (int k = 0; k < 4; ++k) q += (double)p.projMatrix[k * 4 + r] * (double)p.mvMatrix[c * 4 + k];
-				a[r][c] = q;
-				a[r][4 + c] = r == c;
+				double t = 0;
+				for (int k = 0; k < 4; ++k) t += (double)p.projMatrix[k * 4 + r] * (double)p.mvMatrix[c * 4 + k];
+				q[r][c] = t;
 			}
-		s_mixInvOk = true;
-		for (int c = 0; c < 4 && s_mixInvOk; ++c) {
+		// [A^T A | I] -> [I | (A^T A)^-1], partial pivoting
+		double a[3][6];
+		for (int r = 0; r < 3; ++r)
+			for (int c = 0; c < 3; ++c) {
+				double t = 0;
+				for (int k = 0; k < 4; ++k) t += q[k][r] * q[k][c];
+				a[r][c] = t;
+				a[r][3 + c] = r == c;
+			}
+		double scale = 0;
+		for (int r = 0; r < 3; ++r) scale = a[r][r] > scale ? a[r][r] : scale;
+		s_mixInvOk = scale > 0;
+		for (int c = 0; c < 3 && s_mixInvOk; ++c) {
 			int piv = c;
-			for (int r = c + 1; r < 4; ++r) if (fabs(a[r][c]) > fabs(a[piv][c])) piv = r;
-			if (fabs(a[piv][c]) < 1e-12) { s_mixInvOk = false; break; }
-			if (piv != c) for (int k = 0; k < 8; ++k) { const double t = a[c][k]; a[c][k] = a[piv][k]; a[piv][k] = t; }
+			for (int r = c + 1; r < 3; ++r) if (fabs(a[r][c]) > fabs(a[piv][c])) piv = r;
+			if (fabs(a[piv][c]) < 1e-12 * scale) { s_mixInvOk = false; break; }
+			if (piv != c) for (int k = 0; k < 6; ++k) { const double t = a[c][k]; a[c][k] = a[piv][k]; a[piv][k] = t; }
 			const double d = 1.0 / a[c][c];
-			for (int k = 0; k < 8; ++k) a[c][k] *= d;
-			for (int r = 0; r < 4; ++r) {
+			for (int k = 0; k < 6; ++k) a[c][k] *= d;
+			for (int r = 0; r < 3; ++r) {
 				if (r == c) continue;
 				const double f = a[r][c];
-				if (f != 0) for (int k = 0; k < 8; ++k) a[r][k] -= f * a[c][k];
+				if (f != 0) for (int k = 0; k < 6; ++k) a[r][k] -= f * a[c][k];
 			}
 		}
-		for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) s_mixInv[c * 4 + r] = a[r][4 + c];
+		for (int r = 0; r < 3; ++r)
+			for (int k = 0; k < 4; ++k) {
+				double t = 0;
+				for (int c = 0; c < 3; ++c) t += a[r][3 + c] * q[k][c];
+				s_mixInv[r][k] = t;
+			}
+		for (int k = 0; k < 4; ++k) s_mixQ3[k] = q[k][3];
 		s_mixInvKey = p.mvMatrix;
 	}
 	if (!s_mixInvOk) return false;
 	for (int j = 0; j < n; ++j) {
 		if (v[j]->mtxEpoch == eNew) { out[j][0] = v[j]->objcoord[0]; out[j][1] = v[j]->objcoord[1]; out[j][2] = v[j]->objcoord[2]; continue; }
 		const float *cc = v[j]->coord;
-		double h[4];
-		for (int r = 0; r < 4; ++r)
-			h[r] = s_mixInv[r] * cc[0] + s_mixInv[4 + r] * cc[1] + s_mixInv[8 + r] * cc[2] + s_mixInv[12 + r] * cc[3];
-		const double iw = h[3] != 0 ? 1.0 / h[3] : 0.0;
-		out[j][0] = (float)(h[0] * iw); out[j][1] = (float)(h[1] * iw); out[j][2] = (float)(h[2] * iw);
+		double b[4];
+		for (int k = 0; k < 4; ++k) b[k] = (double)cc[k] - s_mixQ3[k];
+		for (int r = 0; r < 3; ++r)
+			out[j][r] = (float)(s_mixInv[r][0] * b[0] + s_mixInv[r][1] * b[1] + s_mixInv[r][2] * b[2] + s_mixInv[r][3] * b[3]);
 	}
 	return true;
 }
