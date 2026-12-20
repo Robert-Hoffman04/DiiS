@@ -4148,7 +4148,8 @@ static void gxDsA3dEnsureAlphaTex()
 // item is drawn natively only when EVERY layer that could lie beneath it in this
 // region is a 2nd target (then "blend with dst" == the CPU's rule everywhere),
 // or NONE is (then the CPU never blends it and it is an ordinary draw). Mixed
-// cases bail the frame (queue item: dst-alpha mask via an RGBA6 EFB).
+// cases bail the frame (queue item: dst-alpha mask via an RGBA6 EFB), except a
+// BG at EVA 0 / EVB 16 over 2nd targets + the backdrop (sinkBg).
 struct GxDsBCfg { u8 mask; u8 effect; };            // window region: layers drawn, effect allowed
 struct GxDsBRun { s16 x0, x1; u8 cfg; };
 struct GxDsBSlab { s16 y0, y1; u8 nrun; GxDsBRun run[10]; };
@@ -4167,6 +4168,7 @@ struct GxDsBBandPlan {
 	                       // of the single-pass draw (see gxDsBBuildUnder3DMask / the bg==0+r.bg3d branch
 	                       // of gxDsBDrawBgLayer)
 	u8 blendLive[4];       // per cfg, slot-indexed (BG b -> bit b, OBJ tier p -> bit 4+p): items that really alpha-blend
+	u8 sinkBg[4];          // per cfg, bit b: BG b is drawn right after the backdrop instead of in its slot (EVA 0 / EVB 16 over a mixed set)
 	u8 tierHas, tierSemi;  // bit p: a sprite / a semi-transparent sprite of priority p touches this band
 	u8 tierOrd, tierBmpA;  // item 44: bit p: ... a non-bitmap sprite / a bitmap sprite with alpha 1..14
 	bool backdropFade;
@@ -4344,6 +4346,7 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 	p.fade3dCfg = 0;
 	p.mask3dCfg = 0;
 	p.blendLive[0] = p.blendLive[1] = p.blendLive[2] = p.blendLive[3] = 0;
+	p.sinkBg[0] = p.sinkBg[1] = p.sinkBg[2] = p.sinkBg[3] = 0;
 	p.tierHas = p.tierSemi = p.tierOrd = p.tierBmpA = 0;
 	for (int i = 0; i < s_objDrawCount; ++i) {
 		const GxDsBObjDraw &d = s_objDraws[i];
@@ -4471,6 +4474,18 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 					// GxFast keeps the characterized +-1 LSB.
 					if (r.bg3d && (under & p.t2 & 1) && !gxRenderModeIsFast()) { DSB_WHY("3dblend"); return false; }
 #endif
+					// EVA 0 / EVB 16 makes the blend `dst` exactly (GPU.cpp: min(31, (c0*0 + c1*16) >> 4)),
+					// so over a 2nd target the layer leaves the pixel as it was and elsewhere it is drawn
+					// plainly. With the backdrop the only non-2nd-target layer beneath, that is the layer
+					// drawn directly over the backdrop with everything beneath it drawn over it (HG's
+					// text boxes / menus fading in and out). Exact as long as nothing else blends in
+					// this region (checked below), no 3D layer is involved and it is the region's only
+					// sunk layer (a second one would be drawn over the first even where that is a 2nd target).
+					if ((under & ~p.t2) == 0x20 && p.eva == 0 && p.evb == 16 && !r.bg3d && !p.sinkBg[c]) {
+						p.sinkBg[c] |= (u8)(1 << bg);
+						under |= (u8)(1 << bg);
+						continue;
+					}
 					if (under & ~p.t2) {
 						DSB_WHY("blendunder");
 #ifdef DSB_STATS
@@ -4508,6 +4523,9 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 			}
 		}
 	}
+	// A sunk BG lies beneath every layer of its region, so any other blend there would see it.
+	for (int c = 0; c < 4; ++c)
+		if (p.sinkBg[c] && p.blendLive[c]) { DSB_WHY("blendunder"); return false; }
 	// Item 44: the two-pass 3D draw has no OBJ-window split (it uses the mask stage itself).
 	if (p.objWin && (p.mask3dCfg & 9)) { DSB_WHY("objwin3d"); return false; }
 	// Task gxfast-perf: EVA+EVB != 16 has no SRCALPHA/INVSRCALPHA form; GxFast draws it
@@ -4764,7 +4782,9 @@ static inline int gxDsBObjWinSplit(const GxDsBBandPlan &p, const GxDsBRun &ru, u
 	return 2;
 }
 
-static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBBandPlan &p, int y0, int y1)
+// `sunk`: draw only the regions where the plan sinks this BG to just above the backdrop (sinkBg),
+// else only the others.
+static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBBandPlan &p, int y0, int y1, bool sunk = false)
 {
 	for (int si = 0; si < p.nslab; ++si) {
 		const GxDsBSlab &sl = p.slab[si];
@@ -4777,6 +4797,7 @@ static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBB
 				const GxDsBCfg &cf = p.cfg[cv[v]];
 				key[v] = -1;
 				if (!((cf.mask >> bg) & 1)) continue;
+				if ((((p.sinkBg[cv[v]] >> bg) & 1) != 0) != sunk) continue;
 				bool fade, want;
 				gxDsBResolveFx(p, cf, bg, false, fade, want);
 				key[v] = (bg == 0 && r.bg3d) ? (((p.fade3dCfg >> cv[v]) & 1) | (((p.mask3dCfg >> cv[v]) & 1) << 1))
@@ -7076,6 +7097,10 @@ static bool gxDsBRenderFrameImpl()
 		// i = 3..0, and the sprite composite runs after the BG loop).
 		gxDsBDrawQuad(&s_backdropTexObj[b], 0, (f32)y0, (f32)kDsBScreenW, (f32)y1, 0, 0, 1, 1);
 		if (pl.backdropWinFade) { gxDsBDrawBackdropWinFade(b, pl); GX_SetScissor(0, y0, kDsBScreenW, y1 - y0); }
+		// A sunk BG (EVA 0 / EVB 16 over a mixed set, gxDsBPlanBand) goes directly over the backdrop.
+		if (const u8 sunk = (u8)(pl.sinkBg[0] | pl.sinkBg[1] | pl.sinkBg[2] | pl.sinkBg[3]))
+			for (int bg = 3; bg >= 0; --bg)
+				if (((sunk >> bg) & 1) && ((r.bgEnable >> bg) & 1)) gxDsBDrawBgLayer(b, bg, r, pl, y0, y1, true);
 
 		for (int prio = 3; prio >= 0; --prio) {
 			for (int bg = 3; bg >= 0; --bg) {
