@@ -1237,6 +1237,15 @@ static void *draw_thread(void*){
 			GX_End();
 		}
 
+		// DS screens: nearest sampling in the unscaled layouts, where the quads sit on whole pixels
+		// and map one texel to one pixel. GX's pixel centre is 7/12 of a pixel, not 1/2 (Dolphin
+		// models the same), so bilinear there mixed 1/12 of the texel to the right and 1/12 of the
+		// one below into every pixel (Dolphin XFB dump: 0.85 own + 0.07 right + 0.07 below): each
+		// 1-pixel edge got a ghost on its right / lower side (NSMB pipe rims, the goal flag looked
+		// ~1 px off). Nearest picks the right texel for any sample point within the texel. The
+		// stretched layouts keep bilinear (non-integer scale).
+		const u8 dsFilter = (scalex == 1.0f && scaley == 1.0f && rotate_angle == 0.0f) ? GX_NEAR : GX_LINEAR;
+
 		// TOP SCREEN
 		if (!gbaPresent && (screen_layout != SCREEN_SUB_NORMAL) && (screen_layout != SCREEN_SUB_STRETCH)){
 			GXDBG_MAIN("draw_thread: top screen quad start");
@@ -1245,7 +1254,9 @@ static void *draw_thread(void*){
 			// before draw_thread could observe it (Draw() runs on the
 			// emulation thread and always unlocks vidmutex before
 			// draw_thread's next lock can succeed) -- see Draw()'s comment.
-			GX_LoadTexObj(GbaUseDirectTopTex ? &GbaTopTex : DsUseDirectTex[0] ? &DsDirectTex[0] : &TopTex, GX_TEXMAP0);
+			GXTexObj tex = *(GbaUseDirectTopTex ? &GbaTopTex : DsUseDirectTex[0] ? &DsDirectTex[0] : &TopTex);
+			GX_InitTexObjFilterMode(&tex, dsFilter, dsFilter);
+			GX_LoadTexObj(&tex, GX_TEXMAP0);
 			GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 				GX_Position2f32(topX, topY);
 				GX_TexCoord2f32(0, 0);
@@ -1261,7 +1272,9 @@ static void *draw_thread(void*){
 		// BOTTOM SCREEN
 		if (!gbaPresent && screen_layout != SCREEN_MAIN_NORMAL && (screen_layout != SCREEN_MAIN_STRETCH)){
 			GXDBG_MAIN("draw_thread: bottom screen quad start");
-			GX_LoadTexObj(DsUseDirectTex[1] ? &DsDirectTex[1] : &BottomTex, GX_TEXMAP0);
+			GXTexObj tex = *(DsUseDirectTex[1] ? &DsDirectTex[1] : &BottomTex);
+			GX_InitTexObjFilterMode(&tex, dsFilter, dsFilter);
+			GX_LoadTexObj(&tex, GX_TEXMAP0);
 			GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 				GX_Position2f32(bottomX, bottomY);
 				GX_TexCoord2f32(0, 0);
