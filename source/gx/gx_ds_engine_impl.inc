@@ -41,9 +41,7 @@
 #include <stdio.h>
 #include <algorithm>
 #include <stddef.h>
-#if defined(DSB_STATS) || defined(DSLZ_STATS)
-#include "../harness/harness_profile.h"   // sets HARNESS_PROFILE_SINK when the lines go anywhere
-#endif
+#include "../harness/harness_profile.h"   // sets HARNESS_PROFILE_SINK when the lines go anywhere (no-op stubs otherwise)
 // -DDSB_STATS's per-band / per-frame debug dumps (planband, mask3d, transdbg, ...) are
 // harness investigation aids; the -DDIIS_GXSTATS hardware log keeps only the
 // periodic counter lines (Task hw-measure).
