@@ -1324,13 +1324,15 @@ static void *draw_thread(void*){
 		}
 
 		GX_SetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);   // GxRestorePresentState's; Z update on so this clear resets Z too
-		// GBA: no vertical (deflicker) filter on the display copy, which would blur the 2x rows in
-		// the interlaced modes; the DS copy keeps rmode's.
-		if (gbaPresent)
-			GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_FALSE, rmode->vfilter);
+		// No vertical (deflicker) filter on the display copy (DS and GBA): vf=GX_FALSE loads
+		// {0,0,21,22,21,0,0}, all taps on the row itself (taps 0-1 / 5-6 are the rows above /
+		// below), i.e. 1:1. The interlaced modes' rmode->vfilter {8,8,10,12,10,8,8} mixes 1/4 of
+		// each neighbouring row in, which smears the DS screens' 1-pixel edges over 3 rows (NSMB
+		// pipe rims, the goal flag) and the GBA's 2x rows. The progressive modes' rmode->vfilter
+		// is already the 1:1 one.
+		GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_FALSE, rmode->vfilter);
 		GX_CopyDisp(xfbCopyDst(currfb),GX_TRUE);
-		if (gbaPresent)
-			GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_TRUE, rmode->vfilter);
+		GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_TRUE, rmode->vfilter);
 		GXDBG_MAIN("draw_thread: GX_CopyDisp done");
 		const u16 presentTok = g_gxFencePresent = gxFenceIssue();
 
