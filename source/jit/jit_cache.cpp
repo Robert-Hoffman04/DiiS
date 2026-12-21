@@ -377,11 +377,17 @@ static u32* emitDynamicLinkerStub(u32*& emitPtr, BasicBlock* blockTable,
 #ifdef JIT_CODE_STATS
 void jitCodeStatsOnFlush(const JITCache* cache);   // jit_trace.cpp
 #endif
+#ifdef JIT_ILINE_STATS
+void jitIlineOnFlush(const JITCache* cache);       // jit_trace.cpp
+#endif
 
 void JITCache::flushCache() {
 	PROFILER_CACHE_FLUSH_START();
 #ifdef JIT_CODE_STATS
 	jitCodeStatsOnFlush(this);
+#endif
+#ifdef JIT_ILINE_STATS
+	jitIlineOnFlush(this);
 #endif
 	JIT_LOG_CACHE_FLUSH();
 
@@ -503,6 +509,7 @@ void JITCache::flushCache() {
 		linkerStubDynamicArmAddress =
 			emitDynamicLinkerStub(emitPtr, blockTable, maskBegin, linkerReturnAddress, /*expectThumb=*/false,
 			                      linkerStubDynamicArmR12Address);
+		jitEmitInterworkStubs(*this, emitPtr);
 
 		// Shared SMC-bail and quota-yield tails (see jit_cache.h), then the
 		// memory thunks.

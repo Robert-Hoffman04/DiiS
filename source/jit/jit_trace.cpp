@@ -431,6 +431,10 @@ static void jitCodeStatsDropRecord(const JITCache& cache);
 static void jitCodeStatsCommit(const JitTraceCtx& ctx, u32 emittedWords, u32 committedBytes);
 static void jitCodeStatsBudgetEnd(const JITCache& cache);
 #endif
+#ifdef JIT_ILINE_STATS
+#include "../harness/harness_profile.h"
+static JITBlockFunc jitIlineShadow(JITCache& cache, u32* code, u32 n);
+#endif
 
 // =========================================================================
 // JitTraceCtx helpers
@@ -1915,6 +1919,55 @@ void JitTraceCtx::emitDynamicExit(u8 pcReg, u32 metaCount, u32 termCycles, bool 
 #endif
 }
 
+// Shared interworking exits (JitInterwork, jit_cache.h). Each is the two-way
+// dispatch the sites used to inline: bit0 -> THUMB (& ~1), else ARM; CPSR.T
+// set / cleared when the mode changes; then the exit of that mode, as
+// emitDynamicExit() would have taken it from r12.
+void jitEmitInterworkStubs(JITCache& c, u32*& p)
+{
+	auto exitTo = [&](bool thumb) {
+#if JIT_ENABLE_DYNAMIC_CHAINING
+		u32* stub = thumb ? c.linkerStubDynamicThumbR12Address : c.linkerStubDynamicArmR12Address;
+		*p = PPC_B((s32)((u8*)stub - (u8*)p)); p++;
+#else
+		*p++ = PPC_ADDI(PPC_R29, PPC_R12, thumb ? 4 : 8);
+		*p++ = PPC_OR(PPC_R4, PPC_R12, PPC_R12);
+		*p = PPC_B((s32)((u8*)c.linkerReturnAddress - (u8*)p)); p++;
+#endif
+	};
+	for (int k = 0; k < JIW_N; k++) {
+		c.interworkStub[k] = p;
+		*p++ = PPC_RLWINM(PPC_R11, PPC_R12, 0, 31, 31);              // bit0 (mode select)
+		*p++ = PPC_CMPWI(0, PPC_R11, 0);
+		u32* toArm = p++;                                             // BEQ -> ARM target
+		*p++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 0, 30);               // & ~1
+		if (k != JIW_THUMB) {                                         // ARM -> THUMB: set CPSR.T (bit 5)
+			*p++ = PPC_LI(PPC_R10, 0x20);
+			*p++ = PPC_OR(PPC_REG_FLAGS, PPC_REG_FLAGS, PPC_R10);
+		}
+		exitTo(true);
+		*toArm = PPC_BEQ((u32)((p - toArm) * 4));
+		*p++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 0, k == JIW_ARM_LDR ? 30 : 29);
+		if (k == JIW_THUMB) {                                         // THUMB -> ARM: clear CPSR.T
+			*p++ = PPC_LI(PPC_R10, 0x20);
+			*p++ = PPC_ANDC(PPC_REG_FLAGS, PPC_REG_FLAGS, PPC_R10);
+		}
+		exitTo(false);
+	}
+}
+
+void JitTraceCtx::emitInterworkExit(int kind, u32 metaCount, u32 termCycles)
+{
+	JIT_STAT_SCOPE(*this, JCS_EXIT, false);
+	emitAddCycles(cyclesAccum + termCycles);
+	emitResultMetadata(metaCount, 0);
+	*emitPtr = PPC_B((s32)((u8*)cache.interworkStub[kind] - (u8*)emitPtr)); emitPtr++;
+	// The inline form's compile-time flag bookkeeping (emits nothing).
+	ensureFlagsLoaded();
+	flagsDirty = true;
+	flushDirtyFlags();
+}
+
 void JitTraceCtx::emitInterpreterBail(u32 metaCount)
 {
 	JIT_STAT_SCOPE(*this, JCS_EXIT, false);
@@ -2813,7 +2866,11 @@ BasicBlock* jitCompileTrace(u32 startPC, JITCache& cache, const JitCpuProfile& c
 	jitCheckCanaries();
 #endif
 
+#ifdef JIT_ILINE_STATS
+	return cache.registerBlock(startPC, ctx.instrCount, jitIlineShadow(cache, ctx.blockStart, emittedWords), thumb);
+#else
 	return cache.registerBlock(startPC, ctx.instrCount, (JITBlockFunc)ctx.blockStart, thumb);
+#endif
 }
 
 // =========================================================================
@@ -2977,5 +3034,142 @@ void jitCodeStatsTick(u32 frame)
 	if (f) fclose(f);
 }
 #endif // JIT_CODE_STATS
+
+// =========================================================================
+// -DJIT_ILINE_STATS: executed 32-byte I-line footprint (Dolphin-only diagnostic)
+// =========================================================================
+// Dolphin models no I-cache, so the footprint is counted in software. Every
+// compiled block runs from a probed copy ("shadow") instead of its arena
+// code: an 8-word probe precedes each word that starts a 32-byte line of the
+// ORIGINAL arena layout and each in-block branch target, and counts an entry
+// into that original line in a per-frame map (it spills r12/r11 to 4/108(r1),
+// so not with JIT_DIFFERENTIAL_TESTING, whose store journal uses 108).
+// Relative branches are re-aimed (in-block ones at the target's probe), the
+// data word after `bl linkerStub` is copied unprobed and the quota guard pair
+// stays first. Reported per 60 frames as PKT_PROFILE "ILINE": lines/f =
+// distinct arena lines the compiled code fetched (in the layout a normal build
+// runs), entries/f = line entries (sequential crossings + branches into a
+// line). Shared stubs and thunks are not counted. Needs -DJIT_ARENA_HEAP so
+// the MEM2 shadow is within `b` range of the arena.
+#ifdef JIT_ILINE_STATS
+namespace {
+struct JitIline {
+	u32* shadow; u32 size, used;   // probed copies (bump, reset on flush), words
+	u32* map; u32 lines;           // one counter per arena line: entries this frame
+	u32 fail;                      // blocks left unprobed (shadow full / out of range)
+	u64 acc, accDyn; u32 frames, lo, hi;
+};
+JitIline s_il[2];
+u8  s_ilFlag[JIT_BLOCK_RESERVE_WORDS];   // 1 probe, 2 data word
+u32 s_ilPos[JIT_BLOCK_RESERVE_WORDS];    // shadow offset of word i (its probe if any)
+}
+
+void jitIlineOnFlush(const JITCache* cache)
+{
+	s_il[cache == &jitCacheArm9 ? JIT_ARM9 : JIT_ARM7].used = 0;
+}
+
+static JITBlockFunc jitIlineShadow(JITCache& cache, u32* code, u32 n)
+{
+	const int core = &cache == &jitCacheArm9 ? JIT_ARM9 : JIT_ARM7;
+	JitIline& S = s_il[core];
+	const u32 arenaBytes = core == JIT_ARM9 ? JIT_ARENA_SIZE_ARM9 : JIT_ARENA_SIZE;
+	if (!S.map) {
+		S.lines = arenaBytes / 32;
+		S.map = (u32*)memalign(32, S.lines * 4);
+		S.size = arenaBytes / 4 * 7 / 2;
+		S.shadow = (u32*)memalign(32, S.size * 4);
+		if (!S.map || !S.shadow) { S.size = 0; if (!S.map) S.lines = 0; }
+		if (S.map) memset(S.map, 0, S.lines * 4);
+		S.lo = ~0u;
+	}
+	const u32* base = s_arena[core];
+	memset(s_ilFlag, 0, n);
+	for (u32 i = 0; i < n; i++) {
+		const u32 w = code[i];
+		if ((w >> 26) == 18 && (w & 3) == 1 && i + 1 < n &&
+		    (u8*)(code + i) + ((s32)(w << 6) >> 6 & ~3) == (u8*)cache.linkerStubAddress)
+			s_ilFlag[i + 1] = 2;
+	}
+	u32 probes = 0;
+	for (u32 i = 0; i < n; i++) {
+		if (s_ilFlag[i] & 2) continue;
+		if (((code + i - base) & 7) == 0) s_ilFlag[i] |= 1;
+		const u32 w = code[i], op = w >> 26;
+		if ((op != 18 && op != 16) || (w & 2)) continue;
+		const s32 off = op == 18 ? ((s32)(w << 6) >> 6) & ~3 : (s32)(s16)(w & 0xFFFC);
+		const s32 t = (s32)i + off / 4;
+		if (t >= 0 && t < (s32)n && !(s_ilFlag[t] & 2)) s_ilFlag[t] |= 1;
+	}
+	for (u32 i = 0; i < n; i++) probes += s_ilFlag[i] & 1;
+	if (!S.size || S.used + n + 8 * probes > S.size) { S.fail++; return (JITBlockFunc)code; }
+	u32* const out = S.shadow + S.used;
+	const u32 probeWords = 8;
+	// The quota guard pair (cmpwi r3 ; bge yield) stays the first two words:
+	// an SMC kill finds the yield stub from it (jitBlockYieldStub()). Their
+	// probes go after it.
+	const u32 pair = (n >= 2 && (code[0] >> 16) == (PPC_CMPWI(0, PPC_R3, 0) >> 16) &&
+	                  (code[1] & 0xFFFF0003u) == PPC_BGE(0)) ? 2 : 0;
+	for (u32 i = 0, k = 0; i < n; i++) {
+		s_ilPos[i] = k;
+		k += 1;
+		if (!pair || i >= 2) k += probeWords * (s_ilFlag[i] & 1);
+		else if (i == 1)     k += probeWords * ((s_ilFlag[0] & 1) + (s_ilFlag[1] & 1));
+	}
+	u32* p = out;
+	auto probe = [&](u32 i) {
+		const u32 a = (u32)&S.map[(code + i - base) >> 3];
+		*p++ = PPC_STW(PPC_R12, 1, 4);
+		*p++ = PPC_STW(PPC_R11, 1, 108);
+		*p++ = PPC_LIS(PPC_R12, (a + 0x8000) >> 16);
+		*p++ = PPC_LWZ(PPC_R11, PPC_R12, (s32)(s16)(a & 0xFFFF));
+		*p++ = PPC_ADDI(PPC_R11, PPC_R11, 1);
+		*p++ = PPC_STW(PPC_R11, PPC_R12, (s32)(s16)(a & 0xFFFF));
+		*p++ = PPC_LWZ(PPC_R11, 1, 108);
+		*p++ = PPC_LWZ(PPC_R12, 1, 4);
+	};
+	for (u32 i = 0; i < n; i++) {
+		if ((s_ilFlag[i] & 1) && (!pair || i >= 2)) probe(i);
+		u32 w = code[i];
+		const u32 op = w >> 26;
+		if (!(s_ilFlag[i] & 2) && (op == 18 || op == 16) && !(w & 2)) {
+			const s32 off = op == 18 ? ((s32)(w << 6) >> 6) & ~3 : (s32)(s16)(w & 0xFFFC);
+			const s32 t = (s32)i + off / 4;
+			const s32 nOff = (t >= 0 && t < (s32)n) ? (s32)(s_ilPos[t] - (u32)(p - out)) * 4
+			                                        : (s32)((u8*)(code + i) + off - (u8*)p);
+			if (op == 16 ? (nOff < -0x8000 || nOff > 0x7FFF) : (nOff < -0x2000000 || nOff > 0x1FFFFFF)) {
+				S.fail++; return (JITBlockFunc)code;
+			}
+			w = op == 18 ? (w & ~0x03FFFFFCu) | ((u32)nOff & 0x03FFFFFCu) : (w & ~0xFFFCu) | ((u32)nOff & 0xFFFCu);
+		}
+		*p++ = w;
+		if (pair && i == 1) { if (s_ilFlag[0] & 1) probe(0); if (s_ilFlag[1] & 1) probe(1); }
+	}
+	S.used += (u32)(p - out);
+	DCStoreRange(out, (p - out) * 4);
+	ICInvalidateRange(out, (p - out) * 4);
+	return (JITBlockFunc)out;
+}
+
+void jitIlineTick(u32 frame)
+{
+	for (int c = 0; c < 2; c++) {
+		JitIline& S = s_il[c];
+		if (!S.map) continue;
+		u32 n = 0, dyn = 0;
+		for (u32 i = 0; i < S.lines; i++) { n += S.map[i] != 0; dyn += S.map[i]; }
+		memset(S.map, 0, S.lines * 4);
+		S.acc += n; S.accDyn += dyn; S.frames++;
+		if (n < S.lo) S.lo = n;
+		if (n > S.hi) S.hi = n;
+		if (frame % 60) continue;
+		const u32 fr = S.frames ? S.frames : 1;
+		harness_profile_emitf("ILINE frame=%u core=%d lines/f=%u entries/f=%u min=%u max=%u fail=%u shadowKB=%u",
+		                      frame, c == JIT_ARM9 ? 9 : 7, (unsigned)(S.acc / fr), (unsigned)(S.accDyn / fr),
+		                      (unsigned)S.lo, (unsigned)S.hi, (unsigned)S.fail, (unsigned)(S.used / 256));
+		S.acc = S.accDyn = 0; S.frames = 0; S.lo = ~0u; S.hi = 0;
+	}
+}
+#endif // JIT_ILINE_STATS
 
 #endif // DIIS_JIT

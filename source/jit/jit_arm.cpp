@@ -907,23 +907,9 @@ void emitLdrPcExit(JitTraceCtx& ctx, u8 valReg, u32 op, bool fallthrough = false
 		ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, term, /*targetThumb=*/false);
 	} else {
 		*p++ = PPC_OR(PPC_R12, valReg, valReg);              // capture before any flush
-		*p++ = PPC_RLWINM(PPC_R11, PPC_R12, 0, 31, 31);      // R11 = bit0 (mode select)
-		*p++ = PPC_CMPWI(0, PPC_R11, 0);
-		u32* toArm = p++;                                     // BEQ -> stay ARM
-
-		// bit0 == 1: ARM -> THUMB. Set CPSR.T so the resume path fetches 16-bit.
-		*p++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 0, 30);       // word & ~1
-		ctx.ensureFlagsLoaded();
-		*p++ = PPC_LI(PPC_R10, 0x20);                         // CPSR.T (bit 5)
-		*p++ = PPC_OR(PPC_REG_FLAGS, PPC_REG_FLAGS, PPC_R10);
-		ctx.flagsDirty = true;
-		ctx.flushDirtyFlags();
-		ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, term, /*targetThumb=*/true);
-
-		*toArm = PPC_BEQ((u32)((p - toArm) * 4));
-		// bit0 == 0: stay ARM. OP_LDR still masks R15 &= 0xFFFFFFFE.
-		*p++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 0, 30);       // word & ~1
-		ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, term, /*targetThumb=*/false);
+		// bit0 == 1: ARM -> THUMB (CPSR.T set so the resume path fetches 16-bit);
+		// bit0 == 0: stay ARM, OP_LDR still masks R15 &= 0xFFFFFFFE.
+		ctx.emitInterworkExit(JIW_ARM_LDR, ctx.instrCount + 1, term);
 	}
 
 	if (!fallthrough) {
@@ -1265,25 +1251,10 @@ static void emitLdmPcExit(JitTraceCtx& ctx, u32 op, bool fallthrough = false)
 		ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, term, /*targetThumb=*/false);
 	} else {
 		*p++ = PPC_LWZ(PPC_R12, 1, 100);                    // raw popped pc
-		*p++ = PPC_RLWINM(PPC_R11, PPC_R12, 0, 31, 31);     // R11 = bit0 (mode select)
-		*p++ = PPC_CMPWI(0, PPC_R11, 0);
-		u32* toArm = p++;                                    // BEQ -> stay ARM (bit0 == 0)
-
-		// bit0 == 1: switch to THUMB -- set CPSR.T so the C++ resume path uses
+		// bit0 == 1: switch to THUMB -- CPSR.T set so the C++ resume path uses
 		// 16-bit fetch/pipeline math (the ARM7 POP{pc} bug: dropping this mode
-		// switch misdecodes the target and free-runs).
-		*p++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 0, 30);      // & ~1
-		ctx.ensureFlagsLoaded();
-		*p++ = PPC_LI(PPC_R10, 0x20);                        // CPSR.T (bit 5)
-		*p++ = PPC_OR(PPC_REG_FLAGS, PPC_REG_FLAGS, PPC_R10);
-		ctx.flagsDirty = true;
-		ctx.flushDirtyFlags();
-		ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, term, /*targetThumb=*/true);
-
-		*toArm = PPC_BEQ((u32)((p - toArm) * 4));
-		// bit0 == 0: stay ARM (CPSR.T already 0)
-		*p++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 0, 29);      // & ~3
-		ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, term, /*targetThumb=*/false);
+		// switch misdecodes the target and free-runs); bit0 == 0: stay ARM, & ~3.
+		ctx.emitInterworkExit(JIW_ARM, ctx.instrCount + 1, term);
 	}
 
 	if (!fallthrough) {
@@ -1736,24 +1707,9 @@ void emitBranchExchange(JitTraceCtx& ctx, u32 op, bool isBlx, u8 cond)
 		guard = ctx.emitCondSkip(cond);
 	}
 
-	const u32 term = ctx.cpu.cyclesForArm(op);
-	*p++ = PPC_RLWINM(PPC_R11, PPC_R12, 0, 31, 31);          // R11 = bit0 (mode select)
-	*p++ = PPC_CMPWI(0, PPC_R11, 0);
-	u32* toArm = p++;                                         // BEQ -> stay ARM
-
-	// bit0 == 1: switch to THUMB (set CPSR.T so the C++ resume path uses 16-bit
-	// fetch/pipeline math -- the ARM7 POP{pc} bug otherwise).
-	*p++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 0, 30);           // & ~1
-	ctx.ensureFlagsLoaded();
-	*p++ = PPC_LI(PPC_R10, 0x20);                             // CPSR.T (bit 5)
-	*p++ = PPC_OR(PPC_REG_FLAGS, PPC_REG_FLAGS, PPC_R10);
-	ctx.flagsDirty = true;
-	ctx.flushDirtyFlags();
-	ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, term, /*targetThumb=*/true);
-
-	*toArm = PPC_BEQ((u32)((p - toArm) * 4));
-	*p++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 0, 29);           // & ~3 (CPSR.T already 0)
-	ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, term, /*targetThumb=*/false);
+	// bit0 == 1: switch to THUMB (CPSR.T set so the C++ resume path uses 16-bit
+	// fetch/pipeline math -- the ARM7 POP{pc} bug otherwise); else ARM, & ~3.
+	ctx.emitInterworkExit(JIW_ARM, ctx.instrCount + 1, ctx.cpu.cyclesForArm(op));
 
 	if (predicated) {
 		ctx.patchCondSkip(guard);            // cond-false: keep compiling

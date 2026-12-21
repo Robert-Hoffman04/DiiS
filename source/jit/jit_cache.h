@@ -132,6 +132,17 @@ enum JitMemThunk {
 	JTH_STSLOW_U32,                                                            // slowWrite call only
 	JTH_N
 };
+// Interworking exits (ARMv5 BX / LDR pc / LDM{pc}, THUMB POP{pc}): bit0 of the
+// target picks THUMB (& ~1) or ARM, CPSR.T follows, then the guarded dynamic
+// stub of that mode. The per-site code used to carry the whole two-way
+// dispatch inline (13 words); it is shared per cache, the site keeps its
+// cycle / count adds and a `b` (JitTraceCtx::emitInterworkExit()).
+enum JitInterwork {
+	JIW_ARM,       // from ARM, ARM target & ~3 (BX, LDM{pc})
+	JIW_ARM_LDR,   // from ARM, ARM target & ~1 (LDR pc: OP_LDR keeps bit 1)
+	JIW_THUMB,     // from THUMB, ARM target & ~3 (POP{pc})
+	JIW_N
+};
 struct JitCpuProfile;
 
 // Force 16-byte alignment to allow fast PowerPC bit-shifting
@@ -231,6 +242,9 @@ class JITCache {
 		// when it is set (before initialize()), else null.
 		const JitCpuProfile* thunkProfile;
 		u32* memThunk[JTH_N];
+		// Shared interworking exits (jitEmitInterworkStubs(), jit_trace.cpp), see
+		// JitInterwork. Entry: r12 = the raw target, r3 / r31 already charged.
+		u32* interworkStub[JIW_N];
 		// Shared interpreter-fallback thunks (task jit-fbthunk), one per
 		// jitInterpFallback{Arm9,Arm7}{Arm,Thumb}: index (arm7 ? 2 : 0) + thumb.
 		// Emitted in every cache; see jitEmitFallbackThunks().
@@ -372,6 +386,9 @@ extern JITCache jitCacheArm9;
 void jitEmitMemThunks(JITCache& cache, u32*& p);
 // Emits the four interpreter-fallback thunks (cache.fbThunk) at p.
 void jitEmitFallbackThunks(JITCache& cache, u32*& p);
+// Emits the JIW_N interworking exits (cache.interworkStub) at p; needs the
+// R12 dynamic linker stubs.
+void jitEmitInterworkStubs(JITCache& cache, u32*& p);
 
 // SMC / coherency fan-out helpers. Shared regions (main RAM, shared WRAM) can
 // hold code for either core and can be written by either core or by DMA, so a

@@ -588,6 +588,10 @@ struct JitTraceCtx {
 	// two-path bit0 dispatch), used both for the pipeline-register (r29) offset
 	// and, with JIT_ENABLE_DYNAMIC_CHAINING, to pick the matching guarded stub.
 	void emitDynamicExit(u8 pcReg, u32 metaCount, u32 termCycles, bool targetThumb);
+	// Interworking exit, target (bit0 = THUMB) in r12: the cycle / count adds,
+	// then `b cache.interworkStub[kind]` (JitInterwork, jit_cache.h), which
+	// sets CPSR.T and leaves through the guarded dynamic stub of the mode.
+	void emitInterworkExit(int kind, u32 metaCount, u32 termCycles);
 	// Bail to the interpreter at ctx.currentPC (this instruction re-run there).
 	void emitInterpreterBail(u32 metaCount);
 	// Execute the refused instruction at ctx.currentPC in place through the

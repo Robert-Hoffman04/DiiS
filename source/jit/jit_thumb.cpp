@@ -656,23 +656,10 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 			// a THUMB fetch misdecodes the first real ARM opcode and free-runs
 			// from a garbage address.
 			*emitPtr++ = PPC_LWZ(PPC_R12, 1, 100);                  // R12 = raw popped PC
-			*emitPtr++ = PPC_RLWINM(PPC_R11, PPC_R12, 0, 31, 31);   // R11 = bit0 (mode bit)
-			*emitPtr++ = PPC_CMPWI(0, PPC_R11, 0);
-			u32* toArm = emitPtr++;                                  // BEQ -> ARM-mode path
-			// bit0==1: stay THUMB
-			*emitPtr++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 0, 30);    // & ~1
-			ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, ctx.cpu.cyclesForThumb(opcode), /*targetThumb=*/true);
-			*toArm = PPC_BEQ((u32)((emitPtr - toArm) * 4));
-			// bit0==0: switch to ARM. Clear CPSR.T so the C++ resume path
-			// (jit_exec.cpp / jit_differential.cpp) sees T==0 and uses
-			// ARM-mode fetch/pipeline math instead of defaulting to THUMB.
-			*emitPtr++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 0, 29);    // & ~3 (ARM word align)
-			ctx.ensureFlagsLoaded();
-			*emitPtr++ = PPC_LI(PPC_R10, 0x20);                     // CPSR.T bit (bit 5)
-			*emitPtr++ = PPC_ANDC(PPC_REG_FLAGS, PPC_REG_FLAGS, PPC_R10);
-			ctx.flagsDirty = true;
-			ctx.flushDirtyFlags();
-			ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, ctx.cpu.cyclesForThumb(opcode), /*targetThumb=*/false);
+			// bit0==1: stay THUMB (& ~1); bit0==0: switch to ARM (& ~3) with
+			// CPSR.T cleared so the C++ resume path (jit_exec.cpp /
+			// jit_differential.cpp) uses ARM-mode fetch/pipeline math.
+			ctx.emitInterworkExit(JIW_THUMB, ctx.instrCount + 1, ctx.cpu.cyclesForThumb(opcode));
 
 			ctx.instrCount++; ctx.currentPC += 2;
 			ctx.endBlock = true; ctx.blockTerminatedEarly = true;

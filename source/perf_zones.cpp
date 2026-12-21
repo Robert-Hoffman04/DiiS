@@ -360,6 +360,9 @@ void pzFrameTick(void)
 	}
 
 	frame++;
+#ifdef JIT_ILINE_STATS
+	{ extern void jitIlineTick(u32 frame); jitIlineTick(frame); }
+#endif
 	{
 		u64 t[PZ_COUNT], h[PZ_COUNT];
 		pzHarvest(t, h);
