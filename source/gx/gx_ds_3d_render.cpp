@@ -65,6 +65,16 @@ static const float kGxDs3dSampleOffset = 0.5f;
 // pixel centres; Dolphin covers them. 0.5 - 1/16 to sidestep that tie measured worse on PH
 // f900, +814 px on sloped edges, so it is not done; unverified on hardware.)
 // Mutation -DDSA_GXGEOM_MUTATE_VPOFFSET: the old viewport offset.
+//
+// GxFast uses 7/16 (kGxDs3dFastSampleOffset), not 0.5. GX interpolates attributes at
+// x + ~0.5 (Dolphin's Software Renderer: 0.495, its UVs then truncated to 1/128 texel; its
+// OpenGL backend: 7/12), so with 0.5 a texture mapped 1:1 onto pixels (NSMB's 3D blocks and
+// objects) is sampled exactly on texel edges, the DS's own sample point: hardware precision
+// picked the texel up-left (Software Renderer: NSMB's red blocks 1 px right and down on every
+// GxFast frame; the Wii showed objects a pixel off). 7/16 puts the sample 1/16 .. 1/7 px past
+// the DS's point. GxFast-only inexactness: coverage moves the same amount (the PH f900
+// sloped-edge cost above).
+static const float kGxDs3dFastSampleOffset = 7.0f / 16.0f;
 
 static inline u8 gxDs3d6To8Tex(u8 v6) { return (u8)((v6 << 2) | (v6 >> 4)); }
 
@@ -4143,7 +4153,7 @@ static void gxDs3dTagTev(int mode, bool textured, bool two, bool carry = false)
 
 // TEXMTX1: the position a polygon submits -> (s*q, t*q, q) with s, t its screen pixel centre
 // in the 256x192 tag texture (gxDs3dScreenXY's mapping, which GX's viewport, offset by
-// kGxDs3dSampleOffset, puts at the pixel centre).
+// kGxDs3dFastSampleOffset, puts within 1/16 px of the pixel centre).
 static void gxDs3dTagTexMtx(const GxDs3dFastCtx &c, bool clipped)
 {
 	float C[3][4];
@@ -4367,10 +4377,10 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 		else GX_LoadPosMtxImm(x.pos, GX_PNMTX0);
 #ifndef DSA_GXGEOM_MUTATE_VPOFFSET
 		{
-			// Screen +0.5 px right and down (GX y down, NDC y up), as
+			// Screen +7/16 px right and down (GX y down, NDC y up), as
 			// clip-space x += dx*w, y -= dy*w (perspective w = -z_in, orthographic w = 1).
-			const float dx = 2.0f * kGxDs3dSampleOffset / (float)c.vp.width;
-			const float dy = 2.0f * kGxDs3dSampleOffset / (float)c.vp.height;
+			const float dx = 2.0f * kGxDs3dFastSampleOffset / (float)c.vp.width;
+			const float dy = 2.0f * kGxDs3dFastSampleOffset / (float)c.vp.height;
 			if (x.projType == GX_ORTHOGRAPHIC) { x.proj[0][3] += dx; x.proj[1][3] -= dy; }
 			else                               { x.proj[0][2] -= dx; x.proj[1][2] += dy; }
 		}
@@ -4584,7 +4594,7 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 	GX_SetVtxAttrFmt(GX_VTXFMT2, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
 	GX_SetVtxAttrFmt(GX_VTXFMT2, GX_VA_TEX0, GX_TEX_ST, GX_F32, 0);
 	GX_SetViewport(0, 0, (f32)kScreenW, (f32)kScreenH, 0, 1);   // (lane runs: full-screen viewport only)
-	const float dx = 2.0f * kGxDs3dSampleOffset / (float)kScreenW, dy = 2.0f * kGxDs3dSampleOffset / (float)kScreenH;
+	const float dx = 2.0f * kGxDs3dFastSampleOffset / (float)kScreenW, dy = 2.0f * kGxDs3dFastSampleOffset / (float)kScreenH;
 	int pn[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };   // the slot in PNMTX2 + i
 	u32 projKey[7];
 	bool haveProj = false;
