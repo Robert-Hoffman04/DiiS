@@ -568,9 +568,11 @@ static const u8 k3dAlphaTlutSlot = GX_TLUT4;   // one of the 3D path's GX_TLUT0.
 static GXMaskTarget s_3dMask;
 static bool s_3dMaskInit;
 static int s_3dMaskBand = -1, s_3dMaskCfg = -1;   // which (band,cfg) s_3dMask currently holds; reset every frame
-static const u16 k3dMaskEfbX = 256, k3dMaskEfbY = 0;   // beside the (0,0,256,192) main render corner
 
 #endif
+// The scratch EFB corner the per-pixel 2nd-target masks are built in (s_3dMask above, s_buMask):
+// beside the (0,0,256,192) main render corner.
+static const u16 k3dMaskEfbX = 256, k3dMaskEfbY = 0;
 
 // Palette RAM and OAM are tracked here (pre-MMU_LCDmap address; they are not remapped).
 // VRAM is NOT: it is tracked in LCDC space by gxDsEngineBMarkVram() below, fed by
@@ -3228,6 +3230,10 @@ static bool s_owAny = false;            // this frame's mask has a set texel
 static GXMaskTarget s_owMask;           // texData: the I4 texels (texFmt unused: never an EFB copy)
 static bool s_owMaskInit = false;
 static int s_owRow0 = 0, s_owRow1 = 0;  // 8-line tile rows the mask has set texels in, [s_owRow0, s_owRow1)
+// maskBg (gxDsBPlanBand): the band's "beneath is a 2nd target" mask for one blending BG, built on
+// the GPU by gxDsBBuildBlendUnderMask and applied by the same split as the OBJ window's.
+static GXMaskTarget s_buMask;
+static bool s_buMaskInit = false;
 enum { kOwTileRowBytes = (kDsBScreenW / 8) * 32 };   // I4: 8x8-texel tiles of 32 bytes
 
 // Rasterizes s_owSpr[] into s_owMask (GPU.cpp's sprWin for every line) and sets s_owAny;
@@ -3295,17 +3301,18 @@ static bool gxDsBObjWinBuildMask()
 }
 
 // The OBJ-window split of one draw: mm 1 = only where the mask is set (WINOBJ), 2 = only where
-// it is not (WINOUT). `stage` = the TEV stages the draw's own wiring uses (1, or 2 for
-// gxDsBTevAlphaAB); the mask multiplies colour and alpha by 0 or 255 after them, so a masked-off
-// texel is alpha 0 under every blend mode this file uses (SRCALPHA or the premultiplied ONE).
-static void gxDsBObjWinMaskOn(int mm, int stage)
+// it is not (WINOUT); `mt`: another screen-sized 0/255 mask split the same way (s_buMask).
+// `stage` = the TEV stages the draw's own wiring uses (1, or 2 for gxDsBTevAlphaAB); the mask
+// multiplies colour and alpha by 0 or 255 after them, so a masked-off texel is alpha 0 under
+// every blend mode this file uses (SRCALPHA or the premultiplied ONE).
+static void gxDsBObjWinMaskOn(int mm, int stage, GXMaskTarget *mt = &s_owMask)
 {
 	static const Mtx kScreenToUv = { { 1.0f / kDsBScreenW, 0, 0, 0 }, { 0, 1.0f / kDsBScreenH, 0, 0 }, { 0, 0, 1, 0 } };
 	GX_LoadTexMtxImm(const_cast<f32 (*)[4]>(kScreenToUv), GX_TEXMTX9, GX_MTX2x4);
 	GX_SetNumTexGens(2);
 	GX_SetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_POS, GX_TEXMTX9);
-	if (mm == 1) gxMaskApply(&s_owMask, (u8)stage, GX_TEXMAP4, GX_TEXCOORD1);
-	else gxMaskApplyInverse(&s_owMask, (u8)stage, GX_TEXMAP4, GX_TEXCOORD1);
+	if (mm == 1) gxMaskApply(mt, (u8)stage, GX_TEXMAP4, GX_TEXCOORD1);
+	else gxMaskApplyInverse(mt, (u8)stage, GX_TEXMAP4, GX_TEXCOORD1);
 	GX_SetNumTevStages((u8)(stage + 1));
 }
 static void gxDsBObjWinMaskOff(int stage)
@@ -4169,8 +4176,9 @@ static void gxDsA3dEnsureAlphaTex()
 // item is drawn natively only when EVERY layer that could lie beneath it in this
 // region is a 2nd target (then "blend with dst" == the CPU's rule everywhere),
 // or NONE is (then the CPU never blends it and it is an ordinary draw). Mixed
-// cases bail the frame (queue item: dst-alpha mask via an RGBA6 EFB), except a
-// BG at EVA 0 / EVB 16 over 2nd targets + the backdrop (sinkBg).
+// cases bail the frame, except a BG at EVA 0 / EVB 16 over 2nd targets + the
+// backdrop (sinkBg) and a BG over a mixed 2D set (maskBg: drawn twice through a
+// per-pixel "beneath is a 2nd target" mask, gxDsBBuildBlendUnderMask).
 struct GxDsBCfg { u8 mask; u8 effect; };            // window region: layers drawn, effect allowed
 struct GxDsBRun { s16 x0, x1; u8 cfg; };
 struct GxDsBSlab { s16 y0, y1; u8 nrun; GxDsBRun run[10]; };
@@ -4190,6 +4198,8 @@ struct GxDsBBandPlan {
 	                       // of gxDsBDrawBgLayer)
 	u8 blendLive[4];       // per cfg, slot-indexed (BG b -> bit b, OBJ tier p -> bit 4+p): items that really alpha-blend
 	u8 sinkBg[4];          // per cfg, bit b: BG b is drawn right after the backdrop instead of in its slot (EVA 0 / EVB 16 over a mixed set)
+	u8 maskBg[4];          // per cfg, bit b: BG b blends over a mixed 2D set -> blended where the mask says the pixel
+	                       // beneath is a 2nd target, plain elsewhere (gxDsBBuildBlendUnderMask)
 	u8 tierHas, tierSemi;  // bit p: a sprite / a semi-transparent sprite of priority p touches this band
 	u8 tierOrd, tierBmpA;  // item 44: bit p: ... a non-bitmap sprite / a bitmap sprite with alpha 1..14
 	bool backdropFade;
@@ -4368,6 +4378,7 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 	p.mask3dCfg = 0;
 	p.blendLive[0] = p.blendLive[1] = p.blendLive[2] = p.blendLive[3] = 0;
 	p.sinkBg[0] = p.sinkBg[1] = p.sinkBg[2] = p.sinkBg[3] = 0;
+	p.maskBg[0] = p.maskBg[1] = p.maskBg[2] = p.maskBg[3] = 0;
 	p.tierHas = p.tierSemi = p.tierOrd = p.tierBmpA = 0;
 	for (int i = 0; i < s_objDrawCount; ++i) {
 		const GxDsBObjDraw &d = s_objDraws[i];
@@ -4487,6 +4498,8 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 				}
 #endif
 				if (fade) p.fadeBg |= (u8)(1 << bg);
+				// EVA 16 / EVB 0: min(31, (c0*16 + c1*0) >> 4) == c0, the plain draw, wherever it lands.
+				if (want && p.eva >= 16 && p.evb == 0) want = false;
 				if (want && (under & p.t2)) {
 #if GXDS_CORE == 0
 					// P0-4: a 2D layer alpha-blended over the 3D
@@ -4504,6 +4517,20 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 					// sunk layer (a second one would be drawn over the first even where that is a 2nd target).
 					if ((under & ~p.t2) == 0x20 && p.eva == 0 && p.evb == 16 && !r.bg3d && !p.sinkBg[c]) {
 						p.sinkBg[c] |= (u8)(1 << bg);
+						under |= (u8)(1 << bg);
+						continue;
+					}
+					// A mixed set of 2D layers beneath: blended where the topmost one is a 2nd target, plain
+					// elsewhere, by a per-pixel mask of the layers beneath (gxDsBBuildBlendUnderMask). The
+					// mask multiplies by exactly 0 or 255, so the plain pixels are exact and the blended
+					// ones are the unmasked draw's (SRCALPHA: GX-high by one 5-bit step on part of the
+					// channels, fx_c6/fxa_c6; the premultiplied form for EVA+EVB != 16) -> GxFast only.
+					// Not with the 3D layer beneath (its blend rule is per texel) nor with the OBJ window
+					// split (same mask stage).
+					if ((under & ~p.t2) && gxRenderModeIsFast() && !(r.bg3d && (under & 1)) && !p.objWin) {
+						p.maskBg[c] |= (u8)(1 << bg);
+						p.blendLive[c] |= (u8)(1 << bg);
+						anyLive = true;
 						under |= (u8)(1 << bg);
 						continue;
 					}
@@ -4793,6 +4820,8 @@ static void gxDsBBuildUnder3DMask(int b, const GxDsBBandRegs &r, const GxDsBBand
 static void gxDsA3dDrawBandTwoPass(const GxDsA3dTex &tB, int hofs, int y0, int y1);
 #endif
 
+static void gxDsBBuildBlendUnderMask(int b, int bg, const GxDsBBandRegs &r, const GxDsBBandPlan &p, int y0, int y1);
+
 // Item 44: the draws one run needs. A cfg-0 run of a band with the OBJ window split is drawn
 // twice, as cfg 0 outside the mask (mv 2) and as cfg 3 inside it (mv 1); otherwise once, as
 // its own cfg, unmasked (mv 0). Returns the count.
@@ -4807,6 +4836,10 @@ static inline int gxDsBObjWinSplit(const GxDsBBandPlan &p, const GxDsBRun &ru, u
 // else only the others.
 static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBBandPlan &p, int y0, int y1, bool sunk = false)
 {
+	if (!sunk && (((p.maskBg[0] | p.maskBg[1] | p.maskBg[2] | p.maskBg[3]) >> bg) & 1)) {
+		gxDsBBuildBlendUnderMask(b, bg, r, p, y0, y1);
+		GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
+	}
 	for (int si = 0; si < p.nslab; ++si) {
 		const GxDsBSlab &sl = p.slab[si];
 		for (int ri = 0; ri < sl.nrun; ++ri) {
@@ -4887,10 +4920,28 @@ static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBB
 				const GxDsBBgPlaneCache &pc = fade ? s_bgPlaneFx[bg] : s_bgPlane[bg];
 				if (!pc.valid) continue;
 				const bool ab = alpha && gxDsBAlphaNeedsAB(p);
-				if (ab) gxDsBTevAlphaAB(p.eva, p.evb);
-				else if (alpha) gxDsBTevAlpha(gxDsBAlphaK(p.eva)); else gxDsBTevReplace();
 				if (pc.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&pc.tlutObj), gxDsBBgSlotFor(bg));
 				GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
+				if (alpha && ((p.maskBg[c] >> bg) & 1)) {
+					// maskBg (never with the OBJ window split, mm == 0): plain where the pixel beneath is
+					// not a 2nd target, then blended where it is.
+					gxDsBTevReplace();
+					gxDsBObjWinMaskOn(2, 1, &s_buMask);
+					if (r.bgType[bg] == (u8)BGType_Text) gxDsBDrawBgQuad(pc, r, bg, y0, y1);
+					else gxDsBDrawAffineBgQuad(pc, r, bg, y0, y1);
+					gxDsBObjWinMaskOff(1);
+#ifndef DSB_MUTATE_BUMASK   // mutation: no blended pass, plain only where the mask is clear (fx_c6 / fxa_c6 must then differ)
+					if (ab) gxDsBTevAlphaAB(p.eva, p.evb); else gxDsBTevAlpha(gxDsBAlphaK(p.eva));
+					gxDsBObjWinMaskOn(1, ab ? 2 : 1, &s_buMask);
+					if (r.bgType[bg] == (u8)BGType_Text) gxDsBDrawBgQuad(pc, r, bg, y0, y1);
+					else gxDsBDrawAffineBgQuad(pc, r, bg, y0, y1);
+					gxDsBObjWinMaskOff(ab ? 2 : 1);
+					if (ab) gxDsBTevAlphaABEnd();
+#endif
+					continue;
+				}
+				if (ab) gxDsBTevAlphaAB(p.eva, p.evb);
+				else if (alpha) gxDsBTevAlpha(gxDsBAlphaK(p.eva)); else gxDsBTevReplace();
 				if (mm) gxDsBObjWinMaskOn(mm, ab ? 2 : 1);
 				if (r.bgType[bg] == (u8)BGType_Text) gxDsBDrawBgQuad(pc, r, bg, y0, y1);
 				else gxDsBDrawAffineBgQuad(pc, r, bg, y0, y1);
@@ -4989,13 +5040,13 @@ static void gxDsBDrawObjLayer(int prio, const GxDsBBandPlan &p, int y0, int y1)
 	}
 }
 
-#if GXDS_CORE == 0
 // ---------------------------------------------------------------------
-// Task 13d: two-pass mask-and-discard draw for BG0's 3D slot when the
-// 2nd-target set beneath it is a per-pixel mix (or a pure 2nd-target set with
-// a genuinely translucent 3D texel) -- see the bg==0+r.bg3d branch of
-// gxDsBPlanBand above for the rule this reproduces and why a single draw
-// mode can't do it.
+// Per-pixel "the layer beneath is a 2nd target" masks: task 13d's two-pass
+// mask-and-discard draw for BG0's 3D slot when the 2nd-target set beneath it
+// is a per-pixel mix (or a pure 2nd-target set with a genuinely translucent 3D
+// texel) -- see the bg==0+r.bg3d branch of gxDsBPlanBand above for the rule
+// this reproduces and why a single draw mode can't do it -- and the same mask
+// for a 2D BG alpha-blending over a mixed set (maskBg, both engines).
 // ---------------------------------------------------------------------
 
 // Paints a layer's real shape (holes and all) into the mask scratch corner as
@@ -5091,6 +5142,40 @@ static void gxDsBDrawObjLayerForMask(int prio, const GxDsBBandPlan &p, int cfgId
 	}
 }
 
+// Builds (into s_buMask) the per-pixel "the topmost layer beneath BG `bg` is a 2nd target" mask
+// for band `b`, in every window region where the plan blends `bg` through it (maskBg): the
+// backdrop, then priority 3 up to bg's own tier (BGs and that tier's OBJ), and in bg's tier only
+// the BGs drawn before it (BG3..bg+1) -- exactly the layers gxDsBPlanBand's `under` held when it
+// reached `bg`. No 3D layer and no sunk BG among them (the plan bails both). Leaves the viewport
+// and scissor on the scratch corner; the caller restores them.
+static void gxDsBBuildBlendUnderMask(int b, int bg, const GxDsBBandRegs &r, const GxDsBBandPlan &p, int y0, int y1)
+{
+	if (!s_buMaskInit) {
+		s_buMaskInit = gxMaskTarget_Init(&s_buMask, kDsBScreenW, kDsBScreenH, GX_CTF_R8);
+		if (!s_buMaskInit) return;
+	}
+	gxMaskBegin(&s_buMask, k3dMaskEfbX, k3dMaskEfbY);
+	gxDsBTevMaskConst((bool)((p.t2 >> 5) & 1));
+	GX_SetScissor(k3dMaskEfbX, k3dMaskEfbY + y0, kDsBScreenW, y1 - y0);
+	gxDsBDrawQuad(&s_backdropTexObj[b], 0, (f32)y0, (f32)kDsBScreenW, (f32)y1, 0, 0, 1, 1);
+	const int myPrio = r.bgPrio[bg];
+	for (int c = 0; c < 4; ++c) {
+		if (!((p.maskBg[c] >> bg) & 1)) continue;
+		for (int prio = 3; prio >= myPrio; --prio) {
+			for (int k = 3; k >= 0; --k) {
+				if (prio == myPrio && k == bg) break;
+				if (!((r.bgEnable >> k) & 1) || r.bgPrio[k] != prio) continue;
+				gxDsBDrawBgLayerForMask(k, r, p, c, y0, y1);
+			}
+			if (prio != myPrio && r.objEnable)
+				gxDsBDrawObjLayerForMask(prio, p, c, y0, y1);
+		}
+	}
+	gxMaskEnd(&s_buMask, k3dMaskEfbX, k3dMaskEfbY);
+	s_tevK = -2;   // gxDsBTevMaskConst() left stage 0 in its own wiring
+}
+
+#if GXDS_CORE == 0
 // Builds (into s_3dMask) the per-pixel "was the EFB pixel beneath BG0's 3D
 // slot produced by a BLDCNT 2nd-target layer" mask for band `b`'s window-region
 // `cfgIdx`, by replaying that under-stack into the scratch EFB corner with the
