@@ -3272,7 +3272,9 @@ static FORCEINLINE void arm9WriteIF32(u32 val)
 // accesses only. The lazy-2D I/O barrier those writes pass is a no-op for all of these
 // addresses (gxDsLazyIoWriteSlow acts on 0x04000000-7F, 0x04001000-7F and POWCNT1 only), so
 // it is left out. Return false (nothing done) for anything else; the caller then takes the
-// normal path.
+// normal path. The ARM9 JIT's memory thunks (jit_trace.cpp jitEmitMemThunks, task
+// jit-divio) emit the IME / IE / IF and divider / sqrt cases of both functions inline
+// (and arm9WriteIME32 / arm9WriteIE32): a change here must be mirrored there.
 bool MMU_ARM9_hotRead(u32 adr, u32 size, u32* out)
 {
 	if (adr & (size - 1)) return false;

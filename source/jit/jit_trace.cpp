@@ -1172,6 +1172,42 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 		*p++ = PPC_BLR();
 		// slowRead C call
 		*toSlow = PPC_BNE((u32)((p - toSlow) * 4));
+		if (size > 1 && cpu.ioRegBase) {
+			// Task jit-divio: an aligned half / word load from the divider / sqrt
+			// block (0x04000280..0x040002BF; plain I/O page reads -- the busy bits
+			// are cleared by the sequencer, not on read) or from IME / IE / IF
+			// (16-bit: IME only) is what MMU_ARM9_hotRead returns for it. The
+			// DTCM window was taken above; an aligned EA needs no rotate.
+			u32* toC[5]; int nC = 0;
+			*p++ = PPC_ADDIS(PPC_R10, PPC_R12, 0xFC00);              // off = EA - 0x04000200
+			*p++ = PPC_ADDI(PPC_R10, PPC_R10, -0x200);
+			*p++ = PPC_CMPLI(0, PPC_R10, 0xC0);
+			toC[nC++] = p++;                                          // BGE: not 0x200..0x2BF
+			*p++ = PPC_ANDI_(PPC_R11, PPC_R12, size - 1);
+			toC[nC++] = p++;                                          // BNE: unaligned
+			*p++ = PPC_CMPLI(0, PPC_R10, 0x80);
+			u32* toIrq = p++;
+			jitImm32(p, PPC_R11, cpu.ioRegBase + 0x200);
+			emitLoadOp(p, PPC_R10, PPC_R11, PPC_R10, size, sx);
+			*p++ = PPC_BLR();
+			*toIrq = PPC_BLT((u32)((p - toIrq) * 4));
+			for (u32 r = 0; r < (size == 4 ? 3u : 1u); r++) {
+				static const u8 regOff[3] = { 0x08, 0x10, 0x14 };    // IME, IE, IF
+				*p++ = PPC_CMPLI(0, PPC_R10, regOff[r]);
+				u32* next = p++;
+				jitImm32(p, PPC_R11, cpu.irqRegBase + (size == 4 ? 8 * r : 2));
+				if (size == 4) *p++ = PPC_LWZ(PPC_R10, PPC_R11, 0);
+				else {
+					*p++ = PPC_LHZX(PPC_R10, 0, PPC_R11);              // (u16)reg_IME
+					if (sx) *p++ = PPC_EXTSH(PPC_R10, PPC_R10);
+				}
+				*p++ = PPC_BLR();
+				if (r + 1 < (size == 4 ? 3u : 1u)) *next = PPC_BNE((u32)((p - next) * 4));
+				else toC[nC++] = next;
+			}
+			for (int i = 0; i < nC; i++)
+				*toC[i] = (i == 0 ? PPC_BGE(0) : PPC_BNE(0)) | (u32)(((p - toC[i]) * 4) & 0xFFFC);
+		}
 		callPrologue();
 		if (rot) *p++ = PPC_STW(PPC_R12, 1, 116);
 		*p++ = PPC_OR(PPC_R3, PPC_R12, PPC_R12);
@@ -1239,6 +1275,104 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 			*p++ = PPC_BLR();
 			*notGx   = PPC_BGT((u32)((p - notGx) * 4));
 			*notGxAl = PPC_BNE((u32)((p - notGxAl) * 4));
+		}
+		if (size > 1 && cpu.ioRegBase) {
+			// Task jit-divio: aligned half / word stores to the divider / sqrt
+			// block and IME / IE (16-bit: IME only), done here as
+			// MMU_ARM9_hotWrite does them: a divider / sqrt store is a plain I/O
+			// page write unless it is a 32-bit DIVDENOM / SQRTPARAM word, which
+			// starts the unit (execdiv / execsqrt) and, with REG_IF, calls
+			// ioWrite32. IME / IE (arm9WriteIME32 / arm9WriteIE32): request a
+			// reschedule, update the register, release a CPU halted in waitIRQ
+			// when an enabled IRQ is pending. The DTCM window was taken above.
+			u32* toC[3]; int nC = 0;
+			u32* toCall[3]; int nCall = 0;
+			*p++ = PPC_ADDIS(PPC_R10, PPC_R12, 0xFC00);              // off = EA - 0x04000200
+			*p++ = PPC_ADDI(PPC_R10, PPC_R10, -0x200);
+			*p++ = PPC_CMPLI(0, PPC_R10, 0xC0);
+			toC[nC++] = p++;                                          // BGE: not 0x200..0x2BF
+			*p++ = PPC_ANDI_(PPC_R9, PPC_R12, size - 1);
+			toC[nC++] = p++;                                          // BNE: unaligned
+			*p++ = PPC_CMPLI(0, PPC_R10, 0x80);
+			u32* toIrq = p++;
+			if (size == 4) {
+				*p++ = PPC_RLWINM(PPC_R9, PPC_R10, 0, 0, 28);         // off & ~4
+				*p++ = PPC_CMPLI(0, PPC_R9, 0x98);                    // DIVDENOM
+				toCall[nCall++] = p++;
+				*p++ = PPC_CMPLI(0, PPC_R9, 0xB8);                    // SQRTPARAM
+				toCall[nCall++] = p++;
+			}
+			jitImm32(p, PPC_R9, cpu.ioRegBase + 0x200);
+			emitStoreOp(p, PPC_R11, PPC_R9, PPC_R10, size);
+			*p++ = PPC_CMPW(0, PPC_R12, PPC_R12);
+			*p++ = PPC_BLR();
+			*toIrq = PPC_BLT((u32)((p - toIrq) * 4));
+			// IME, then IE (32-bit) -- both end in the waitIRQ release below
+			*p++ = PPC_CMPLI(0, PPC_R10, 0x08);
+			u32* notIme = p++;
+			if (size == 2) *p++ = PPC_RLWINM(PPC_R11, PPC_R11, 0, 16, 31);
+			jitImm32(p, PPC_R9, cpu.ioRegBase + 0x208);
+			*p++ = PPC_STWBRX(PPC_R11, 0, PPC_R9);                    // I/O page word = val
+			jitImm32(p, PPC_R9, cpu.irqRegBase);
+			*p++ = PPC_LWZ(PPC_R10, PPC_R9, 0);                       // old IME
+			*p++ = PPC_RLWINM(PPC_R11, PPC_R11, 0, 31, 31);           // new = val & 1
+			*p++ = PPC_STW(PPC_R11, PPC_R9, 0);
+			*p++ = PPC_CMPWI(0, PPC_R11, 0);
+			u32* imeDone0 = p++;                                      // BEQ: new == 0
+			*p++ = PPC_CMPW(0, PPC_R10, PPC_R11);
+			u32* imeDone1 = p++;                                      // BEQ: unchanged
+			u32* toPend = p++;                                        // B: IE & IF test
+			u32* ieDone = nullptr;
+			if (size == 4) {
+				*notIme = PPC_BNE((u32)((p - notIme) * 4));
+				*p++ = PPC_CMPLI(0, PPC_R10, 0x10);
+				notIme = p++;                                         // BNE: not IE
+				jitImm32(p, PPC_R9, cpu.irqRegBase);
+				*p++ = PPC_STW(PPC_R11, PPC_R9, 8);                   // IE = val
+				*p++ = PPC_LWZ(PPC_R10, PPC_R9, 0);
+				*p++ = PPC_CMPWI(0, PPC_R10, 0);
+				ieDone = p++;                                         // BEQ: IME clear
+				*toPend = PPC_B((u32)((p - toPend) * 4));
+				toPend = nullptr;
+			}
+			if (toPend) *toPend = PPC_B((u32)((p - toPend) * 4));
+			*p++ = PPC_LWZ(PPC_R10, PPC_R9, 8);                       // IE & IF pending?
+			*p++ = PPC_LWZ(PPC_R11, PPC_R9, 16);
+			*p++ = PPC_AND(PPC_R10, PPC_R10, PPC_R11);
+			*p++ = PPC_CMPWI(0, PPC_R10, 0);
+			u32* pendDone = p++;                                      // BEQ: nothing pending
+			jitImm32(p, PPC_R9, cpu.waitIrq);
+			*p++ = PPC_LI(PPC_R10, 0);
+			*p++ = PPC_STW(PPC_R10, PPC_R9, 0);                       // waitIRQ = FALSE
+			u32* const toDone[4] = { imeDone0, imeDone1, ieDone, pendDone };
+			for (u32* b : toDone)
+				if (b) *b = PPC_BEQ((u32)((p - b) * 4));
+			jitImm32(p, PPC_R9, cpu.reschedFlag);                     // NDS_Reschedule()
+			*p++ = PPC_LI(PPC_R10, 1);
+			*p++ = PPC_STB(PPC_R10, PPC_R9, 0);
+			*p++ = PPC_CMPW(0, PPC_R12, PPC_R12);
+			*p++ = PPC_BLR();
+			if (size == 4) {
+				*notIme = PPC_BNE((u32)((p - notIme) * 4));
+				*p++ = PPC_CMPLI(0, PPC_R10, 0x14);                   // IF
+				toCall[nCall++] = p++;
+			} else {
+				toC[nC++] = notIme;
+			}
+			if (size == 4) {
+				u32* skip = p++;                                      // B: C path (rest of 0x200..0x27F)
+				for (int i = 0; i < nCall; i++) *toCall[i] = PPC_BEQ((u32)((p - toCall[i]) * 4));
+				callPrologue();
+				*p++ = PPC_OR(PPC_R3, PPC_R12, PPC_R12);
+				*p++ = PPC_OR(PPC_R4, PPC_R11, PPC_R11);
+				jitCallC(p, (u32)cpu.ioWrite32);
+				callEpilogue();
+				*p++ = PPC_CMPW(0, PPC_R3, PPC_R3);
+				*p++ = PPC_BLR();
+				*skip = PPC_B((u32)((p - skip) * 4));
+			}
+			for (int i = 0; i < nC; i++)
+				*toC[i] = (i == 0 ? PPC_BGE(0) : PPC_BNE(0)) | (u32)(((p - toC[i]) * 4) & 0xFFFC);
 		}
 		callPrologue();
 		*p++ = PPC_OR(PPC_R3, PPC_R12, PPC_R12);

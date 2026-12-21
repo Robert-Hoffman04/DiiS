@@ -32,6 +32,8 @@
 #include "jit_trace.h"      // JIT_YIELD_NUMBER
 #include "../gfx3d.h"
 #include "../perf_zones.h"
+#include "../NDSSystem.h"   // NDS_RescheduleFlagPtr
+#include <cstddef>
 
 #ifdef DIIS_PERFZONES
 // perf_zones: which slow-memory zone an ARM9 compiled-code C call lands in.
@@ -153,6 +155,19 @@ static void arm9_gxfifoWriteN(u32 addr, u32 n)
 #endif
 	for (u32 k = 0; k < n; k++) arm9_write(addr + 4 * k, s_gxStoreBuf[k], 4);
 }
+
+#if !defined(JIT_DIFFERENTIAL_TESTING)
+// Task jit-divio: the store thunks keep the IRQ registers and the divider /
+// sqrt block off slowWrite (JitCpuProfile::ioRegBase); the stores that start
+// the divider / sqrt unit (DIVDENOM / SQRTPARAM words) and REG_IF stores come
+// here, aligned and outside the DTCM window: MMU_ARM9_hotWrite() takes all of
+// them, as it would from slowWrite.
+static void arm9_ioWrite32(u32 addr, u32 val)
+{
+	PZ_SCOPE(PZ_JIT9_M_IO);
+	MMU_ARM9_hotWrite(addr, val, 4);
+}
+#endif
 
 static void arm9_smcInvalidate(u32 addr) { jitCacheArm9.invalidateSMCTarget(addr); }
 
@@ -398,6 +413,20 @@ JitCpuProfile* jitBuildArm9Profile()
 	// ITCM loads inline too (allocated with MAIN_MEM /
 	// ARM9_DTCM, same lifetime). Stores still use slowWrite.
 	s_arm9Profile.arm9ItcmBase      = (u32)(uintptr_t)MMU.ARM9_ITCM;
+
+#if !defined(JIT_DIFFERENTIAL_TESTING)
+	// Task jit-divio: IME / IE / IF and the divider / sqrt block in the thunks,
+	// as MMU_ARM9_hotRead / hotWrite do them (see jitEmitMemThunks). ARM9_REG
+	// is a fixed array; MMU_MEM[ARM9][0x40] is it with mask 0xFFFFFF.
+	static_assert(offsetof(MMU_struct, reg_IE) == offsetof(MMU_struct, reg_IME) + 8 &&
+	              offsetof(MMU_struct, reg_IF) == offsetof(MMU_struct, reg_IME) + 16, "IRQ register layout");
+	static_assert(sizeof(NDS_ARM9.waitIRQ) == 4 && sizeof(*NDS_RescheduleFlagPtr()) == 1, "flag widths");
+	s_arm9Profile.ioRegBase   = (u32)(uintptr_t)MMU.ARM9_REG;
+	s_arm9Profile.irqRegBase  = (u32)(uintptr_t)&MMU.reg_IME[ARMCPU_ARM9];
+	s_arm9Profile.reschedFlag = (u32)(uintptr_t)NDS_RescheduleFlagPtr();
+	s_arm9Profile.waitIrq     = (u32)(uintptr_t)&NDS_ARM9.waitIRQ;
+	s_arm9Profile.ioWrite32   = arm9_ioWrite32;
+#endif
 
 #if defined(JIT_DIFFERENTIAL_TESTING)
 	// P16 inline stores bypass the _MMU_write* journal choke points; feed the

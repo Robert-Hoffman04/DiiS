@@ -62,6 +62,16 @@ struct JitCpuProfile {
 	void (*gxWrite32)(u32 addr, u32 val);
 	void (*gxfifoWriteN)(u32 addr, u32 n);
 	u32  gxStoreBuf;     // host address of gxfifoWriteN's u32[16]
+	// ARM9 IRQ registers and divider / sqrt block, resolved in the thunks (task
+	// jit-divio). All 0 on the ARM7 and in a JIT_DIFFERENTIAL_TESTING build,
+	// which keeps every I/O access on the journaled slowRead / slowWrite path.
+	// ioRegBase: host MMU.ARM9_REG (0x04000000 I/O page, little-endian);
+	// irqRegBase: host &MMU.reg_IME[0], reg_IE[0] / reg_IF[0] at +8 / +16;
+	// reschedFlag: NDS_RescheduleFlagPtr(); waitIrq: host &NDS_ARM9.waitIRQ.
+	// ioWrite32 is slowWrite for an aligned word store to DIVDENOM / SQRTPARAM
+	// (starts the unit) or REG_IF outside the DTCM window.
+	u32  ioRegBase, irqRegBase, reschedFlag, waitIrq;
+	void (*ioWrite32)(u32 addr, u32 val);
 
 	// Differential-harness store journal (jit_differential.cpp jitDiffJournalNote).
 	// Set ONLY in a JIT_DIFFERENTIAL_TESTING build; 0 in every shipping build. An
