@@ -261,7 +261,7 @@ struct JitDeferredBailout {
 enum JitColdType {
 	JCOLD_LOAD,        // bl LD thunk ; mr reg, r10 ; b back
 	JCOLD_STORE,       // mr r11, reg ; bl ST thunk ; beq back ; SMC bail
-	JCOLD_BLOCKLOAD,   // per-word LD thunk loop, r12 = low EA again ; b back
+	JCOLD_BLOCKLOAD,   // (ARM9) whole-run DTCM / main RAM inline, else per-word LD thunk loop ; b back
 	JCOLD_BLOCKSTORE,  // the whole-run region decision + its SMC bails
 	JCOLD_SMCBAIL      // SMC bail only (emitSmcCheckAndBail)
 };
@@ -270,7 +270,7 @@ struct JitColdStub {
 	u8   type, thunk, reg, n;
 	u8   nMiss, nSmc, nSmcHigh;
 	u8   regs[16];         // block transfers: host registers, ascending address
-	u32  span;             // block stores: 4 * (n - 1)
+	u32  span;             // ARM9 block transfers: 4 * (n - 1)
 	u32* miss[6];          // -> stub entry
 	u32* smc[3];           // -> SMC bail, r12 = the refused EA (block store: hot 1 + cold 2)
 	u32* smcHigh[3];       // -> SMC bail reporting r12 + span (block store: hot 1 + cold 2)

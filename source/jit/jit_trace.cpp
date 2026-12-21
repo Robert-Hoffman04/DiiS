@@ -903,6 +903,12 @@ static int emitArm9Predicted(JitTraceCtx& c, int pred, u8 alignMe, u32 span, boo
 		}
 		base = c.cpu.mainMemBase; mb = (u8)g.mainMb;
 	} else {
+		// A single access's stub tries the window inline first here too
+		// (s.dtcmAlt), wherever the window lies (SM64's 0x023C0000 is inside
+		// main RAM itself).
+		if (g.reach && !span && (s.type == JCOLD_LOAD || s.type == JCOLD_STORE)) {
+			s.dtcmAlt = 1; s.altAlign = alignMe; s.altChk = alignTest;
+		}
 		if (g.inMain) { emitDtcmTest(p, g, PPC_R12); miss(PPC_BEQ(0)); }
 		if (alignTest && !span) {
 			*p++ = PPC_RLWINM(PPC_R10, PPC_R12, 8, 22, 31);         // (EA >> 24) | (EA & 3) << 8 == 2
@@ -1359,9 +1365,11 @@ bool JitTraceCtx::emitInlineLoad(u8 rd, u8 eaReg, u32 size, bool signExt, bool w
 
 // P16: ARM9 inline block load. See jit_trace.h. Low EA in PPC_R12 (and still
 // there afterwards). Hit: the predicted region covering the whole run, then n
-// sequential lwbrx into the pinned registers. Otherwise the cold stub loads
-// each word through the LD thunk -- per word, which yields what the old
-// whole-run guard's per-word slowRead fallback did (reads have no side
+// sequential lwbrx into the pinned registers. Otherwise the cold stub repeats
+// the block store's whole-run decision (a run wholly in the DTCM window or in
+// main RAM, the other region from the predicted one, loads inline there) and
+// loads any other run word by word through the LD thunk, which yields what the
+// old whole-run guard's per-word slowRead fallback did (reads have no side
 // effects in the inline-able regions, and slowRead resolves DTCM priority
 // per word itself).
 void JitTraceCtx::emitArm9BlockLoad(const u8* regs, u32 n)
@@ -1373,6 +1381,7 @@ void JitTraceCtx::emitArm9BlockLoad(const u8* regs, u32 n)
 	JitColdStub& s = addCold(JCOLD_BLOCKLOAD);
 	s.thunk = JTH_LD_U32;
 	s.n     = (u8)n;
+	s.span  = 4 * (n - 1);
 	for (u32 k = 0; k < n; k++) s.regs[k] = hostRegFor(regs[k]);
 	emitArm9Predicted(*this, pred, /*alignMe=*/29, 4 * (n - 1), false, s);
 	{
@@ -1657,6 +1666,48 @@ int JitTraceCtx::emitArm7UserBlockXfer(const u8* regs, u32 n, bool load, s32 usr
 	return nMiss;
 }
 
+// Cold-stub whole-run region decision for an ARM9 block transfer at the low
+// EA in r12 .. r12 + span: the whole run in the DTCM window -> r10 / r11 = DTCM
+// base / offset and a placeholder b to the caller's access (returned; null
+// when the window is unreachable); else the fall-through, for a run in main
+// RAM within one 1 MB page that does not end in the window (the caller loads
+// r10 / r11 for main RAM: no word of a <= 64-byte run between two non-window
+// ends can be in the 16 KB window); every other run is a placeholder branch
+// in toSlow (at most 4). Clobbers r10, r11.
+static u32* emitColdRunRegion(u32*& p, const Arm9Regions& g, u32 dtcmBase, u32 span, u32** toSlow, int& nSlow)
+{
+	u32* toAcc = nullptr;
+	if (g.reach) {
+		emitDtcmTest(p, g, PPC_R12);
+		u32* notDtcm = p++;
+		if (span) {
+			*p++ = PPC_ADDI(PPC_R10, PPC_R12, (s32)span);
+			emitDtcmTest(p, g, PPC_R10);
+			toSlow[nSlow++] = p; *p++ = PPC_BNE(0);
+		}
+		jitImm32(p, PPC_R10, dtcmBase);
+		*p++ = PPC_RLWINM(PPC_R11, PPC_R12, 0, 18, 29);
+		toAcc = p++;
+		*notDtcm = PPC_BNE((u32)((p - notDtcm) * 4));
+	}
+	*p++ = PPC_RLWINM(PPC_R10, PPC_R12, 8, 28, 31);
+	*p++ = PPC_CMPWI(0, PPC_R10, 2);
+	toSlow[nSlow++] = p; *p++ = PPC_BNE(0);
+	if (span) {
+		*p++ = PPC_SRWI(PPC_R10, PPC_R12, 20);
+		*p++ = PPC_ADDI(PPC_R11, PPC_R12, (s32)span);
+		*p++ = PPC_SRWI(PPC_R11, PPC_R11, 20);
+		*p++ = PPC_CMPW(0, PPC_R10, PPC_R11);
+		toSlow[nSlow++] = p; *p++ = PPC_BNE(0);
+		if (g.inMain) {
+			*p++ = PPC_ADDI(PPC_R10, PPC_R12, (s32)span);
+			emitDtcmTest(p, g, PPC_R10);
+			toSlow[nSlow++] = p; *p++ = PPC_BEQ(0);
+		}
+	}
+	return toAcc;
+}
+
 // Emitted by jitCompileTrace() after the block's last exit (the yield stub):
 // every cold stub registered during the scan, with its branch slots aimed at
 // it. Fails (sets coldOverflow, the block is then not used) if a slot's
@@ -1707,6 +1758,26 @@ void JitTraceCtx::emitColdStubs()
 			branchTo(PPC_BEQ(0), s.back);                             // NE: SMC refusal -> bail below
 			break;
 		case JCOLD_BLOCKLOAD:
+			if (cpu.arm9DtcmBase) {
+				// ARM9: the block store's whole-run decision -- the whole run
+				// in the DTCM window, or in main RAM within one 1 MB page and
+				// not ending in the window -> one inline run of loads (what the
+				// per-word thunk resolves for each of its words); every other
+				// run keeps the per-word loop below.
+				const Arm9Regions g = jitArm9Regions(cpu);
+				u32* toSlow[4]; int nSlow = 0;
+				u32* toLoad = emitColdRunRegion(p, g, cpu.arm9DtcmBase, s.span, toSlow, nSlow);
+				jitImm32(p, PPC_R10, cpu.mainMemBase);
+				*p++ = PPC_RLWINM(PPC_R11, PPC_R12, 0, g.mainMb, 29);
+				if (toLoad) *toLoad = PPC_B((u32)((p - toLoad) * 4));
+				*p++ = PPC_ADD(PPC_R10, PPC_R10, PPC_R11);
+				for (u32 k = 0; k < s.n; k++) {
+					*p++ = PPC_LWBRX(s.regs[k], 0, PPC_R10);
+					if (k + 1 < s.n) *p++ = PPC_ADDI(PPC_R10, PPC_R10, 4);
+				}
+				branchTo(PPC_B(0), s.back);                               // r12: still the low EA
+				for (int k = 0; k < nSlow; k++) aim(toSlow[k]);
+			}
 			*p++ = PPC_STW(PPC_R12, 1, 96);                           // low EA
 			for (u32 k = 0; k < s.n; k++) {
 				if (k) {
@@ -1726,36 +1797,8 @@ void JitTraceCtx::emitColdStubs()
 			// test of both ends and a slowWrite per word.
 			const Arm9Regions g = jitArm9Regions(cpu);
 			u32* toSlow[4]; int nSlow = 0;
-			u32* toStore = nullptr;
 			*p++ = PPC_STW(PPC_R12, 1, 96);                           // low EA
-			if (g.reach) {
-				emitDtcmTest(p, g, PPC_R12);
-				u32* notDtcm = p++;
-				if (s.span) {
-					*p++ = PPC_ADDI(PPC_R10, PPC_R12, (s32)s.span);
-					emitDtcmTest(p, g, PPC_R10);
-					toSlow[nSlow++] = p; *p++ = PPC_BNE(0);
-				}
-				jitImm32(p, PPC_R10, cpu.arm9DtcmBase);
-				*p++ = PPC_RLWINM(PPC_R11, PPC_R12, 0, 18, 29);
-				toStore = p++;
-				*notDtcm = PPC_BNE((u32)((p - notDtcm) * 4));
-			}
-			*p++ = PPC_RLWINM(PPC_R10, PPC_R12, 8, 28, 31);
-			*p++ = PPC_CMPWI(0, PPC_R10, 2);
-			toSlow[nSlow++] = p; *p++ = PPC_BNE(0);
-			if (s.span) {
-				*p++ = PPC_SRWI(PPC_R10, PPC_R12, 20);
-				*p++ = PPC_ADDI(PPC_R11, PPC_R12, (s32)s.span);
-				*p++ = PPC_SRWI(PPC_R11, PPC_R11, 20);
-				*p++ = PPC_CMPW(0, PPC_R10, PPC_R11);
-				toSlow[nSlow++] = p; *p++ = PPC_BNE(0);
-				if (g.inMain) {
-					*p++ = PPC_ADDI(PPC_R10, PPC_R12, (s32)s.span);
-					emitDtcmTest(p, g, PPC_R10);
-					toSlow[nSlow++] = p; *p++ = PPC_BEQ(0);
-				}
-			}
+			u32* toStore = emitColdRunRegion(p, g, cpu.arm9DtcmBase, s.span, toSlow, nSlow);
 			emitSmcPageTest(p, PPC_R12, PPC_R9, PPC_R8, fp);
 			s.smc[s.nSmc++] = p; *p++ = PPC_BNE(0);
 			if (s.span) {
