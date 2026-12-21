@@ -55,6 +55,7 @@
 #include "path.h"
 #ifdef DIIS_JIT
 #include "jit/jit.h"
+#include "jit/jit_dispatch.h"   // inline JIT dispatch fast path for armInnerLoop
 #endif
 #include "perf_zones.h"   // no-op macros unless -DDIIS_PERFZONES
 #ifdef DSLZ_FRAMECRC
@@ -2155,13 +2156,15 @@ static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
 				if (jit)
 				{
 					// Budget = ARM9 cycles until the next scheduled hardware event;
-					// jitRunArm9() caps it (JIT_ARM9_QUOTA_CAP) so the lockstep
+					// the dispatch caps it (JIT_ARM9_QUOTA_CAP) so the lockstep
 					// interleave with ARM7 stays tight. arm9 <= timer < s32next
-					// here, so it is always >= 1.
+					// here, so it is always >= 1. jitDispatchArm9() runs a
+					// compiled block inline (jit_dispatch.h) and leaves
+					// everything else to jitRunArm9().
 					// A 0 return hands this instruction to the interpreter, which
 					// needs the opcode fetch the JIT defers (jitSyncPipeline(),
 					// jit.h -- a no-op load+branch unless a JIT run came last).
-					u32 jit9Cycles = jitRunArm9(s32next - arm9);
+					u32 jit9Cycles = jitDispatchArm9(s32next - arm9);
 					if (jit9Cycles) { arm9 += jit9Cycles; }
 					else { jitSyncPipeline(JIT_ARM9); PZ_SCOPE(PZ_ARM9_INTERP); arm9 += armcpu_exec<ARMCPU_ARM9>(); }
 				}
@@ -2194,7 +2197,7 @@ static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
 					// Same budget in ARM7 cycles: ARM7 time is doubled onto the
 					// shared timeline below, so halve the ticks left to s32next
 					// (jitQuotaClamp() lifts a 0 from the rounding back to 1).
-					u32 jitCycles = jitRunArm7((s32next - arm7) >> 1);
+					u32 jitCycles = jitDispatchArm7((s32next - arm7) >> 1);
 					if (jitCycles) { arm7 += jitCycles << 1; }
 					else { jitSyncPipeline(JIT_ARM7); PZ_SCOPE(PZ_ARM7_INTERP); arm7 += armcpu_exec<ARMCPU_ARM7>() << 1; }
 				}

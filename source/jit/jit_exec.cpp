@@ -4,7 +4,9 @@
  * jit_exec.cpp
  *
  * The bridge into live emulation. armInnerLoop() (NDSSystem.cpp) calls
- * jitRunArm7() when the ARM7 is due to step: it compiles/looks up a block at
+ * jitDispatchArm7() (jit_dispatch.h) when the ARM7 is due to step; that runs an
+ * already-compiled block inline and hands everything else to jitRunArm7()
+ * here, which compiles/looks up a block at
  * the current PC, runs it, points the interpreter's pipeline at the resume
  * PC (the opcode fetch is deferred until the interpreter actually needs it --
  * jitSyncPipeline()) and returns the cycles consumed (0 => "not handled, use the interpreter
@@ -26,6 +28,7 @@
 
 #include "jit_trace.h"
 #include "jit_arm9_region.h"
+#include "jit_dispatch.h"
 #include "../armcpu.h"
 #include "../arm_instructions.h"
 #include "../thumb_instructions.h"
@@ -395,14 +398,15 @@ u8 g_jitPipeStale[2] = { 0, 0 };
 extern "C" { u8* g_jitTraceFrame = nullptr; }   // jit_trampoline.S, see jit.h
 u32 g_jit9DmaYieldBias = 0;
 
-static FORCEINLINE void jitPointPipeline(armcpu_t& cpu, u32 npc, int core)
-{
-	const u32 step = cpu.CPSR.bits.T ? 2u : 4u;
-	cpu.instruct_adr     = npc;
-	cpu.next_instruction = npc + step;
-	cpu.R[15]            = npc + 2 * step;
-	g_jitPipeStale[core] = 1;
-}
+// jitPointPipeline() lives in jit_dispatch.h (shared with the inline fast path).
+
+// Per-dispatch glue (open-items 2a, jit_dispatch.h). The trampoline only reads
+// st->gpr and st->cpsr, which never move, so each core passes one static context
+// instead of building it on the stack per dispatch.
+jit_cpu_state g_jitSt7 = { &NDS_ARM7.R[0], &NDS_ARM7.CPSR.val, nullptr };
+jit_cpu_state g_jitSt9 = { &NDS_ARM9.R[0], &NDS_ARM9.CPSR.val, nullptr };
+JITResult g_jitRes7, g_jitRes9;
+#define JIT_UNLIKELY(x) __builtin_expect(!!(x), 0)
 
 // The deferred half: exactly the fetch the dispatcher used to do at every
 // exit, through the same profile fetch (the ARM7 slot may be the GBA
@@ -461,6 +465,69 @@ void jitRequestMode(bool jit)
 	g_jitModePending = jit ? 1 : 0;
 }
 
+// Per-dispatch diagnostic polls (jit_dispatch.h), one tick per dispatch from
+// either path: the §3.3 JIT-cache report (throttled internally) and the
+// GO-FIX-PH heap canary poll (see jit_trace.cpp / jit.h). JIT_HEAP_WATCH
+// tightens the canary interval from 64K to 1K dispatches for §16
+// host-memory-safety soaks (predicated-branch corruption hunt).
+#if defined(DIIS_HARNESS) && (defined(HARNESS_PROFILE) || defined(HARNESS_CRASH))
+void jitDispatchPoll7()
+{
+	jitHarnessCacheReport();
+#ifdef JIT_CANARY_WATCH
+	static u32 s_canaryPoll7 = 0;
+#ifdef JIT_HEAP_WATCH
+	if ((++s_canaryPoll7 & 0x3FFu) == 0) jitCheckCanaries();
+#else
+	if ((++s_canaryPoll7 & 0xFFFFu) == 0) jitCheckCanaries();
+#endif
+#endif
+}
+
+void jitDispatchPoll9()
+{
+	jitHarnessCacheReport();
+#ifdef JIT_CANARY_WATCH
+	static u32 s_canaryPoll = 0;
+#ifdef JIT_HEAP_WATCH
+	if ((++s_canaryPoll & 0x3FFu) == 0) jitCheckCanaries();
+#else
+	if ((++s_canaryPoll & 0xFFFFu) == 0) jitCheckCanaries();
+#endif
+#endif
+}
+#endif
+
+// Zero-progress exit (cold): the block bailed on its first
+// instruction, which must go to the interpreter or the same block is re-entered
+// forever. If it is a lone terminator (length 1) that keeps bailing -- a
+// BX/POP{pc} into ARM, the common ARM7 idle-loop shape -- demote it to a "don't
+// JIT" marker so future visits skip straight to the interpreter instead of
+// paying the compile+trampoline cost.
+static __attribute__((noinline)) u32 jitRunArm7Bail0(u32 pc, bool thumb, u32 entryLen)
+{
+	const bool len1 = (entryLen == 1);
+	if (len1 || trackRepeatedBail(s_bailTrack7, pc))
+		jitCacheArm7.registerBlock(pc, 1, nullptr, thumb);
+	JCC_BAIL0(0, len1, pc, entryLen);
+	NDS_ARM7.R[15] = pc + (thumb ? 4 : 8);
+	g_jitBail0++;
+	jitMaybeReport();
+	return 0;
+}
+
+// The fast path's rare exits (jit_dispatch.h): the tail of jitRunArm7() below.
+u32 jitRunArm7Rare(u32 pc, bool thumb, u32 entryLen)
+{
+	const JITResult& r = g_jitRes7;
+	if (r.smcHit)
+		jitCacheArm7.invalidateSMCTarget(r.smcAddress);
+	if (r.instructions == 0)
+		return jitRunArm7Bail0(pc, thumb, entryLen);
+	jitPointPipeline(NDS_ARM7, r.nextPC, JIT_ARM7);
+	return r.cycles ? r.cycles : 1;
+}
+
 u32 jitRunArm7(s32 budget)
 {
 	if (!jitArm7Enabled) return 0;
@@ -476,23 +543,11 @@ u32 jitRunArm7(s32 budget)
 		if (!prof) return 0;
 	}
 
-	// perf_zones: everything below (dispatch, compile, trampoline, resume) is
-	// ARM7 JIT time; jitCompileTrace() re-tags its own interval as ARM7_BUILD.
-	PZ_SCOPE(PZ_ARM7_JIT);
+	// perf_zones: only the trampoline below is zoned (j7_exec); the dispatcher
+	// around it books to the caller's zone (sched), so a dispatch costs two zone
+	// switches instead of four. jitCompileTrace() re-tags itself as ARM7_BUILD.
 
-	jitHarnessCacheReport();   // §3.3: throttled internally
-
-	// GO-FIX-PH: cheap periodic canary poll (see jit_trace.cpp / jit.h).
-#ifdef JIT_CANARY_WATCH
-	{
-		static u32 s_canaryPoll7 = 0;
-#ifdef JIT_HEAP_WATCH
-		if ((++s_canaryPoll7 & 0x3FFu) == 0) jitCheckCanaries();
-#else
-		if ((++s_canaryPoll7 & 0xFFFFu) == 0) jitCheckCanaries();
-#endif
-	}
-#endif
+	jitDispatchPoll7();
 
 	armcpu_t& cpu = NDS_ARM7;
 	const u32 pc = cpu.instruct_adr;
@@ -523,7 +578,6 @@ u32 jitRunArm7(s32 budget)
 #endif
 
 	cpu.R[15] = pc + (thumb ? 4 : 8);             // pipeline offset the block expects
-	jit_cpu_state st = { &cpu.R[0], &cpu.CPSR.val, nullptr };
 
 	JITResult r;
 	jitResultInit(r);
@@ -531,15 +585,17 @@ u32 jitRunArm7(s32 budget)
 #ifdef DIIS_ARM7PROF
 	const u64 _a7t0 = gettime();
 #endif
-	{ PZ_SCOPE(PZ_JIT7_EXEC); ExecuteJITTrace(b->execute, &r, &st, start); }
+	{ PZ_SCOPE(PZ_JIT7_EXEC); ExecuteJITTrace(b->execute, &r, &g_jitSt7, start); }
 	JCC_EXEC_END(0);
 	r.cycles -= start;
 #ifdef DIIS_ARM7PROF
 	a7pRun(pc | (thumb ? 1u : 0u), r.cycles, r.instructions, (u32)(gettime() - _a7t0), r.nextPC);
 #endif
-	g_jitAttempts++;
+#ifdef DIIS_JIT_TRACE_FIRST
+	g_jitAttempts++;   // liveness telemetry, read only by jitMaybeReport()
+#endif
 
-	if (r.smcHit)
+	if (JIT_UNLIKELY(r.smcHit))
 		jitCacheArm7.invalidateSMCTarget(r.smcAddress);
 
 #ifdef DIIS_JIT_TRACE_FIRST
@@ -598,22 +654,8 @@ u32 jitRunArm7(s32 budget)
 	}
 #endif
 
-	// A block that made zero forward progress (bailed on its first instruction)
-	// must hand that instruction to the interpreter, or the same block is
-	// re-entered forever. If it is a lone terminator (length 1) that keeps
-	// bailing -- a BX/POP{pc} into ARM, the common ARM7 idle-loop shape --
-	// demote it to a "don't JIT" marker so future visits skip straight to
-	// the interpreter instead of paying the compile+trampoline cost.
-	if (r.instructions == 0) {
-		const bool len1 = (entryLen == 1);
-		if (len1 || trackRepeatedBail(s_bailTrack7, pc))
-			jitCacheArm7.registerBlock(pc, 1, nullptr, thumb);
-		JCC_BAIL0(0, len1, pc, entryLen);
-		cpu.R[15] = pc + (thumb ? 4 : 8);
-		g_jitBail0++;
-		jitMaybeReport();
-		return 0;
-	}
+	if (JIT_UNLIKELY(r.instructions == 0))
+		return jitRunArm7Bail0(pc, thumb, entryLen);
 
 	// Point the interpreter pipeline at the resume PC. Most exits stay in
 	// THUMB (any mode switch via BX/hi-reg bailed out before executing, see
@@ -625,11 +667,36 @@ u32 jitRunArm7(s32 budget)
 	// jitSyncPipeline(), which re-checks CPSR.T the same way.
 	jitPointPipeline(cpu, r.nextPC, JIT_ARM7);
 
+#ifdef DIIS_JIT_TRACE_FIRST
 	g_jitBlocksRun++;
 	g_jitInsnsRun += r.instructions;
+#endif
 	JCC_RAN(0, r.cycles, r.instructions, entryLen);
 	jitMaybeReport();
 
+	return r.cycles ? r.cycles : 1;
+}
+
+// Zero-progress exit, cold -- see jitRunArm7Bail0().
+static __attribute__((noinline)) u32 jitRunArm9Bail0(u32 pc, bool thumb, u32 entryLen)
+{
+	const bool len1 = (entryLen == 1);
+	if (len1 || trackRepeatedBail(s_bailTrack9, pc))
+		jitCacheArm9.registerBlock(pc, 1, nullptr, thumb);
+	JCC_BAIL0(1, len1, pc, entryLen);
+	NDS_ARM9.R[15] = pc + (thumb ? 4 : 8);
+	return 0;
+}
+
+// The fast path's rare exits (jit_dispatch.h): the tail of jitRunArm9() below.
+u32 jitRunArm9Rare(u32 pc, bool thumb, u32 entryLen)
+{
+	const JITResult& r = g_jitRes9;
+	if (r.smcHit)
+		jitCacheArm9.invalidateSMCTarget(r.smcAddress);
+	if (r.instructions == 0)
+		return jitRunArm9Bail0(pc, thumb, entryLen);
+	jitPointPipeline(NDS_ARM9, r.nextPC, JIT_ARM9);
 	return r.cycles ? r.cycles : 1;
 }
 
@@ -665,25 +732,9 @@ u32 jitRunArm9(s32 budget)
 		if (!prof) return 0;
 	}
 
-	// perf_zones: dispatch + compile + trampoline + resume-pipeline is ARM9 JIT
-	// time; jitCompileTrace() re-tags its own interval as ARM9_BUILD.
-	PZ_SCOPE(PZ_ARM9_JIT);
+	// perf_zones: only the trampoline is zoned (j9_exec) -- see jitRunArm7().
 
-	jitHarnessCacheReport();   // §3.3: throttled internally
-
-	// GO-FIX-PH: cheap periodic canary poll (see jit_trace.cpp / jit.h).
-	// JIT_HEAP_WATCH tightens the interval from 64K to 1K dispatches for §16
-	// host-memory-safety soaks (predicated-branch corruption hunt).
-#ifdef JIT_CANARY_WATCH
-	{
-		static u32 s_canaryPoll = 0;
-#ifdef JIT_HEAP_WATCH
-		if ((++s_canaryPoll & 0x3FFu) == 0) jitCheckCanaries();
-#else
-		if ((++s_canaryPoll & 0xFFFFu) == 0) jitCheckCanaries();
-#endif
-	}
-#endif
+	jitDispatchPoll9();
 
 	armcpu_t& cpu = NDS_ARM9;
 	const u32 pc = cpu.instruct_adr;
@@ -726,15 +777,14 @@ u32 jitRunArm9(s32 budget)
 #endif
 
 	cpu.R[15] = pc + (thumb ? 4 : 8);
-	jit_cpu_state st = { &cpu.R[0], &cpu.CPSR.val, nullptr };
 
 	JITResult r;
 	jitResultInit(r);
 	JCC_EXEC_BEGIN();
-	{ PZ_SCOPE(PZ_JIT9_EXEC); ExecuteJITTrace(b->execute, &r, &st, start); }
+	{ PZ_SCOPE(PZ_JIT9_EXEC); ExecuteJITTrace(b->execute, &r, &g_jitSt9, start); }
 	JCC_EXEC_END(1);
-	r.cycles -= start + g_jit9DmaYieldBias;
-	g_jit9DmaYieldBias = 0;
+	r.cycles -= start;
+	if (JIT_UNLIKELY(g_jit9DmaYieldBias)) { r.cycles -= g_jit9DmaYieldBias; g_jit9DmaYieldBias = 0; }
 
 #ifdef DIIS_JIT_TRACE_FIRST
 	{
@@ -817,17 +867,11 @@ u32 jitRunArm9(s32 budget)
 	}
 #endif
 
-	if (r.smcHit)
+	if (JIT_UNLIKELY(r.smcHit))
 		jitCacheArm9.invalidateSMCTarget(r.smcAddress);
 
-	if (r.instructions == 0) {
-		const bool len1 = (entryLen == 1);
-		if (len1 || trackRepeatedBail(s_bailTrack9, pc))
-			jitCacheArm9.registerBlock(pc, 1, nullptr, thumb);
-		JCC_BAIL0(1, len1, pc, entryLen);
-		cpu.R[15] = pc + (thumb ? 4 : 8);
-		return 0;
-	}
+	if (JIT_UNLIKELY(r.instructions == 0))
+		return jitRunArm9Bail0(pc, thumb, entryLen);
 
 	const u32 npc = r.nextPC;
 

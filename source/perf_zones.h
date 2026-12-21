@@ -27,10 +27,10 @@
 enum PerfZone {
 	PZ_OTHER = 0,     // sequencer, DMA, MMU housekeeping, IRQ dispatch, glue
 	PZ_ARM9_INTERP,   // armcpu_exec<ARMCPU_ARM9>()  (interpreter fallback)
-	PZ_ARM9_JIT,      // jitRunArm9(): dispatch + trampoline + ExecuteJITTrace
+	PZ_ARM9_JIT,      // unused since open-items 2a: the JIT dispatcher books to sched (see PZ_SCHED)
 	PZ_ARM9_BUILD,    // jitCompileTrace() for the ARM9 cache
 	PZ_ARM7_INTERP,   // armcpu_exec<ARMCPU_ARM7>()
-	PZ_ARM7_JIT,      // jitRunArm7()
+	PZ_ARM7_JIT,      // unused since 2a, as PZ_ARM9_JIT
 	PZ_ARM7_BUILD,    // jitCompileTrace() for the ARM7 cache
 	PZ_GPU_GE,        // gfx3d_execute3D() - geometry-engine command FIFO
 	PZ_GPU_RENDER,    // gpu3D->NDS_3D_Render() - software rasterizer (the GX readback that resolves a deferred raster is a_3drb)
@@ -67,12 +67,13 @@ enum PerfZone {
 	PZ_MBRIGHT,       // gxDsPresentMasterBright() GPU MASTER_BRIGHT pass
 	PZ_2DA_3DGEOMTEX, // gxDsA3dRenderGeomTex(): GX 3D pass drawn to a texture (a3 bake)
 	PZ_2DA_3DRB,      // gxDsEngineA3dReadback(): GX 3D pass drawn off-screen for the 3D layer (alpha frames: GPU texture copies; else readback + decode); its recording is g3rec
-	PZ_SCHED,         // NDS_exec() loop: IRQ dispatch, findNext(), hstart/hblank glue, armInnerLoop() residual
+	PZ_SCHED,         // NDS_exec() loop: IRQ dispatch, findNext(), hstart/hblank glue, armInnerLoop() residual,
+	                  // and (2a) the JIT dispatchers around the trampoline: block lookup, quota, pipeline
+	                  // re-prime -- unzoned so a dispatch costs 2 zone switches (j*_exec in/out), not 4
 	PZ_HOST,          // frame-loop glue outside NDS_exec()/Draw(): input, harness, bench tick
-	// JIT split: carved out of arm9_jit / arm7_jit, which keep only the dispatcher
-	// (block lookup, compile trigger, pipeline re-prime). *_exec is time inside
-	// ExecuteJITTrace() (compiled code + trampoline); the slow-memory C calls and
-	// in-block interpreter fallbacks made from compiled code are split out of it.
+	// JIT split: *_exec is time inside ExecuteJITTrace() (compiled code +
+	// trampoline); the slow-memory C calls and in-block interpreter fallbacks
+	// made from compiled code are split out of it.
 	PZ_JIT9_EXEC,     // ARM9 compiled code + trampoline
 	PZ_JIT9_M_IO,     // ARM9 slowRead/slowWrite: I/O (0x04, not GX FIFO ports)
 	PZ_JIT9_M_GXFIFO, // ARM9 slowRead/slowWrite: GX command ports 0x04000400-0x040005FF
