@@ -2092,13 +2092,24 @@ static GE_NOINLINE void gfx3d_glNormalCompute(u32 v){
 // next cached NORMAL after a change builds the inputs' signature (gfx3d_normSig) and looks it
 // up among the last GE_NSTATES ones (s_nState), reusing that state's epoch, so going back to a
 // directional matrix / light setup seen before (every kart, object and frame re-sends the same
-// few) finds its entries still in the table; a new signature gets a new epoch. The table is
+// few) finds its entries still in the table; a new signature gets a new epoch. The table was
 // 1024 entries (12 KB), indexed by normal and epoch. MKDS gameplay: hits 40% -> 65% of
 // NORMALs, SM64DS gameplay 11% -> 58% (64 entries / epoch ended on every input change: ~200
 // epochs a frame; ~1 new signature a frame in MKDS). -DGE_MUTATE_NRMEPOCH: a new epoch on
 // every input change (no reuse).
+// Task gxfifo-ring: 4096 entries (48 KB) indexed by a multiplicative hash of normal and epoch.
+// MKDS gameplay sends ~4.5k NORMALs a frame over ~110 epoch lookups, every one of them to a
+// (normal, epoch, lights) the table had computed before (no new epochs in steady state), yet
+// ~1.6k a frame were recomputed: conflict misses of the 1024 entries and of the xor-fold index
+// (x ^ y ^ z of the three 10-bit components in the low bits). Now ~0.4k (91% hits); SM64DS
+// stage 281 -> 235 a frame (mostly new epochs). -DGE_MUTATE_NRMHASH: the old index and size.
 struct GfxNormalCacheEntry { u32 key, epoch; u8 rgb[3], lightMask; };
+#ifndef GE_MUTATE_NRMHASH
+#define GFX_NORMAL_CACHE_SIZE 4096
+#define GFX_NORMAL_CACHE_BITS 12
+#else
 #define GFX_NORMAL_CACHE_SIZE 1024
+#endif
 #define GE_NSIG 30      // words in a lighting-input signature, see gfx3d_normSig
 #define GE_NSTATES 16
 static GfxNormalCacheEntry s_normCache[GFX_NORMAL_CACHE_SIZE];
@@ -2178,11 +2189,15 @@ static GE_NOINLINE void gfx3d_dirMtxCheck(){
 }
 
 static FORCEINLINE GfxNormalCacheEntry &gfx3d_normEntry(u32 v, u32 ep){
+#ifndef GE_MUTATE_NRMHASH
+	return s_normCache[((v ^ (ep * 0x9E3779B1u)) * 0x85EBCA6Bu) >> (32 - GFX_NORMAL_CACHE_BITS)];
+#else
 	const u32 hv = v ^ ((ep * 0x9E3779B1u) >> 8);
 	return s_normCache[(hv ^ (hv >> 10) ^ (hv >> 20)) & (GFX_NORMAL_CACHE_SIZE-1)];
+#endif
 }
 // Task ge-lanevtx: a cached NORMAL's colour when the lookup needs no state check (the epoch is
-// current); gfx3d_execute3D()'s loop runs it inline (MKDS: ~4.5k NORMALs a frame, ~65% hits),
+// current); gfx3d_execute3D()'s loop runs it inline (MKDS: ~4.5k NORMALs a frame, ~91% hits),
 // anything else goes to gfx3d_glNormal. colorRGB[0..2] from the entry's rgb[] by one word merge
 // (colorRGB[3] kept).
 static FORCEINLINE bool gfx3d_normHit(u32 v){
