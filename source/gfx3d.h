@@ -248,7 +248,10 @@ struct GeLaneRun {
 	u16 slotLo, slotHi;    // the POLYMTX entries its vertices use, contiguous (lo > hi: none)
 	u8 fmt;                // BEGIN_VTXS primitive type (0 tris, 1 quads, 2 tri strip, 3 quad strip)
 	bool ended;            // END_VTXS seen
+	u8 fragVsz;            // Task lane-frag: bytes per vertex in its fragment (11, 19 textured)
+	u32 frag, fragLen;     // its GX fragment (gfx3d_laneFrag + frag, fragLen bytes); GE_LANE_NOFRAG: none
 };
+#define GE_LANE_NOFRAG 0xFFFFFFFFu
 
 struct VERT {
 	union {
@@ -505,6 +508,12 @@ u32 gfx3d_texVramGen();
 // Task ge-lane: the stream-lane runs recorded with `pl` (GxFast; gfx3d.cpp's stream lane
 // section) and their vertices; 0 (and NULLs) when it has none or the lane is compiled out.
 int gfx3d_laneRuns(const POLYLIST *pl, const GeLaneRun **runs, const GeLaneVtx **vtx);
+// Task lane-frag: the lane fragments recorded with `pl` (GeLaneRun::frag; gfx3d.cpp's stream lane
+// section), stored to memory for the GPU on the first call; NULL when the list has none.
+// gfx3d_laneFragFence: tok follows the last GX work that called them (waited for before the GE
+// writes into their buffer again).
+const u8 *gfx3d_laneFrag(const POLYLIST *pl);
+void gfx3d_laneFragFence(const POLYLIST *pl, u16 tok);
 void gfx3d_Control(u32 v);
 void gfx3d_execute3D();
 void gfx3d_sendCommandToFIFO(u32 val);

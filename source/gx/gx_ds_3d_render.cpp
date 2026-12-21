@@ -4580,15 +4580,31 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 // reverse walk), kLaneFogMask the fog pass's unfogged mask (tag 1) and kLaneFogRedraw its
 // redraw fallback (both: POLYGON_ATTR bit 15 clear only). The caller has set the pass's Z mode
 // and alpha compare. Leaves c forcing a full rebind (descriptor, matrices, projection, viewport).
+// Task lane-frag: a run that has a GE-written fragment (gfx3d.cpp's stream lane section) is
+// called (GX_CallDispList) after its state and slot matrices, when the pass goes straight into
+// the FIFO (s_laneFragOk: Flipper has no nested display lists); the vertices are the same bytes.
+// Then every lane vertex carries its colour: the tag passes keep GX_VA_CLR0 in the descriptor and
+// the channel on the material register (the same rasterized values).
 enum { kLaneMain = 0, kLaneId, kLaneFogMask, kLaneFogRedraw };
+static bool s_laneFragOk;     // the pass is not being recorded
+static bool s_laneFragUsed;   // a fragment was called (gxDs3dRenderFastDirect fences it)
+#ifdef DSA_GXGEOM_REPLAYSTATS
+static u32 s_rpFrag, s_rpFragBytes, s_rpInline;   // lane runs called as fragments (their bytes) / sent inline
+#endif
+const u8 *gxDs3dLaneColorTable()
+{
+	static u8 k8[256];   // a COLOR byte as SetVertex stores it (VERT::color), then as gxDs3dSendColor sends it
+	if (!k8[31]) for (int i = 0; i < 256; ++i) k8[i] = gxDs3d6To8((u8)(((i & 0x7F) << 1) | (i != 0)));
+	return k8;
+}
 static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 {
 	const GeLaneRun *lr;
 	const GeLaneVtx *lv;
 	const int nlr = gfx3d_laneRuns(gfx3d.polylist, &lr, &lv);
 	if (!nlr) return;
-	static u8 k8[256];   // a COLOR byte as SetVertex stores it (VERT::color), then as gxDs3dSendColor sends it
-	if (!k8[31]) for (int i = 0; i < 256; ++i) k8[i] = gxDs3d6To8((u8)(((i & 0x7F) << 1) | (i != 0)));
+	const u8 *const k8 = gxDs3dLaneColorTable();
+	const u8 *const frag = s_laneFragOk ? gfx3d_laneFrag(gfx3d.polylist) : NULL;
 	const POLYMTX *const mtx = gfx3d.polylist->mtx;
 	GX_SetVtxAttrFmt(GX_VTXFMT2, GX_VA_POS, GX_POS_XYZ, GX_S16, 12);   // (VTX_* 4.12: exact)
 	GX_SetVtxAttrFmt(GX_VTXFMT2, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
@@ -4609,6 +4625,7 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 	// vertices go without colour (MKDS: the ID pass redraws every lane run, ~6k vertices a frame).
 	const int mode = (kind == kLaneId || kind == kLaneFogMask) ? 1 : 0;
 	const bool clr = mode == 0;
+	const bool sendClr = clr || frag;   // (Task lane-frag)
 	if (!clr) {
 		GX_SetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_REG, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);
 		GX_SetChanMatColor(GX_COLOR0A0, (GXColor){ 255, 255, 255, 255 });
@@ -4620,8 +4637,8 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 		if ((kind == kLaneFogMask || kind == kLaneFogRedraw) && (r.polyAttr & 0x8000)) continue;
 		p.polyAttr = r.polyAttr; p.texParam = r.texParam; p.texPalette = r.texPalette;
 		const bool textured = gxDs3dTexFormat(p) != 0;
-		const bool rebound = c.first || textured != c.st.textured || c.st.toonLut || c.st.decal || !c.st.lane || c.st.noClr == clr;
-		gxDs3dBindPoly(p, false, c.st, c.first, false, true, !clr);
+		const bool rebound = c.first || textured != c.st.textured || c.st.toonLut || c.st.decal || !c.st.lane || c.st.noClr == sendClr;
+		gxDs3dBindPoly(p, false, c.st, c.first, false, true, !sendClr);
 		c.first = false;
 		if (rebound || mode != c.tagMode || (mode && textured != c.tagTextured) || c.toonKey) {
 			gxDs3dTagTev(mode, textured, false);
@@ -4663,6 +4680,7 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 		const bool whole = r.slotHi - r.slotLo < 8;
 		static const u8 kQsOff[4] = { 0, 1, 3, 2 };   // (quad strip quad k: 2k + these, gxDs3dLanePolyVerts)
 		const int np = whole ? 1 : r.npolys;   // (more than 8 slots: a polygon at a time)
+		const bool useFrag = frag && whole && r.frag != GE_LANE_NOFRAG;
 		for (int i = 0; i < np; ++i) {
 			int vi[4];
 			// (a whole quad strip goes as GX_QUADS, 4 vertices per quad in gxDs3dLanePolyVerts' order:
@@ -4682,13 +4700,24 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 				GX_LoadPosMtxImm(x.pos, (u32)(3 * (2 + (sl & 7))));
 				pn[sl & 7] = sl;
 			}
+			if (useFrag) {
+				GX_CallDispList((void *)(frag + r.frag), r.fragLen);
+				s_laneFragUsed = true;
+#ifdef DSA_GXGEOM_REPLAYSTATS
+				++s_rpFrag; s_rpFragBytes += r.fragLen;
+#endif
+				continue;
+			}
+#ifdef DSA_GXGEOM_REPLAYSTATS
+			++s_rpInline;
+#endif
 			const u8 prim = whole ? (r.fmt == 0 ? GX_TRIANGLES : r.fmt == 2 ? GX_TRIANGLESTRIP : GX_QUADS) : (nv == 4 ? GX_QUADS : GX_TRIANGLES);
 			GX_Begin(prim, GX_VTXFMT2, (u16)nv);
 			for (int j = 0; j < nv; ++j) {
 				const GeLaneVtx &e = v[qs ? (j >> 2) * 2 + kQsOff[j & 3] : whole ? j : vi[j]];
 				GX_MatrixIndex1x8((u8)(3 * (2 + (e.slot & 7))));
 				GX_Position3s16((s16)e.x, (s16)e.y, (s16)e.z);
-				if (clr) GX_Color1u32(((u32)k8[e.rgb[0]] << 24) | ((u32)k8[e.rgb[1]] << 16) | ((u32)k8[e.rgb[2]] << 8) | 0xFF);
+				if (sendClr) GX_Color1u32(((u32)k8[e.rgb[0]] << 24) | ((u32)k8[e.rgb[1]] << 16) | ((u32)k8[e.rgb[2]] << 8) | 0xFF);
 				if (textured) GX_TexCoord2f32(e.s, e.t);
 			}
 			GX_End();
@@ -5255,6 +5284,13 @@ static void gxDs3dRenderFastDraw()
 // call drew the list's tail only (MKDS's shadow frames, ~410 KB: an empty 3D layer). The last
 // 32 bytes hold a sentinel before recording; a list that reached them overflowed too.
 // -DDSA_GXGEOM_MUTATE_DLSENTINEL: GX_EndDispList's verdict only.
+// Task mkds-direct / lane-frag: a game with 60 Hz 3D (MKDS: 32 3D frames per 30 display frames,
+// 1 replay in ~700 recordings) shows each seq once, so its recording is written and called once.
+// After kDlDirectAfter recordings in a row were dropped unreplayed, passes are drawn straight into
+// the FIFO (s_dlDirect), which lets the lane passes call the GE-written lane fragments (no nested
+// display lists, see gxDs3dLaneDraw); the first repeat of a directly drawn seq draws it again,
+// recorded, and leaves direct mode. A repeat the a3dgeomtex skip absorbs never calls the pass, so
+// it counts as unreplayed too: gxDs3dFastReplayGen covers direct passes.
 // ---------------------------------------------------------------------------------
 static const u32 kDlMin = 256 * 1024, kDlMax = 1024 * 1024;
 static void *s_dl = nullptr;
@@ -5264,17 +5300,47 @@ static struct {
 	const void *list;
 	int count;
 	bool rgba6;   // the integer passes' pixel-format switches are in the list (gxDs3dIntPassBegin)
-} s_dlKey;
-static u32 s_dlGen;   // bumped per successful recording (gxDs3dFastReplayGen)
+} s_dlKey;            // the last recorded (s_dlSize) or direct (s_dlDirectKey) pass
+static u32 s_dlGen;   // bumped per successful recording or direct pass (gxDs3dFastReplayGen)
+static const u32 kDlDirectAfter = 8;
+static u32 s_dlMiss;          // recordings dropped unreplayed in a row
+static bool s_dlDirect;       // draw passes directly
+static bool s_dlDirectKey;    // s_dlKey names a direct pass of this seq
+static bool s_dlReplayed;     // the current recording was replayed
 
-// Task a3dgeomtex: would gxDs3dRenderFast() replay its recorded list now? If so, *gen names
-// that recording: two passes with the same gen issue the same GX stream (see above).
+static inline bool gxDs3dDlKeyNow(int count)
+{
+	return s_dlKey.seq == g_gfx3dRenderSeq && s_dlKey.list == gfx3d.polylist && s_dlKey.count == count && s_dlKey.rgba6 == s_passRgba6;
+}
+
+// Task a3dgeomtex: would gxDs3dRenderFast() replay its recorded list (or, in direct mode, draw
+// this seq's pass again) now? If so, *gen names that pass: two passes with the same gen issue
+// the same GX stream (see above).
 bool gxDs3dFastReplayGen(u32 *gen)
 {
-	if (!(s_dlSize && s_dlKey.seq == g_gfx3dRenderSeq && s_dlKey.list == gfx3d.polylist && s_dlKey.count == gfx3d.polylist->count && s_dlKey.rgba6 == s_passRgba6))
+	if (!((s_dlSize || s_dlDirectKey) && gxDs3dDlKeyNow(gfx3d.polylist->count)))
 		return false;
 	*gen = s_dlGen;
 	return true;
+}
+
+bool gxDs3dLaneFragWanted()
+{
+#ifdef DSA_GXGEOM_NOREPLAY
+	return true;
+#else
+	return s_dlDirect;
+#endif
+}
+
+// A pass drawn straight into the FIFO; fences the lane fragments it called (Task lane-frag).
+static void gxDs3dRenderFastDirect()
+{
+	s_laneFragOk = true;
+	s_laneFragUsed = false;
+	gxDs3dRenderFastDraw();
+	s_laneFragOk = false;
+	if (s_laneFragUsed) gfx3d_laneFragFence(gfx3d.polylist, gxFenceIssue());
 }
 
 // No GX calls: runs at VBlank end outside vidmutex. The GPU may still be reading the list;
@@ -5284,15 +5350,21 @@ bool gxDs3dFastReplayGen(u32 *gen)
 // GX_InvalidateTexAll after every copy).
 static void gxDs3dReplayDrop()
 {
+#ifdef DSA_GXGEOM_LANEFRAG   // opt-in until a real-Wii A/B shows a gain (lane-frag task, 2026-12-21)
+	if (s_dlSize && !s_dlReplayed && s_dlMiss < kDlDirectAfter && ++s_dlMiss == kDlDirectAfter)
+		s_dlDirect = true;
+#endif
 	s_dlSize = 0;   // the tag buffers stay (see gxDs3dTagBuffers' Task g3-dcache note)
+	s_dlDirectKey = false;
 }
 
 #ifdef DSA_GXGEOM_REPLAYSTATS
-// Every 64 calls: recorded / replayed / overflowed passes, the last list size and the buffer.
-static u32 s_rpRec, s_rpHit, s_rpOver, s_rpCalls;
+// Every 64 calls: recorded / replayed / overflowed / direct passes, the last list size and the buffer.
+static u32 s_rpRec, s_rpHit, s_rpOver, s_rpDirect, s_rpCalls;
 #define GXDS3D_RPSTAT(x) do { ++(x); if ((++s_rpCalls & 63) == 0) \
-	harness_profile_emitf("gxds3dreplay rec=%u hit=%u over=%u size=%u cap=%u", (unsigned)s_rpRec, (unsigned)s_rpHit, \
-	                      (unsigned)s_rpOver, (unsigned)s_dlSize, (unsigned)s_dlCap); } while (0)
+	harness_profile_emitf("gxds3dreplay rec=%u hit=%u over=%u direct=%u size=%u cap=%u frag=%u fragkb=%u inline=%u", (unsigned)s_rpRec, \
+	                      (unsigned)s_rpHit, (unsigned)s_rpOver, (unsigned)s_rpDirect, (unsigned)s_dlSize, (unsigned)s_dlCap, \
+	                      (unsigned)s_rpFrag, (unsigned)(s_rpFragBytes >> 10), (unsigned)s_rpInline); } while (0)
 #else
 #define GXDS3D_RPSTAT(x) do {} while (0)
 #endif
@@ -5301,11 +5373,13 @@ void gxDs3dRenderFast()
 {
 	const int count = gfx3d.polylist->count;
 #ifdef DIIS_PERFZONES
-	const bool pzHit = s_dlSize && s_dlKey.seq == g_gfx3dRenderSeq && s_dlKey.list == gfx3d.polylist && s_dlKey.count == count && s_dlKey.rgba6 == s_passRgba6;
+	const bool pzHit = s_dlSize && gxDs3dDlKeyNow(count);
 	PZ_SUB_SCOPE(pzHit ? PZ_GX3D_REPLAY : PZ_GX3D_REC);
 	PZ_SUB_CLS(pzHit ? 2 : 1);
 #endif
-	if (s_dlSize && s_dlKey.seq == g_gfx3dRenderSeq && s_dlKey.list == gfx3d.polylist && s_dlKey.count == count && s_dlKey.rgba6 == s_passRgba6) {
+	if (s_dlSize && gxDs3dDlKeyNow(count)) {
+		s_dlReplayed = true;
+		s_dlMiss = 0;
 		GXDS3D_TP_BEGIN(tp0);
 		GX_CallDispList(s_dl, s_dlSize);
 #ifdef DSA_GXGEOM_TAGPROF
@@ -5317,7 +5391,20 @@ void gxDs3dRenderFast()
 		return;
 	}
 	s_dlSize = 0;
+	s_dlReplayed = false;
 #ifndef DSA_GXGEOM_NOREPLAY
+	if (s_dlDirectKey && gxDs3dDlKeyNow(count)) {   // a repeat after all: record from here on
+		s_dlDirect = false;
+		s_dlMiss = 0;
+	}
+	s_dlDirectKey = false;
+	if (s_dlDirect) {
+		gxDs3dRenderFastDirect();
+		s_dlDirectKey = true;
+		s_dlKey.seq = g_gfx3dRenderSeq; s_dlKey.list = gfx3d.polylist; s_dlKey.count = count; s_dlKey.rgba6 = s_passRgba6; ++s_dlGen;
+		GXDS3D_RPSTAT(s_rpDirect);
+		return;
+	}
 	if (s_dlCap < s_dlWant) {
 		free(s_dl);
 		s_dl = memalign(32, s_dlWant);
@@ -5384,7 +5471,7 @@ void gxDs3dRenderFast()
 		GXDS3D_RPSTAT(s_rpOver);
 	}
 #endif
-	gxDs3dRenderFastDraw();
+	gxDs3dRenderFastDirect();
 }
 
 // ---------------------------------------------------------------------------------

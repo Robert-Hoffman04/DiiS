@@ -184,15 +184,22 @@ void gxDs3dRenderAccurate();
 // VERT::objcoord object-space positions -- GX's own transform hardware does the
 // multiply + perspective divide instead of the CPU.
 // Recorded into a display list once per g_gfx3dRenderSeq and replayed on the repeat
-// frames (Task replay, see the .cpp; -DDSA_GXGEOM_NOREPLAY draws directly every time).
+// frames (Task replay, see the .cpp; -DDSA_GXGEOM_NOREPLAY draws directly every time). A game
+// whose recordings go unreplayed (60 Hz 3D) gets its passes drawn directly (Task mkds-direct).
 void gxDs3dRenderFast();
 // The EFB pixel format the caller set for the next gxDs3dRenderFast(): true = GX_PF_RGBA6_Z24. Its
 // integer passes (tags, IDs, shadow counters, the fog mask) then switch to RGB8 around themselves
 // (gxDs3dIntPassBegin); a recording is replayed only under the same value.
 void gxDs3dSetPassRgba6(bool on);
-// Task a3dgeomtex: true when gxDs3dRenderFast() would replay its recorded list now; *gen then
-// identifies that recording (equal gens: the same GX stream, so the same EFB result).
+// Task a3dgeomtex: true when gxDs3dRenderFast() would replay its recorded list (or redraw its
+// direct pass) of this seq now; *gen then identifies that pass (equal gens: the same GX stream,
+// so the same EFB result).
 bool gxDs3dFastReplayGen(u32 *gen);
+// Task lane-frag: whether the passes are drawn straight into the FIFO (recordings go unreplayed),
+// so a list started now should write lane fragments (gfx3d.cpp's stream lane section).
+bool gxDs3dLaneFragWanted();
+// The 256-entry table from a lane vertex's colour byte (GeLaneVtx::rgb) to the GX colour byte.
+const u8 *gxDs3dLaneColorTable();
 
 // Fog post-process, GxFast only (Task 13f-fog, made live by Task gxfast-fog).
 // Called by gxDs3dRenderFast()'s own draw (so it is in the replayed

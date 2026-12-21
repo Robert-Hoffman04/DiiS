@@ -47,6 +47,7 @@
 #include "perf_zones.h"
 #include "gx/gx_ds_3d_render.h"   // gxDs3dGeomFrameSupported (deferred-raster gate)
 #include "gx/gx_rendermode.h"
+#include "gx/gx_fence.h"   // Task lane-frag
 #ifdef DSA_RASTERSKIP_STATS
 #include "harness/harness_profile.h"
 #endif
@@ -811,6 +812,19 @@ static void ge_zeroFreshReset(bool disable){
 // take entries too) and for a primitive left open across SWAP_BUFFERS.
 // On by default; -DGE_NOLANE compiles it out (the full path as before). -DGE_LANE_TESTMAT=1: every flushed list is materialized at VBlank end
 // (must match the full path's frames exactly), =2 also the list being built at every 5th lane BEGIN.
+// Task lane-frag: while the GX pass draws straight into the FIFO (gxDs3dLaneFragWanted: its recordings
+// go unreplayed, MKDS), each run is also written as a GX display-list fragment when its polygons
+// complete: GX_Begin header (GX_VTXFMT2, the run's primitive and vertex count) and the vertices in
+// direct format exactly as gxDs3dLaneDraw sends them inline (matrix index 3 (2 + (slot & 7)), s16
+// position, RGBA8 colour, f32 texcoord when textured; a quad strip as quads in the kQsOff order),
+// 32-byte aligned, NOP (zero) padded, fresh lines claimed with dcbz. Each lane pass then calls the
+// fragment instead of re-reading GeLaneVtx and pushing every vertex through the write-gather pipe
+// (runs with more than 8 slots stay inline). A list takes the next of GE_LANE_FBUFS buffers when
+// it starts, after the fence that follows the last pass that called that buffer
+// (gfx3d_laneFragFence): three, so that pass is a frame older than the one just drawn from the list
+// flushed before (the GE starts the next list right after that pass is queued, and two buffers
+// would make it wait for the whole GPU pass). Materializing or loading resets them with the runs.
+// -DGE_NOLANEFRAG compiles it out.
 #if !defined(GE_NOLANE)
 #define GE_LANE 1
 #ifndef GE_LANE_VCAP
@@ -818,11 +832,23 @@ static void ge_zeroFreshReset(bool disable){
 #endif
 #define GE_LANE_RCAP 2048     // runs (BEGIN_VTXS) a list's lane holds
 #define GE_LANE_BACKOFF 30
+#if defined(GE_ZEROFRESH) && defined(DSA_GXGEOM_LANEFRAG) && !defined(GE_NOLANEFRAG)   // opt-in (see gx_ds_3d_render.cpp)
+#define GE_LANEFRAG 1
+#define GE_LANE_FCAP (256 * 1024)   // fragment bytes a list holds (MKDS ~165 KB)
+#define GE_LANE_FBUFS 3
+#endif
 struct GeLane {
 	GeLaneVtx *vtx;
 	GeLaneRun *run;
 	int nv, nr, polys;
 	bool armed;               // this list records lane runs (GxFast when it was started)
+#ifdef GE_LANEFRAG
+	bool fragOn;              // Task lane-frag: its runs write fragments (decided at the list's start)
+	bool fragStored;          // gfx3d_laneFrag stored them to memory
+	u8 fragBuf;               // which s_laneFragBuf
+	u8 *frag;                 // its GE_LANE_FCAP bytes
+	u32 fragW, fragEnd, fragClaim;   // write offset, the line after the last run's, lines claimed (dcbz)
+#endif
 };
 static GeLane s_lanes[2];                 // per polylists[] entry
 static GeLane *s_lane = &s_lanes[0];      // the list being built's
@@ -847,7 +873,33 @@ static void ge_laneAlloc(){
 	}
 	s_laneOk = true;
 }
+#ifdef GE_LANEFRAG
+static inline void ge_laneReset(GeLane &L){ L.nv = L.nr = L.polys = 0; L.fragW = L.fragEnd = L.fragClaim = 0; L.fragStored = false; }
+static const u8 *s_laneK8;   // gxDs3dLaneColorTable
+static struct { u8 *buf; u16 tok; } s_laneFragBuf[GE_LANE_FBUFS];   // tok: fence after the last GX work that called it
+static int s_laneFragNext;
+// Task lane-frag: whether the list started now writes fragments, and into which buffer (allocated
+// with the first list that wants it); first waits until the GPU is done with what called it before.
+static void ge_laneFragStart(GeLane &L){
+	L.fragOn = false;
+	if (!L.armed || !gxDs3dLaneFragWanted()) return;
+	const int b = s_laneFragNext;
+	if (!s_laneFragBuf[b].buf) {
+		static bool s_failed = false;
+		if (s_failed) return;
+		s_laneFragBuf[b].buf = (u8 *)memalign(32, GE_LANE_FCAP);
+		if (!s_laneFragBuf[b].buf) { s_failed = true; return; }
+		s_laneK8 = gxDs3dLaneColorTable();
+	}
+	if (s_laneFragBuf[b].tok) { gxFenceWait(s_laneFragBuf[b].tok); s_laneFragBuf[b].tok = 0; }
+	s_laneFragNext = b + 1 == GE_LANE_FBUFS ? 0 : b + 1;
+	L.fragBuf = (u8)b;
+	L.frag = s_laneFragBuf[b].buf;
+	L.fragOn = true;
+}
+#else
 static inline void ge_laneReset(GeLane &L){ L.nv = L.nr = L.polys = 0; }
+#endif
 #endif
 
 static void twiddleLists() {
@@ -875,6 +927,9 @@ static void twiddleLists() {
 	if (fast && !s_laneOk) ge_laneAlloc();
 	s_lane->armed = fast && s_laneOk && s_laneBackoff == 0;
 	if (s_laneBackoff > 0) --s_laneBackoff;
+#ifdef GE_LANEFRAG
+	ge_laneFragStart(*s_lane);
+#endif
 #endif
 }
 
@@ -1084,6 +1139,41 @@ static GE_NOINLINE bool ge_laneSlotNew(){
 	s_laneMtxDirty = false;
 	return true;
 }
+#ifdef GE_LANEFRAG
+// Task lane-frag: the vertices polygon r.npolys - 1 (just completed) adds to the run's GX
+// primitive, appended to its fragment (see the stream lane section): a triangle / quad its 3 / 4,
+// a strip's first triangle 3 and every later one its newest vertex, a quad strip quad 2k + 0, 1,
+// 3, 2. Integer stores only (the texcoords too: the bytes are unaligned).
+static GE_NOINLINE void ge_laneFragPoly(GeLane &L, GeLaneRun &r, u32 fmt){
+	static const u8 kQsOff[4] = { 0, 1, 3, 2 };   // (gx_ds_3d_render.cpp gxDs3dLaneDraw's)
+	const u32 n = (fmt & 1) ? 4 : (fmt == 2 && r.npolys > 1) ? 1 : 3;
+	const u32 vsz = r.fragVsz, w = L.fragW, e = w + n * vsz;
+	if (e > GE_LANE_FCAP) { r.frag = GE_LANE_NOFRAG; return; }   // (drawn inline)
+	while (L.fragClaim < e) { ge_dcbz((char *)L.frag + L.fragClaim); L.fragClaim += 32; }
+	const u8 *const k8 = s_laneK8;
+	const GeLaneVtx *const v = L.vtx + r.v0 + r.nv - n;
+	u8 *p = L.frag + w;
+	for (u32 i = 0; i < n; ++i) {
+		const GeLaneVtx &x = v[fmt == 3 ? kQsOff[i] : i];
+		p[0] = (u8)(3 * (2 + (x.slot & 7)));
+		memcpy(p + 1, &x.x, 6);   // (x, y, z: big-endian s16 as GX_Position3s16)
+		const u32 c = ((u32)k8[x.rgb[0]] << 24) | ((u32)k8[x.rgb[1]] << 16) | ((u32)k8[x.rgb[2]] << 8) | 0xFF;
+		memcpy(p + 7, &c, 4);
+		if (vsz > 11) {
+			u32 st[2];
+			memcpy(st, &x.s, 8);
+			memcpy(p + 11, st, 8);
+		}
+		p += vsz;
+	}
+	L.fragW = e;
+	const u32 np = (u32)r.npolys, cnt = fmt == 0 ? 3 * np : fmt == 2 ? np + 2 : 4 * np;
+	u8 *const h = L.frag + r.frag;
+	h[1] = (u8)(cnt >> 8); h[2] = (u8)cnt;
+	r.fragLen = (e - r.frag + 31) & ~31u;
+	L.fragEnd = (e + 31) & ~31u;
+}
+#endif
 // A lane vertex that completes a polygon (tempVertInfo.count reached 3 / 4; vc: VERTLIST::count
 // before it, cont: the strip continuation): the index bookkeeping of SetVertexFull's switch and
 // the polygon counted. Task ge-lanevtx: tail-called from ge_setVertex (out of line, it keeps that
@@ -1112,13 +1202,17 @@ static GE_NOINLINE void ge_lanePolyDone(u32 fmt, int vc, int cont){
 	VERTLIST *const vl = vertlist;
 	vl->count = vc;
 	++polylist->dropped;   // (RAM_COUNT and the list limit count it, as a stored one)
-	++s_laneCur->npolys;
+	GeLaneRun &r = *s_laneCur;
+	++r.npolys;
 	++s_lane->polys;
 #ifdef GE_ZEROFRESH
 	// the reserved vertex slots are dead bytes (never written unless materialized, which
 	// writes them with zeroing off), so the zero-fresh mark skips them instead of zeroing them
 	char *const h = ge_lineDown(vl->list + vc);
 	if (h > s_vHw && h <= s_vLim) s_vHw = h;
+#endif
+#ifdef GE_LANEFRAG
+	if (r.frag != GE_LANE_NOFRAG) ge_laneFragPoly(*s_lane, r, fmt);
 #endif
 }
 // SetVertex for a vertex of an open lane run: its inputs into the arena and the list's index
@@ -2251,6 +2345,23 @@ static void ge_laneBegin(){
 	r.ins = polylist->count; r.vstart = vertlist->count; r.npolys = 0;
 	r.slotLo = 0xFFFF; r.slotHi = 0;
 	r.fmt = (u8)vtxFormat; r.ended = false;
+	r.frag = GE_LANE_NOFRAG; r.fragLen = 0;
+#ifdef GE_LANEFRAG
+	// Task lane-frag: the fragment starts on a fresh line with its GX_Begin header (count 0 until
+	// a polygon completes; a run re-decided before any vertex starts over on the same line)
+	if (L.fragOn && L.fragEnd + 32 <= GE_LANE_FCAP) {
+		const u32 f = L.fragEnd;
+		while (L.fragClaim < f + 32) { ge_dcbz((char *)L.frag + L.fragClaim); L.fragClaim += 32; }
+		const u32 tf = (textureFormat >> 26) & 7;   // (gxDs3dTexFormat: a lane run is mode 0)
+		r.fragVsz = tf ? 19 : 11;
+		static const u8 kPrim[4] = { 0x90, 0x80, 0x98, 0x80 };   // GX_TRIANGLES, GX_QUADS, GX_TRIANGLESTRIP, GX_QUADS
+		u8 *const h = L.frag + f;
+		h[0] = (u8)(kPrim[r.fmt & 3] | 2);   // | GX_VTXFMT2
+		h[1] = h[2] = 0;
+		r.frag = f;
+		L.fragW = f + 3;
+	}
+#endif
 	s_laneCur = &r;
 	s_laneRun = true;
 	// (a run's slots are contiguous: a fresh one unless the current one is the pool's newest)
@@ -3260,6 +3371,30 @@ int gfx3d_laneRuns(const POLYLIST *pl, const GeLaneRun **runs, const GeLaneVtx *
 	return 0;
 }
 
+const u8 *gfx3d_laneFrag(const POLYLIST *pl){
+#ifdef GE_LANEFRAG
+	GeLane &L = s_lanes[pl == &polylists[1]];
+	if (!L.nr || !L.fragOn || pl == polylist) return NULL;   // (not the list being built)
+	if (!L.fragStored) {
+		DCStoreRange(L.frag, L.fragEnd);
+		L.fragStored = true;
+	}
+	return L.frag;
+#else
+	(void)pl;
+	return NULL;
+#endif
+}
+
+void gfx3d_laneFragFence(const POLYLIST *pl, u16 tok){
+#ifdef GE_LANEFRAG
+	const GeLane &L = s_lanes[pl == &polylists[1]];
+	if (L.fragOn) s_laneFragBuf[L.fragBuf].tok = tok;
+#else
+	(void)pl; (void)tok;
+#endif
+}
+
 static void gfx3d_doFlush(){
 	// The lists/state below are the deferred raster's inputs: resolve it first (see gfx3d_VBlankEndSignal).
 	gfx3d_resolveDeferredRender(s_flushFromVBlank);
@@ -3851,6 +3986,9 @@ bool gfx3d_loadstate(EMUFILE* is, int size){
 	ge_laneReset(s_lanes[1]);
 	s_lane = &s_lanes[listTwiddle];
 	s_lane->armed = false;
+#ifdef GE_LANEFRAG
+	s_lane->fragOn = false;
+#endif
 	s_laneRun = false;
 	s_laneSlot = -1;
 	s_laneMtxDirty = true;
