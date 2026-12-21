@@ -47,6 +47,7 @@
 #include "perf_zones.h"
 #include "sd_log_path.h"
 #include "gxstats_log.h"   // Task hw-measure: -DDIIS_GXSTATS sd:/perf/<rom>_gxstats.log (no-op otherwise)
+#include "gx/gx_tlut_check.h"   // -DGX_TLUT_CHECK "tlutchk" line (no-op otherwise)
 #include "fps_overlay.h"
 #include "xfb.h"
 #include "harness/harness.h"
@@ -1024,6 +1025,7 @@ static void Draw(void) {
 	LWP_MutexUnlock(vidmutex);
 	if (s_presentQueue != LWP_TQUEUE_NULL)
 		LWP_ThreadSignal(s_presentQueue);
+	gxTlutCheckTick();
 
 #ifdef DIIS_GXSTATS
 	{

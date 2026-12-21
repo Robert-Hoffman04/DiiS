@@ -74,6 +74,10 @@ CXXFLAGS	=	$(CFLAGS)
 # DIIS_JIT guard reaches the assembler too.
 ASFLAGS	    =	$(JITCORE) $(JITDEFS)
 LDFLAGS	    =	-g $(MACHDEP) $(OPTFLAGS) -Wl,-Map,$(notdir $@).map $(TESTLDFLAGS)
+# -DGX_TLUT_CHECK in TESTDEFS: source/gx/gx_tlut_check.cpp wraps these to check CI texture / TLUT ordering.
+ifneq (,$(findstring -DGX_TLUT_CHECK,$(TESTDEFS)))
+LDFLAGS	    +=	-Wl,--wrap=GX_LoadTlut,--wrap=GX_LoadTexObj,--wrap=GX_Begin
+endif
 
 #---------------------------------------------------------------------------------
 # any extra libraries we wish to link with the project
