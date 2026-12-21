@@ -112,6 +112,10 @@
 //  36  A+B: mid-frame VRAMCNT remaps of the 2D banks (must still bail). Per frame (f % 4): 0 bank A (main BG) -> LCD
 //      lines 80..139 (A bails, B GX);  1 bank C (sub BG) -> LCD lines 60..99 (B bails, A GX);  2 bank I (sub OBJ) -> LCD
 //      for line 90 (B bails);  3 bank B (main OBJ) -> LCD for line 20 (A bails).
+//  37  A+B: display mode 0 (display off: white, then MASTER_BRIGHT; task dispmode). A in BG mode 2 (affine BG2). Per
+//      frame (f % 4): 0 both engines mode 0, no MASTER_BRIGHT (white);  1 both mode 0: A darken 5, darken 11 from line
+//      80, A BG0HOFS + BG palette written at line 121; B darken 16 (saturated) lines 0..99, brighten 7 from line 100;
+//      2 A mode 0 for lines 0..99, mode 1 from line 100 (mixed: bails); B mode 0, darken 8;  3 both mode 1 (GX).
 
 #include <nds.h>
 #include <stdio.h>
@@ -140,6 +144,7 @@
 #define A_DISPCAPCNT R32(0x04000064)
 #define A_MBRIGHT R16(0x0400006C)
 #define B_DISPCNT R32(0x04001000)
+#define B_MBRIGHT R16(0x0400106C)
 #define B_BG0HOFS R16(0x04001010)
 #define B_BG0VOFS R16(0x04001012)
 #define B_WIN0H   R16(0x04001040)
@@ -499,6 +504,16 @@ static void hb(void)
 		if (v == 2) { if (L == 89) R8(0x04000249) = 0x80; else if (L == 90) R8(0x04000249) = 0x82; }
 		if (v == 3) { if (L == 19) R8(0x04000241) = 0x80; else if (L == 20) R8(0x04000241) = 0x82; }
 	}
+#elif LZ_CASE == 37
+	{
+		const int v = ff & 3;
+		if (v == 1) {
+			if (L == 79) A_MBRIGHT = (2u << 14) | 11;
+			if (L == 99) B_MBRIGHT = (1u << 14) | 7;
+			if (L == 120) { A_BG0HOFS = 50; BG_PALETTE[2] = RGB15(ff & 31, 3, 9); }
+		}
+		if (v == 2 && L == 99) A_DISPCNT |= (1u << 16);
+	}
 #elif LZ_CASE == 22
 	if ((ff % 3) == 0) { if (L == 49) A_BG0HOFS = 33; else if (L == 149) A_BG0HOFS = 0; if (L == 59) B_BG0VOFS = 17; else if (L == 159) B_BG0VOFS = 0; }
 #endif
@@ -511,7 +526,7 @@ int main(void)
 	setupEngines();
 	setupObjs();
 	u32 dcnt = MODE_0_2D | DISPLAY_BG0_ACTIVE | DISPLAY_BG1_ACTIVE | DISPLAY_BG2_ACTIVE | DISPLAY_BG3_ACTIVE | DISPLAY_SPR_ACTIVE | DISPLAY_SPR_1D;
-#if LZ_CASE == 10 || LZ_CASE == 17
+#if LZ_CASE == 10 || LZ_CASE == 17 || LZ_CASE == 37
 	// affine BG2 in mode 2 (BG2 = 256-colour rotscale, 16x16 tile map): replaces BG2's text form
 	dcnt = MODE_2_2D | DISPLAY_BG0_ACTIVE | DISPLAY_BG1_ACTIVE | DISPLAY_BG2_ACTIVE | DISPLAY_SPR_ACTIVE | DISPLAY_SPR_1D;
 #endif
@@ -521,7 +536,7 @@ int main(void)
 #else
 	videoSetModeSub(MODE_0_2D | DISPLAY_BG0_ACTIVE | DISPLAY_BG1_ACTIVE | DISPLAY_SPR_ACTIVE | DISPLAY_SPR_1D);
 #endif
-#if LZ_CASE == 10 || LZ_CASE == 17
+#if LZ_CASE == 10 || LZ_CASE == 17 || LZ_CASE == 37
 	// BG2 as rotscale: 128x128 map (16x16 tiles) from screen base block 28, char base block 4, wrap
 	REG_BG2CNT = BG_RS_16x16 | BG_MAP_BASE(28) | BG_TILE_BASE(4) | BG_WRAP_ON | BG_PRIORITY(2);
 	REG_BG2PA = 200; REG_BG2PB = 30; REG_BG2PC = -30; REG_BG2PD = 220;
@@ -697,6 +712,16 @@ int main(void)
 #if LZ_CASE == 5
 		if ((f % 6) == 3) A_DISPCNT = (A_DISPCNT & ~(3u << 16)) | (2u << 16) | (0u << 18);
 		else if ((f % 6) == 4) A_DISPCNT = (A_DISPCNT & ~(3u << 16)) | (1u << 16);
+#endif
+#if LZ_CASE == 37
+		{
+			const int v = f & 3;
+			A_BG0HOFS = 0;
+			A_DISPCNT = (A_DISPCNT & ~(3u << 16)) | (v == 3 ? (1u << 16) : 0);
+			B_DISPCNT = (B_DISPCNT & ~(1u << 16)) | (v == 3 ? (1u << 16) : 0);
+			A_MBRIGHT = (v == 1) ? (u16)((2u << 14) | 5) : 0;
+			B_MBRIGHT = (v == 1) ? (u16)((2u << 14) | 16) : (v == 2) ? (u16)((2u << 14) | 8) : 0;
+		}
 #endif
 #if LZ_CASE == 23
 		if ((f & 3) == 0) { for (int i = 0; i < 32; i++) VRAM_A_BASE[0x4000 + 32 * 7 + i] = (u8)hashb(f, i); BG_PALETTE[3] = RGB15(f & 31, 10, 20); }

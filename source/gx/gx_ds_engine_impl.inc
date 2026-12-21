@@ -90,6 +90,7 @@ static u16 s_abCpu[256 * 192];
 #endif
 static u32 s_dsbCapGx;   // Task gxfast-capture: frames whose capture ran on the GX composite (Engine A)
 static u32 s_dsbMbSat;   // Task mbsat: frames drawn as constant saturated-MASTER_BRIGHT lines (gxDsBSatFrame)
+static u32 s_dsbDispOff; // Task dispmode: display-off frames drawn as constant lines (gxDsBOffFrame)
 static u16 s_dsbMosaicOr;      // task 44: OR of every MOSAIC value seen on a traced line (emitted as `mos=`)
 static char s_dsbNote[192];   // free-form detail for the last bail (blendunder: the layer/target sets)
 static u32 s_dsb3dOk = 0, s_dsb3dEnabled = 0;   // engaged frames drawing the 3D layer / frames with BG0_3D+BG0 enabled (any outcome)
@@ -265,6 +266,9 @@ static u8 s_mbMode[192], s_mbFac[192];
 // frame where it reaches 192 is drawn as constant lines (gxDsBSatFrame).
 static int s_mbSatN = 0;
 static u16 s_mbSatOff = 0;
+// Task dispmode: line 0 of this frame was in display mode 0 (display off); every later line must
+// be too (else "dispmode0"), and the frame is drawn as constant lines (gxDsBOffFrame).
+static bool s_frameDispOff = false;
 // Task winfade: per scanline, the `blend1` GPU.cpp's WINDOWED backdrop path tests at that line
 // (stale state, see gxDsBLineEndBlend1), and the running value the next line will see.
 static u8 s_bdB1[192];
@@ -1243,7 +1247,23 @@ static bool gxDsBScanlineOutOfScope(GPU *gpu)
 	s_dsbTypes = (u32)gpu->BGTypes[0] | ((u32)gpu->BGTypes[1] << 4) | ((u32)gpu->BGTypes[2] << 8) | ((u32)gpu->BGTypes[3] << 12);
 #endif
 
-	if (gpu->dispMode != 1) { DSB_WHY("dispmode"); return true; }   // 0 = white; 2/3 (VRAM / FIFO display) are Engine-A-only
+	if (gpu->dispMode >= 2) { DSB_WHY(gpu->dispMode == 2 ? "dispmode2" : "dispmode3"); return true; }   // VRAM / FIFO display (Engine A only)
+	// Task dispmode: display mode 0 (display off). GPU_RenderLine still runs the layer pass (its side
+	// effects are the ordinary deferred-line ones, GPU_DiscardDeferredLines), then overwrites the line
+	// with white before MASTER_BRIGHT, so a frame of only such lines is constant whatever the layers
+	// say (gxDsBOffFrame) and the layer checks below do not apply (ForceBlank is read by nothing in
+	// GPU.cpp). A capture reads the layer pass output, so it bails; a mode 0/1 mix bails too.
+	if ((gpu->dispMode == 0) != s_frameDispOff) { DSB_WHY("dispmode0"); return true; }
+	if (s_frameDispOff) {
+		if (s_frameOffsetKnown && GXDS_SCREEN.offset != s_frameOffset) { DSB_WHY("screenswap"); return true; }
+		s_frameOffset = GXDS_SCREEN.offset;
+		s_frameOffsetKnown = true;
+#if GXDS_CORE == 0
+		if (gpu->dispCapCnt.enabled || (gpu->dispCapCnt.val & 0x80000000u)) { DSB_WHY("dispmode0"); return true; }
+#endif
+		if (!CommonSettings.showGpu.screens[GXDS_CORE]) { DSB_WHY("hidden"); return true; }
+		return false;
+	}
 	if (d.ForceBlank) { DSB_WHY("forceblank"); return true; }
 	// Task 13: which physical screen this engine's scanlines land on (POWCNT1 DISPSWAP
 	// flips MainScreen.offset / SubScreen.offset). The frame is composited in one pass
@@ -1383,6 +1403,7 @@ static void gxDsBScanlineTrace(int line)
 		s_frameMosaicBg = 0;
 		s_frameOffsetKnown = false;
 		s_frameBgCntKnown = 0;
+		s_frameDispOff = gpu->dispMode == 0;
 #if GXDS_CORE == 0
 		s_frameBaseBlocksKnown = false;
 #endif
@@ -6590,9 +6611,11 @@ bool gxDsEngineA3dReadback(bool *lazy)
 // needed. One vertex-colour quad per run of equal lines, then the composite's copy and direct
 // present. Not with a display capture armed (it reads the composite before MASTER_BRIGHT). Exact in
 // every mode: the copy of 255 / 0 is 0x7FFF / 0 as GPU_RenderLine_MasterBrightness writes them.
-static bool gxDsBSatFrame()
+// Task dispmode: also a display-off frame (gxDsBOffFrame); `lineV` = each line's grey level, an
+// 8-bit expansion of a 5-bit value (c << 3 | c >> 2), which the RGB5A3 copy turns back into c.
+static bool gxDsBConstFrame(const u8 *lineV, u16 off)
 {
-	if (!GXDS_SCREEN.gpu || GXDS_SCREEN.offset != s_mbSatOff)
+	if (!GXDS_SCREEN.gpu || GXDS_SCREEN.offset != off)
 		return false;
 #if GXDS_CORE == 0
 	s_capReady = false;
@@ -6620,8 +6643,8 @@ static bool gxDsBSatFrame()
 	GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
 	for (int y0 = 0; y0 < kDsBScreenH; ) {
 		int y1 = y0 + 1;
-		while (y1 < kDsBScreenH && s_mbMode[y1] == s_mbMode[y0]) ++y1;
-		const u8 v = (s_mbMode[y0] == 1) ? 255 : 0;
+		while (y1 < kDsBScreenH && lineV[y1] == lineV[y0]) ++y1;
+		const u8 v = lineV[y0];
 		GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 			GX_Position2f32(0, (f32)y0);                    GX_Color4u8(v, v, v, 255);
 			GX_Position2f32((f32)kDsBScreenW, (f32)y0);     GX_Color4u8(v, v, v, 255);
@@ -6654,6 +6677,32 @@ static bool gxDsBSatFrame()
 	LWP_MutexUnlock(vidmutex);
 	gxDsPresentSet(slot, s_copyBackBuf, s_fenceTok);
 	return true;
+}
+
+static bool gxDsBSatFrame()
+{
+	u8 v[kDsBScreenH];
+	for (int y = 0; y < kDsBScreenH; ++y) v[y] = (s_mbMode[y] == 1) ? 255 : 0;
+	return gxDsBConstFrame(v, s_mbSatOff);
+}
+
+// Task dispmode: every line of the frame was in display mode 0 (s_frameDispOff, checked per line by
+// gxDsBScanlineOutOfScope). GPU_RenderLine writes such a line as white (0x7FFF) and then applies
+// MASTER_BRIGHT to it: brighten leaves white, darken by f gives fadeOutColors[f][0x7FFF], the same
+// in all three channels (s_fadeDown[f][31]). Exact in every mode.
+static bool gxDsBOffFrame()
+{
+	gxDsBInitFadeTables();
+	u8 v[kDsBScreenH];
+	for (int y = 0; y < kDsBScreenH; ++y) {
+#ifdef DSB_MUTATE_DISPOFF   // mutation: ignore MASTER_BRIGHT (lz_c37 must then differ)
+		const int c = 31;
+#else
+		const int c = (s_mbMode[y] == 2) ? s_fadeDown[s_mbFac[y]][31] : 31;
+#endif
+		v[y] = (u8)((c << 3) | (c >> 2));
+	}
+	return gxDsBConstFrame(v, s_frameOffset);
 }
 
 static bool gxDsBRenderFrameImpl()
@@ -6723,7 +6772,7 @@ static bool gxDsBRenderFrameImpl()
 					char h[192]; int hn = 0;
 					for (int i = 0; i < 24 && s_dsbWhyHist[i].why && hn < 150; ++i)
 						hn += snprintf(h + hn, sizeof(h) - hn, "%s=%u ", s_dsbWhyHist[i].why, (unsigned)s_dsbWhyHist[i].n);
-					harness_profile_emitf(GXDS_TAG "w n=%u capgx=%u mbsat=%u mos=%04x %s", (unsigned)(s_dsbOk + s_dsbBail), (unsigned)s_dsbCapGx, (unsigned)s_dsbMbSat, (unsigned)s_dsbMosaicOr, h);
+					harness_profile_emitf(GXDS_TAG "w n=%u capgx=%u mbsat=%u dispoff=%u mos=%04x %s", (unsigned)(s_dsbOk + s_dsbBail), (unsigned)s_dsbCapGx, (unsigned)s_dsbMbSat, (unsigned)s_dsbDispOff, (unsigned)s_dsbMosaicOr, h);
 #if GXDS_CORE == 0
 					{
 						const u32 *c = g_gxDsCapStat;   // task ph-capgpu
@@ -6786,6 +6835,20 @@ static bool gxDsBRenderFrameImpl()
 #endif
 	if (!s_frameSawLine0 || s_frameOutOfScope)
 		return false;
+#ifndef DSB_ABCMP
+	// Task dispmode: before the midframewrite / bgcntchange / capture / band checks (none of which
+	// changes a white line); a frame it cannot draw (capture armed since) is the CPU's.
+	if (s_frameDispOff) {
+		if (!gxDsBOffFrame()) { DSB_WHY("dispmode0"); return false; }
+#ifdef DSB_STATS
+		++s_dsbDispOff;
+		statsOk = true;
+#endif
+		return true;
+	}
+#else
+	if (s_frameDispOff) { DSB_WHY("dispmode0"); return false; }
+#endif
 #if GXDS_LAZY_COMPILED && !defined(DSLZ_NODATABAIL)
 	// Task 13j: a VRAM / palette / OAM write this engine can see landed while the visible frame was
 	// in flight. The eager CPU compositor saw it only on the lines drawn after it; GX bakes the
