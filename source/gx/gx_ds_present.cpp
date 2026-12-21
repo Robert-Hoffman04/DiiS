@@ -196,6 +196,14 @@ bool gxDsPresentMasterBright(const u8 *mode, const u8 *fac)
 	GX_SetTevKColor(GX_KCOLOR0, (GXColor){ 255, 0, 0, 255 });
 	GX_SetTevKColor(GX_KCOLOR1, (GXColor){ 0, 255, 0, 255 });
 	GX_SetTevKColor(GX_KCOLOR2, (GXColor){ 0, 0, 255, 255 });
+	// A TLUT before the textures: GX_LoadTexObj takes a CI texture's TLUT format from the name's last
+	// GX_LoadTlut (gxWinStageOn, GBA). Without it the session's first fade frame read the TLUT as IA8
+	// and drew black (B2 f166, the frame the intro's logos fade in).
+	int tlutKey = -1;
+	for (int y = 0; y < kH && tlutKey < 0; ++y)
+		if (mode[y] != 0 && fac[y] != 0) tlutKey = (mode[y] - 1) * 16 + fac[y] - 1;
+	if (tlutKey < 0) tlutKey = 0;
+	GX_LoadTlut(&s_mbTlut[tlutKey], kMbTlutName);
 	for (int c = 0; c < 3; ++c) {
 		const u8 st = (u8)(GX_TEVSTAGE0 + c);
 		GX_SetTevOrder(st, GX_TEXCOORD0, (u32)(GX_TEXMAP0 + c), GX_COLORNULL);
@@ -215,7 +223,7 @@ bool gxDsPresentMasterBright(const u8 *mode, const u8 *fac)
 		int y1 = y0 + 1;
 		while (y1 < kH && ((mode[y1] != 0 && fac[y1] != 0) ? (mode[y1] - 1) * 16 + fac[y1] - 1 : -1) == key) ++y1;
 		if (key >= 0) {
-			GX_LoadTlut(&s_mbTlut[key], kMbTlutName);
+			if (key != tlutKey) { GX_LoadTlut(&s_mbTlut[key], kMbTlutName); tlutKey = key; }
 			const f32 t0 = (f32)y0 / kH, t1 = (f32)y1 / kH;
 			GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 				GX_Position2f32(0, (f32)y0);         GX_TexCoord2f32(0, t0);
