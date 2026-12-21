@@ -59,6 +59,11 @@ void gxMaskBegin(GXMaskTarget *mt, u16 efbX, u16 efbY);
 // content rather than a stale TMEM copy.
 void gxMaskEnd(GXMaskTarget *mt, u16 efbX, u16 efbY);
 
+// The unfiltered 1:1 copy gxMaskEnd makes, of the EFB rectangle GX_SetTexCopySrc last set, into
+// `dst` (width x height, copy format texFmt); `clear` clears the rectangle. Invalidates the
+// texture cache and restores the display copy's filter.
+void gxCopyEfbToTex(void *dst, u16 width, u16 height, u32 texFmt, bool clear);
+
 // Binds mt's texture at `texMapSlot`/`texCoordSlot` and configures
 // `tevStage` to multiply the TEV pipeline's running color and alpha
 // (GX_CC_CPREV / GX_CA_APREV - i.e. whatever the prior stage(s) produced)

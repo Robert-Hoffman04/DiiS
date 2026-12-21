@@ -3234,6 +3234,7 @@ static int s_owRow0 = 0, s_owRow1 = 0;  // 8-line tile rows the mask has set tex
 // the GPU by gxDsBBuildBlendUnderMask and applied by the same split as the OBJ window's.
 static GXMaskTarget s_buMask;
 static bool s_buMaskInit = false;
+static int s_dsbTexGens = 1;   // texgens the current draw wiring needs besides an OBJ-window mask (gxDsBTevAlphaExact: 3)
 enum { kOwTileRowBytes = (kDsBScreenW / 8) * 32 };   // I4: 8x8-texel tiles of 32 bytes
 
 // Rasterizes s_owSpr[] into s_owMask (GPU.cpp's sprWin for every line) and sets s_owAny;
@@ -3302,14 +3303,15 @@ static bool gxDsBObjWinBuildMask()
 
 // The OBJ-window split of one draw: mm 1 = only where the mask is set (WINOBJ), 2 = only where
 // it is not (WINOUT); `mt`: another screen-sized 0/255 mask split the same way (s_buMask).
-// `stage` = the TEV stages the draw's own wiring uses (1, or 2 for gxDsBTevAlphaAB); the mask
-// multiplies colour and alpha by 0 or 255 after them, so a masked-off texel is alpha 0 under
-// every blend mode this file uses (SRCALPHA or the premultiplied ONE).
+// `stage` = the TEV stages the draw's own wiring uses (1, 2 for gxDsBTevAlphaAB, kExactStages
+// for gxDsBTevAlphaExact); the mask multiplies colour and alpha by 0 or 255 after them, so a
+// masked-off texel is alpha 0 under every blend mode this file uses (SRCALPHA or the
+// premultiplied ONE).
 static void gxDsBObjWinMaskOn(int mm, int stage, GXMaskTarget *mt = &s_owMask)
 {
 	static const Mtx kScreenToUv = { { 1.0f / kDsBScreenW, 0, 0, 0 }, { 0, 1.0f / kDsBScreenH, 0, 0 }, { 0, 0, 1, 0 } };
 	GX_LoadTexMtxImm(const_cast<f32 (*)[4]>(kScreenToUv), GX_TEXMTX9, GX_MTX2x4);
-	GX_SetNumTexGens(2);
+	GX_SetNumTexGens((u8)std::max(2, s_dsbTexGens));
 	GX_SetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_POS, GX_TEXMTX9);
 	if (mm == 1) gxMaskApply(mt, (u8)stage, GX_TEXMAP4, GX_TEXCOORD1);
 	else gxMaskApplyInverse(mt, (u8)stage, GX_TEXMAP4, GX_TEXCOORD1);
@@ -3318,7 +3320,7 @@ static void gxDsBObjWinMaskOn(int mm, int stage, GXMaskTarget *mt = &s_owMask)
 static void gxDsBObjWinMaskOff(int stage)
 {
 	GX_SetNumTevStages((u8)stage);
-	GX_SetNumTexGens(1);
+	GX_SetNumTexGens((u8)s_dsbTexGens);
 }
 
 static bool gxDsBCollectVisibleObj()
@@ -3407,7 +3409,7 @@ static bool gxDsBCollectVisibleObj()
 		// EVA = alpha + 1, EVB = 15 - alpha, whatever BLDCNT's effect, 1st targets, BLDALPHA or the
 		// window effect bit say. At alpha 15 that is (c*16 + b*0) >> 4 = c: an opaque sprite that
 		// never blends. Item 44: alpha 1..14 is a semi-transparent sprite with its own EVA/EVB
-		// (always summing to 16, so the SRCALPHA draw; see gxDsBPlanBand / gxDsBDrawObjLayer;
+		// (always summing to 16, so gxDsBTevAlphaExact; see gxDsBPlanBand / gxDsBDrawObjLayer;
 		// GxFast only where it really blends: `objbmpalpha`).
 		// The affine bitmap path has its own addressing (not modelled).
 		if (mode == 3) {
@@ -4197,6 +4199,8 @@ struct GxDsBBandPlan {
 	                       // of the single-pass draw (see gxDsBBuildUnder3DMask / the bg==0+r.bg3d branch
 	                       // of gxDsBDrawBgLayer)
 	u8 blendLive[4];       // per cfg, slot-indexed (BG b -> bit b, OBJ tier p -> bit 4+p): items that really alpha-blend
+	u8 blend3d[4];         // per cfg, as blendLive: ... over a layer set that includes the 3D layer as a 2nd target
+	                       // (the CPU's 6-bit 3D blend: the SRCALPHA draw, not gxDsBTevAlphaExact)
 	u8 sinkBg[4];          // per cfg, bit b: BG b is drawn right after the backdrop instead of in its slot (EVA 0 / EVB 16 over a mixed set)
 	u8 maskBg[4];          // per cfg, bit b: BG b blends over a mixed 2D set -> blended where the mask says the pixel
 	                       // beneath is a 2nd target, plain elsewhere (gxDsBBuildBlendUnderMask)
@@ -4377,6 +4381,7 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 	p.fade3dCfg = 0;
 	p.mask3dCfg = 0;
 	p.blendLive[0] = p.blendLive[1] = p.blendLive[2] = p.blendLive[3] = 0;
+	p.blend3d[0] = p.blend3d[1] = p.blend3d[2] = p.blend3d[3] = 0;
 	p.sinkBg[0] = p.sinkBg[1] = p.sinkBg[2] = p.sinkBg[3] = 0;
 	p.maskBg[0] = p.maskBg[1] = p.maskBg[2] = p.maskBg[3] = 0;
 	p.tierHas = p.tierSemi = p.tierOrd = p.tierBmpA = 0;
@@ -4523,8 +4528,8 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 					// A mixed set of 2D layers beneath: blended where the topmost one is a 2nd target, plain
 					// elsewhere, by a per-pixel mask of the layers beneath (gxDsBBuildBlendUnderMask). The
 					// mask multiplies by exactly 0 or 255, so the plain pixels are exact and the blended
-					// ones are the unmasked draw's (SRCALPHA: GX-high by one 5-bit step on part of the
-					// channels, fx_c6/fxa_c6; the premultiplied form for EVA+EVB != 16) -> GxFast only.
+					// ones are the unmasked draw's (gxDsBTevAlphaExact; the inexact premultiplied form for
+					// EVA+EVB != 16). GxFast only: it was the +-1 LSB SRCALPHA draw (fx_c6/fxa_c6).
 					// Not with the 3D layer beneath (its blend rule is per texel) nor with the OBJ window
 					// split (same mask stage).
 					if ((under & ~p.t2) && gxRenderModeIsFast() && !(r.bg3d && (under & 1)) && !p.objWin) {
@@ -4542,6 +4547,7 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 						return false;
 					}
 					p.blendLive[c] |= (u8)(1 << bg);
+					if (r.bg3d && (under & p.t2 & 1)) p.blend3d[c] |= (u8)(1 << bg);
 					anyLive = true;
 				}
 				under |= (u8)(1 << bg);
@@ -4560,10 +4566,11 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 #if GXDS_CORE == 0
 					if (r.bg3d && (u & p.t2 & 1) && !gxRenderModeIsFast()) { DSB_WHY("3dblend"); return false; } // P0-4, as above
 #endif
-					// Item 44: the own-alpha blend is the same SRCALPHA draw as the EVA/EVB one, GX-high
-					// by one 5-bit step on part of the pixels (lz_c33), so GxAccurate bails it.
+					// Item 44: the own-alpha blend is the same draw as the EVA/EVB one; GxAccurate bails it
+					// (it was the SRCALPHA draw, GX-high by one 5-bit step on part of the pixels, lz_c33).
 					if (((p.tierBmpA >> prio) & 1) && !gxRenderModeIsFast()) { DSB_WHY("objbmpalpha"); return false; }
 					p.blendLive[c] |= (u8)(1 << (4 + prio));
+					if (r.bg3d && (u & p.t2 & 1)) p.blend3d[c] |= (u8)(1 << (4 + prio));
 					if (wantEv) anyLive = true;
 					needOverlapCheck = true;
 				}
@@ -4603,7 +4610,7 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 				// its opaque texels overwrite `a` in both renderers and `a` only shows (and
 				// blends with the layer beneath) where it is transparent -- no mismatch. Only a
 				// sprite drawn BEFORE `a` would be blended with instead of the BG. GxFast only:
-				// in GxAccurate it would put these frames on the +-1 LSB alpha path (SM64DS
+				// in GxAccurate it put these frames on the then +-1 LSB alpha path (SM64DS
 				// cutscene: == Software before, 5150 px 1 step after), which stays a bail there.
 				if (gxRenderModeIsFast() && (o.priority < a.priority || (o.priority == a.priority && o.oamIndex < a.oamIndex))) continue;
 				if (gxDsBBoxOverlap(a, o) && (!gxRenderModeIsFast() || gxDsBObjOpaqueOverlap(a, o, y0, y1))) {
@@ -4703,6 +4710,101 @@ static void gxDsBTevAlphaABEnd()
 {
 	GX_SetNumTevStages(1);
 	GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
+}
+
+// Exact alpha blend, EVA+EVB = 16 (both modes; nothing 3D beneath, blend3d): GPU.cpp's
+// min(31, (c0*EVA + c1*EVB) >> 4) on the 5-bit values, computed in the TEV from the layer's texel
+// and the stack beneath copied out of the EFB (gxDsBCopyBeneath, sampled 1:1 through TEXCOORD2).
+// The EFB blend stays SRCALPHA/INVSRCALPHA with alpha 255 (texel) or 0 (hole): an exact overwrite
+// or no-op. The stages use Dolphin's TEV integer formula
+//   out = D + ((A*(256-C') + B*C' + 128) >> 8),  C' = C + (C >> 7)   (scale 1 add; SUB: D - (.. + 127) >> 8;
+//   scale 4 shifts the lerp and D left by 2 before the >> 8)
+// and never DIVIDE_2, whose rounding is not hardware-verified:
+//   S0  x0 = c0 + a   A = 4 (REG0), B = texel 8c0+e (any e 0..7), C' = 32, D = a - 4 (REG1)
+//   S1  x1 = c1 + b   the same on the copied EFB colour, D = b - 4 (REG2)
+//   S2  r' = r + m    A = x0, B = x1, C = kC: x0*(256-C') + x1*C' lands r = (c0*EVA + c1*EVB) >> 4
+//                     on (..+128) >> 8 for all c0, c1 thanks to the offsets a, b (searched per EVA)
+//   S3  8r'           scale 4, A = D = r'
+//   S4  8r' - K       SUB of KONST K, unclamped (K = 8m + (m + 14) / 4)
+//   S5  8r + (r >> 2) A = 4, B = r', C' = 64, D = S4: the 5->8-bit expansion a texel gets
+// Verified exhaustively for every EVA 0..15, c0, c1 and low bits e0, e1 against that formula
+// (2^16 cases per EVA); m = 2 mod 4 is what lets S5's A share S0's REG0 = 4.
+enum { kExactStages = 6 };
+static const u8 kExactC[16] = { 251, 239, 223, 207, 191, 175, 159, 143, 126, 112, 96, 80, 64, 48, 32, 16 };
+static const u8 kExactA[16] = { 2, 2, 2, 3, 0, 0, 3, 1, 33, 2, 0, 3, 1, 0, 1, 1 };
+static const u8 kExactB[16] = { 2, 10, 6, 11, 2, 8, 7, 9, 2, 10, 4, 11, 3, 8, 5, 9 };
+static const u8 kExactK[16] = { 20, 86, 53, 86, 20, 53, 53, 53, 152, 53, 20, 53, 20, 20, 20, 20 };
+static void *s_blTex = nullptr;   // the copied stack beneath: 256 x (rows) RGB565
+static GXTexObj s_blTexObj;
+static inline bool gxDsBAlphaExact(const GxDsBBandPlan &p, int c, int slot, int eva)
+{
+	return eva < 16 && !((p.blend3d[c] >> slot) & 1);
+}
+// Copies the band's rows of the EFB's main corner into s_blTex (every layer drawn so far) and points
+// TEXMTX8 at it for a screen-position texgen. Rows are copied in whole 4-line tiles.
+static bool gxDsBCopyBeneath(int y0, int y1)
+{
+	if (!s_blTex) {
+		s_blTex = memalign(32, GX_GetTexBufferSize(kDsBScreenW, kDsBScreenH, GX_TF_RGB565, GX_FALSE, 0));
+		if (!s_blTex) return false;
+	}
+	const int ya = y0 & ~3, yb = std::min((y1 + 3) & ~3, (int)kDsBScreenH), h = yb - ya;
+	GX_SetTexCopySrc(0, ya, kDsBScreenW, h);
+	gxCopyEfbToTex(s_blTex, kDsBScreenW, h, GX_TF_RGB565, false);
+	GX_InitTexObj(&s_blTexObj, s_blTex, kDsBScreenW, h, GX_TF_RGB565, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	GX_InitTexObjFilterMode(&s_blTexObj, GX_NEAR, GX_NEAR);
+	Mtx m = { { 1.0f / kDsBScreenW, 0, 0, 0 }, { 0, 1.0f / h, 0, -(f32)ya / h }, { 0, 0, 1, 0 } };
+	GX_LoadTexMtxImm(m, GX_TEXMTX8, GX_MTX2x4);
+	return true;
+}
+static void gxDsBTevAlphaExact(int eva)
+{
+	GX_LoadTexObj(&s_blTexObj, GX_TEXMAP5);
+	GX_SetNumTexGens(3);
+	GX_SetTexCoordGen(GX_TEXCOORD2, GX_TG_MTX2x4, GX_TG_POS, GX_TEXMTX8);
+	s_dsbTexGens = 3;
+	const s16 a = (s16)kExactA[eva] - 4, b = (s16)kExactB[eva] - 4;
+	GX_SetTevColor(GX_TEVREG0, (GXColor){ 4, 4, 4, 255 });
+	GX_SetTevColorS10(GX_TEVREG1, (GXColorS10){ a, a, a, 0 });
+	GX_SetTevColorS10(GX_TEVREG2, (GXColorS10){ b, b, b, 0 });
+	const u8 kc = kExactC[eva], kk = kExactK[eva];
+	GX_SetTevKColor(GX_KCOLOR1, (GXColor){ kc, kc, kc, 255 });
+	GX_SetTevKColor(GX_KCOLOR2, (GXColor){ kk, kk, kk, 255 });
+	GX_SetNumTevStages(kExactStages);
+	GX_SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLORNULL);
+	GX_SetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD2, GX_TEXMAP5, GX_COLORNULL);
+	for (int st = GX_TEVSTAGE2; st < GX_TEVSTAGE0 + kExactStages; ++st)
+		GX_SetTevOrder(st, GX_TEXCOORDNULL, GX_TEXMAP_NULL, GX_COLORNULL);
+	GX_SetTevKColorSel(GX_TEVSTAGE0, GX_TEV_KCSEL_1_8);
+	GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_C0, GX_CC_TEXC, GX_CC_KONST, GX_CC_C1);
+	GX_SetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVREG1);
+	GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_TEXA, GX_CA_ZERO, GX_CA_A0, GX_CA_ZERO);
+	GX_SetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_COMP_A8_GT, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	GX_SetTevKColorSel(GX_TEVSTAGE1, GX_TEV_KCSEL_1_8);
+	GX_SetTevColorIn(GX_TEVSTAGE1, GX_CC_C0, GX_CC_TEXC, GX_CC_KONST, GX_CC_C2);
+	GX_SetTevColorOp(GX_TEVSTAGE1, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVREG2);
+	GX_SetTevKColorSel(GX_TEVSTAGE2, GX_TEV_KCSEL_K1);
+	GX_SetTevColorIn(GX_TEVSTAGE2, GX_CC_C1, GX_CC_C2, GX_CC_KONST, GX_CC_ZERO);
+	GX_SetTevColorOp(GX_TEVSTAGE2, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVREG1);
+	GX_SetTevColorIn(GX_TEVSTAGE3, GX_CC_C1, GX_CC_ZERO, GX_CC_ZERO, GX_CC_C1);
+	GX_SetTevColorOp(GX_TEVSTAGE3, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_4, GX_FALSE, GX_TEVREG2);
+	GX_SetTevKColorSel(GX_TEVSTAGE4, GX_TEV_KCSEL_K2);
+	GX_SetTevColorIn(GX_TEVSTAGE4, GX_CC_KONST, GX_CC_ZERO, GX_CC_ZERO, GX_CC_C2);
+	GX_SetTevColorOp(GX_TEVSTAGE4, GX_TEV_SUB, GX_TB_ZERO, GX_CS_SCALE_1, GX_FALSE, GX_TEVPREV);
+	GX_SetTevKColorSel(GX_TEVSTAGE5, GX_TEV_KCSEL_1_4);
+	GX_SetTevColorIn(GX_TEVSTAGE5, GX_CC_C0, GX_CC_C1, GX_CC_KONST, GX_CC_CPREV);
+	GX_SetTevColorOp(GX_TEVSTAGE5, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	for (int st = GX_TEVSTAGE1; st < GX_TEVSTAGE0 + kExactStages; ++st) {
+		GX_SetTevAlphaIn(st, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV);
+		GX_SetTevAlphaOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	}
+	s_tevK = -2;   // stage 0 no longer holds either cached wiring
+}
+static void gxDsBTevAlphaExactEnd()
+{
+	GX_SetNumTevStages(1);
+	GX_SetNumTexGens(1);
+	s_dsbTexGens = 1;
 }
 
 static void gxDsBDrawBgQuad(const GxDsBBgPlaneCache &pcc, const GxDsBBandRegs &r, int bg, int y0, int y1)
@@ -4840,6 +4942,7 @@ static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBB
 		gxDsBBuildBlendUnderMask(b, bg, r, p, y0, y1);
 		GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
 	}
+	bool copied = false;   // s_blTex holds this band's stack beneath this layer
 	for (int si = 0; si < p.nslab; ++si) {
 		const GxDsBSlab &sl = p.slab[si];
 		for (int ri = 0; ri < sl.nrun; ++ri) {
@@ -4920,6 +5023,8 @@ static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBB
 				const GxDsBBgPlaneCache &pc = fade ? s_bgPlaneFx[bg] : s_bgPlane[bg];
 				if (!pc.valid) continue;
 				const bool ab = alpha && gxDsBAlphaNeedsAB(p);
+				const bool ex = alpha && !ab && gxDsBAlphaExact(p, c, bg, p.eva) && (copied || (copied = gxDsBCopyBeneath(y0, y1)));
+				const int ns = ab ? 2 : ex ? (int)kExactStages : 1;
 				if (pc.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&pc.tlutObj), gxDsBBgSlotFor(bg));
 				GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
 				if (alpha && ((p.maskBg[c] >> bg) & 1)) {
@@ -4931,22 +5036,26 @@ static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBB
 					else gxDsBDrawAffineBgQuad(pc, r, bg, y0, y1);
 					gxDsBObjWinMaskOff(1);
 #ifndef DSB_MUTATE_BUMASK   // mutation: no blended pass, plain only where the mask is clear (fx_c6 / fxa_c6 must then differ)
-					if (ab) gxDsBTevAlphaAB(p.eva, p.evb); else gxDsBTevAlpha(gxDsBAlphaK(p.eva));
-					gxDsBObjWinMaskOn(1, ab ? 2 : 1, &s_buMask);
+					if (ab) gxDsBTevAlphaAB(p.eva, p.evb);
+					else if (ex) gxDsBTevAlphaExact(p.eva); else gxDsBTevAlpha(gxDsBAlphaK(p.eva));
+					gxDsBObjWinMaskOn(1, ns, &s_buMask);
 					if (r.bgType[bg] == (u8)BGType_Text) gxDsBDrawBgQuad(pc, r, bg, y0, y1);
 					else gxDsBDrawAffineBgQuad(pc, r, bg, y0, y1);
-					gxDsBObjWinMaskOff(ab ? 2 : 1);
+					gxDsBObjWinMaskOff(ns);
 					if (ab) gxDsBTevAlphaABEnd();
+					if (ex) gxDsBTevAlphaExactEnd();
 #endif
 					continue;
 				}
 				if (ab) gxDsBTevAlphaAB(p.eva, p.evb);
+				else if (ex) gxDsBTevAlphaExact(p.eva);
 				else if (alpha) gxDsBTevAlpha(gxDsBAlphaK(p.eva)); else gxDsBTevReplace();
-				if (mm) gxDsBObjWinMaskOn(mm, ab ? 2 : 1);
+				if (mm) gxDsBObjWinMaskOn(mm, ns);
 				if (r.bgType[bg] == (u8)BGType_Text) gxDsBDrawBgQuad(pc, r, bg, y0, y1);
 				else gxDsBDrawAffineBgQuad(pc, r, bg, y0, y1);
-				if (mm) gxDsBObjWinMaskOff(ab ? 2 : 1);
+				if (mm) gxDsBObjWinMaskOff(ns);
 				if (ab) gxDsBTevAlphaABEnd();
+				if (ex) gxDsBTevAlphaExactEnd();
 			}
 		}
 	}
@@ -4981,6 +5090,7 @@ static void gxDsBDrawObjLayer(int prio, const GxDsBBandPlan &p, int y0, int y1)
 	// 127 down to 0 with a `prio <= prioTab[x]` test, so within one priority
 	// tier the LOWER OAM index wins. Painter's algorithm reproduces that by
 	// drawing high index first and letting low index overwrite.
+	bool copied = false;   // s_blTex holds this band's stack beneath this tier (gxDsBTevAlphaExact)
 	for (int i = s_objDrawCount - 1; i >= 0; --i) {
 		const GxDsBObjDraw &d = s_objDraws[i];
 		if (d.priority != prio) continue;
@@ -5018,11 +5128,14 @@ static void gxDsBDrawObjLayer(int prio, const GxDsBBandPlan &p, int y0, int y1)
 					const int eva = d.bmp ? d.palIndex + 1 : p.eva;
 #endif
 					const bool ab = alpha && !d.bmp && gxDsBAlphaNeedsAB(p);
+					const bool ex = alpha && !ab && gxDsBAlphaExact(p, cv[v], 4 + prio, eva) && (copied || (copied = gxDsBCopyBeneath(y0, y1)));
+					const int ns = ab ? 2 : ex ? (int)kExactStages : 1;
 					if (ab) gxDsBTevAlphaAB(p.eva, p.evb);
+					else if (ex) gxDsBTevAlphaExact(eva);
 					else if (alpha) gxDsBTevAlpha(gxDsBAlphaK(eva)); else gxDsBTevReplace();
 					if (slot.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&slot.tlutObj), gxDsBObjSlotFor());
 					GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
-					if (mm) gxDsBObjWinMaskOn(mm, ab ? 2 : 1);
+					if (mm) gxDsBObjWinMaskOn(mm, ns);
 					if (d.affine) {
 						gxDsBDrawAffineObj(d, slot);
 					} else {
@@ -5032,8 +5145,9 @@ static void gxDsBDrawObjLayer(int prio, const GxDsBBandPlan &p, int y0, int y1)
 						gxDsBDrawQuad(const_cast<GXTexObj *>(&slot.texObj), (f32)d.x, (f32)d.y,
 						              (f32)(d.x + d.w), (f32)(d.y + d.h), s0, t0, s1, t1);
 					}
-					if (mm) gxDsBObjWinMaskOff(ab ? 2 : 1);
+					if (mm) gxDsBObjWinMaskOff(ns);
 					if (ab) gxDsBTevAlphaABEnd();
+					if (ex) gxDsBTevAlphaExactEnd();
 				}
 			}
 		}
