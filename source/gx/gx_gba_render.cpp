@@ -2364,10 +2364,27 @@ static void gxBakeBitmapMode(int mode, u16 dispcnt, const GxTexelEffectParams &f
 // inside the texel's 1/256 cell so a 1-ULP host-GPU error cannot flip the
 // floor. Only affine paths need this: the non-affine quads advance exactly
 // one texel per pixel, so any 0<=t<1 selects the right texel.
+// Steps coarser than 1/256 get a wider margin, exactly as the DS's
+// gxDsBAffineCorner / gxAffineMargin (see there): with g the largest power of
+// two (up to 256) dividing dA and dB, every pixel's numerator is the corner's
+// modulo g, so the +0.5 becomes an offset centred in the g-wide window inside
+// the right texel for any sample point from Dolphin's Software Renderer's
+// (0.495, UVs truncated to 1/128 texel) to 149/256, clamped to keep 0.5 of
+// margin at 149/256 where the window is too narrow. Real hardware does not
+// hold the 1/512-texel margin: a 1:1 affine BG or sprite drew 1 px right and
+// down in the Software Renderer.
 static const double kGbaGxSamplePoint = 149.0 / 256.0;
+static const double kGbaGxSamplePointLo = 0.495;
 static inline f32 gxGbaAffineCorner(s32 num, s32 dA, s32 dB)
 {
-	return (f32)(((double)num + 0.5 - kGbaGxSamplePoint * ((double)dA + (double)dB)) / 256.0);
+	const s32 b = dA | dB | 256, g = b & -b;
+	const double e = (kGbaGxSamplePointLo - kGbaGxSamplePoint) * ((double)dA + (double)dB);
+	const double lo = (e < 0.0 ? e : 0.0) - 2.0, hi = e > 0.0 ? e : 0.0;
+	const double f = (double)(num & (g - 1));
+	double m = ((double)g - lo - hi) * 0.5 - f;
+	if (m < 0.5 - f) m = 0.5 - f;
+	if (m > (double)g - 0.5 - f) m = (double)g - 0.5 - f;
+	return (f32)(((double)num + m - kGbaGxSamplePoint * ((double)dA + (double)dB)) / 256.0);
 }
 
 // Texel coordinate (not yet border-offset/normalized) an affine OBJ's

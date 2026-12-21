@@ -2225,8 +2225,8 @@ static void gxDsBDrawQuadFree(GXTexObj *tex, f32 x0, f32 y0, f32 x1, f32 y1,
 // The corners are given the value that makes the interpolated sample at pixel
 // (i,r) equal U(i,r) + 1/512 -- half a fixed-point step INTO the correct
 // texel (every U the CPU can produce is a multiple of 1/256, so that is the
-// maximum-margin choice; a 1:1 unrotated BG would otherwise sit exactly on
-// texel boundaries):
+// maximum-margin choice for arbitrary steps; a 1:1 unrotated BG would
+// otherwise sit exactly on texel boundaries; coarser steps get more, below):
 //   corner = U(corner) + 1/512 - t*(dA + dB)/256          t = sample point
 // `num` is U(corner) as the 8.8 numerator, dA/dB the per-column / per-row
 // 8.8 steps. All in double, narrowed once.
@@ -2240,18 +2240,34 @@ static void gxDsBDrawQuadFree(GXTexObj *tex, f32 x0, f32 y0, f32 x1, f32 y1,
 // host GPU or on real hardware the true value may differ by ~0.001 px, which
 // can only ever move a texel that sits within ~0.004 of a texel edge.
 //
-// Whole-texel steps (dA, dB multiples of 256: 1:1, flips, integer zooms, any translation) give
-// every pixel of the quad the corner's own fraction f, so the sample goes to the middle of what
-// is left of the texel, (256 - f)/2 steps in (half a texel at f = 0), instead of 1/512. Real
-// hardware's texture coordinate precision does not hold 1/512 of a texel: a 1:1 bitmap BG
-// sampled one texel up-left, the whole layer moved 1 px right and down (PH's Engine B shows the
+// When the steps are coarser than 1/256 the margin grows. With g the largest power of two (up to
+// 256) dividing both dA and dB, every pixel's U in the quad has the corner's fraction modulo g, so
+// all of them can take the same offset m and stay inside the correct texel for any m in
+// [-(num mod g), g - (num mod g)) (g = 256, whole-texel steps: 1:1, flips, integer zooms, any
+// translation: anywhere in the texel). Real hardware does not hold the 1/512 margin: a 1:1 bitmap
+// BG sampled one texel up-left, the whole layer moved 1 px right and down (PH's Engine B shows the
 // display capture that way on every other frame: the bottom screen's left / bottom edges
-// flickered; Dolphin's Software Renderer shows the same, its OpenGL backend does not).
+// flickered). Dolphin's Software Renderer shows the same: it reads UVs at pixel + 0.495
+// (kGxSamplePointLo), truncated to 1/128 texel (2 steps); its OpenGL backend, at 149/256, does
+// not. So m is centred in that window for every reader between the two, i.e. for a sample moved
+// by anything in [lo, hi] (gxAffineMargin), and, where the window is too narrow for that (steps
+// with few trailing zero bits: rotations), clamped to keep the OpenGL backend's own 1/512.
 static const double kGxSamplePoint = 149.0 / 256.0;
+static const double kGxSamplePointLo = 0.495;
+static inline double gxAffineMargin(s32 num, s32 dA, s32 dB)
+{
+	const s32 b = dA | dB | 256, g = b & -b;
+	const double e = (kGxSamplePointLo - kGxSamplePoint) * ((double)dA + (double)dB);
+	const double lo = (e < 0.0 ? e : 0.0) - 2.0, hi = e > 0.0 ? e : 0.0;
+	const double f = (double)(num & (g - 1));
+	double m = ((double)g - lo - hi) * 0.5 - f;
+	if (m < 0.5 - f) m = 0.5 - f;
+	if (m > (double)g - 0.5 - f) m = (double)g - 0.5 - f;
+	return m;
+}
 static inline f32 gxDsBAffineCorner(s32 num, s32 dA, s32 dB)
 {
-	const double m = ((dA | dB) & 0xFF) ? 0.5 : (double)(256 - (num & 0xFF)) * 0.5;
-	return (f32)(((double)num + m - kGxSamplePoint * ((double)dA + (double)dB)) / 256.0);
+	return (f32)(((double)num + gxAffineMargin(num, dA, dB) - kGxSamplePoint * ((double)dA + (double)dB)) / 256.0);
 }
 
 // ---------------------------------------------------------------------
