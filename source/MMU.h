@@ -721,7 +721,7 @@ FORCEINLINE u8 _MMU_read08(const int PROCNUM, const MMU_ACCESS_TYPE AT, const u3
 	// must keep working exactly as before regardless).
 	if (PROCNUM==ARMCPU_ARM7 && MMU.isGBA) return _MMU_ARM7GBA_read08(addr);
 #if defined(DIIS_JIT) && defined(JIT_DIFFERENTIAL_TESTING)
-	jitDiffJournalNoteRead(PROCNUM, (int)AT, addr);
+	if (jitDiffJournalNoteRead(PROCNUM, (int)AT, addr)) return 0;   // dry pass: no device read
 #endif
 	//special handling for DMA: read 0 from TCM
 	if(PROCNUM==ARMCPU_ARM9 && AT == MMU_AT_DMA)
@@ -753,7 +753,7 @@ FORCEINLINE u16 _MMU_read16(const int PROCNUM, const MMU_ACCESS_TYPE AT, const u
 	// roadmap #20 (GBA compat), §12.3 step 4: see _MMU_read08's comment.
 	if (PROCNUM==ARMCPU_ARM7 && MMU.isGBA) return _MMU_ARM7GBA_read16(addr);
 #if defined(DIIS_JIT) && defined(JIT_DIFFERENTIAL_TESTING)
-	jitDiffJournalNoteRead(PROCNUM, (int)AT, addr);
+	if (jitDiffJournalNoteRead(PROCNUM, (int)AT, addr)) return 0;   // dry pass: no device read
 #endif
 	//special handling for DMA: read 0 from TCM
 	if(PROCNUM==ARMCPU_ARM9 && AT == MMU_AT_DMA)
@@ -798,7 +798,7 @@ FORCEINLINE u32 _MMU_read32(const int PROCNUM, const MMU_ACCESS_TYPE AT, const u
 	// roadmap #20 (GBA compat), §12.3 step 4: see _MMU_read08's comment.
 	if (PROCNUM==ARMCPU_ARM7 && MMU.isGBA) return _MMU_ARM7GBA_read32(addr);
 #if defined(DIIS_JIT) && defined(JIT_DIFFERENTIAL_TESTING)
-	jitDiffJournalNoteRead(PROCNUM, (int)AT, addr);
+	if (jitDiffJournalNoteRead(PROCNUM, (int)AT, addr)) return 0;   // dry pass: no device read
 #endif
 	//special handling for DMA: read 0 from TCM
 	if(PROCNUM==ARMCPU_ARM9 && AT == MMU_AT_DMA)
@@ -864,7 +864,7 @@ FORCEINLINE void _MMU_write08(const int PROCNUM, const MMU_ACCESS_TYPE AT, const
 	// roadmap #20 (GBA compat), §12.3 step 4: see _MMU_read08's comment.
 	if (PROCNUM==ARMCPU_ARM7 && MMU.isGBA) { _MMU_ARM7GBA_write08(addr, val); return; }
 #if defined(DIIS_JIT) && defined(JIT_DIFFERENTIAL_TESTING)
-	jitDiffJournalNote(PROCNUM, addr, 1);
+	if (!jitDiffJournalWrite(PROCNUM, addr, 1)) return;   // dry pass: unrestorable store dropped
 #endif
 	//special handling for DMA: discard writes to TCM
 	if(PROCNUM==ARMCPU_ARM9 && AT == MMU_AT_DMA)
@@ -913,7 +913,7 @@ FORCEINLINE void _MMU_write16(const int PROCNUM, const MMU_ACCESS_TYPE AT, const
 	// roadmap #20 (GBA compat), §12.3 step 4: see _MMU_read08's comment.
 	if (PROCNUM==ARMCPU_ARM7 && MMU.isGBA) { _MMU_ARM7GBA_write16(addr, val); return; }
 #if defined(DIIS_JIT) && defined(JIT_DIFFERENTIAL_TESTING)
-	jitDiffJournalNote(PROCNUM, addr, 2);
+	if (!jitDiffJournalWrite(PROCNUM, addr, 2)) return;   // dry pass: unrestorable store dropped
 #endif
 	//special handling for DMA: discard writes to TCM
 	if(PROCNUM==ARMCPU_ARM9 && AT == MMU_AT_DMA)
@@ -955,7 +955,7 @@ FORCEINLINE void _MMU_write32(const int PROCNUM, const MMU_ACCESS_TYPE AT, const
 	// roadmap #20 (GBA compat), §12.3 step 4: see _MMU_read08's comment.
 	if (PROCNUM==ARMCPU_ARM7 && MMU.isGBA) { _MMU_ARM7GBA_write32(addr, val); return; }
 #if defined(DIIS_JIT) && defined(JIT_DIFFERENTIAL_TESTING)
-	jitDiffJournalNote(PROCNUM, addr, 4);
+	if (!jitDiffJournalWrite(PROCNUM, addr, 4)) return;   // dry pass: unrestorable store dropped
 #endif
 	//special handling for DMA: discard writes to TCM
 	if(PROCNUM==ARMCPU_ARM9 && AT == MMU_AT_DMA)

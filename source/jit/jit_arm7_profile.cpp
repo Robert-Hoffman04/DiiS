@@ -37,8 +37,12 @@ static u32 arm7_fetch16(u32 addr) { return _MMU_read16<ARMCPU_ARM7, MMU_AT_CODE>
 static u32 arm7_fetch32(u32 addr) { return _MMU_read32<ARMCPU_ARM7, MMU_AT_CODE>(addr & ~3u); }
 
 // --- runtime guest memory slow path ----------------------------------------
+// Aligned like the interpreter's READ32/READ16/WRITE32/WRITE16 (MMU.h): the
+// JIT passes the raw EA, and _MMU_ARM7_* write/read I/O and WRAM at whatever
+// offset they are given (see arm9_slowRead()).
 static u32 arm7_slowRead(u32 addr, u32 size)
 {
+	addr &= ~(size - 1);
 	PZ_SCOPE(PZ_JIT7_MEM);
 	A7P_T0
 	u32 v;
@@ -57,6 +61,7 @@ static u32 arm7_slowRead(u32 addr, u32 size)
 
 static void arm7_slowWrite(u32 addr, u32 val, u32 size)
 {
+	addr &= ~(size - 1);
 	PZ_SCOPE(PZ_JIT7_MEM);
 	A7P_T0
 #if !defined(JIT_DIFFERENTIAL_TESTING) && !defined(JIT_NO_ARM7_IRQ_SHORTCUT)

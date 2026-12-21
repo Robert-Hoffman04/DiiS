@@ -105,17 +105,39 @@ void jitDiffJournalNote(int procnum, u32 addr, u32 size)
 	}
 }
 
-void jitDiffJournalNoteRead(int procnum, int at, u32 addr)
+// Write choke point (_MMU_write08/16/32): record the store, and drop it if any
+// byte is outside restorable RAM. Without the drop, an I/O / VRAM store ran
+// once in the interpreter reference pass, once in the trial JIT pass and once
+// for real -- a GXFIFO command or IPC FIFO send tripled, an IF ack or DMA start
+// repeated -- which wedged games outright (SM64 / MKDS / HG halted for good a
+// few frames after their savestate load, so the harness only ever covered
+// boot). The dry passes' results for such a block are discarded anyway
+// (untrusted).
+bool jitDiffJournalWrite(int procnum, u32 addr, u32 size)
 {
-	if (!s_journalArmed) return;
-	if (procnum != s_journalProc) return;
-	if (at == MMU_AT_CODE) return;                 // instruction fetch, no side effect
-	// I/O register bank: IPC FIFO recv (0x04100000) pops on read, and various
-	// other registers have read side effects. Conservatively distrust any block
-	// whose reference run reads there. VRAM/palette/OAM (0x05/0x06/0x07) reads
-	// are pure and stay trusted.
-	if ((addr & 0xFF000000u) == 0x04000000u)
+	if (!s_journalArmed || procnum != s_journalProc) return true;
+	const bool wasUnrestorable = s_journalUnrestorable;
+	s_journalUnrestorable = false;
+	jitDiffJournalNote(procnum, addr, size);
+	const bool drop = s_journalUnrestorable;
+	s_journalUnrestorable = wasUnrestorable || drop;
+	return !drop;
+}
+
+bool jitDiffJournalNoteRead(int procnum, int at, u32 addr)
+{
+	if (!s_journalArmed) return false;
+	if (procnum != s_journalProc) return false;
+	if (at == MMU_AT_CODE) return false;           // instruction fetch, no side effect
+	// I/O register bank: IPC FIFO recv (0x04100000) pops on read, the card data
+	// port advances, and various other registers have read side effects. Such
+	// a read is skipped in a dry pass (reads 0) and the block distrusted.
+	// VRAM/palette/OAM (0x05/0x06/0x07) reads are pure and stay real + trusted.
+	if ((addr & 0xFF000000u) == 0x04000000u) {
 		s_journalUnrestorable = true;
+		return true;
+	}
+	return false;
 }
 
 static void journalArm(int proc)

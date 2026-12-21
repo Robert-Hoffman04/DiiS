@@ -151,22 +151,28 @@ static inline void jitSyncPipeline(int core)
 
 #if defined(JIT_DIFFERENTIAL_TESTING)
 // Differential-harness guest-memory journal (jit_differential.cpp). The three
-// MMU write choke points (_MMU_write08/16/32 in MMU.h) call this *before*
-// mutating memory, so the interpreter reference run inside jitRunArm*Checked()
-// can be rolled back byte-for-byte and store-containing blocks are actually
-// compared. A no-op (one predictable-branch load) unless the harness has armed
-// the journal around a reference run; never compiled into a shipping build.
+// MMU write choke points (_MMU_write08/16/32 in MMU.h) call jitDiffJournalWrite()
+// *before* mutating memory, so the interpreter reference run inside
+// jitRunArm*Checked() can be rolled back byte-for-byte and store-containing
+// blocks are actually compared. A store the journal cannot roll back (I/O,
+// VRAM, palette, OAM) is dropped while armed (returns false): the reference
+// and trial passes are dry, so only the real JIT run applies it -- once, as in
+// a normal build. A no-op returning true (one predictable-branch load) unless
+// the harness has armed the journal around a reference run; never compiled
+// into a shipping build. jitDiffJournalNote() is the record-only half, called
+// by the JIT's inline RAM stores (always restorable).
 void jitDiffJournalNote(int procnum, u32 addr, u32 size);
+bool jitDiffJournalWrite(int procnum, u32 addr, u32 size);
 
-// Read side of the same harness gap: the interpreter reference run and the JIT
-// run each execute the block's loads once, so a read with a side effect (IPC
-// FIFO pop at 0x04100000, some I/O) is applied twice and the JIT sees advanced
-// state -- a false mismatch, the read-analogue of the store-double-apply bug A1
-// fixed for writes. Called from the _MMU_read* choke points; when the journal
-// is armed, a data read from the I/O bank marks the block untrusted so the
-// comparison is skipped (idempotent VRAM/palette/OAM reads stay trusted). `at`
-// is MMU_ACCESS_TYPE as int (MMU_AT_CODE reads are ignored).
-void jitDiffJournalNoteRead(int procnum, int at, u32 addr);
+// Read side of the same harness gap: the interpreter reference run, the trial
+// JIT run and the real JIT run each execute the block's loads, so a read with a
+// side effect (IPC FIFO pop at 0x04100000, card data port, WiFi RX buffer) would
+// be applied three times. Called from the _MMU_read* choke points; when the
+// journal is armed, a data read from the I/O bank returns true: the caller
+// returns 0 without touching the device, and the block is marked untrusted so
+// the comparison is skipped (pure VRAM/palette/OAM reads stay real and
+// trusted). `at` is MMU_ACCESS_TYPE as int (MMU_AT_CODE reads are ignored).
+bool jitDiffJournalNoteRead(int procnum, int at, u32 addr);
 
 // Boot-time proof that the journal records + rolls back correctly (the PH boot
 // path runs almost no ARM7 THUMB blocks, so the live harness alone can't

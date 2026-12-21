@@ -57,8 +57,14 @@ static u32 arm9_fetch32(u32 addr) { return _MMU_read32<ARMCPU_ARM9, MMU_AT_CODE>
 // --- runtime guest memory slow path ---------------------------------------
 // _MMU_*<ARMCPU_ARM9> handles DTCM (incl. the DTCM-over-main-RAM priority),
 // main RAM, shared WRAM, VRAM bank mapping, palette/OAM and I/O.
+// The interpreter's READ32/WRITE32/READ16/WRITE16 (MMU.h) align the address
+// before the access; the JIT hands these the raw EA (a word load's ROR comes
+// from the EA it keeps), so align here the same way. _MMU_*_write32/16 and
+// their reads do not align past the main-RAM / DTCM paths -- an unaligned word
+// to I/O, ITCM, VRAM or WRAM would land at the unaligned offset.
 static u32 arm9_slowRead(u32 addr, u32 size)
 {
+	addr &= ~(size - 1);
 	PZ_SCOPE(arm9MemZone(addr));
 #if !defined(JIT_DIFFERENTIAL_TESTING)
 	// IME / IE / IF, the divider / sqrt block, ROMCTRL and the card data port skip the
@@ -106,6 +112,7 @@ static __attribute__((noinline)) void arm9_slowWriteDma(u32 addr, u32 val, u32 s
 
 static void arm9_slowWrite(u32 addr, u32 val, u32 size)
 {
+	addr &= ~(size - 1);   // as the interpreter's WRITE32/WRITE16 -- see arm9_slowRead()
 	PZ_SCOPE(arm9MemZone(addr));
 #if !defined(JIT_DIFFERENTIAL_TESTING)
 	// IME / IE / IF, GXFIFO and the divider / sqrt block skip the generic decode
