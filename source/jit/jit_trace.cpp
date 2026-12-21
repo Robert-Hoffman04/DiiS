@@ -1220,6 +1220,26 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 		*toSlow = PPC_BNE((u32)((p - toSlow) * 4));
 		emitSmcPageTest(p, PPC_R12, PPC_R9, PPC_R10, flags);
 		*p++ = PPC_BNELR();
+		if (k == JTH_ST_U32 && cpu.gxWrite32) {
+			// Task jit-ioport: an aligned word to the GXFIFO / command ports
+			// (0x04000400..0x040005CF; MKDS ~2.4k a frame) calls gxWrite32,
+			// which does what slowWrite's I/O decode leads to for them.
+			*p++ = PPC_ADDIS(PPC_R10, PPC_R12, 0xFC00);              // EA - 0x04000400
+			*p++ = PPC_ADDI(PPC_R10, PPC_R10, -0x400);
+			*p++ = PPC_CMPLI(0, PPC_R10, 0x1CC);
+			u32* notGx = p++;
+			*p++ = PPC_ANDI_(PPC_R9, PPC_R12, 3);
+			u32* notGxAl = p++;
+			callPrologue();
+			*p++ = PPC_OR(PPC_R3, PPC_R12, PPC_R12);
+			*p++ = PPC_OR(PPC_R4, PPC_R11, PPC_R11);
+			jitCallC(p, (u32)cpu.gxWrite32);
+			callEpilogue();
+			*p++ = PPC_CMPW(0, PPC_R3, PPC_R3);
+			*p++ = PPC_BLR();
+			*notGx   = PPC_BGT((u32)((p - notGx) * 4));
+			*notGxAl = PPC_BNE((u32)((p - notGxAl) * 4));
+		}
 		callPrologue();
 		*p++ = PPC_OR(PPC_R3, PPC_R12, PPC_R12);
 		*p++ = PPC_OR(PPC_R4, PPC_R11, PPC_R11);
@@ -1239,6 +1259,17 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 	jitCallC(p, (u32)cpu.slowWrite);
 	callEpilogue();
 	*p++ = PPC_BLR();
+
+	// ---- gxfifoWriteN only (a block store's whole run in the GXFIFO port) ----
+	if (cpu.gxfifoWriteN) {
+		c.memThunk[JTH_GXFIFO_N] = p;
+		callPrologue();
+		*p++ = PPC_OR(PPC_R3, PPC_R12, PPC_R12);
+		*p++ = PPC_OR(PPC_R4, PPC_R11, PPC_R11);
+		jitCallC(p, (u32)cpu.gxfifoWriteN);
+		callEpilogue();
+		*p++ = PPC_BLR();
+	}
 }
 
 JitColdStub& JitTraceCtx::addCold(u8 type)
@@ -1824,6 +1855,27 @@ void JitTraceCtx::emitColdStubs()
 				emitSmcPageTest(p, PPC_R9, PPC_R9, PPC_R8, fp);
 				s.smcHigh[s.nSmcHigh++] = p; *p++ = PPC_BNE(0);
 			}
+			u32* toGxDone = nullptr;
+			if (cache.memThunk[JTH_GXFIFO_N] && s.n <= 16) {
+				// Task jit-ioport: an aligned run inside the GXFIFO port
+				// (0x04000400..0x0400043F; SM64's 3-word STMs, ~520 a frame)
+				// is one gxfifoWriteN call, not a slowWrite per word.
+				*p++ = PPC_ADDIS(PPC_R10, PPC_R12, 0xFC00);           // EA - 0x04000400
+				*p++ = PPC_ADDI(PPC_R10, PPC_R10, -0x400);
+				*p++ = PPC_CMPLI(0, PPC_R10, 0x40 - 4 * s.n);
+				u32* notGx = p++;
+				*p++ = PPC_ANDI_(PPC_R9, PPC_R12, 3);
+				u32* notGxAl = p++;
+				const u32 buf = cpu.gxStoreBuf;                         // 64-byte aligned: one lis
+				*p++ = PPC_LIS(PPC_R10, (buf + 0x8000) >> 16);
+				for (u32 k = 0; k < s.n; k++)
+					*p++ = PPC_STW(s.regs[k], PPC_R10, (s32)(s16)(buf & 0xFFFF) + (s32)(4 * k));
+				*p++ = PPC_LI(PPC_R11, (s32)s.n);
+				call(JTH_GXFIFO_N);
+				toGxDone = p++;
+				*notGx   = PPC_BGT((u32)((p - notGx) * 4));
+				*notGxAl = PPC_BNE((u32)((p - notGxAl) * 4));
+			}
 			for (u32 k = 0; k < s.n; k++) {
 				if (k) {
 					*p++ = PPC_LWZ(PPC_R12, 1, 96);
@@ -1833,6 +1885,7 @@ void JitTraceCtx::emitColdStubs()
 				call(JTH_STSLOW_U32);
 			}
 			*toDone = PPC_B((u32)((p - toDone) * 4));
+			if (toGxDone) *toGxDone = PPC_B((u32)((p - toGxDone) * 4));
 			*p++ = PPC_LWZ(PPC_R12, 1, 96);                           // low EA, as the hot path leaves it
 			branchTo(PPC_B(0), s.back);
 			break;

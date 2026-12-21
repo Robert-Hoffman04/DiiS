@@ -126,10 +126,13 @@ typedef void (*JITBlockFunc)();
 // The ARM7 cache (a profile without TCM regions) gets the same set and
 // contract without the region resolution: JTH_LD_* = slowRead (+ extension /
 // rotate), JTH_ST_* = SMC page test + slowWrite, JTH_STSLOW_U32 = slowWrite.
+// JTH_GXFIFO_N (ARM9 only, null on the ARM7): a block store's run of r11 words
+// to the GXFIFO port at EA r12, values already in JitCpuProfile::gxStoreBuf.
 enum JitMemThunk {
 	JTH_LD_U8, JTH_LD_S8, JTH_LD_U16, JTH_LD_S16, JTH_LD_U32, JTH_LD_U32ROT,   // full region resolution
 	JTH_ST_U8, JTH_ST_U16, JTH_ST_U32,                                         // full, SMC-guarded
 	JTH_STSLOW_U32,                                                            // slowWrite call only
+	JTH_GXFIFO_N,                                                              // gxfifoWriteN call only
 	JTH_N
 };
 // Interworking exits (ARMv5 BX / LDR pc / LDM{pc}, THUMB POP{pc}): bit0 of the

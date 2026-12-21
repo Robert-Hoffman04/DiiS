@@ -30,6 +30,7 @@
 #include "../MMU_timing.h"
 #include "jit_arm9_region.h"
 #include "jit_trace.h"      // JIT_YIELD_NUMBER
+#include "../gfx3d.h"
 #include "../perf_zones.h"
 
 #ifdef DIIS_PERFZONES
@@ -113,6 +114,37 @@ static void arm9_slowWrite(u32 addr, u32 val, u32 size)
 	if (addr - 0x040000B0u < 0x30u) { arm9_slowWriteDma(addr, val, size); return; }
 #endif
 	arm9_write(addr, val, size);
+}
+
+// Task jit-ioport: the geometry engine's ports, reached straight from the store
+// thunks (gxWrite32, JTH_ST_U32) and from a block store's cold stub
+// (gxfifoWriteN, JTH_GXFIFO_N) -- see JitCpuProfile. What arm9_slowWrite does
+// for these addresses: MMU_ARM9_hotWrite()'s GXFIFO case, and
+// _MMU_ARM9_write32()'s command-port case (0x04000440..0x040005CF; nothing
+// before it in _MMU_write32 / _MMU_ARM9_write32 acts on them). The thunk has
+// sent the DTCM window inline already. The differential build keeps the
+// journaled _MMU_write32 path.
+static void arm9_gxWrite32(u32 addr, u32 val)
+{
+	PZ_SCOPE(PZ_JIT9_M_GXFIFO);
+#if !defined(JIT_DIFFERENTIAL_TESTING)
+	T1WriteLong(MMU.ARM9_REG, addr & 0xFFF, val);
+	if (addr < 0x04000440u) gfx3d_sendCommandToFIFO(val);
+	else                    gfx3d_sendCommand(addr, val);
+#else
+	arm9_write(addr, val, 4);
+#endif
+}
+
+static u32 s_gxStoreBuf[16] __attribute__((aligned(64)));
+
+static void arm9_gxfifoWriteN(u32 addr, u32 n)
+{
+	PZ_SCOPE(PZ_JIT9_M_GXFIFO);
+#if !defined(JIT_DIFFERENTIAL_TESTING)
+	if ((addr & ~0x3FFFu) != MMU.DTCMRegion) { gfx3d_sendCommandWordsToFIFO(addr & 0xFFF, s_gxStoreBuf, n); return; }
+#endif
+	for (u32 k = 0; k < n; k++) arm9_write(addr + 4 * k, s_gxStoreBuf[k], 4);
 }
 
 static void arm9_smcInvalidate(u32 addr) { jitCacheArm9.invalidateSMCTarget(addr); }
@@ -317,6 +349,9 @@ JitCpuProfile* jitBuildArm9Profile()
 	s_arm9Profile.slowRead       = arm9_slowRead;
 	s_arm9Profile.slowWrite      = arm9_slowWrite;
 	s_arm9Profile.smcInvalidate  = arm9_smcInvalidate;
+	s_arm9Profile.gxWrite32      = arm9_gxWrite32;
+	s_arm9Profile.gxfifoWriteN   = arm9_gxfifoWriteN;
+	s_arm9Profile.gxStoreBuf     = (u32)(uintptr_t)s_gxStoreBuf;
 
 	s_arm9Profile.swiHandler     = arm9_swiHandler;
 	s_arm9Profile.canEnterThumb  = arm9_canEnterThumb;

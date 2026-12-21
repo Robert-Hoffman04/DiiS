@@ -54,6 +54,14 @@ struct JitCpuProfile {
 	u32  (*slowRead)(u32 addr, u32 size);
 	void (*slowWrite)(u32 addr, u32 val, u32 size);
 	void (*smcInvalidate)(u32 addr);
+	// ARM9 geometry-engine port stores, null on the ARM7 (task jit-ioport):
+	// gxWrite32 is slowWrite for an aligned word store to 0x04000400..0x040005CF
+	// (GXFIFO port + command ports) outside the DTCM window; gxfifoWriteN is n
+	// (<= 16) slowWrite word stores of gxStoreBuf[0..n) to addr, addr + 4, ..,
+	// all inside the GXFIFO port 0x04000400..0x0400043F (one block store).
+	void (*gxWrite32)(u32 addr, u32 val);
+	void (*gxfifoWriteN)(u32 addr, u32 n);
+	u32  gxStoreBuf;     // host address of gxfifoWriteN's u32[16]
 
 	// Differential-harness store journal (jit_differential.cpp jitDiffJournalNote).
 	// Set ONLY in a JIT_DIFFERENTIAL_TESTING build; 0 in every shipping build. An

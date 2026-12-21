@@ -3749,6 +3749,20 @@ __attribute__((noinline, optimize("no-unroll-loops"))) void gfx3d_sendCommandBlo
 	GFX_FIFObatchEnd();
 }
 
+// Task jit-ioport: one ARM9 block store's n words to GXFIFO-port offsets off, off + 4, ..
+// (all < 0x440), from the JIT. The same I/O-page stores and FIFO pushes, in the same order, as
+// n gfx3d_sendCommandToFIFO() calls; the push events are batched as for a DMA block, which is
+// exact here too (nothing runs between the stores of one instruction).
+void gfx3d_sendCommandWordsToFIFO(u32 off, const u32 *vals, u32 n){
+	GFX_FIFObatchBegin();
+	for (u32 i = 0; i < n; i++)
+	{
+		T1WriteLong(MMU.ARM9_REG, off + 4*i, vals[i]);
+		gxf_hardware.receive<true>(vals[i]);
+	}
+	GFX_FIFObatchEnd();
+}
+
 void gfx3d_sendCommand(u32 cmd, u32 param){
 	cmd = (cmd & 0x01FF) >> 2;
 

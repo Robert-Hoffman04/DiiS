@@ -545,6 +545,7 @@ void gfx3d_execute3D();
 void gfx3d_sendCommandToFIFO(u32 val);
 void gfx3d_sendCommandBlockToFIFO(u32 src, u32 srcinc, u32 dst, u32 dstinc, s32 todo);
 void gfx3d_sendCommand(u32 cmd, u32 param);
+void gfx3d_sendCommandWordsToFIFO(u32 off, const u32 *vals, u32 n);
 
 
 //other misc stuff
