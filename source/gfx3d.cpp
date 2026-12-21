@@ -840,6 +840,7 @@ static void ge_zeroFreshReset(bool disable){
 struct GeLane {
 	GeLaneVtx *vtx;
 	GeLaneRun *run;
+	GeLaneKey *key;           // Task polyrec: run[k]'s gate copy (gfx3d.h GeLaneKey)
 	int nv, nr, polys;
 	bool armed;               // this list records lane runs (GxFast when it was started)
 #ifdef GE_LANEFRAG
@@ -855,6 +856,12 @@ static GeLane *s_lane = &s_lanes[0];      // the list being built's
 static bool s_laneOk = false;             // the arenas are allocated
 static bool s_laneRun = false;            // a lane BEGIN is open: SetVertex records into s_laneCur
 static GeLaneRun *s_laneCur;
+static GeLaneKey *s_laneKeyCur;           // its GeLaneKey
+// Task polyrec: per list, the proj of its newest lane slot and that slot's POLYLIST::mtxKey epoch
+// (the lane gate reads the keys of lane slots only). Equal epochs in a list mean bitwise-equal
+// proj: a new slot whose proj equals the copy takes its epoch, any other the next one. Reset with
+// the list (twiddle, savestate load).
+static struct { u32 proj[16]; u16 epoch, next; bool valid; } s_laneProj[2];
 static int s_laneSlot = -1;               // the POLYMTX entry holding the current matrices
 static bool s_laneMtxDirty = true;        // a position / projection matrix command ran since (GE_MTX_CMD)
 static int s_laneBackoff = 0;             // lists left before the lane arms again
@@ -869,7 +876,8 @@ static void ge_laneAlloc(){
 	for (int i = 0; i < 2; ++i) {
 		s_lanes[i].vtx = (GeLaneVtx *)memalign(32, GE_LANE_VCAP * sizeof(GeLaneVtx));
 		s_lanes[i].run = (GeLaneRun *)memalign(32, GE_LANE_RCAP * sizeof(GeLaneRun));
-		if (!s_lanes[i].vtx || !s_lanes[i].run) return;
+		s_lanes[i].key = (GeLaneKey *)memalign(32, GE_LANE_RCAP * sizeof(GeLaneKey));
+		if (!s_lanes[i].vtx || !s_lanes[i].run || !s_lanes[i].key) return;
 	}
 	s_laneOk = true;
 }
@@ -923,6 +931,7 @@ static void twiddleLists() {
 	ge_laneReset(*s_lane);
 	s_laneRun = false;
 	s_laneSlot = -1;
+	s_laneProj[listTwiddle].valid = false; s_laneProj[listTwiddle].next = 0;
 	const bool fast = gxRenderModeIsFast();
 	if (fast && !s_laneOk) ge_laneAlloc();
 	s_lane->armed = fast && s_laneOk && s_laneBackoff == 0;
@@ -1135,8 +1144,19 @@ static GE_NOINLINE bool ge_laneSlotNew(){
 	GE_ZEROFRESH_TO(s_mHw, &m + 1, s_mLim);
 	MatrixCopy(m.proj, mtxCurrent[0]);
 	MatrixCopy(m.mv, mtxCurrent[1]);
+	{   // Task polyrec: its POLYLIST::mtxKey (see s_laneProj)
+		auto &lp = s_laneProj[polylist == &polylists[1]];
+		u32 cur[16];
+		memcpy(cur, m.proj, sizeof(cur));
+		u32 d = !lp.valid;
+		for (int j = 0; j < 16; ++j) d |= cur[j] ^ lp.proj[j];
+		if (d) { memcpy(lp.proj, cur, sizeof(cur)); lp.epoch = lp.next++; lp.valid = true; }
+		polylist->mtxKey[polylist->mtxCount] = (u16)(lp.epoch | (gfx3d_mtxAffine(m.mv) ? 0 : 0x8000));
+	}
 	s_laneSlot = polylist->mtxCount++;
 	s_laneMtxDirty = false;
+	// (Task polyrec: called for a vertex of the open run, which takes this slot)
+	if (s_laneRun && s_laneCur->npolys) s_laneKeyCur->slotHi = (u16)s_laneSlot;
 	return true;
 }
 #ifdef GE_LANEFRAG
@@ -1203,7 +1223,10 @@ static GE_NOINLINE void ge_lanePolyDone(u32 fmt, int vc, int cont){
 	vl->count = vc;
 	++polylist->dropped;   // (RAM_COUNT and the list limit count it, as a stored one)
 	GeLaneRun &r = *s_laneCur;
-	++r.npolys;
+	if (++r.npolys == 1) {   // Task polyrec: the gate copy draws from now on (later slots: ge_laneSlotNew)
+		GeLaneKey &k = *s_laneKeyCur;
+		k.polyAttr = r.polyAttr; k.slotLo = r.slotLo; k.slotHi = r.slotHi;
+	}
 	++s_lane->polys;
 #ifdef GE_ZEROFRESH
 	// the reserved vertex slots are dead bytes (never written unless materialized, which
@@ -2339,8 +2362,14 @@ static void ge_laneBegin(){
 #if GE_LANE_TESTMAT == 2
 	if (L.nr && (L.nr % 5) == 0) ge_laneMaterialize(listTwiddle, true);
 #endif
+	GeLaneKey &k = L.key[L.nr];
+#ifdef GE_ZEROFRESH
+	if (!(L.nr & 1)) ge_dcbz((char *)&k);   // (Task polyrec: a fresh key line, no fill; its second key is not written yet)
+#endif
 	GeLaneRun &r = L.run[L.nr++];
 	r.polyAttr = polyAttr; r.texParam = textureFormat; r.texPalette = texturePalette; r.viewport = viewport;
+	k.polyAttr = polyAttr & ~0xC0u; k.texParam = textureFormat; k.texPalette = texturePalette;   // (Task polyrec)
+	k.slotLo = 0xFFFF; k.slotHi = 0;
 	r.v0 = (u32)L.nv; r.nv = 0;
 	r.ins = polylist->count; r.vstart = vertlist->count; r.npolys = 0;
 	r.slotLo = 0xFFFF; r.slotHi = 0;
@@ -2363,6 +2392,7 @@ static void ge_laneBegin(){
 	}
 #endif
 	s_laneCur = &r;
+	s_laneKeyCur = &k;
 	s_laneRun = true;
 	// (a run's slots are contiguous: a fresh one unless the current one is the pool's newest)
 	if (s_laneSlot != polylist->mtxCount - 1) s_laneMtxDirty = true;
@@ -3371,6 +3401,14 @@ int gfx3d_laneRuns(const POLYLIST *pl, const GeLaneRun **runs, const GeLaneVtx *
 	return 0;
 }
 
+const GeLaneKey *gfx3d_laneKeys(const POLYLIST *pl){
+#ifdef GE_LANE
+	const GeLane &L = s_lanes[pl == &polylists[1]];
+	if (L.nr) return L.key;
+#endif
+	return NULL;
+}
+
 const u8 *gfx3d_laneFrag(const POLYLIST *pl){
 #ifdef GE_LANEFRAG
 	GeLane &L = s_lanes[pl == &polylists[1]];
@@ -3992,6 +4030,7 @@ bool gfx3d_loadstate(EMUFILE* is, int size){
 	s_laneRun = false;
 	s_laneSlot = -1;
 	s_laneMtxDirty = true;
+	for (int i = 0; i < 2; ++i) { s_laneProj[i].valid = false; s_laneProj[i].next = 0; }
 #endif
 
 	if(version>=1){

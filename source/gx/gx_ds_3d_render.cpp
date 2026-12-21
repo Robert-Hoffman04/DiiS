@@ -141,9 +141,7 @@ static bool gxDs3dFastXformBuild(const POLY &p, GxDs3dFastXform &x, bool wbuf, f
 {
 	const float *P = p.projMatrix, *MV = p.mvMatrix;
 	const float eps = 1e-4f;
-	if (fabsf(gxDs3dM(MV, 3, 0)) > eps || fabsf(gxDs3dM(MV, 3, 1)) > eps ||
-	    fabsf(gxDs3dM(MV, 3, 2)) > eps || fabsf(gxDs3dM(MV, 3, 3) - 1.0f) > eps)
-		return false;
+	if (!gfx3d_mtxAffine(MV)) return false;   // (MV's last row; the lane gate reads it from POLYLIST::mtxKey)
 
 	float M[3][4];
 	memset(x.proj, 0, sizeof(x.proj));
@@ -1119,6 +1117,7 @@ enum { kVisCull = 1, kVisDraw = 2, kVisSpecial = 4, kVisFogRedraw = 8 };
 // check build: every cached answer recomputed the old way; "gxds3dchk" every 64 gates
 static u32 s_chkGates, s_chkPolys, s_chkCode, s_chkCodeBad, s_chkVis, s_chkVisBad;
 static u32 s_chkFace, s_chkFaceBad, s_chkTex, s_chkTexBad;   // Task rec-prep-opt: POLY::face, the line-191 texture check
+static u32 s_chkLane, s_chkLaneBad;   // Task polyrec: GeLaneKey / POLYLIST::mtxKey against the run and its matrices
 #endif
 #ifndef DSA_GXGEOM_NOVISCACHE
 static u8 s_polyVis[POLYLIST_SIZE];
@@ -2323,22 +2322,51 @@ static int s_lnWhy;   // which gxDs3dLaneGate refusal (1-based, in source order)
 #else
 #define GXDS3D_LNWHY(k) kGateLane
 #endif
+// Task polyrec: it reads each run's GeLaneKey (16 bytes, not GeLaneRun's 52) and each slot's
+// POLYLIST::mtxKey (2 bytes, not POLYMTX's 128). A slot whose projection epoch is the last built
+// slot's has its proj bitwise (gxDs3dFastXformBuild's x.proj, the depth-affine test and its near /
+// far are functions of proj, wbuf and s_wC, fixed for the call): that slot passed all of them, so
+// only the modelview's last row (mtxKey bit 15) is left to check. Same decisions as building every
+// slot. -DDSA_GXGEOM_MUTATE_LANEKEY: GeLaneRun and every slot's matrices, as before.
 static int gxDs3dLaneGate(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, bool requireTex, int &texUseN, u64 &ids)
 {
 	const bool wbuf = gfx3d.wbuffer != 0;
 	const POLYMTX *const mtx = gfx3d.polylist->mtx;
+	const u16 *const mkey = gfx3d.polylist->mtxKey;
+	const GeLaneKey *const lk = gfx3d_laneKeys(gfx3d.polylist);
 	int lastSlot = -1;
+	u32 lastEpoch = 0xFFFFFFFF;   // the projection epoch lastKey was built from
+#ifdef DSA_GXGEOM_VISCHECK
+	int lastBuilt = -1;           // (its slot)
+#endif
 	u32 lastKey[7] = { 0 };
 	bool haveNF = false;
 	float n0 = 0, f0 = 0;
 	for (int k = 0; k < nlr; ++k) {
+#ifndef DSA_GXGEOM_MUTATE_LANEKEY
+		const GeLaneKey &r = lk[k];
+#ifdef DSA_GXGEOM_VISCHECK
+		{
+			const GeLaneRun &q = lr[k];
+			++s_chkLane;
+			const bool skipQ = !q.npolys || !((q.polyAttr >> 6) & 3);
+			if (skipQ != !((r.polyAttr >> 6) & 3)) ++s_chkLaneBad;
+			else if (!skipQ && (r.polyAttr != q.polyAttr || r.texParam != q.texParam || r.texPalette != q.texPalette ||
+			                    r.slotLo != q.slotLo || r.slotHi != q.slotHi)) ++s_chkLaneBad;
+			for (int sl = q.slotLo; sl <= q.slotHi; ++sl)
+				if (((mkey[sl] & 0x8000) == 0) != gfx3d_mtxAffine(mtx[sl].mv)) ++s_chkLaneBad;
+		}
+#endif
+		if (!((r.polyAttr >> 6) & 3)) continue;   // draws nothing (no polygon yet: bits clear)
+#else
 		const GeLaneRun &r = lr[k];
 		if (!r.npolys || !((r.polyAttr >> 6) & 3)) continue;   // draws nothing
+#endif
 		ids |= 1ull << ((r.polyAttr >> 24) & 0x3F);
 		if (s_gateFogPass && !(r.polyAttr & 0x8000)) s_gateFogRedraw = true;
 		POLY p;
 		memset(&p, 0, sizeof(p));
-		p.polyAttr = r.polyAttr; p.texParam = r.texParam; p.texPalette = r.texPalette; p.viewport = r.viewport;
+		p.polyAttr = r.polyAttr; p.texParam = r.texParam; p.texPalette = r.texPalette;   // (lane runs: viewport 0xBFFF0000, not read here)
 		if (gxDs3dTexFormat(p) != 0) {
 			if (requireTex) {
 				const int t = gxDs3dTexFind(gxDs3dTexKey(p.texParam), p.texPalette, 0);
@@ -2355,7 +2383,20 @@ static int gxDs3dLaneGate(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, boo
 		}
 		u32 runKey[7];
 		for (int sl = r.slotLo; sl <= r.slotHi; ++sl) {
+#ifndef DSA_GXGEOM_MUTATE_LANEKEY
+			if (sl != lastSlot && (mkey[sl] & 0x7FFF) == lastEpoch) {
+#ifdef DSA_GXGEOM_VISCHECK
+				if (memcmp(mtx[sl].proj, mtx[lastBuilt].proj, sizeof(mtx[sl].proj))) ++s_chkLaneBad;
+#endif
+				if (mkey[sl] & 0x8000) return GXDS3D_LNWHY(1);   // (gfx3d_mtxAffine: gxDs3dFastXformBuild's first refusal)
+				lastSlot = sl;
+			}
+#endif
 			if (sl != lastSlot) {
+				lastEpoch = mkey[sl] & 0x7FFF;
+#ifdef DSA_GXGEOM_VISCHECK
+				lastBuilt = sl;
+#endif
 				p.projMatrix = mtx[sl].proj; p.mvMatrix = mtx[sl].mv;
 				GxDs3dFastXform x;
 				if (!gxDs3dFastXformBuild(p, x, wbuf, 1.0f)) return GXDS3D_LNWHY(1);
@@ -2387,12 +2428,13 @@ static int gxDs3dLaneGate(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, boo
 		}
 		if (r.slotHi - r.slotLo >= 8) {
 			// drawn a polygon at a time (gxDs3dLaneDraw): each one's slots must fit PNMTX2-9
-			for (int i = 0; i < r.npolys; ++i) {
+			const GeLaneRun &q = lr[k];
+			for (int i = 0; i < q.npolys; ++i) {
 				int v[4];
-				const int n = gxDs3dLanePolyVerts(r.fmt, i, v);
+				const int n = gxDs3dLanePolyVerts(q.fmt, i, v);
 				int lo = 0xFFFF, hi = 0;
 				for (int j = 0; j < n; ++j) {
-					const int sl = lv[r.v0 + v[j]].slot;
+					const int sl = lv[q.v0 + v[j]].slot;
 					lo = sl < lo ? sl : lo; hi = sl > hi ? sl : hi;
 				}
 				if (hi - lo >= 8) return GXDS3D_LNWHY(6);
@@ -2821,9 +2863,10 @@ static int gxDs3dFrameGate(bool requireTex)
 #ifdef DSA_GXGEOM_VISCHECK
 	s_chkPolys += (u32)polycount;
 	if ((++s_chkGates & 63) == 0)
-		harness_profile_emitf("gxds3dchk gates=%u polys=%u code=%u codebad=%u vis=%u visbad=%u face=%u facebad=%u tex=%u texbad=%u", (unsigned)s_chkGates, (unsigned)s_chkPolys,
+		harness_profile_emitf("gxds3dchk gates=%u polys=%u code=%u codebad=%u vis=%u visbad=%u face=%u facebad=%u tex=%u texbad=%u lane=%u lanebad=%u", (unsigned)s_chkGates, (unsigned)s_chkPolys,
 		                      (unsigned)s_chkCode, (unsigned)s_chkCodeBad, (unsigned)s_chkVis, (unsigned)s_chkVisBad,
-		                      (unsigned)s_chkFace, (unsigned)s_chkFaceBad, (unsigned)s_chkTex, (unsigned)s_chkTexBad);
+		                      (unsigned)s_chkFace, (unsigned)s_chkFaceBad, (unsigned)s_chkTex, (unsigned)s_chkTexBad,
+		                      (unsigned)s_chkLane, (unsigned)s_chkLaneBad);
 #endif
 #endif
 

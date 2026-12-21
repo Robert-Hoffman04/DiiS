@@ -218,12 +218,27 @@ struct POLYMTX {
 	float mv[16];
 };
 #define POLYMTX_SIZE 4096
+// A DS modelview's last row is (0, 0, 0, 1) within 1e-4 (column-major m[4 * c + r]): the GX fast
+// transform folds only such matrices (gxDs3dFastXformBuild; the lane gate reads it precomputed,
+// POLYLIST::mtxKey).
+static inline bool gfx3d_mtxAffine(const float *mv)
+{
+	const float eps = 1e-4f;
+	return !(__builtin_fabsf(mv[3]) > eps || __builtin_fabsf(mv[7]) > eps ||
+	         __builtin_fabsf(mv[11]) > eps || __builtin_fabsf(mv[15] - 1.0f) > eps);
+}
 struct POLYLIST {
 	POLY list[POLYLIST_SIZE];
 	int count;
 	int dropped;   // Task ge-reject: polygons SetVertex() completed but did not store (GxFast, see there)
 	float dropMinW;   // the smallest vertex w the W-buffer setup would have taken from them, 0 = none
 	POLYMTX mtx[POLYMTX_SIZE];
+	// Task polyrec: per lane slot (an entry gfx3d.cpp's ge_laneSlotNew made; other entries leave it
+	// unwritten), for the GxFast lane gate, which then reads 2 bytes per slot instead of its 128:
+	// bits 0-14 a projection epoch (two lane slots of the list share one only if their proj is
+	// bitwise equal), bit 15 set if mv's last row is not (0, 0, 0, 1) (gfx3d_mtxAffine false:
+	// gx_ds_3d_render.cpp's gxDs3dFastXformBuild refuses it).
+	u16 mtxKey[POLYMTX_SIZE];
 	int mtxCount;
 	bool mtxOverflow;
 };
@@ -252,6 +267,15 @@ struct GeLaneRun {
 	u32 frag, fragLen;     // its GX fragment (gfx3d_laneFrag + frag, fragLen bytes); GE_LANE_NOFRAG: none
 };
 #define GE_LANE_NOFRAG 0xFFFFFFFFu
+// Task polyrec: what the GxFast lane gate reads of a run (gx_ds_3d_render.cpp gxDs3dLaneGate),
+// 16 bytes per run beside GeLaneRun's 52 (gfx3d_laneKeys, same index). The GE keeps it equal to
+// the run's fields: polyAttr with bits 6-7 (render back / front) clear until the run's first
+// polygon completes (so a run with none draws nothing to the gate either), and slotLo / slotHi
+// valid from that polygon on.
+struct GeLaneKey {
+	u32 polyAttr, texParam, texPalette;
+	u16 slotLo, slotHi;
+};
 
 struct VERT {
 	union {
@@ -508,6 +532,8 @@ u32 gfx3d_texVramGen();
 // Task ge-lane: the stream-lane runs recorded with `pl` (GxFast; gfx3d.cpp's stream lane
 // section) and their vertices; 0 (and NULLs) when it has none or the lane is compiled out.
 int gfx3d_laneRuns(const POLYLIST *pl, const GeLaneRun **runs, const GeLaneVtx **vtx);
+// Task polyrec: their GeLaneKeys (index k: runs[k]'s), valid while gfx3d_laneRuns returns them.
+const GeLaneKey *gfx3d_laneKeys(const POLYLIST *pl);
 // Task lane-frag: the lane fragments recorded with `pl` (GeLaneRun::frag; gfx3d.cpp's stream lane
 // section), stored to memory for the GPU on the first call; NULL when the list has none.
 // gfx3d_laneFragFence: tok follows the last GX work that called them (waited for before the GE
