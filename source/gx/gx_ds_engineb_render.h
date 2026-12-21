@@ -584,6 +584,9 @@ void gxDsEngineBLazyBarrier(int data);
 // Task midframewrite: palette / OAM write (region 5 / 7) to that engine's half; snapshots instead of a flush.
 void gxDsEngineALazyDataWrite(u32 adr);
 void gxDsEngineBLazyDataWrite(u32 adr);
+// Task census: BG / OBJ VRAM write the engine can see; GxFast lets one burst per frame land without a flush.
+void gxDsEngineALazyVramWrite();
+void gxDsEngineBLazyVramWrite();
 // Task 2d-bails-1/-2: BGxCNT / scroll / affine / window / colour-effect register write (`reload` = BGxX/BGxY
 // latches it reloads; `scroll`: the write only touches the scroll registers 0x10-0x1F); true = absorbed
 // as a pending-line segment (no flush).

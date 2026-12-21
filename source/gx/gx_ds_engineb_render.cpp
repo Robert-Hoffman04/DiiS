@@ -164,8 +164,8 @@ static void gxDsLazyVramWrite(u32 off)
 	const u32 pg = off >> 14;
 	if (pg >= 41) return;
 	const u8 m = s_lzVis[pg];
-	if (m & 1) gxDsEngineALazyBarrier(1);
-	if (m & 2) gxDsEngineBLazyBarrier(1);
+	if (m & 1) gxDsEngineALazyVramWrite();
+	if (m & 2) gxDsEngineBLazyVramWrite();
 }
 
 void gxDsMarkWrite(u32 adr, u32 size)     { if (g_gxDsLazyOn) gxDsLazyDataWrite(adr); gxDsEngineAMarkWrite(adr, size); gxDsEngineBMarkWrite(adr, size); }

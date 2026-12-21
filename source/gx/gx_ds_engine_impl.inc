@@ -339,6 +339,21 @@ static int s_lzOamEvN = 0;
 static u8 s_lzOamSave[kLzMaxOamEvs][6];   // the live values while gxDsLzOamPick's are swapped in
 static u8 s_lzOamPickIdx[kLzMaxOamEvs];
 static int s_lzOamPickN = 0;
+// Task census (GxFast only): a BG / OBJ VRAM write this engine can see, inside the visible frame,
+// is a data barrier (flush + the `midframewrite` bail: the lines before it saw the old data, the
+// GX pass bakes the frame-final data). In GxFast the writes that all land between two line hooks
+// (one burst, after line s_lzVramBurst - 1) land without a flush and the frame stays on GX: the
+// lines above the burst then show the post-burst VRAM, i.e. what the next frame shows if nothing
+// else changes (Pokemon Black 2's intro DMAs a whole 96 KB direct-colour bitmap BG mid-frame
+// every 4th frame). Bounded: only those lines, only that frame, and only when this engine had no
+// mid-frame VRAM write in the 2 frames before (so a game that splits the screen with a VRAM
+// write at the same line every frame or every other frame stays exact after its first frame), no
+// display capture armed and display mode 1 (Engine A). A second burst at another line takes the
+// ordinary barrier: the pending lines then render with the first burst's data (same error), the
+// rest exact. GxAccurate: always the barrier.
+static int s_lzVramBurst = -1;        // the burst's s_lzSeen this frame, -1 none
+static u32 s_lzFrameNo = 0;           // line-0 hooks of lazy frames
+static u32 s_lzVramHitFrame = 0xFFFFFF00u;   // s_lzFrameNo of the last frame with a mid-frame VRAM write
 // Task 2d-bails-1: a write to BGxCNT (IO 0x08-0x0F) or to the colour-effect registers (BLDCNT /
 // BLDALPHA / BLDY, 0x50-0x57) does NOT flush. SM64DS's stage sub screen rewrites BLDCNT+BLDALPHA
 // and BG2CNT once per game frame around line 55-65, which used to render ~60 deferred lines on the
@@ -425,6 +440,8 @@ static u32 s_lzStFrames, s_lzStDeferredLines, s_lzStFlushRegLines, s_lzStFlushDa
 static u32 s_lzStSnap, s_lzStSnapSame;
 // Task midframewrite-oam: OAM entry changes logged as events, frames GX drew with picked values.
 static u32 s_lzStOamEv, s_lzStOamPick;
+// Task census: frames whose mid-frame VRAM burst GxFast drew from frame-final VRAM (s_lzVramBurst).
+static u32 s_lzStVramBurst;
 // Task 2d-bails-2: register barriers with pending lines by IO offset (0x7C = POWCNT1), and segment-cap hits.
 static u32 s_lzStIoOff[0x80], s_lzStIoOffLines[0x80], s_lzStSegCap;
 // Task 2d-bails-3: DISPCNT writes with lines pending: count, same-value count, OR of the changed bits.
@@ -1878,6 +1895,38 @@ void GXDS_API(LazyDataWrite)(u32 adr)
 #endif
 }
 
+// Task census: a write to VRAM this engine can see (gxDsLazyVramWrite, before it lands). See
+// s_lzVramBurst: GxFast lets one burst per frame land without a flush; anything else is the data
+// barrier.
+void GXDS_API(LazyVramWrite)()
+{
+#if GXDS_LAZY_COMPILED && !defined(DSLZ_MUTATE_NOBARRIER)
+	if (s_lzFlushing)
+		return;
+	if (s_lzOn && s_lzSeen < kDsBScreenH && !s_lzDataHit) {
+		if (s_lzVramBurst == s_lzSeen)
+			return;   // the same burst
+#ifndef DSLZ_MUTATE_VRAMBURST   // mutation: GxAccurate too (lz_c7 / lz_c15 GxAccurate must then FAIL)
+		const bool fast = gxRenderModeIsFast();
+#else
+		const bool fast = true;
+#endif
+		const GPU *gpu = GXDS_SCREEN.gpu;
+		const bool first = s_lzVramBurst < 0 && s_lzFrameNo - s_lzVramHitFrame >= 3u;
+		s_lzVramHitFrame = s_lzFrameNo;
+		if (fast && first && gpu && (GXDS_CORE != 0 || (gpu->dispMode == 1 && !gpu->dispCapCnt.enabled &&
+		                                                !(gpu->dispCapCnt.val & 0x80000000u)))) {
+			s_lzVramBurst = s_lzSeen;
+#ifdef DSLZ_STATS
+			++s_lzStVramBurst;
+#endif
+			return;
+		}
+	}
+	GXDS_API(LazyBarrier)(1);
+#endif
+}
+
 // Task 2d-bails-1: a BGxCNT / colour-effect register write (IO 0x08-0x0F / 0x50-0x57 of this
 // engine, called before it lands); task 2d-bails-2: also scroll / affine / window (0x10-0x4B).
 // `reload` = the reference-point latches the write reloads (GxDsLzRegSeg::reload bits). Returns
@@ -1978,7 +2027,7 @@ bool GXDS_API(LazyPending)()
 static void gxDsLzReset()
 {
 	s_lzOn = false; s_lzRendered = 0; s_lzSeen = 0; s_lzFlushing = false; s_lzDataHit = false; s_lzSegN = 0; s_lzEntN = 0;
-	s_lzSnapPend = 0; s_lzOamEvN = 0;
+	s_lzSnapPend = 0; s_lzOamEvN = 0; s_lzVramBurst = -1;
 	s_lzSegReloadPend = 0; s_lzAffReloadHook = 0;
 	s_lzFullPend = s_lzSkipPend = s_lzLastSkip = false;
 	g_gxDsLazyPend &= ~(1u << GXDS_CORE);
@@ -2031,7 +2080,7 @@ bool GXDS_API(Scanline)(int line)
 #if GXDS_LAZY_COMPILED
 	if (line == 0) {
 		s_lzOn = gxDsLzAllowed();
-		if (s_lzOn) g_gxDsLazyOn |= (1u << GXDS_CORE);
+		if (s_lzOn) { g_gxDsLazyOn |= (1u << GXDS_CORE); ++s_lzFrameNo; }
 	}
 	if (s_lzOn && line != s_lzSeen) {
 		// Lost sync (a hook was skipped): never defer again this frame; whatever is pending stays exact.
@@ -7963,11 +8012,11 @@ bool GXDS_API(RenderFrame)()
 	++s_lzStFrames;
 	if ((s_lzStFrames % 30) == 0) {
 #ifdef HARNESS_PROFILE_SINK
-		harness_profile_emitf(GXDS_TAG "lz n=%u defer=%u eager=%u disc=%u flushreg=%u flushdata=%u flushbail=%u flushoos=%u barrio=%u barrdata=%u databail=%u regseg=%u snap=%u snapsame=%u oamev=%u oampick=%u",
+		harness_profile_emitf(GXDS_TAG "lz n=%u defer=%u eager=%u disc=%u flushreg=%u flushdata=%u flushbail=%u flushoos=%u barrio=%u barrdata=%u databail=%u regseg=%u snap=%u snapsame=%u oamev=%u oampick=%u vburst=%u",
 		                      (unsigned)s_lzStFrames, (unsigned)s_lzStDeferredLines, (unsigned)s_lzStEagerLines, (unsigned)s_lzStDiscardFrames,
 		                      (unsigned)s_lzStFlushRegLines, (unsigned)s_lzStFlushDataLines, (unsigned)s_lzStFlushBailLines, (unsigned)s_lzStFlushOosLines,
 		                      (unsigned)s_lzStBarrierIo, (unsigned)s_lzStBarrierData, (unsigned)s_lzStDataBail, (unsigned)s_lzStRegSeg,
-		                      (unsigned)s_lzStSnap, (unsigned)s_lzStSnapSame, (unsigned)s_lzStOamEv, (unsigned)s_lzStOamPick);
+		                      (unsigned)s_lzStSnap, (unsigned)s_lzStSnapSame, (unsigned)s_lzStOamEv, (unsigned)s_lzStOamPick, (unsigned)s_lzStVramBurst);
 		// Task 2d-bails-2: top register-barrier offsets (offset:barriers/lines) and segment-cap hits.
 		char buf[160]; int len = 0;
 		u8 used[0x80] = {0};
