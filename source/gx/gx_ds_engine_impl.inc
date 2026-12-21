@@ -2239,10 +2239,19 @@ static void gxDsBDrawQuadFree(GXTexObj *tex, f32 x0, f32 y0, f32 x1, f32 y1,
 // were byte-exact with 149/256; see the log's task 8 section). On another
 // host GPU or on real hardware the true value may differ by ~0.001 px, which
 // can only ever move a texel that sits within ~0.004 of a texel edge.
+//
+// Whole-texel steps (dA, dB multiples of 256: 1:1, flips, integer zooms, any translation) give
+// every pixel of the quad the corner's own fraction f, so the sample goes to the middle of what
+// is left of the texel, (256 - f)/2 steps in (half a texel at f = 0), instead of 1/512. Real
+// hardware's texture coordinate precision does not hold 1/512 of a texel: a 1:1 bitmap BG
+// sampled one texel up-left, the whole layer moved 1 px right and down (PH's Engine B shows the
+// display capture that way on every other frame: the bottom screen's left / bottom edges
+// flickered; Dolphin's Software Renderer shows the same, its OpenGL backend does not).
 static const double kGxSamplePoint = 149.0 / 256.0;
 static inline f32 gxDsBAffineCorner(s32 num, s32 dA, s32 dB)
 {
-	return (f32)(((double)num + 0.5 - kGxSamplePoint * ((double)dA + (double)dB)) / 256.0);
+	const double m = ((dA | dB) & 0xFF) ? 0.5 : (double)(256 - (num & 0xFF)) * 0.5;
+	return (f32)(((double)num + m - kGxSamplePoint * ((double)dA + (double)dB)) / 256.0);
 }
 
 // ---------------------------------------------------------------------
