@@ -50,6 +50,7 @@
 #include "sd_log_path.h"
 #include "gxstats_log.h"   // Task hw-measure: -DDIIS_GXSTATS sd:/perf/<rom>_gxstats.log (no-op otherwise)
 #include "gx/gx_tlut_check.h"   // -DGX_TLUT_CHECK "tlutchk" line (no-op otherwise)
+#include "gx/gx_race_check.h"   // -DGX_RACE_CHECK "gxrace" line (no-op otherwise)
 #include "fps_overlay.h"
 #include "xfb.h"
 #include "harness/harness.h"
@@ -1036,6 +1037,7 @@ static void Draw(void) {
 	if (s_presentQueue != LWP_TQUEUE_NULL)
 		LWP_ThreadSignal(s_presentQueue);
 	gxTlutCheckTick();
+	gxRaceCheckTick();
 
 #ifdef DIIS_GXSTATS
 	{
@@ -1168,6 +1170,14 @@ static void *draw_thread(void*){
 		LWP_MutexLock(vidmutex);
 		GXDBG_MAIN("draw_thread: vidmutex acquired");
 		const u32 seq = s_presentSeq;   // the frame the current bindings hold
+#ifdef DSP_MUTATE_DROPPRESENT
+		if (seq != lastSeq && (seq & 3) == 3) {   // test: a dropped present, whatever the host's timing
+			LWP_MutexUnlock(vidmutex);
+			lastSeq = seq;
+			lastRetrace = s_presentRetraces;
+			continue;
+		}
+#endif
 
 		// Task ph-swapflicker (gx_ds_present.h): an engine has refilled a bound copy buffer with
 		// the next frame (maybe the other screen's content) and Draw() has not rebound yet.

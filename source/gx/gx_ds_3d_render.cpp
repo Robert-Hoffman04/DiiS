@@ -3533,15 +3533,18 @@ static void gxDs3dClearDepth()
 {
 	if (gfx3d.enableClearImage && gxDs3dClearImageLive()) { gxDs3dClearDepthImage(); return; }
 	const float z = gxDs3dClearZ();
+	(void)z;
 	GX_SetColorUpdate(GX_FALSE);
 	GX_SetAlphaUpdate(GX_FALSE);
 	GX_SetZMode(GX_TRUE, GX_ALWAYS, GX_TRUE);
+#ifndef DSA_GXGEOM_MUTATE_NOCLEARQUAD   // mutation: the quad draws nothing (gxDsZClearOnCopy)
 	GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 		GX_Position3f32(0, 0, z);                           GX_Color4u8(0, 0, 0, 255);
 		GX_Position3f32((f32)kScreenW, 0, z);               GX_Color4u8(0, 0, 0, 255);
 		GX_Position3f32((f32)kScreenW, (f32)kScreenH, z);   GX_Color4u8(0, 0, 0, 255);
 		GX_Position3f32(0, (f32)kScreenH, z);               GX_Color4u8(0, 0, 0, 255);
 	GX_End();
+#endif
 	GX_SetColorUpdate(GX_TRUE);
 	GX_SetAlphaUpdate(GX_TRUE);
 #ifdef DSA_GXGEOM_MUTATE_NOZ

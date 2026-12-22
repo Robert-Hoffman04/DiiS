@@ -78,6 +78,11 @@ LDFLAGS	    =	-g $(MACHDEP) $(OPTFLAGS) -Wl,-Map,$(notdir $@).map $(TESTLDFLAGS)
 ifneq (,$(findstring -DGX_TLUT_CHECK,$(TESTDEFS)))
 LDFLAGS	    +=	-Wl,--wrap=GX_LoadTlut,--wrap=GX_LoadTexObj,--wrap=GX_Begin
 endif
+# -DGX_RACE_CHECK in TESTDEFS (not together with GX_TLUT_CHECK): source/gx/gx_race_check.cpp wraps the calls that make the GPU read or write memory.
+ifneq (,$(findstring -DGX_RACE_CHECK,$(TESTDEFS)))
+LDFLAGS	    +=	-Wl,--wrap=GX_LoadTlut,--wrap=GX_LoadTexObj,--wrap=GX_CallDispList,--wrap=GX_BeginDispList,--wrap=GX_EndDispList
+LDFLAGS	    +=	-Wl,--wrap=GX_CopyTex,--wrap=GX_SetTexCopyDst,--wrap=GX_InvalidateTexAll,--wrap=GX_DrawDone
+endif
 
 #---------------------------------------------------------------------------------
 # any extra libraries we wish to link with the project

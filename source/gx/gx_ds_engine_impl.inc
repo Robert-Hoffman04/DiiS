@@ -2139,6 +2139,21 @@ bool GXDS_API(Scanline)(int line)
 	return false;
 }
 
+// Before every EFB copy whose clear ends a pass in the 256x192 corner: a copy clears Z only while Z
+// update is on, and gxDsBSetup2DState turns it off, so the 3D pass's depth stayed in the corner until
+// draw_thread's next display copy cleared it. The 3D pass seeds its depth itself (gxDs3dClearDepth), which
+// hides that in Dolphin all but rarely; on the Wii the quad seems to do nothing (NSMB, run 12: the same list
+// drawn again without a clear in between gave an empty image, 359 times of 359), so a 3D frame after a
+// dropped present would lose the triangles behind the last frame's depth. This is the state main.cpp's
+// display copy clears with. -DDSA_ZCLEARCOPY_OFF: as before; -DDSA_GXGEOM_MUTATE_NOCLEARQUAD:
+// gxDs3dClearDepth draws nothing (the output must not change).
+static inline void gxDsZClearOnCopy()
+{
+#ifndef DSA_ZCLEARCOPY_OFF
+	GX_SetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
+#endif
+}
+
 // ---------------------------------------------------------------------
 // GX pipeline state for Engine B's own composite pass. Same shape as
 // gx_gba_render.cpp's gxSetup2DState(): texture-only TEV replace, alpha
@@ -6564,6 +6579,7 @@ void gxDsEngineA3dEarlyTex()
 	GX_SetTexCopySrc(0, 0, kDsBScreenW, kDsBScreenH);
 	GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
 	DCInvalidateRange(dst, cb);   // no dirty line may be written back over the copy
+	gxDsZClearOnCopy();
 	GX_CopyTex(dst, holes ? GX_FALSE : GX_TRUE);   // clear: the corner must not ghost under draw_thread
 	GX_PixModeSync();
 	if (holes) {
@@ -6573,6 +6589,7 @@ void gxDsEngineA3dEarlyTex()
 		const u32 cbClr = (u32)k3dW * k3dH / 2;
 		GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_I4, GX_FALSE);
 		DCFlushRange(s_3dScratch, cbClr);
+		gxDsZClearOnCopy();
 		GX_CopyTex(s_3dScratch, GX_TRUE);
 		GX_PixModeSync();
 	}
@@ -6802,6 +6819,7 @@ bool gxDsEngineA3dReadback(bool *lazy)
 		DCFlushRange(s_3dScratch, cb);   // no dirty line may be written back over the copy
 		// clear=GX_TRUE as the compositor's own copy (the corner must not ghost under draw_thread);
 		// an RGBA6 pass is cleared by a second copy once the format is back.
+		gxDsZClearOnCopy();
 		GX_CopyTex(s_3dScratch, cover ? GX_FALSE : GX_TRUE);
 		GX_PixModeSync();
 #ifdef DSA_RASTERSKIP_STATS
@@ -6855,6 +6873,7 @@ bool gxDsEngineA3dReadback(bool *lazy)
 		const u32 cbClr = (u32)k3dW * k3dH / 2;
 		GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_I4, GX_FALSE);
 		DCFlushRange(s_3dScratch, cbClr);
+		gxDsZClearOnCopy();
 		GX_CopyTex(s_3dScratch, GX_TRUE);
 		GX_PixModeSync();
 		// Task gpu-overlap: was a GX_DrawDone "before the CPU reuses s_3dScratch"; the only CPU
@@ -6947,6 +6966,7 @@ static bool gxDsBConstFrame(const u8 *lineV, u16 off)
 			s_copyBackBuf = other;
 	}
 	gxDsPresentReleaseBuffer(s_copyBackBuf, slot);
+	gxDsZClearOnCopy();
 	GX_CopyTex(s_copyBackBuf, GX_TRUE);
 	GX_PixModeSync();
 	GX_InvalidateTexAll();
@@ -7617,6 +7637,7 @@ static bool gxDsBRenderFrameImpl()
 #endif
 	// clear=GX_TRUE (task 12): wipe the 256x192 EFB corner just drawn into so it
 	// does not ghost under draw_thread's present (visible in the live window).
+	gxDsZClearOnCopy();
 	GX_CopyTex(s_copyBackBuf, GX_TRUE);
 	GX_PixModeSync();
 	GX_InvalidateTexAll();

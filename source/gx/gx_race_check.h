@@ -1,0 +1,43 @@
+/****************************************************************************
+ * DiiS - gx_race_check.h
+ *
+ * -DGX_RACE_CHECK (debug, in TESTDEFS): catches the CPU rewriting memory a
+ * queued GX command still reads, whether or not a pixel changes. The Makefile
+ * links GX_LoadTexObj / GX_LoadTlut / GX_CallDispList / GX_BeginDispList /
+ * GX_EndDispList / GX_CopyTex / GX_InvalidateTexAll / GX_DrawDone through
+ * --wrap wrappers. Every range a command reads (texels, TLUT entries, display
+ * list bytes, and the textures a replayed list loads) is hashed when the
+ * command is issued, tagged with the next fence token, and hashed again when
+ * the emulation thread first waits for that token (gxFenceWait) or drains the
+ * GPU: the GPU is modelled as infinitely slow, so the result does not depend
+ * on timing. A changed hash is a write with no wait in front of it ("race").
+ * "stale" counts a texture or TLUT loaded again with other contents and no
+ * GX_InvalidateTexAll since its last load (TMEM keeps texels by address).
+ * "write" names the DCFlushRange (in files that include gx_fence.h) that
+ * pushed such a change out while the range was still in use.
+ * Ranges an EFB copy writes are left out (the FIFO orders those), so a CPU
+ * write into a copy's destination is not caught.
+ * gxRaceCheckTick() emits a cumulative "gxrace" line every 60 frames; the
+ * first hits give the range, its age in tokens and the LoadTexObj caller
+ * (powerpc-eabi-addr2line -f -e diis.elf). Must read race=0 write=0 stale=0.
+ * Build without -DDSLZ_FRAMECRC, whose readback waits for the GPU every frame.
+ ***************************************************************************/
+#ifndef GX_RACE_CHECK_H
+#define GX_RACE_CHECK_H
+
+#include "../types.h"
+
+#ifdef GX_RACE_CHECK
+#include <gccore.h>
+void gxRaceCheckFlush(void *p, u32 len, const char *file, int line);
+#define DCFlushRange(p, len) gxRaceCheckFlush((p), (len), __FILE__, __LINE__)
+void gxRaceCheckTick(void);
+void gxRaceCheckFence(u16 t);    // gxFenceIssue: everything issued since the last token is covered by t
+void gxRaceCheckWaited(u16 t);   // gxFenceWait: everything up to t is done
+#else
+static inline void gxRaceCheckTick(void) {}
+static inline void gxRaceCheckFence(u16) {}
+static inline void gxRaceCheckWaited(u16) {}
+#endif
+
+#endif // GX_RACE_CHECK_H

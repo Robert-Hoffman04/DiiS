@@ -60,9 +60,10 @@ void gxFenceWaitAt(u16 t, const char *file, int line)
 
 void gxFenceWait(u16 t)
 {
-	if (gxFenceReached(t)) return;
+	if (gxFenceReached(t)) { gxRaceCheckWaited(t); return; }
 	PZ_SUB_SCOPE(PZ_GX_FENCE);
 	while (!gxFenceReached(t)) {}
+	gxRaceCheckWaited(t);
 }
 #ifdef DIIS_FENCESTATS
 #define gxFenceWait(t) gxFenceWaitAt((t), __FILE__, __LINE__)
