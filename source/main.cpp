@@ -37,6 +37,7 @@
 #include "skip3d.h"
 #include "cflash.h"
 #include "sndogc.h"
+#include "lwp_entry.h"
 #include "ctrlssdl.h"
 #include "GPU.h"
 #include "render3D.h"
@@ -1383,7 +1384,7 @@ void Execute() {
 		s_presentDispFb = currfb;   // the menu's last flip (gui_draw.cpp) is on screen
 		s_presentReadyFb = -1;
 		VIDEO_SetPreRetraceCallback(presentRetraceCb);
-		LWP_CreateThread(&vidthread, draw_thread, NULL, NULL, 0, 67);
+		LWP_CreateThread(&vidthread, lwpEntry<draw_thread>, NULL, NULL, 0, 67);
 	}
 
 #if defined(DIIS_HARNESS) && defined(HARNESS_BOOT)
@@ -1462,10 +1463,10 @@ void Execute() {
 	
 
 	abort_thread = true;
-	LWP_MutexDestroy(vidmutex);
-	vidmutex = LWP_MUTEX_NULL;
 	LWP_JoinThread(vidthread, NULL);
 	vidthread = LWP_THREAD_NULL;
+	LWP_MutexDestroy(vidmutex);
+	vidmutex = LWP_MUTEX_NULL;
 	VIDEO_SetPreRetraceCallback(NULL);
 	currfb = s_presentDispFb;   // later flips (gui_draw.cpp) draw into the other one
 

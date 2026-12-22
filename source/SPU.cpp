@@ -32,6 +32,8 @@
 #include <string.h>
 #include <queue>
 #include <vector>
+#include <gccore.h>
+#include <ogc/machine/processor.h>	// _CPU_ISR_Disable/Restore
 
 #include "debug.h"
 #include "MMU.h"
@@ -125,11 +127,12 @@ int SPU_ChangeSoundCore(int coreid, int buffersize)
 {
 	int i;
 
-	delete SPU_user; SPU_user = NULL;
-
-	// Make sure the old core is freed
+	// Make sure the old core is freed; its audio thread uses SPU_user until then
 	if (SNDCore)
 		SNDCore->DeInit();
+	SNDCore = NULL;
+
+	delete SPU_user; SPU_user = NULL;
 
 	// So which core do we want?
 	if (coreid == SNDCORE_DEFAULT)
@@ -247,15 +250,11 @@ void SPU_Reset(void)
 {
 	SPU_core->reset();
 
-	if(SPU_user) {
-		if(SNDCore)
-		{
-			SNDCore->DeInit();
-			SNDCore->Init(SPU_user->bufsize*2);
-			SNDCore->SetVolume(volume);
-		}
+	// The sound core and its thread keep running: silence the channels first, then drop
+	// what they had already mixed.
+	if(SPU_user)
 		SPU_user->reset();
-	}
+	SPU_ClearOutputBuffer();
 
 	// Reset Registers
 	for (int i = 0x400; i < 0x51D; i++)
@@ -1206,7 +1205,11 @@ bool spu_loadstate(EMUFILE* is, int size)
 
 	//copy the core spu (the more accurate) to the user spu
 	if(SPU_user) {
+		// the audio thread must not mix a half-copied channel
+		u32 level;
+		_CPU_ISR_Disable(level);
 		memcpy(SPU_user->channels,SPU_core->channels,sizeof(SPU_core->channels));
+		_CPU_ISR_Restore(level);
 	}
 
 	return true;

@@ -3499,12 +3499,11 @@ static SkipLatch s_skLatchShown;   // the shown list's (g_skip3dRedraw)
 
 // Reset / savestate load. The GX side's last recording is keyed on (seq, list, polygon count), and a
 // loaded state's empty list can match all three when it is the one shown before (a list of only lane
-// runs stores no polygon): the old 3D was drawn once more, over the loaded frame. A new seq ends that;
-// without skipping, two lists make it depend on parity, and the old behaviour is kept.
+// runs stores no polygon): the old 3D was drawn once more, over the loaded frame. A new seq ends that.
 static void skipReset(){
 	s_skPrevOk = s_skHold = false;
 	s_listKeep = -1;
-	if (g_skip3dMode) ++g_gfx3dRenderSeq;
+	++g_gfx3dRenderSeq;
 }
 
 static void skipSave(Shown &s){

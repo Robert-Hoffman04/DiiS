@@ -28,6 +28,7 @@
 #include "SPU.h"
 #include "sndogc.h"
 #include "debug.h"
+#include "lwp_entry.h"
 #include <unistd.h>
 
 #define NEW_SOUND_SYSTEM
@@ -46,6 +47,7 @@ u32 SNDOGCGetAudioSpace();
 void SNDOGCMuteAudio();
 void SNDOGCUnMuteAudio();
 void SNDOGCSetVolume(int volume);
+void SNDOGCClearBuffer();
 
 SoundInterface_struct SNDOGC = {
 	SNDCORE_OGC,
@@ -56,7 +58,8 @@ SoundInterface_struct SNDOGC = {
 	SNDOGCGetAudioSpace,
 	SNDOGCMuteAudio,
 	SNDOGCUnMuteAudio,
-	SNDOGCSetVolume
+	SNDOGCSetVolume,
+	SNDOGCClearBuffer
 };
 
 static u8 *stereodata16[2] = {NULL, NULL};
@@ -146,7 +149,12 @@ int SNDOGCInit(int buffersize)
 	if ((stereodata16[0] = (u8 *)memalign(32, soundbufsize)) == NULL ||
 	    (stereodata16[1] = (u8 *)memalign(32, soundbufsize)) == NULL ||
 		(tmpbuffer       = (u8 *)malloc(soundbufsize)) == NULL)
+	{
+		free(stereodata16[0]);
+		free(stereodata16[1]);
+		stereodata16[0] = stereodata16[1] = NULL;
 		return -1;
+	}
 
 	memset(stereodata16[0], 0, soundbufsize);
 	memset(stereodata16[1], 0, soundbufsize);
@@ -170,7 +178,7 @@ int SNDOGCInit(int buffersize)
 	if (audiothread == LWP_THREAD_NULL) {
 		audiostop = false;
 		audiodone = false;
-		LWP_CreateThread(&audiothread, audio_thread, NULL, NULL, 0, 67);
+		LWP_CreateThread(&audiothread, lwpEntry<audio_thread>, NULL, NULL, 0, 67);
 	}
 
 	SNDOGCUnMuteAudio();
@@ -242,6 +250,26 @@ void SNDOGCUpdateAudio(s16 *buffer, u32 num_samples)
 
 	soundoffset += copy1size + copy2size;
 	soundoffset %= soundbufsize;
+
+	LWP_MutexUnlock(audiomutex);
+}
+
+//////////////////////////////////////////////////////////////////////////////
+
+// Reset / savestate load: nothing mixed before this is played any more (but for the few
+// samples the DMA has already fetched). The thread, the DMA and the positions go on.
+void SNDOGCClearBuffer()
+{
+	if (audiomutex == LWP_MUTEX_NULL)
+		return;
+
+	LWP_MutexLock(audiomutex);
+
+	memset(tmpbuffer, 0, soundbufsize);
+	for (int i = 0; i < 2; i++) {
+		memset(stereodata16[i], 0, soundbufsize);
+		DCFlushRange(stereodata16[i], soundbufsize);
+	}
 
 	LWP_MutexUnlock(audiomutex);
 }

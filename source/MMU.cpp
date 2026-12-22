@@ -1126,7 +1126,7 @@ void MMU_Reset()
 	//HACK!!!
 	//until we improve all our session tracking stuff, we need to save the backup memory filename
 	std::string bleh = MMU_new.backupDevice.filename;
-	new(&MMU_new) MMU_struct_new;
+	reconstruct(&MMU_new);	// destroy it first: a bare placement new leaked the backup memory every reset / state load
 	MMU_new.backupDevice.load_rom(bleh.c_str());
 
 	MMU_timing.arm7codeFetch.Reset();
