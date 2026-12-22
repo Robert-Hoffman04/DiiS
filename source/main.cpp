@@ -90,6 +90,7 @@ struct AutoPlaylistEntry {
 	char rom[256];
 	char state[256];
 	u32  frames;
+	int  relaxed;     // optional 5th field: RT_* mask (relaxed_timing.h), -1 = the build's default
 };
 static AutoPlaylistEntry s_autoList[32];
 static int s_autoCount = 0;
@@ -117,6 +118,7 @@ static void autoMkdir(const char *p) {
 }
 
 static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
+	rtRequest(e.relaxed >= 0 ? (u32)e.relaxed : DIIS_RELAXED);
 	autoMkdir("sd:/autotest");
 	autoMkdir(DIIS_AUTO_OUTDIR);
 	char dir[256];
@@ -153,6 +155,8 @@ static void autoPlaylistLoad() {
 		snprintf(e.state, sizeof(e.state), "%s", p2);
 		e.frames = (u32)atoi(p3);
 		if (e.frames == 0) e.frames = 600;
+		char *p4 = strchr(p3, '|');
+		e.relaxed = p4 ? (int)strtol(p4 + 1, 0, 0) : -1;
 	}
 	fclose(f);
 	autoLogStatus("LOADED %d entries", s_autoCount);
@@ -2032,6 +2036,21 @@ static void harness_poll_host()
 				char _l[48];
 				snprintf(_l, sizeof(_l), "alpha3d %s", gxA3dMode() == A3dMode::Gpu ? "gpu" : "cpu");
 				harness_send(HARNESS_PKT_LOG, _l, strlen(_l));
+			} else if (!strncmp(_rx, "relaxed", 7)) {
+				// Relaxed timing (relaxed_timing.h): "relaxed <RT_* mask>|on|off [arm9 quota]",
+				// applied at the top of the next NDS_exec(). Echoed as a LOG line.
+				const char *_m = _rx + 7;
+				while (*_m == ' ') _m++;
+				rtRequest(!strncmp(_m, "on", 2) ? RT_USER_SET : (u32)strtoul(_m, 0, 0));   // "off" parses as 0
+				const char *_q = strchr(_m, ' ');
+				if (_q) rtSetQuota((s32)strtol(_q, 0, 0));
+				char _l[64];
+				snprintf(_l, sizeof(_l), "relaxed %s (applies next frame)", _m);
+				harness_send(HARNESS_PKT_LOG, _l, strlen(_l));
+#ifdef DIIS_RTDIAG
+			} else if (!strncmp(_rx, "rtdiag", 6)) {
+				rtdCmd(_rx + 6);
+#endif
 			} else if (!strncmp(_rx, "cpumode", 7)) {
 				// F1 runtime CPU mode: "cpumode interp" / "cpumode jit" -- the
 				// harness twin of the startup picker's CPU line. Only requested
@@ -2104,6 +2123,7 @@ void DSExec(){
 	// keypad; replay overwrites it. No-op without -DDIIS_HARNESS -DHARNESS_INPUT
 	// or when no movie is active.
 	harness_input_movie_tick(&keypad);
+	RTD(rtdInput(&keypad);)
 
 	update_keypad(keypad);     /* Update keypad */
 
@@ -2517,8 +2537,8 @@ void Pause(){
 
 #ifdef DIIS_USE_LIBRARY
 // After a ROM is picked: find/create its game folder, move its old saves in,
-// point saves/states/logs at the folder and apply the CPU, render and 3D
-// alpha mode (the game's own override, else the global default from config.ini).
+// point saves/states/logs at the folder and apply the CPU, render, 3D alpha
+// and timing mode (the game's own override, else the global default from config.ini).
 // Pre-boot (NDS_Init() hasn't run), so they apply at once.
 static void ApplyLibrary(const char *rom)
 {
@@ -2536,6 +2556,9 @@ static void ApplyLibrary(const char *rom)
 	                L.render == LIB_RENDER_GXACCURATE ? RenderMode::GxAccurate : RenderMode::GxFast);
 #ifndef DIIS_FORCE_A3DMODE
 	gxSetA3dMode(L.alpha3d == LIB_A3D_CPU ? A3dMode::Wait : A3dMode::Gpu);
+#endif
+#ifdef DIIS_RELAXED_UNSET
+	rtRequest(L.timing == LIB_TIMING_RELAXED ? RT_USER_SET : 0);
 #endif
 	if (ok) {
 		path.setGameDir(L.dir.c_str());

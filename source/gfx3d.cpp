@@ -3013,10 +3013,14 @@ void gfx3d_execute3D(){
 	// Task gedma: the pops are done here on a local head with the count known up front (the
 	// handlers never touch the FIFO, so nothing changes it under the loop), and the
 	// head/size are written back once, instead of an out-of-line-style pop per command.
+	// Relaxed timing (relaxed_timing.h): RT_GEDRAIN takes the whole FIFO in one event. With it or
+	// RT_GESYNC the batch ends at a SWAP_BUFFERS (what follows it waits for the VBlank flush, as
+	// on hardware) and an emptied FIFO schedules no follow-up event.
+	const bool relaxed = (g_rtFlags & (RT_GEDRAIN | RT_GESYNC)) != 0;
 	u32 i = gxFIFO.size;
-	if (i > (u32)HACK_FIFO_BATCH_SIZE) i = HACK_FIFO_BATCH_SIZE;
+	if (i > (u32)HACK_FIFO_BATCH_SIZE && !(g_rtFlags & RT_GEDRAIN)) i = HACK_FIFO_BATCH_SIZE;
 	if (i > 0) {
-		const u32 n = i;
+		u32 n = i;
 		u32 head = gxFIFO.head;
 		do {
 			cmd = gxFIFO.cmd[head];
@@ -3025,6 +3029,7 @@ void gfx3d_execute3D(){
 #endif
 			param = gxFIFO.param[head];
 			if (++head > HACK_GXIFO_SIZE-1) head = 0;
+			RTD(if (rtdGxDrop()) continue; rtdGxExec(cmd, param);)
 
 			//since we did anything at all, incur a pipeline motion cost.
 			//also, we can't let gxfifo sequencer stall until the fifo is empty.
@@ -3038,6 +3043,7 @@ void gfx3d_execute3D(){
 				const u32 param2 = gxFIFO.param[head];
 				if (++head > HACK_GXIFO_SIZE-1) head = 0;
 				GE_PS(0);
+				RTD(rtdGxExec(cmd, param2);)
 				ge_setVertex((u16)param, (u16)(param >> 16), (u16)param2);
 				i--;
 				continue;
@@ -3068,6 +3074,7 @@ void gfx3d_execute3D(){
 			if ((u32)(cmd - 0x16) <= 6u) {
 				const u32 used = ge_mtxRun(cmd, param, head, i);
 				if (used) {
+					RTD(for (u32 k = 0; k < used - 1; k++) rtdGxExec(gxFIFO.cmd[head + k], gxFIFO.param[head + k]);)
 					head += used - 1;
 					if (head > HACK_GXIFO_SIZE-1) head = 0;
 					i -= used - 1;
@@ -3076,6 +3083,7 @@ void gfx3d_execute3D(){
 			}
 #endif
 			gfx3d_execute(cmd, param);
+			if (cmd == 0x50 && relaxed) { n -= i - 1; break; }   // i - 1 entries left in this batch
 		} while (--i);
 		gxFIFO.head = head;
 		gxFIFO.size -= n;
@@ -3083,6 +3091,9 @@ void gfx3d_execute3D(){
 		// FIFO is drained: the next DMA block then refills the same few KB (which are
 		// still in the L1) instead of sweeping the whole 100KB ring.
 		if (gxFIFO.size == 0) gxFIFO.head = gxFIFO.tail = 0;
+
+		RTD(rtdGxRan();)
+		if (relaxed && gxFIFO.size == 0) { GFX_FIFOhandleEvents(); return; }
 
 		NDS_RescheduleGXFIFO(1);
 

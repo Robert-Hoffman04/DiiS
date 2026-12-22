@@ -73,6 +73,7 @@ void IPC_FIFOsend(u8 proc, u32 val)
 	
 	// IRQ18 (recv not empty): the receiver's enable, on the empty -> not-empty
 	// edge (GBATEK/melonDS)
+	RTD(rtdIpc(proc, true, val, ipc_fifo[proc].size);)
 	if (wasEmpty && (cnt_r & IPCFIFOCNT_RECVIRQEN)) setIF(proc_remote, 1 << 18);
 }
 
@@ -116,6 +117,7 @@ u32 IPC_FIFOrecv(u8 proc)
 	T1WriteWord(MMU.MMU_MEM[proc_remote][0x40], 0x184, cnt_r);
 	
 	// IRQ17 (send empty): the sender's enable, when this read empties its FIFO
+	RTD(rtdIpc(proc_remote, false, val, ipc_fifo[proc_remote].size);)
 	if (ipc_fifo[proc_remote].size == 0 && (cnt_r & IPCFIFOCNT_SENDIRQEN)) setIF(proc_remote, 1 << 17);
 	
 	return (val);
@@ -132,6 +134,7 @@ void IPC_FIFOcnt(u8 proc, u16 val)
 	if (val & IPCFIFOCNT_SENDCLEAR)
 	{
 		ipc_fifo[proc].head = 0; ipc_fifo[proc].tail = 0; ipc_fifo[proc].size = 0;
+		RTD(rtdIpcClear(proc);)
 		cnt_l = (cnt_l & ~IPCFIFOCNT_SENDFULL) | IPCFIFOCNT_SENDEMPTY;
 		cnt_r = (cnt_r & ~IPCFIFOCNT_RECVFULL) | IPCFIFOCNT_RECVEMPTY;
 		T1WriteWord(MMU.MMU_MEM[proc^1][0x40], 0x184, cnt_r);
@@ -165,6 +168,15 @@ void GFX_FIFOclear()
 	gxFIFO.size = 0;
 }
 
+// The GXFIFO IRQ request. Relaxed timing: when the flag is still set from an earlier request and
+// the ARM9 hasn't enabled it, this one changes nothing, so it doesn't stop the core again.
+static FORCEINLINE void gxfRequestIrq()
+{
+	if ((g_rtFlags & (RT_GEDRAIN | RT_GESYNC)) && (MMU.reg_IF[ARMCPU_ARM9] & (1<<21))
+	    && !(MMU.reg_IME[ARMCPU_ARM9] && (MMU.reg_IE[ARMCPU_ARM9] & (1<<21)))) return;
+	setIF(0, (1<<21));
+}
+
 static void GXF_FIFO_handleEvents()
 {
 	if(gxFIFO.size <= 127)
@@ -172,7 +184,7 @@ static void GXF_FIFO_handleEvents()
 		//TODO - should this always happen, over and over, until the dma is disabled?
 		//or only when we change to this state?
 		if(MMU_new.gxstat.gxfifo_irq == 1)
-			setIF(0, (1<<21)); //the half gxfifo irq
+			gxfRequestIrq(); //the half gxfifo irq
 		
 		//might need to trigger a gxfifo dma
 		triggerDmaGxFifo();
@@ -183,7 +195,7 @@ static void GXF_FIFO_handleEvents()
 	if(gxFIFO.size == 0) {
 		//we just went to empty
 		if(MMU_new.gxstat.gxfifo_irq == 2)
-			setIF(0, (1<<21)); //the empty gxfifo irq
+			gxfRequestIrq(); //the empty gxfifo irq
 	}
 
 }
@@ -214,10 +226,11 @@ void GFX_FIFObatchEnd()
 	if (s_gxfBatchSize0 + 1 <= 127)   // some push left size <= 127
 	{
 		if(MMU_new.gxstat.gxfifo_irq == 1)
-			setIF(0, (1<<21)); //the half gxfifo irq
+			gxfRequestIrq(); //the half gxfifo irq
 		triggerDmaGxFifo();
 	}
-	NDS_RescheduleGXFIFO(pushes);
+	RTD(rtdGxPushed(pushes); rtdGxLevel();)
+	NDS_GXFIFOPushed(pushes);
 }
 
 void GFX_FIFOhandleEvents()
@@ -243,9 +256,10 @@ void GFX_FIFOsend(u8 cmd, u32 param)
 
 	if (s_gxfBatch) return;   // GFX_FIFObatchEnd() does the events
 
+	RTD(rtdGxPushed(1); rtdGxLevel();)
 	GXF_FIFO_handleEvents();
 
-	NDS_RescheduleGXFIFO(1);
+	NDS_GXFIFOPushed(1);
 }
 
 // this function used ONLY in gxFIFO

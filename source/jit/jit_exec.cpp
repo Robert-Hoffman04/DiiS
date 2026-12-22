@@ -769,7 +769,7 @@ u32 jitRunArm9(s32 budget)
 	const u32 entryLen = b->insnCount();
 
 	// Runtime chain quota -- see jitRunArm7().
-	const s32 quota = jitQuotaClamp(budget, JIT_ARM9_QUOTA_CAP);
+	const s32 quota = jitQuotaClamp(budget, g_rtArm9QuotaCap);
 	const u32 start = jitQuotaStart(quota);
 
 #if defined(JIT_DIFFERENTIAL_TESTING)

@@ -150,6 +150,7 @@ bool NDS_ReschedulePending();
 // request a reschedule exactly like NDS_Reschedule() (a plain byte store of 1).
 bool* NDS_RescheduleFlagPtr();
 void NDS_RescheduleGXFIFO(u32 cost);
+void NDS_GXFIFOPushed(u32 cost);   // GXFIFO entries were written: NDS_RescheduleGXFIFO(), or RT_GESYNC's deferral
 void NDS_RescheduleDMA();
 void NDS_RescheduleTimers();
 

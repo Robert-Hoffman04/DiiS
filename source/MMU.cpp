@@ -1611,6 +1611,7 @@ static FORCEINLINE u32 MMU_readFromGCFast()
 //does some validation on the game's choice of IF value, correcting it if necessary
 static void validateIF_arm9()
 {
+	RTD(const u32 rtdBefore = MMU.reg_IF[ARMCPU_ARM9];)
 	//according to gbatek, these flags are forced on until the condition is removed.
 	//no proof of this though...
 	if(MMU_new.gxstat.gxfifo_irq == 1)
@@ -1622,7 +1623,7 @@ static void validateIF_arm9()
 			MMU.reg_IF[ARMCPU_ARM9] |= (1<<21);
 		else  MMU.reg_IF[ARMCPU_ARM9] &= ~(1<<21);
 	else if(MMU_new.gxstat.gxfifo_irq == 0) MMU.reg_IF[ARMCPU_ARM9] &= ~(1<<21);
-
+	RTD(rtdIfSync(ARMCPU_ARM9, rtdBefore, MMU.reg_IF[ARMCPU_ARM9]);)
 }
 /*
 // Potential update:
@@ -1865,6 +1866,7 @@ static INLINE u16 read_timer(int proc, int timerIndex)
 	}
 	else ret = 65535 - units;
 
+	RTD(rtdTimerRead(proc, timerIndex, (u32)ret);)
 	return ret;
 }
 
@@ -1909,6 +1911,7 @@ static INLINE void write_timer(int proc, int timerIndex, u16 val)
 	nds.timerCycle[proc][timerIndex] = nds_timer + (remain<<MMU.timerMODE[proc][timerIndex]);
 
 	T1WriteWord(MMU.MMU_MEM[proc][0x40], 0x102+timerIndex*4, val);
+	RTD(rtdTimerWrite(proc, timerIndex, val, MMU.timerReload[proc][timerIndex]);)
 	NDS_RescheduleTimers();
 }
 
@@ -1951,6 +1954,11 @@ u32 TGXSTAT::read32()
 void TGXSTAT::write32(const u32 val)
 {
 	gxfifo_irq = (val>>30)&3;
+	// Relaxed timing: no GE event may follow to notice that the newly selected condition already
+	// holds (off, every GXFIFO write is followed by one), so raise it here, as hardware does.
+	if((g_rtFlags & (RT_GEDRAIN | RT_GESYNC)) &&
+	   ((gxfifo_irq == 1 && gxFIFO.size <= 127) || (gxfifo_irq == 2 && gxFIFO.size == 0)))
+		setIF(0, (1<<21));
 	if(BIT15(val)) 
 	{
 		// Writing "1" to Bit15 does reset the Error Flag (Bit15), 
@@ -2202,6 +2210,7 @@ void DmaController::exec()
 			}*/
 			running = TRUE;
 			paused = FALSE;
+			RTD(rtdDma(procnum, chan, 0, wordcount);)
 			doCopy();
 			//printf(";%d\n",gxFIFO.size);
 		}
@@ -2391,6 +2400,7 @@ void DmaController::doPause()
 void DmaController::doStop()
 {
 	//if(procnum==0) printf("%08lld stop type %d dma#%d\n",nds_timer,startmode,chan);
+	RTD(rtdDma(procnum, chan, 1, 0);)
 	running = FALSE;
 	if(!repeatMode) { enable = FALSE; syncGxFifoMask(); }
 	if(irq) {
@@ -3092,11 +3102,13 @@ void FASTCALL _MMU_ARM9_write16(u32 adr, u16 val)
 				return;
 			case REG_IF :
 				NDS_Reschedule();
+				RTD(rtdAck(ARMCPU_ARM9, val);)
 				MMU.reg_IF[ARMCPU_ARM9] &= (~((u32)val)); 
 				validateIF_arm9();
 				return;
 			case REG_IF + 2 :
 				NDS_Reschedule();
+				RTD(rtdAck(ARMCPU_ARM9, (u32)val << 16);)
 				MMU.reg_IF[ARMCPU_ARM9] &= (~(((u32)val)<<16));
 				validateIF_arm9();
 				return;
@@ -3256,6 +3268,7 @@ static FORCEINLINE void arm9WriteIE32(u32 val)
 static FORCEINLINE void arm9WriteIF32(u32 val)
 {
 	NDS_Reschedule();
+	RTD(rtdAck(ARMCPU_ARM9, val);)
 	MMU.reg_IF[ARMCPU_ARM9] &= (~val);
 	validateIF_arm9();
 }
@@ -4301,11 +4314,13 @@ void FASTCALL _MMU_ARM7_write16(u32 adr, u16 val)
 			case REG_IF :
 				NDS_Reschedule();
 				//emu_halt();
+				RTD(rtdAck(ARMCPU_ARM7, val);)
 				MMU.reg_IF[ARMCPU_ARM7] &= (~((u32)val)); 
 				return;
 			case REG_IF + 2 :
 				NDS_Reschedule();
 				//emu_halt();
+				RTD(rtdAck(ARMCPU_ARM7, (u32)val << 16);)
 				MMU.reg_IF[ARMCPU_ARM7] &= (~(((u32)val)<<16));
 				return;
 				
@@ -4389,6 +4404,7 @@ static FORCEINLINE void arm7WriteIE32(u32 val)
 static FORCEINLINE void arm7WriteIF32(u32 val)
 {
 	NDS_Reschedule();
+	RTD(rtdAck(ARMCPU_ARM7, val);)
 	MMU.reg_IF[ARMCPU_ARM7] &= (~val);
 }
 

@@ -25,6 +25,7 @@
 #include "types.h"
 #include "bits.h"
 #include "MMU.h"
+#include "relaxed_timing.h"
 
 #define CODE(i)     (((i)>>25)&0x7)
 #define OPCODE(i)   (((i)>>21)&0xF)
@@ -249,6 +250,7 @@ extern armcpu_t NDS_ARM9;
 
 static INLINE void setIF(int PROCNUM, u32 flag)
 {
+	RTD(if (!rtdRaise(PROCNUM, flag)) return;)
 	MMU.reg_IF[PROCNUM] |= flag;
 
 	extern void NDS_Reschedule();

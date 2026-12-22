@@ -234,6 +234,7 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 	libInit((sd + "/DiiS").c_str(), saves.c_str());
 	CHECK(exists(sd + "/DiiS/config.ini"));
 	CHECK(libConfig().cpu == LIB_CPU_JIT && libConfig().render == LIB_RENDER_GXFAST && libConfig().alpha3d == LIB_A3D_GPU);
+	CHECK(libConfig().timing == LIB_TIMING_EXACT);
 	CHECK(libConfig().folders.size() == 2 && libConfig().folders[0].path == "sd:/ROMS/DS");
 
 	// Point the folder list at the scratch tree, non-recursive first.
@@ -319,6 +320,24 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 		LibLaunch L5;
 		CHECK(libPrepareLaunch(rom.c_str(), L5) && L5.alpha3d == LIB_A3D_CPU);
 		libConfig().alpha3d = LIB_A3D_GPU;
+		CHECK(libSaveConfig());
+
+		// DS timing: the same three steps (override, back to Default, global).
+		CHECK(L5.timing == LIB_TIMING_EXACT && !gi3.find("timing"));
+		s.timing = LIB_TIMING_RELAXED;
+		CHECK(libSaveGameSettings(L.dir, L.info, rom.c_str(), s));
+		CHECK(gi3.load((L.dir + "game.ini").c_str()) && gi3.get("timing") == "Relaxed");
+		LibLaunch L6;
+		CHECK(libPrepareLaunch(rom.c_str(), L6) && L6.game.timing == LIB_TIMING_RELAXED && L6.timing == LIB_TIMING_RELAXED);
+		s.timing = LIB_TIMING_DEFAULT;
+		CHECK(libSaveGameSettings(L.dir, L.info, rom.c_str(), s));
+		libConfig().timing = LIB_TIMING_RELAXED;
+		CHECK(libSaveConfig());
+		libInit((sd + "/DiiS").c_str(), saves.c_str());
+		CHECK(libConfig().timing == LIB_TIMING_RELAXED);
+		LibLaunch L7;
+		CHECK(libPrepareLaunch(rom.c_str(), L7) && L7.game.timing == LIB_TIMING_DEFAULT && L7.timing == LIB_TIMING_RELAXED);
+		libConfig().timing = LIB_TIMING_EXACT;
 		CHECK(libSaveConfig());
 
 		// A renamed title still finds the folder by id prefix.

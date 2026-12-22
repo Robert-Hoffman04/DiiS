@@ -31,6 +31,7 @@
 #include "jit_arm9_region.h"
 #include "../armcpu.h"
 #include "../perf_zones.h"
+#include "../relaxed_timing.h"
 #include "../harness/harness.h"
 
 #if defined(JIT_DIFFERENTIAL_TESTING) || defined(DIIS_JIT_TRACE_FIRST) || \
@@ -91,7 +92,7 @@ static FORCEINLINE u32 jitDispatchArm9(s32 budget)
 	{
 		jitDispatchPoll9();
 		const u32 entryLen = b->insnCount();
-		const u32 start = jitQuotaStart(jitQuotaClamp(budget, JIT_ARM9_QUOTA_CAP));
+		const u32 start = jitQuotaStart(jitQuotaClamp(budget, g_rtArm9QuotaCap));
 		cpu.R[15] = pc + (thumb ? 4 : 8);
 		JITResult& r = g_jitRes9;
 		r.bailedOut = 0;

@@ -1507,6 +1507,25 @@ void NDS_RescheduleGXFIFO(u32 cost)
 	NDS_Reschedule();
 }
 
+// RT_GESYNC (relaxed_timing.h): with the geometry engine idle -- no GE event pending, no swap
+// waiting for VBlank, no GXFIFO DMA armed -- the entries wait for rtRunGe(), which runs as soon as
+// the CPU dispatch or DMA that wrote them ends: at the latest where the event would have run.
+void NDS_GXFIFOPushed(u32 cost)
+{
+	if ((g_rtFlags & RT_GESYNC) && !sequencer.gxfifo.enabled && !isSwapBuffers && !MMU_new.gxfifoDmaMask)
+	{
+		g_rtGePending = 1;
+		return;
+	}
+	NDS_RescheduleGXFIFO(cost);
+}
+
+static __attribute__((noinline)) void rtRunGe()
+{
+	g_rtGePending = 0;
+	gfx3d_execute3D();
+}
+
 void NDS_RescheduleTimers()
 {
 	sequencer.eventsDirty = true;
@@ -1908,6 +1927,7 @@ void Sequencer::execHardware()
 {
 	if(dispcnt.isTriggered())
 	{
+		RTD(rtdEvent(RTD_EV_DISPCNT, dispcnt.timestamp);)
 
 		IF_DEVELOPER(DEBUG_statistics.sequencerExecutionCounters[1]++);
 
@@ -1938,16 +1958,21 @@ void Sequencer::execHardware()
 	}
 #endif
 	
+#ifdef DIIS_RTDIAG
+	if(divider.isTriggered()) rtdEvent(RTD_EV_DIV, divider.next());
+	if(sqrtunit.isTriggered()) rtdEvent(RTD_EV_SQRT, sqrtunit.next());
+	if(gxfifo.isTriggered()) rtdEvent(RTD_EV_GXFIFO, gxfifo.next());
+#endif
 	if(divider.isTriggered()) divider.exec();
 	if(sqrtunit.isTriggered()) sqrtunit.exec();
 	if(gxfifo.isTriggered()) gxfifo.exec();
 
 
-#define test(X,Y) if(dma_##X##_##Y .isTriggered()) dma_##X##_##Y .exec();
+#define test(X,Y) if(dma_##X##_##Y .isTriggered()) { RTD(rtdEvent(RTD_EV_DMA0+X*4+Y, dma_##X##_##Y .next());) dma_##X##_##Y .exec(); }
 	test(0,0); test(0,1); test(0,2); test(0,3);
 	test(1,0); test(1,1); test(1,2); test(1,3);
 #undef test
-#define test(X,Y) if(timer_##X##_##Y .enabled) if(timer_##X##_##Y .isTriggered()) timer_##X##_##Y .exec();
+#define test(X,Y) if(timer_##X##_##Y .enabled) if(timer_##X##_##Y .isTriggered()) { RTD(rtdEvent(RTD_EV_TIMER0+X*4+Y, timer_##X##_##Y .next());) timer_##X##_##Y .exec(); }
 	test(0,0); test(0,1); test(0,2); test(0,3);
 	test(1,0); test(1,1); test(1,2); test(1,3);
 #undef test
@@ -2165,6 +2190,7 @@ static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
 					// needs the opcode fetch the JIT defers (jitSyncPipeline(),
 					// jit.h -- a no-op load+branch unless a JIT run came last).
 					u32 jit9Cycles = jitDispatchArm9(s32next - arm9);
+					RTD(if (jit9Cycles) rtdDispatch9(s32next - arm9, jit9Cycles);)
 					if (jit9Cycles) { arm9 += jit9Cycles; }
 					else { jitSyncPipeline(JIT_ARM9); PZ_SCOPE(PZ_ARM9_INTERP); arm9 += armcpu_exec<ARMCPU_ARM9>(); }
 				}
@@ -2175,6 +2201,8 @@ static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
 				g_arm9Ticks += gettime() - _t0;
 				splitMaybeReport();
 #endif
+				if (__builtin_expect(g_rtGePending != 0, 0)) rtRunGe();
+				RTD(rtdIrqPoll(nds_timer_base + arm9, nds_timer_base + arm7, false);)
 			}
 			else
 			{
@@ -2208,6 +2236,7 @@ static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
 				g_arm7Ticks += gettime() - _t0;
 				splitMaybeReport();
 #endif
+				RTD(rtdIrqPoll(nds_timer_base + arm9, nds_timer_base + arm7, false);)
 			}
 			else
 			{
@@ -2352,6 +2381,8 @@ void NDS_exec(s32 nb)
 {
 	LagFrameFlag=1;
 
+	rtApplyPending();   // relaxed timing flags change only here (relaxed_timing.h)
+
 	pzSet(PZ_OTHER);   // perf_zones: anchor the frame; ARM/GPU hooks nest under this
 
 	// F1 runtime CPU mode (jit.h): the top of NDS_exec() is a frame boundary --
@@ -2437,6 +2468,7 @@ void NDS_exec(s32 nb)
 			 
 			*/
 			sequencer.execHardware();
+			if (__builtin_expect(g_rtGePending != 0, 0)) rtRunGe();   // a DMA block into an idle GE
 
 			//break out once per frame
 			if(sequencer.nds_vblankEnded) break;
@@ -2447,6 +2479,7 @@ void NDS_exec(s32 nb)
 			// own interleave (the cores / GPU / SPU re-zone themselves). A plain pzSet, not a scope:
 			// no extra switch per event.
 			pzSet(PZ_SCHED);
+			RTD(rtdIrqPoll(nds_timer, nds_timer, true);)
 			execHardware_interrupts();
 
 			//find next work unit:
@@ -2484,6 +2517,7 @@ void NDS_exec(s32 nb)
 			arm7 = arm9arm7.second;
 			nds_arm7_timer = nds_timer_base+arm7;
 			nds_arm9_timer = nds_timer_base+arm9;
+			RTD(rtdLoop(sequencer.reschedule);)
 
 #ifndef NDEBUG
 			//what we find here is dependent on the timing constants above
@@ -2499,6 +2533,7 @@ void NDS_exec(s32 nb)
 	}
 
 	//DEBUG_statistics.printSequencerExecutionCounters();
+	RTD(rtdFrame();)
 
 	pzSet(PZ_OTHER);   // Task pzones: the frame-end housekeeping below is 'other' again
 
@@ -2524,6 +2559,7 @@ void execHardware_interrupts()
 	{
 		if ( armcpu_irqException(&NDS_ARM9))
 		{
+			RTD(rtdTaken(0);)
 			//printf("ARM9 interrupt! flags: %08X ; mask: %08X ; result: %08X\n",MMU.reg_IF[0],MMU.reg_IE[0],MMU.reg_IF[0]&MMU.reg_IE[0]);
 			//nds.ARM9Cycle = nds.cycles;
 		}
@@ -2533,6 +2569,7 @@ void execHardware_interrupts()
 	{
 		if ( armcpu_irqException(&NDS_ARM7))
 		{
+			RTD(rtdTaken(1);)
 			//nds.ARM7Cycle = nds.cycles;
 		}
 	}
@@ -2557,6 +2594,7 @@ void NDS_Reset()
 
 	if (!header) return ;
 
+	g_rtGePending = 0;
 	nds.sleeping = FALSE;
 	nds.cardEjected = FALSE;
 	nds.freezeBus = FALSE;

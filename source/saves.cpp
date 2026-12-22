@@ -1437,6 +1437,7 @@ bool savestate_load(EMUFILE* is)
 	}
 
 	loadstate();
+	RTD(rtdRebase();)
 
 	return true;
 }

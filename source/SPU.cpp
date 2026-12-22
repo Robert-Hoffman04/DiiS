@@ -943,6 +943,7 @@ void SPU_Emulate_user(bool mix)
 		else
 			samplesOutput = (SPU_MixAudio(mix,SPU_user,audiosize), audiosize);
 
+		RTD(rtdAudio(audiosize, (u32)samplesOutput);)
 		SNDCore->UpdateAudio(SPU_user->outbuf, samplesOutput);
 //		WAV_WavSoundUpdate(SPU_user->outbuf, samplesOutput, WAVMODE_USER);
 	}

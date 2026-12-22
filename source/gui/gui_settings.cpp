@@ -266,10 +266,11 @@ private:
 #define SET_ABOUT 4
 #define SET_BACK 5
 #define SET_A3D 6
+#define SET_TIMING 7
 #define SET_SUB 100   // + folder: include-subfolders toggle
 #define SET_DEL 200   // + folder: Remove
 
-#define FOLDER_ROWS 3
+#define FOLDER_ROWS 2
 #define FOLDER_ROW_H 22
 
 // Same folder: case-insensitive (FAT), trailing '/' ignored except on a root.
@@ -296,6 +297,9 @@ public:
 		for (int a = LIB_A3D_GPU; a <= LIB_A3D_CPU; a++)
 			a3d.add(libAlpha3dName((LibAlpha3d)a));
 		a3d.sel = c.alpha3d - LIB_A3D_GPU;
+		for (int t = LIB_TIMING_EXACT; t <= LIB_TIMING_RELAXED; t++)
+			timing.add(libTimingName((LibTiming)t));
+		timing.sel = c.timing - LIB_TIMING_EXACT;
 		const size_t n = libGames().size();
 		char buf[64];
 		snprintf(buf, sizeof(buf), "%d game%s in the library", (int)n, n == 1 ? "" : "s");
@@ -309,7 +313,8 @@ public:
 		focus.add(top, SET_CPU, GuiRect(20, 34, 280, 20));
 		focus.add(top, SET_RENDER, GuiRect(20, 57, 280, 20));
 		focus.add(top, SET_A3D, GuiRect(20, 80, 280, 20));
-		list = focus.addGroup(GuiRect(20, 121, 280, FOLDER_ROWS * FOLDER_ROW_H), FOLDER_ROW_H);
+		focus.add(top, SET_TIMING, GuiRect(20, 103, 280, 20));
+		list = focus.addGroup(GuiRect(20, 142, 280, FOLDER_ROWS * FOLDER_ROW_H), FOLDER_ROW_H);
 		nfolders = (int)libConfig().folders.size();
 		for (int i = 0; i < nfolders; i++) {
 			const int y = i * FOLDER_ROW_H;
@@ -346,8 +351,9 @@ public:
 		guiChoiceDraw(focus.screenRect(SET_CPU), "CPU", cpu, focus.isFocused(SET_CPU), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_RENDER), "Render mode", render, focus.isFocused(SET_RENDER), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_A3D), "3D transparency", a3d, focus.isFocused(SET_A3D), false, LABEL_W);
+		guiChoiceDraw(focus.screenRect(SET_TIMING), "DS timing", timing, focus.isFocused(SET_TIMING), false, LABEL_W);
 
-		guiText(GUI_FONT_BODY, 20, 106, "ROM folders", GUI_COL_TEXT);
+		guiText(GUI_FONT_BODY, 20, 128, "ROM folders", GUI_COL_TEXT);
 		const LibConfig &c = libConfig();
 		const GuiRect view = focus.view(list);
 		if (c.folders.empty())
@@ -389,7 +395,7 @@ public:
 
 	bool step(int id, int dir)
 	{
-		if (id == SET_CPU || id == SET_RENDER || id == SET_A3D) {
+		if (id == SET_CPU || id == SET_RENDER || id == SET_A3D || id == SET_TIMING) {
 			change(id, dir);
 			return true;
 		}
@@ -400,7 +406,7 @@ public:
 	{
 		if (id == SET_CPU)
 			change(id, guiChoiceClick(focus.screenRect(id), LABEL_W));
-		else if (id == SET_RENDER || id == SET_A3D)
+		else if (id == SET_RENDER || id == SET_A3D || id == SET_TIMING)
 			change(id, guiChoiceClick(focus.screenRect(id), LABEL_W));
 		else if (id >= SET_SUB && id < SET_SUB + nfolders)
 			toggleSubfolders(id - SET_SUB);
@@ -437,7 +443,7 @@ public:
 	}
 
 private:
-	GuiChoice cpu, render, a3d;
+	GuiChoice cpu, render, a3d, timing;
 	int nfolders;                 // rows built by the last enter()
 	std::string status, scanNote;   // scanNote: what led to the pending scan
 	int list;
@@ -473,6 +479,10 @@ private:
 		} else if (id == SET_A3D) {
 			a3d.step(dir);
 			c.alpha3d = (LibAlpha3d)(LIB_A3D_GPU + a3d.sel);
+			save();
+		} else if (id == SET_TIMING) {
+			timing.step(dir);
+			c.timing = (LibTiming)(LIB_TIMING_EXACT + timing.sel);
 			save();
 		}
 	}
