@@ -103,6 +103,7 @@ static void drawGameHeader(const LibEntry &e, const GuiRect &box)
 #define GP_RENDER 2
 #define GP_A3D 3
 #define GP_TIMING 4
+#define GP_SKIP3D 5
 #define GP_SLOT 100   // + slot
 #define GP_LABEL_W 100
 
@@ -132,6 +133,7 @@ public:
 		ov.render = LIB_RENDER_DEFAULT;
 		ov.alpha3d = LIB_A3D_DEFAULT;
 		ov.timing = LIB_TIMING_DEFAULT;
+		ov.skip3d = LIB_SKIP3D_DEFAULT;
 		if (!dir.empty())
 			libLoadGameSettings(dir, ov);
 		const LibConfig &c = libConfig();
@@ -155,6 +157,10 @@ public:
 		for (int t = LIB_TIMING_EXACT; t <= LIB_TIMING_RELAXED; t++)
 			timing.add(libTimingName((LibTiming)t));
 		timing.sel = ov.timing;   // DEFAULT, EXACT, RELAXED
+		skip3d.add(std::string("Default (") + libSkip3dName(c.skip3d) + ")");
+		for (int s = LIB_SKIP3D_OFF; s <= LIB_SKIP3D_AUTO; s++)
+			skip3d.add(libSkip3dName((LibSkip3d)s));
+		skip3d.sel = ov.skip3d;   // DEFAULT, OFF, AUTO
 	}
 
 	bool opaque() const { return false; }
@@ -166,11 +172,12 @@ public:
 		const int x = b.x + 12, w = b.w - 24, y = b.y + 8 + DLG_HEADER_H;
 		focus.clear();
 		const int g = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
-		focus.add(g, GP_PLAY, GuiRect(x, y + 2, 100, 22));
-		focus.add(g, GP_CPU, GuiRect(x, y + 26, w, 18));
-		focus.add(g, GP_RENDER, GuiRect(x, y + 45, w, 18));
-		focus.add(g, GP_A3D, GuiRect(x, y + 64, w, 18));
-		focus.add(g, GP_TIMING, GuiRect(x, y + 83, w, 18));
+		focus.add(g, GP_PLAY, GuiRect(x, y + 1, 100, 20));
+		focus.add(g, GP_CPU, GuiRect(x, y + 23, w, 16));
+		focus.add(g, GP_RENDER, GuiRect(x, y + 39, w, 16));
+		focus.add(g, GP_A3D, GuiRect(x, y + 55, w, 16));
+		focus.add(g, GP_TIMING, GuiRect(x, y + 71, w, 16));
+		focus.add(g, GP_SKIP3D, GuiRect(x, y + 87, w, 16));
 		for (int i = 0; i < nslots; i++)
 			focus.add(g, GP_SLOT + slot[i], GuiRect(x + (i % 5) * 57, y + 115 + (i / 5) * 27, 55, 26));
 		if (!focus.has(focus.focused()))
@@ -215,8 +222,10 @@ public:
 		              ov.alpha3d != LIB_A3D_DEFAULT, GP_LABEL_W);
 		guiChoiceDraw(at(GP_TIMING), "DS timing", timing, focus.isFocused(GP_TIMING),
 		              ov.timing != LIB_TIMING_DEFAULT, GP_LABEL_W);
+		guiChoiceDraw(at(GP_SKIP3D), "3D at 30 fps", skip3d, focus.isFocused(GP_SKIP3D),
+		              ov.skip3d != LIB_SKIP3D_DEFAULT, GP_LABEL_W);
 
-		const GuiRect r0 = at(GP_TIMING);
+		const GuiRect r0 = at(GP_SKIP3D);
 		guiText(GUI_FONT_BODY, r0.x, r0.y + r0.h + 1, "Load state", GUI_COL_TEXT_LIGHT);
 		if (!nslots)
 			guiText(GUI_FONT_BODY, r0.x + 60, r0.y + r0.h + 1, "none saved yet", kDlgDim);
@@ -235,7 +244,7 @@ public:
 
 	bool step(int id, int dir)
 	{
-		if (!isOpen() || (id != GP_CPU && id != GP_RENDER && id != GP_A3D && id != GP_TIMING))
+		if (!isOpen() || (id != GP_CPU && id != GP_RENDER && id != GP_A3D && id != GP_TIMING && id != GP_SKIP3D))
 			return !isOpen();   // no navigation while it moves
 		change(id, dir);
 		return true;
@@ -245,7 +254,7 @@ public:
 	{
 		if (!isOpen())
 			return;
-		if (id == GP_CPU || id == GP_RENDER || id == GP_A3D || id == GP_TIMING) {
+		if (id == GP_CPU || id == GP_RENDER || id == GP_A3D || id == GP_TIMING || id == GP_SKIP3D) {
 			change(id, guiChoiceClick(focus.screenRect(id), GP_LABEL_W));
 			return;
 		}
@@ -268,7 +277,7 @@ private:
 	int slot[NUM_SLOTS];
 	char date[NUM_SLOTS][20];
 	LibGameSettings ov;
-	GuiChoice cpu, render, a3d, timing;
+	GuiChoice cpu, render, a3d, timing, skip3d;
 	std::string error;
 
 	bool isOpen() const { return !closing && h == DLG_OPEN_H; }
@@ -293,6 +302,9 @@ private:
 		} else if (id == GP_A3D) {
 			a3d.step(dir);
 			ov.alpha3d = (LibAlpha3d)a3d.sel;
+		} else if (id == GP_SKIP3D) {
+			skip3d.step(dir);
+			ov.skip3d = (LibSkip3d)skip3d.sel;
 		} else {
 			timing.step(dir);
 			ov.timing = (LibTiming)timing.sel;

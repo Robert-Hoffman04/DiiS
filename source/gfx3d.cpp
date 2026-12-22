@@ -48,6 +48,8 @@
 #include "gx/gx_ds_3d_render.h"   // gxDs3dGeomFrameSupported (deferred-raster gate)
 #include "gx/gx_rendermode.h"
 #include "gx/gx_fence.h"   // Task lane-frag
+#include "gx/gx_ds_enginea_render.h"   // gxDsEngineA3dHoldOk
+#include "skip3d.h"
 #ifdef DSA_RASTERSKIP_STATS
 #include "harness/harness_profile.h"
 #endif
@@ -577,10 +579,14 @@ static CACHE_ALIGN float cacheHalfVector[4][4];
 
 
 //-------------poly and vertex lists and such things
-POLYLIST* polylists = NULL;
+// Two lists take turns: the one being built and the one being shown. With 3D-frame skipping on
+// (skip3d.h) a third keeps the shown one intact past the next swap (skipListsAlloc).
+#define GE_LISTS 3
+static POLYLIST* polylists[GE_LISTS];
 POLYLIST* polylist  = NULL;
-VERTLIST* vertlists = NULL;
+static VERTLIST* vertlists[GE_LISTS];
 VERTLIST* vertlist  = NULL;
+static inline int ge_listIdx(const POLYLIST *pl) { return pl == polylists[1] ? 1 : pl == polylists[0] ? 0 : 2; }
 int polygonListCompleted = 0;
 
 int listTwiddle = 1;
@@ -851,7 +857,7 @@ struct GeLane {
 	u32 fragW, fragEnd, fragClaim;   // write offset, the line after the last run's, lines claimed (dcbz)
 #endif
 };
-static GeLane s_lanes[2];                 // per polylists[] entry
+static GeLane s_lanes[GE_LISTS];          // per polylists[] entry
 static GeLane *s_lane = &s_lanes[0];      // the list being built's
 static bool s_laneOk = false;             // the arenas are allocated
 static bool s_laneRun = false;            // a lane BEGIN is open: SetVertex records into s_laneCur
@@ -861,7 +867,7 @@ static GeLaneKey *s_laneKeyCur;           // its GeLaneKey
 // (the lane gate reads the keys of lane slots only). Equal epochs in a list mean bitwise-equal
 // proj: a new slot whose proj equals the copy takes its epoch, any other the next one. Reset with
 // the list (twiddle, savestate load).
-static struct { u32 proj[16]; u16 epoch, next; bool valid; } s_laneProj[2];
+static struct { u32 proj[16]; u16 epoch, next; bool valid; } s_laneProj[GE_LISTS];
 static int s_laneSlot = -1;               // the POLYMTX entry holding the current matrices
 static bool s_laneMtxDirty = true;        // a position / projection matrix command ran since (GE_MTX_CMD)
 static int s_laneBackoff = 0;             // lists left before the lane arms again
@@ -869,16 +875,18 @@ static void ge_laneMaterialize(int which, bool building);
 #ifdef GE_LANESTATS
 static u32 s_lsMat[4];                    // materialized: VBlank end, CPU raster, built list, savestate
 #endif
+static bool ge_laneAllocOne(GeLane &L){
+	L.vtx = (GeLaneVtx *)memalign(32, GE_LANE_VCAP * sizeof(GeLaneVtx));
+	L.run = (GeLaneRun *)memalign(32, GE_LANE_RCAP * sizeof(GeLaneRun));
+	L.key = (GeLaneKey *)memalign(32, GE_LANE_RCAP * sizeof(GeLaneKey));
+	return L.vtx && L.run && L.key;
+}
 static void ge_laneAlloc(){
 	static bool s_tried = false;   // (once: a failed allocation leaves the lane off)
 	if (s_tried) return;
 	s_tried = true;
-	for (int i = 0; i < 2; ++i) {
-		s_lanes[i].vtx = (GeLaneVtx *)memalign(32, GE_LANE_VCAP * sizeof(GeLaneVtx));
-		s_lanes[i].run = (GeLaneRun *)memalign(32, GE_LANE_RCAP * sizeof(GeLaneRun));
-		s_lanes[i].key = (GeLaneKey *)memalign(32, GE_LANE_RCAP * sizeof(GeLaneKey));
-		if (!s_lanes[i].vtx || !s_lanes[i].run || !s_lanes[i].key) return;
-	}
+	for (int i = 0; i < 2; ++i)
+		if (!ge_laneAllocOne(s_lanes[i])) return;
 	s_laneOk = true;
 }
 #ifdef GE_LANEFRAG
@@ -910,11 +918,12 @@ static inline void ge_laneReset(GeLane &L){ L.nv = L.nr = L.polys = 0; }
 #endif
 #endif
 
+static int s_listKeep = -1;   // the list the renderer may show again (skip3d.h); the next one built is another
 static void twiddleLists() {
-	listTwiddle++;
-	listTwiddle &= 1;
-	polylist = &polylists[listTwiddle];
-	vertlist = &vertlists[listTwiddle];
+	if (s_listKeep < 0) listTwiddle = listTwiddle == 0;
+	else listTwiddle = GE_LISTS - listTwiddle - s_listKeep;   // 0 + 1 + 2: the one that is neither
+	polylist = polylists[listTwiddle];
+	vertlist = vertlists[listTwiddle];
 	polylist->count = 0;
 	polylist->dropped = 0;
 	polylist->dropMinW = 0;
@@ -992,8 +1001,8 @@ void gfx3d_init(){
 
 	//printf("SPEED TEST %d %d\n",diff,diff2);
 
-	if(polylists == NULL) { polylists = new POLYLIST[2]; polylist = &polylists[0]; }
-	if(vertlists == NULL) { vertlists = new VERTLIST[2]; vertlist = &vertlists[0]; }
+	if(polylists[0] == NULL) { POLYLIST *l = new POLYLIST[2]; polylists[0] = l; polylists[1] = l + 1; polylist = l; }
+	if(vertlists[0] == NULL) { VERTLIST *l = new VERTLIST[2]; vertlists[0] = l; vertlists[1] = l + 1; vertlist = l; }
 #ifdef GE_FLUSHKEYS
 	if(s_polyKeys == NULL) {
 		s_polyKeys = (YSortKey *)memalign(32, GE_KEYCAP * sizeof(YSortKey));
@@ -1004,6 +1013,7 @@ void gfx3d_init(){
 	gfx3d_reset();
 }
 
+static void skipReset();
 void gfx3d_reset(){
 	gfx3d = GFX3D();
 	gfx3d_normEpochBump();
@@ -1016,11 +1026,9 @@ void gfx3d_reset(){
 	control = 0;
 	drawPending = FALSE;
 	flushPending = FALSE;
-	memset(polylists, 0, sizeof(polylists));
-	memset(vertlists, 0, sizeof(vertlists));
+	skipReset();
 #ifdef GE_LANE
-	ge_laneReset(s_lanes[0]);
-	ge_laneReset(s_lanes[1]);
+	for (int i = 0; i < GE_LISTS; ++i) ge_laneReset(s_lanes[i]);
 	s_laneBackoff = 0;
 	s_laneMtxDirty = true;
 #endif
@@ -1145,7 +1153,7 @@ static GE_NOINLINE bool ge_laneSlotNew(){
 	MatrixCopy(m.proj, mtxCurrent[0]);
 	MatrixCopy(m.mv, mtxCurrent[1]);
 	{   // Task polyrec: its POLYLIST::mtxKey (see s_laneProj)
-		auto &lp = s_laneProj[polylist == &polylists[1]];
+		auto &lp = s_laneProj[ge_listIdx(polylist)];
 		u32 cur[16];
 		memcpy(cur, m.proj, sizeof(cur));
 		u32 d = !lp.valid;
@@ -2747,12 +2755,12 @@ void gfx3d_glSwapScreen(u32 screen){
 int gfx3d_GetNumPolys(){
 	//so is this in the currently-displayed or currently-built list?
 	// (Task ge-reject: with the polygons GxFast did not store, as the other modes count them)
-	return (polylists[listTwiddle].count + polylists[listTwiddle].dropped);
+	return (polylists[listTwiddle]->count + polylists[listTwiddle]->dropped);
 }
 
 int gfx3d_GetNumVertex(){
 	//so is this in the currently-displayed or currently-built list?
-	return (vertlists[listTwiddle].count);
+	return (vertlists[listTwiddle]->count);
 }
 
 void gfx3d_UpdateToonTable(u8 offset, u16 val){
@@ -3272,8 +3280,8 @@ static void ge_laneMaterialize(int which, bool building){
 	// the built list's open run either, which goes on recording after it)
 	const bool laneRun = s_laneRun;
 	s_laneRun = false;
-	POLYLIST *const pl = &polylists[which];
-	VERTLIST *const vl = &vertlists[which];
+	POLYLIST *const pl = polylists[which];
+	VERTLIST *const vl = vertlists[which];
 	struct {
 		POLYLIST *pl; VERTLIST *vl; tmpVertInfo tvi; int toggle; u32 fmt, attr, tex, pal, vp; BOOL inBegin;
 		u8 rgb[4]; Texcoordinate tc; u16 coord[4]; int tct; float m0[16], m1[16]; u8 epoch;
@@ -3415,14 +3423,14 @@ static void ge_laneMaterialize(int which, bool building){
 
 // The flushed list's lane, when it has to be CPU geometry (see the stream lane section).
 static void ge_laneMaterializeFlushed(){
-	if (!gfx3d.polylist || !s_lanes[gfx3d.polylist == &polylists[1]].nr) return;
-	ge_laneMaterialize(gfx3d.polylist == &polylists[1], gfx3d.polylist == polylist);
+	if (!gfx3d.polylist || !s_lanes[ge_listIdx(gfx3d.polylist)].nr) return;
+	ge_laneMaterialize(ge_listIdx(gfx3d.polylist), gfx3d.polylist == polylist);
 }
 #endif
 
 int gfx3d_laneRuns(const POLYLIST *pl, const GeLaneRun **runs, const GeLaneVtx **vtx){
 #ifdef GE_LANE
-	const GeLane &L = s_lanes[pl == &polylists[1]];
+	const GeLane &L = s_lanes[ge_listIdx(pl)];
 	if (L.nr) { *runs = L.run; *vtx = L.vtx; return L.nr; }
 #endif
 	*runs = NULL; *vtx = NULL;
@@ -3431,7 +3439,7 @@ int gfx3d_laneRuns(const POLYLIST *pl, const GeLaneRun **runs, const GeLaneVtx *
 
 const GeLaneKey *gfx3d_laneKeys(const POLYLIST *pl){
 #ifdef GE_LANE
-	const GeLane &L = s_lanes[pl == &polylists[1]];
+	const GeLane &L = s_lanes[ge_listIdx(pl)];
 	if (L.nr) return L.key;
 #endif
 	return NULL;
@@ -3439,7 +3447,7 @@ const GeLaneKey *gfx3d_laneKeys(const POLYLIST *pl){
 
 const u8 *gfx3d_laneFrag(const POLYLIST *pl){
 #ifdef GE_LANEFRAG
-	GeLane &L = s_lanes[pl == &polylists[1]];
+	GeLane &L = s_lanes[ge_listIdx(pl)];
 	if (!L.nr || !L.fragOn || pl == polylist) return NULL;   // (not the list being built)
 	if (!L.fragStored) {
 		DCStoreRange(L.frag, L.fragEnd);
@@ -3454,14 +3462,120 @@ const u8 *gfx3d_laneFrag(const POLYLIST *pl){
 
 void gfx3d_laneFragFence(const POLYLIST *pl, u16 tok){
 #ifdef GE_LANEFRAG
-	const GeLane &L = s_lanes[pl == &polylists[1]];
+	const GeLane &L = s_lanes[ge_listIdx(pl)];
 	if (L.fragOn) s_laneFragBuf[L.fragBuf].tok = tok;
 #else
 	(void)pl; (void)tok;
 #endif
 }
 
+// 3D-frame skipping (skip3d.h). `Shown` is everything the renderer reads that a flush replaces:
+// the lists, their draw order and the control bits latched with them, and the state of the raster
+// deferred from them. The flush saves the list it replaces (s_skPrev) and the GE goes on in the
+// third list, so at VBlank end either one can be the renderer's:
+//  - held: s_skPrev is put back and the new list waits in s_skHeld, with the register snapshot
+//    (gfx3d_rasterLatch) VBlank end takes for it. g_gfx3dRenderSeq doesn't move, so to the GX side
+//    this is one more display frame of the same 3D frame (as every 30 Hz game has them);
+//  - released (gfx3d_skipRelease): the held list is published after all, exactly as VBlank end
+//    would have; the previous image is gone.
+// The next flush drops a list still held. It had its turn in the GE: list counts, matrices, tests
+// and swap timing are never touched.
+struct Shown {
+	POLYLIST *pl; VERTLIST *vl;
+	u32 fogShift, shading;
+	bool tex, alphaTest, blend, aa, edge, clearImage, fog, fogAlphaOnly, wbuffer, sortmode;
+	bool deferred, rasterGx;
+	int *idx;   // this list's gfx3d.indexlist while it isn't the renderer's
+};
+static Shown s_skPrev, s_skHeld;
+static bool s_skPrevOk;       // s_skPrev is the list the last flush replaced, intact
+static bool s_skHold;         // a list is held
+static u32 s_skTick, s_skShownTick;   // VBlank ends seen; the one that published the shown list
+static int s_skBackoff;       // VBlank ends before holding is tried again
+static struct SkipLatch { u32 clearColor, clearDepth, fogColor, fogOffset; u16 toon[32]; u16 clrImageOfs; u8 alphaTestRef; u8 fogTable[32]; } s_skLatch;
+#ifdef DIIS_SKIP3D_STATS
+static SkipLatch s_skLatchShown;   // the shown list's (g_skip3dRedraw)
+#endif
+
+// Reset / savestate load. The GX side's last recording is keyed on (seq, list, polygon count), and a
+// loaded state's empty list can match all three when it is the one shown before (a list of only lane
+// runs stores no polygon): the old 3D was drawn once more, over the loaded frame. A new seq ends that;
+// without skipping, two lists make it depend on parity, and the old behaviour is kept.
+static void skipReset(){
+	s_skPrevOk = s_skHold = false;
+	s_listKeep = -1;
+	if (g_skip3dMode) ++g_gfx3dRenderSeq;
+}
+
+static void skipSave(Shown &s){
+	s.pl = gfx3d.polylist; s.vl = gfx3d.vertlist;
+	s.fogShift = gfx3d.fogShift; s.shading = gfx3d.shading;
+	s.tex = gfx3d.enableTexturing; s.alphaTest = gfx3d.enableAlphaTest; s.blend = gfx3d.enableAlphaBlending;
+	s.aa = gfx3d.enableAntialiasing; s.edge = gfx3d.enableEdgeMarking; s.clearImage = gfx3d.enableClearImage;
+	s.fog = gfx3d.enableFog; s.fogAlphaOnly = gfx3d.enableFogAlphaOnly;
+	s.wbuffer = gfx3d.wbuffer; s.sortmode = gfx3d.sortmode;
+	s.deferred = s_rasterDeferred; s.rasterGx = s_rasterGx;
+	memcpy(s.idx, gfx3d.indexlist, s.pl->count * sizeof(int));
+}
+
+static void skipLoad(const Shown &s){
+	gfx3d.polylist = s.pl; gfx3d.vertlist = s.vl;
+	gfx3d.fogShift = s.fogShift; gfx3d.shading = s.shading;
+	gfx3d.enableTexturing = s.tex; gfx3d.enableAlphaTest = s.alphaTest; gfx3d.enableAlphaBlending = s.blend;
+	gfx3d.enableAntialiasing = s.aa; gfx3d.enableEdgeMarking = s.edge; gfx3d.enableClearImage = s.clearImage;
+	gfx3d.enableFog = s.fog; gfx3d.enableFogAlphaOnly = s.fogAlphaOnly;
+	gfx3d.wbuffer = s.wbuffer; gfx3d.sortmode = s.sortmode;
+	s_rasterDeferred = s.deferred; s_rasterGx = s.rasterGx;
+	memcpy(gfx3d.indexlist, s.idx, s.pl->count * sizeof(int));
+}
+
+#define SKIP3D_SPARE (16 * 1024 * 1024)   // a savestate save peaks at ~14 MB
+// The third list with its lane arenas and the two saved draw orders (~4 MB), the first time
+// skipping is on. Without the memory there is no skipping.
+static bool skipListsAlloc(){
+	static bool s_tried = false, s_ok = false;
+	if (s_tried) return s_ok;
+	s_tried = true;
+	POLYLIST *pl = (POLYLIST *)memalign(32, sizeof(POLYLIST));
+	VERTLIST *vl = (VERTLIST *)memalign(32, sizeof(VERTLIST));
+	int *ix = (int *)malloc(2 * POLYLIST_SIZE * sizeof(int));
+	void *spare = malloc(SKIP3D_SPARE);   // (what the rest of the emulator must still find free)
+	s_ok = pl && vl && ix && spare;
+#ifdef GE_LANE
+	if (!s_laneOk) ge_laneAlloc();
+	if (s_ok && s_laneOk && !ge_laneAllocOne(s_lanes[2])) {
+		s_ok = false;
+		free(s_lanes[2].vtx); free(s_lanes[2].run); free(s_lanes[2].key);
+	}
+#endif
+	free(spare);
+	if (!s_ok) { free(pl); free(vl); free(ix); return false; }
+	memset(pl, 0, sizeof(POLYLIST)); memset(vl, 0, sizeof(VERTLIST));
+	polylists[2] = pl; vertlists[2] = vl;
+	s_skPrev.idx = ix; s_skHeld.idx = ix + POLYLIST_SIZE;
+	return true;
+}
+
+// Start of a flush: a list still held is dropped (and the new one will be drawn), else the shown one is saved.
+static void skipFlush(){
+	const bool dropped = s_skHold;
+	s_skHold = false;
+	s_skPrevOk = false;
+	s_listKeep = -1;
+	if (dropped || !s_flushFromVBlank || !skip3dWanted() || !gxRenderModeIsFast()) return;
+	if (g_skip3dMode == SKIP3D_AUTO && s_skTick != s_skShownTick) return;   // (it had a second display frame: not 60 Hz 3D)
+	if (!skipListsAlloc() || !gfx3d.polylist || gfx3d.polylist == polylist) return;
+	skipSave(s_skPrev);
+	s_skPrevOk = true;
+	s_listKeep = ge_listIdx(gfx3d.polylist);
+}
+
+bool gfx3d_skipHeld(){ return s_skHold; }
+
+static void gfx3d_renderFlushed();
+
 static void gfx3d_doFlush(){
+	skipFlush();
 	// The lists/state below are the deferred raster's inputs: resolve it first (see gfx3d_VBlankEndSignal).
 	gfx3d_resolveDeferredRender(s_flushFromVBlank);
 #ifdef GE_LANESTATS
@@ -3631,7 +3745,7 @@ void gfx3d_ensureRendered(){
 	}
 #endif
 #ifdef GE_LANE
-	if (gfx3d.polylist && s_lanes[gfx3d.polylist == &polylists[1]].nr) { GE_LANE_STAT(1); ge_laneMaterializeFlushed(); }
+	if (gfx3d.polylist && s_lanes[ge_listIdx(gfx3d.polylist)].nr) { GE_LANE_STAT(1); ge_laneMaterializeFlushed(); }
 #endif
 	gfx3d_rasterLatchSwap();   // the values the eager raster would have read at VBlank end
 	{ PZ_SCOPE(PZ_GPU_RENDER); PZ_SUB_CLS(4); gpu3D->NDS_3D_Render(); }
@@ -3650,6 +3764,7 @@ bool gfx3d_renderedByGx(){
 // (texture-mapped VRAM is not CPU-writable), so resolving here keeps a deferred
 // textured raster reading what the eager one at VBlank end would have read.
 void gfx3d_vramRemapBarrier(){
+	gfx3d_skipRelease(SKIP3D_R_REMAP);
 	RS_WHY(8); gfx3d_ensureRendered();
 	++s_texVramGen;
 }
@@ -3671,11 +3786,84 @@ static void gfx3d_resolveDeferredRender(bool beforeVBlankFlush){
 	RS_WHY(9); gfx3d_ensureRendered();
 }
 
+// The register values VBlank end sees, kept for a held list: gfx3d_rasterLatch's and the fog table.
+static void skipLatchSwap(){
+	std::swap(s_skLatch.clearColor, gfx3d.clearColor); std::swap(s_skLatch.clearDepth, gfx3d.clearDepth);
+	std::swap(s_skLatch.fogColor, gfx3d.fogColor); std::swap(s_skLatch.fogOffset, gfx3d.fogOffset);
+	for (int i = 0; i < 32; ++i) std::swap(s_skLatch.toon[i], gfx3d.u16ToonTable[i]);
+	std::swap(s_skLatch.alphaTestRef, gfx3d.alphaTestRef);
+	const u16 ofs = T1ReadWord(MMU.ARM9_REG, 0x356);
+	T1WriteWord(MMU.ARM9_REG, 0x356, s_skLatch.clrImageOfs);
+	s_skLatch.clrImageOfs = ofs;
+	std::swap_ranges(s_skLatch.fogTable, s_skLatch.fogTable + 32, MMU.ARM9_REG + 0x360);
+}
+
+static void skipLatchSave(SkipLatch &l){
+	l.clearColor = gfx3d.clearColor; l.clearDepth = gfx3d.clearDepth;
+	l.fogColor = gfx3d.fogColor; l.fogOffset = gfx3d.fogOffset;
+	memcpy(l.toon, gfx3d.u16ToonTable, sizeof(l.toon));
+	l.alphaTestRef = gfx3d.alphaTestRef;
+	l.clrImageOfs = T1ReadWord(MMU.ARM9_REG, 0x356);
+	memcpy(l.fogTable, MMU.ARM9_REG + 0x360, 32);
+}
+
+static void skipHold(){
+	skipSave(s_skHeld);
+	skipLatchSave(s_skLatch);
+	skipLoad(s_skPrev);
+#ifdef DIIS_SKIP3D_STATS
+	if (g_skip3dRedraw) {
+		const SkipLatch held = s_skLatch;
+		const u32 tick = s_skShownTick;
+		s_skLatch = s_skLatchShown;
+		skipLatchSwap();
+		gfx3d_renderFlushed();
+		skipLatchSwap();
+		s_skLatchShown = s_skLatch; s_skLatch = held; s_skShownTick = tick;
+	}
+#endif
+	s_skHold = true;
+	skip3dHeld();
+}
+
+// Draws a held list after all, with the register values of its VBlank end, which the early texture
+// pass (gxDsEngineA3dEarlyTex) records from too.
+void gfx3d_skipRelease(int why){
+	if (!s_skHold) return;
+	s_skHold = false;
+	if (why != SKIP3D_R_NOSWAP || g_skip3dMode == SKIP3D_AUTO) s_skBackoff = 8;   // (forced: a 30 Hz game releases every one)
+	skip3dReleased(why);
+	skipLoad(s_skHeld);
+	skipLatchSwap();
+	gfx3d_renderFlushed();
+	skipLatchSwap();
+}
+
 void gfx3d_VBlankEndSignal(bool skipFrame){
-	if (!drawPending) return;
+	++s_skTick;
+	if (s_skBackoff > 0) --s_skBackoff;
+	if (!drawPending) {
+		gfx3d_skipRelease(SKIP3D_R_NOSWAP);   // the held frame is still the newest one: its turn now
+		return;
+	}
 	if(skipFrame) return;
 
 	drawPending = FALSE;
+	if (s_skPrevOk) {
+		s_skPrevOk = false;
+		if (!s_skBackoff && gxDsEngineA3dHoldOk()) { skipHold(); return; }
+	}
+	gfx3d_renderFlushed();
+}
+
+// The flushed list becomes the shown one.
+static void gfx3d_renderFlushed(){
+	Skip3dTimer timer;
+	skip3dDrawn();
+	s_skShownTick = s_skTick;
+#ifdef DIIS_SKIP3D_STATS
+	skipLatchSave(s_skLatchShown);
+#endif
 	// the GX Engine A compositor re-bakes its 3D-layer texture
 	// from gfx3d_convertedScreen only when this counter moved (both writers below/in the
 	// rasterizer run only after this point).
@@ -3700,7 +3888,7 @@ void gfx3d_VBlankEndSignal(bool skipFrame){
 #ifdef GE_LANE
 	// Task ge-lane: a list with lane runs the GX pass can't draw (or not GxFast any more) is CPU
 	// geometry again, gated again; the lane stays off for a while (it would only cost here).
-	if (!geomPass && gfx3d.polylist && s_lanes[gfx3d.polylist == &polylists[1]].nr) {
+	if (!geomPass && gfx3d.polylist && s_lanes[ge_listIdx(gfx3d.polylist)].nr) {
 		GE_LANE_STAT(0);
 		ge_laneMaterializeFlushed();
 		s_laneBackoff = GE_LANE_BACKOFF;
@@ -3875,6 +4063,7 @@ void gfx3d_glGetLightColor(unsigned int index, unsigned int* dest){
 }
 
 void gfx3d_GetLineData(int line, u8** dst){
+	gfx3d_skipRelease(SKIP3D_R_LINE);
 	RS_WHY(7); gfx3d_ensureRendered();
 	*dst = gfx3d_convertedScreen+((line)<<(8+2));
 }
@@ -3884,6 +4073,7 @@ void gfx3d_GetLineData15bpp(int line, u16** dst){
 	static u16 buf[256];
 	*dst = buf;
 
+	gfx3d_skipRelease(SKIP3D_R_LINE);
 #ifdef DSA_RASTERSKIP_STATS
 	RS_WHY(6); gfx3d_ensureRendered();   // counted as a capture, not a GetLineData
 #endif
@@ -4058,12 +4248,12 @@ bool gfx3d_loadstate(EMUFILE* is, int size){
 
 	//jiggle the lists. and also wipe them. this is clearly not the best thing to be doing.
 	listTwiddle = 0;
-	polylist = &polylists[listTwiddle];
-	vertlist = &vertlists[listTwiddle];
+	polylist = polylists[listTwiddle];
+	vertlist = vertlists[listTwiddle];
+	skipReset();
 #ifdef GE_LANE
 	// Task ge-lane: no lane runs in either list; the loaded one records none (armed again at its flush)
-	ge_laneReset(s_lanes[0]);
-	ge_laneReset(s_lanes[1]);
+	for (int i = 0; i < GE_LISTS; ++i) ge_laneReset(s_lanes[i]);
 	s_lane = &s_lanes[listTwiddle];
 	s_lane->armed = false;
 #ifdef GE_LANEFRAG
@@ -4072,7 +4262,7 @@ bool gfx3d_loadstate(EMUFILE* is, int size){
 	s_laneRun = false;
 	s_laneSlot = -1;
 	s_laneMtxDirty = true;
-	for (int i = 0; i < 2; ++i) { s_laneProj[i].valid = false; s_laneProj[i].next = 0; }
+	for (int i = 0; i < GE_LISTS; ++i) { s_laneProj[i].valid = false; s_laneProj[i].next = 0; }
 #endif
 
 	if(version>=1){
@@ -4133,8 +4323,8 @@ bool gfx3d_loadstate(EMUFILE* is, int size){
 		gxf_hardware.loadstate(is);
 	}
 
-	gfx3d.polylist = &polylists[listTwiddle^1];
-	gfx3d.vertlist = &vertlists[listTwiddle^1];
+	gfx3d.polylist = polylists[listTwiddle^1];
+	gfx3d.vertlist = vertlists[listTwiddle^1];
 	gfx3d.polylist->count=0;
 	gfx3d.vertlist->count=0;
 	polylist->dropped = gfx3d.polylist->dropped = 0;   // (not in the state: see ge_polyRejected)

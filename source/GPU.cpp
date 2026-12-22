@@ -109,6 +109,7 @@ void GPU_DispCapDumpRing()
 #include "readwrite.h"
 #include "guDesmume.h"
 #include "gx/gx_ds_engineb_render.h"
+#include "gx/gx_ds_enginea_render.h"
 
 #ifdef FASTBUILD
 	#undef FORCEINLINE
@@ -2064,6 +2065,7 @@ void GPU_set_DISPCAPCNT(u32 val)
 	struct _DISPCNT * dispCnt = &(gpu->dispx_st)->dispx_DISPCNT.bits;
 
 	gpu->dispCapCnt.val = val;
+	if (val & 0x80000000) g_gxDsCapAge = 0;   // (gx_ds_enginea_render.h)
 	gpu->dispCapCnt.EVA = std::min((u32)16, (val & 0x1F));
 	gpu->dispCapCnt.EVB = std::min((u32)16, ((val >> 8) & 0x1F));
 	gpu->dispCapCnt.writeBlock =  (val >> 16) & 0x03;

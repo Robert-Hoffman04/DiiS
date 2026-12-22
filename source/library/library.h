@@ -8,10 +8,10 @@
  *
  * On the app's device (sd: or usb:, whichever boot.dol was started from):
  *
- *   DiiS/config.ini               cpu=, render=, alpha3d=, timing=, folderN= / folderN_subfolders=
+ *   DiiS/config.ini               cpu=, render=, alpha3d=, timing=, skip3d=, folderN= / folderN_subfolders=
  *   DiiS/library.cache            path, size, mtime, id, titles, icon per ROM
  *   DiiS/games/<id> <title>/      one per game, found by its id prefix:
- *       game.ini                  id=, rom= (last seen), cpu= / render= / alpha3d= / timing= overrides only
+ *       game.ini                  id=, rom= (last seen), cpu= / render= / alpha3d= / timing= / skip3d= overrides only
  *       banner.ini, icon.png      GBA only, optional, user-written (line1=..line3=, 32x32)
  *       save.dsv | save.sav       backup memory
  *       state0.ds0 .. state9.ds9  savestates
@@ -34,6 +34,8 @@ enum LibRender { LIB_RENDER_DEFAULT, LIB_RENDER_SOFTWARE, LIB_RENDER_GXACCURATE,
 enum LibAlpha3d { LIB_A3D_DEFAULT, LIB_A3D_GPU, LIB_A3D_CPU };
 // DS scheduler timing (relaxed_timing.h): EXACT = no RT_* flag, RELAXED = RT_USER_SET.
 enum LibTiming { LIB_TIMING_DEFAULT, LIB_TIMING_EXACT, LIB_TIMING_RELAXED };
+// "3D at 30 fps when slow" (skip3d.h): AUTO = SKIP3D_AUTO.
+enum LibSkip3d { LIB_SKIP3D_DEFAULT, LIB_SKIP3D_OFF, LIB_SKIP3D_AUTO };
 
 struct LibFolder {
 	std::string path;
@@ -45,6 +47,7 @@ struct LibConfig {
 	LibRender render;   // never DEFAULT
 	LibAlpha3d alpha3d; // never DEFAULT
 	LibTiming timing;   // never DEFAULT
+	LibSkip3d skip3d;   // never DEFAULT
 	std::vector<LibFolder> folders;
 };
 
@@ -53,6 +56,7 @@ struct LibGameSettings {
 	LibRender render;
 	LibAlpha3d alpha3d;
 	LibTiming timing;
+	LibSkip3d skip3d;
 };
 
 struct LibGame {
@@ -73,6 +77,7 @@ struct LibLaunch {
 	LibRender render;
 	LibAlpha3d alpha3d;
 	LibTiming timing;
+	LibSkip3d skip3d;
 	std::vector<std::string> messages;            // migration notes for the screen
 };
 
@@ -115,5 +120,6 @@ const char *libCpuName(LibCpu c);
 const char *libRenderName(LibRender r);
 const char *libAlpha3dName(LibAlpha3d a);
 const char *libTimingName(LibTiming t);
+const char *libSkip3dName(LibSkip3d s);     // for the menu; the ini files hold Off / Auto
 
 #endif // DIIS_LIBRARY_H

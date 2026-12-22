@@ -87,6 +87,16 @@ const char *libTimingName(LibTiming t)
 	}
 }
 
+const char *libSkip3dName(LibSkip3d s)
+{
+	switch (s) {
+	case LIB_SKIP3D_OFF:  return "Off";
+	case LIB_SKIP3D_AUTO: return "When slow";
+	default:              return "Default";
+	}
+}
+static const char *skip3d_key(LibSkip3d s) { return s == LIB_SKIP3D_AUTO ? "Auto" : "Off"; }
+
 static LibCpu parse_cpu(const std::string &s)
 {
 	if (!strcasecmp(s.c_str(), "JIT")) return LIB_CPU_JIT;
@@ -116,6 +126,13 @@ static LibTiming parse_timing(const std::string &s)
 	return LIB_TIMING_DEFAULT;
 }
 
+static LibSkip3d parse_skip3d(const std::string &s)
+{
+	if (!strcasecmp(s.c_str(), "Off")) return LIB_SKIP3D_OFF;
+	if (!strcasecmp(s.c_str(), "Auto")) return LIB_SKIP3D_AUTO;
+	return LIB_SKIP3D_DEFAULT;
+}
+
 //---------------------------------------------------------------------------
 // config.ini
 //---------------------------------------------------------------------------
@@ -125,6 +142,7 @@ static void default_config(LibConfig &c)
 	c.render = LIB_RENDER_GXFAST;
 	c.alpha3d = LIB_A3D_GPU;
 	c.timing = LIB_TIMING_EXACT;
+	c.skip3d = LIB_SKIP3D_OFF;
 	c.folders.clear();
 	LibFolder f;
 	f.subfolders = false;
@@ -152,10 +170,12 @@ void libInit(const char *root, const char *legacySaves)
 	const LibRender render = parse_render(ini.get("render"));
 	const LibAlpha3d alpha3d = parse_alpha3d(ini.get("alpha3d"));
 	const LibTiming timing = parse_timing(ini.get("timing"));
+	const LibSkip3d skip3d = parse_skip3d(ini.get("skip3d"));
 	if (cpu != LIB_CPU_DEFAULT) s_cfg.cpu = cpu;
 	if (render != LIB_RENDER_DEFAULT) s_cfg.render = render;
 	if (alpha3d != LIB_A3D_DEFAULT) s_cfg.alpha3d = alpha3d;
 	if (timing != LIB_TIMING_DEFAULT) s_cfg.timing = timing;
+	if (skip3d != LIB_SKIP3D_DEFAULT) s_cfg.skip3d = skip3d;
 	std::vector<LibFolder> folders;
 	bool anyFolderKey = false;
 	for (int i = 1; i <= LIB_MAX_FOLDERS; i++) {
@@ -184,6 +204,7 @@ bool libSaveConfig()
 	ini.set("render", libRenderName(s_cfg.render));
 	ini.set("alpha3d", libAlpha3dName(s_cfg.alpha3d));
 	ini.set("timing", libTimingName(s_cfg.timing));
+	ini.set("skip3d", skip3d_key(s_cfg.skip3d));
 	for (size_t i = 0; i < s_cfg.folders.size() && i < LIB_MAX_FOLDERS; i++) {
 		char k[32];
 		snprintf(k, sizeof(k), "folder%d", (int)i + 1);
@@ -191,7 +212,7 @@ bool libSaveConfig()
 		snprintf(k, sizeof(k), "folder%d_subfolders", (int)i + 1);
 		ini.set(k, s_cfg.folders[i].subfolders ? "1" : "0");
 	}
-	return ini.save(config_path().c_str(), "DiiS settings (cpu: JIT|Interpreter, render: Software|GxAccurate|GxFast, alpha3d: GPU|CPU, timing: Exact|Relaxed)");
+	return ini.save(config_path().c_str(), "DiiS settings (cpu: JIT|Interpreter, render: Software|GxAccurate|GxFast, alpha3d: GPU|CPU, timing: Exact|Relaxed, skip3d: Off|Auto)");
 }
 
 //---------------------------------------------------------------------------
@@ -247,12 +268,14 @@ bool libLoadGameSettings(const std::string &dir, LibGameSettings &out)
 	out.render = LIB_RENDER_DEFAULT;
 	out.alpha3d = LIB_A3D_DEFAULT;
 	out.timing = LIB_TIMING_DEFAULT;
+	out.skip3d = LIB_SKIP3D_DEFAULT;
 	LibIni ini;
 	if (!ini.load(join(dir, "game.ini").c_str())) return false;
 	out.cpu = parse_cpu(ini.get("cpu"));
 	out.render = parse_render(ini.get("render"));
 	out.alpha3d = parse_alpha3d(ini.get("alpha3d"));
 	out.timing = parse_timing(ini.get("timing"));
+	out.skip3d = parse_skip3d(ini.get("skip3d"));
 	return true;
 }
 
@@ -265,7 +288,8 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 	if (s.render != LIB_RENDER_DEFAULT) ini.set("render", libRenderName(s.render));
 	if (s.alpha3d != LIB_A3D_DEFAULT) ini.set("alpha3d", libAlpha3dName(s.alpha3d));
 	if (s.timing != LIB_TIMING_DEFAULT) ini.set("timing", libTimingName(s.timing));
-	return ini.save(join(dir, "game.ini").c_str(), "DiiS per-game settings (cpu/render/alpha3d/timing only when not the global default)");
+	if (s.skip3d != LIB_SKIP3D_DEFAULT) ini.set("skip3d", skip3d_key(s.skip3d));
+	return ini.save(join(dir, "game.ini").c_str(), "DiiS per-game settings (cpu/render/alpha3d/timing/skip3d only when not the global default)");
 }
 
 bool libSaveGameOverrides(const LibGame &g, const LibGameSettings &s)
@@ -548,10 +572,12 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 	out.game.render = LIB_RENDER_DEFAULT;
 	out.game.alpha3d = LIB_A3D_DEFAULT;
 	out.game.timing = LIB_TIMING_DEFAULT;
+	out.game.skip3d = LIB_SKIP3D_DEFAULT;
 	out.cpu = s_cfg.cpu;
 	out.render = s_cfg.render;
 	out.alpha3d = s_cfg.alpha3d;
 	out.timing = s_cfg.timing;
+	out.skip3d = s_cfg.skip3d;
 	if (!libProbeRom(romPath, out.info)) return false;
 	out.dir = libEnsureGameDir(out.info);
 	if (out.dir.empty()) {
@@ -568,5 +594,6 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 	if (out.game.render != LIB_RENDER_DEFAULT) out.render = out.game.render;
 	if (out.game.alpha3d != LIB_A3D_DEFAULT) out.alpha3d = out.game.alpha3d;
 	if (out.game.timing != LIB_TIMING_DEFAULT) out.timing = out.game.timing;
+	if (out.game.skip3d != LIB_SKIP3D_DEFAULT) out.skip3d = out.game.skip3d;
 	return true;
 }

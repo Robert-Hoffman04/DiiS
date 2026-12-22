@@ -36,4 +36,12 @@ void gxDsEngineAMarkWrite(u32 adr, u32 size);
 void gxDsEngineAMarkVram(u32 lcdcOffset, u32 size);
 void gxDsEngineAInvalidateAll();
 
+// 3D-frame skipping (skip3d.h). At VBlank end: may the next frame show the 3D image the last one
+// did? Only if the last frame was composited on GX with the current 3D frame in it, nothing captured
+// and the screens didn't swap for a few frames (a game that alternates them captures its 3D), and
+// the 3D layer is where it was. gxDsEngineARenderFrame() checks the same again on the finished
+// frame, and releases the held 3D frame (gfx3d_skipRelease) if something changed.
+bool gxDsEngineA3dHoldOk();
+extern u32 g_gxDsCapAge;   // Engine A frames since DISPCAPCNT last armed a capture
+
 #endif // GX_DS_ENGINEA_RENDER_H

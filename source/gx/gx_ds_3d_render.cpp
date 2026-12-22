@@ -5,6 +5,7 @@
 #include "../gfx3d.h"
 #include "../MMU.h"
 #include "../texcache.h"
+#include "../skip3d.h"
 #include "../NDSSystem.h"   // CommonSettings (gxDs3dClipFast)
 #include <stdio.h>
 #include <gccore.h>
@@ -5435,6 +5436,8 @@ void gxDs3dRenderFast()
 	}
 	s_dlSize = 0;
 	s_dlReplayed = false;
+	// (skip3d.h: what drawing a 3D frame costs, next to gfx3d_renderFlushed)
+	Skip3dTimer timer;
 #ifndef DSA_GXGEOM_NOREPLAY
 	if (s_dlDirectKey && gxDs3dDlKeyNow(count)) {   // a repeat after all: record from here on
 		s_dlDirect = false;

@@ -23,6 +23,7 @@
 #include "library/lib_png.h"
 #include "library/lib_ini.h"
 #include "library/library.h"
+#include "skip3d_pace.h"
 
 static int g_failures = 0;
 
@@ -216,6 +217,62 @@ static void rm_rf(const std::string &p)
 
 static bool exists(const std::string &p) { struct stat st; return stat(p.c_str(), &st) == 0; }
 
+// Rewrites `file` without the lines starting with `key`.
+static bool sh_drop_line(const std::string &file, const char *key)
+{
+	std::string out;
+	char b[1024];
+	FILE *f = fopen(file.c_str(), "r");
+	if (!f) return false;
+	while (fgets(b, sizeof(b), f)) if (strncmp(b, key, strlen(key))) out += b;
+	fclose(f);
+	f = fopen(file.c_str(), "w");
+	return f && fwrite(out.data(), 1, out.size(), f) == out.size() && fclose(f) == 0;
+}
+
+// The "running behind" detector (source/skip3d_pace.h) on made-up frame times, us; a DS frame is 16715.
+static void test_pace()
+{
+	const float P = 16715;
+	Skip3dPace p;
+	// Feeds n frames of `full` us, or `full - cost` / `full` alternating while on (60 Hz 3D skipped every
+	// other frame). Returns the number of on/off changes.
+	// The drawing is split as in the emulator: a frame taken at VBlank end is prepared there (1/4 of
+	// `cost`) and drawn at the end of the next display frame.
+	struct F { static int run(Skip3dPace &p, int n, float full, float cost) {
+		int ch = 0;
+		bool held = false;   // the 3D frame this display frame would show was held
+		for (int i = 0; i < n; i++) {
+			const bool was = p.on, hold = p.on && !held;
+			const float us3d = (held ? 0 : cost * 0.75f) + (hold ? 0 : cost * 0.25f);
+			p.frame(full - cost + us3d, us3d, hold ? 0 : 1, held, 16715);
+			ch += p.on != was;
+			held = hold;
+		}
+		return ch;
+	} };
+	p.reset(); CHECK(F::run(p, 3600, 15000, 5000) == 0 && !p.on);          // full speed: never
+	p.reset(); CHECK(F::run(p, 3600, 0.99f * P, 5000) == 0 && !p.on);      // just full speed: never
+	p.reset(); CHECK(F::run(p, 3600, 24000, 7000) == 1 && p.on);           // slow: on, and stays
+	p.reset(); CHECK(F::run(p, 3600, 18000, 8000) == 1 && p.on);           // fast enough once skipping (14 ms), but not without: stays on
+	CHECK(F::run(p, 600, 12000, 5000) == 1 && !p.on);                      // really faster now: off
+	p.reset(); F::run(p, 600, 14000, 5000); p.frame(900000, 0, 0, false, P);  // one 0.9 s load: not slow
+	CHECK(F::run(p, 600, 14000, 5000) == 0 && !p.on);
+	p.reset();                                                             // load swinging every 1 s: on once, no flapping
+	int ch = 0;
+	for (int i = 0; i < 60; i++) ch += F::run(p, 60, i & 1 ? 11000 : 21000, 6000);
+	CHECK(ch == 1);
+	p.reset();                                                             // ... every 5 s: the changes get rarer
+	int early = 0, late = 0;
+	for (int i = 0; i < 60; i++) {
+		const int c = F::run(p, 300, i & 1 ? 11000 : 21000, 6000);
+		if (i < 8) early += c;
+		if (i >= 52) late += c;
+	}
+	CHECK(early <= 8 && late <= 2);
+	printf("pace: swinging load, on/off changes in the first / last 40 s: %d / %d\n", early, late);
+}
+
 static void test_library(const std::string &romDir, const std::string &outDir, const std::vector<Probed> &probed)
 {
 	if (probed.empty()) return;
@@ -235,6 +292,7 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 	CHECK(exists(sd + "/DiiS/config.ini"));
 	CHECK(libConfig().cpu == LIB_CPU_JIT && libConfig().render == LIB_RENDER_GXFAST && libConfig().alpha3d == LIB_A3D_GPU);
 	CHECK(libConfig().timing == LIB_TIMING_EXACT);
+	CHECK(libConfig().skip3d == LIB_SKIP3D_OFF);
 	CHECK(libConfig().folders.size() == 2 && libConfig().folders[0].path == "sd:/ROMS/DS");
 
 	// Point the folder list at the scratch tree, non-recursive first.
@@ -340,6 +398,33 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 		libConfig().timing = LIB_TIMING_EXACT;
 		CHECK(libSaveConfig());
 
+		// 3D at 30 fps when slow: likewise; a config.ini from before it reads as Off.
+		CHECK(L7.skip3d == LIB_SKIP3D_OFF && L7.game.skip3d == LIB_SKIP3D_DEFAULT && !gi3.find("skip3d"));
+		s.skip3d = LIB_SKIP3D_AUTO;
+		CHECK(libSaveGameSettings(L.dir, L.info, rom.c_str(), s));
+		CHECK(gi3.load((L.dir + "game.ini").c_str()) && gi3.get("skip3d") == "Auto");
+		LibLaunch L8;
+		CHECK(libPrepareLaunch(rom.c_str(), L8) && L8.game.skip3d == LIB_SKIP3D_AUTO && L8.skip3d == LIB_SKIP3D_AUTO);
+		s.skip3d = LIB_SKIP3D_DEFAULT;
+		CHECK(libSaveGameSettings(L.dir, L.info, rom.c_str(), s));
+		libConfig().skip3d = LIB_SKIP3D_AUTO;
+		CHECK(libSaveConfig());
+		libInit((sd + "/DiiS").c_str(), saves.c_str());
+		CHECK(libConfig().skip3d == LIB_SKIP3D_AUTO);
+		s.skip3d = LIB_SKIP3D_OFF;   // a game kept off under a global On
+		CHECK(libSaveGameSettings(L.dir, L.info, rom.c_str(), s));
+		LibLaunch L9;
+		CHECK(libPrepareLaunch(rom.c_str(), L9) && L9.game.skip3d == LIB_SKIP3D_OFF && L9.skip3d == LIB_SKIP3D_OFF);
+		s.skip3d = LIB_SKIP3D_DEFAULT;
+		CHECK(libSaveGameSettings(L.dir, L.info, rom.c_str(), s));
+		CHECK(libPrepareLaunch(rom.c_str(), L9) && L9.skip3d == LIB_SKIP3D_AUTO);
+		LibIni ci;
+		CHECK(ci.load((sd + "/DiiS/config.ini").c_str()) && ci.get("skip3d") == "Auto");
+		CHECK(sh_drop_line(sd + "/DiiS/config.ini", "skip3d="));
+		libInit((sd + "/DiiS").c_str(), saves.c_str());
+		CHECK(libConfig().skip3d == LIB_SKIP3D_OFF && libConfig().timing == LIB_TIMING_EXACT);
+		CHECK(libSaveConfig());
+
 		// A renamed title still finds the folder by id prefix.
 		LibRomInfo renamed = ds->info;
 		renamed.lines[0] = "Something Else";
@@ -384,6 +469,7 @@ int main(int argc, char **argv)
 
 	test_crc_and_clean();
 	test_png_roundtrip();
+	test_pace();
 	std::vector<Probed> probed;
 	dump_roms(romDir, outDir, probed);
 	test_library(romDir, outDir, probed);

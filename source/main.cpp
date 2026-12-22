@@ -34,6 +34,7 @@
 #include <sys/param.h>
 #include "MMU.h"
 #include "NDSSystem.h"
+#include "skip3d.h"
 #include "cflash.h"
 #include "sndogc.h"
 #include "ctrlssdl.h"
@@ -90,7 +91,8 @@ struct AutoPlaylistEntry {
 	char rom[256];
 	char state[256];
 	u32  frames;
-	int  relaxed;     // optional 5th field: RT_* mask (relaxed_timing.h), -1 = the build's default
+	int  relaxed;     // optional 5th field: RT_* mask (relaxed_timing.h), -1 (or empty) = the build's default
+	int  skip3d;      // optional 6th field: SKIP3D_* mode (skip3d.h), likewise
 };
 static AutoPlaylistEntry s_autoList[32];
 static int s_autoCount = 0;
@@ -119,6 +121,7 @@ static void autoMkdir(const char *p) {
 
 static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	rtRequest(e.relaxed >= 0 ? (u32)e.relaxed : DIIS_RELAXED);
+	skip3dRequest(e.skip3d >= 0 ? e.skip3d : DIIS_SKIP3D);
 	autoMkdir("sd:/autotest");
 	autoMkdir(DIIS_AUTO_OUTDIR);
 	char dir[256];
@@ -156,7 +159,9 @@ static void autoPlaylistLoad() {
 		e.frames = (u32)atoi(p3);
 		if (e.frames == 0) e.frames = 600;
 		char *p4 = strchr(p3, '|');
-		e.relaxed = p4 ? (int)strtol(p4 + 1, 0, 0) : -1;
+		char *p5 = p4 ? strchr(p4 + 1, '|') : 0;
+		e.relaxed = p4 && p4[1] && p4[1] != '|' ? (int)strtol(p4 + 1, 0, 0) : -1;
+		e.skip3d = p5 && p5[1] ? (int)strtol(p5 + 1, 0, 0) : -1;
 	}
 	fclose(f);
 	autoLogStatus("LOADED %d entries", s_autoCount);
@@ -2047,6 +2052,25 @@ static void harness_poll_host()
 				char _l[64];
 				snprintf(_l, sizeof(_l), "relaxed %s (applies next frame)", _m);
 				harness_send(HARNESS_PKT_LOG, _l, strlen(_l));
+			} else if (!strncmp(_rx, "skip3d", 6)) {
+				// 3D-frame skipping (skip3d.h): "skip3d off|auto|force [frame period us]", applied at
+				// the top of the next NDS_exec(). Echoed as a LOG line.
+				const char *_m = _rx + 6;
+				while (*_m == ' ') _m++;
+				skip3dRequest(!strncmp(_m, "force", 5) ? SKIP3D_FORCE : !strncmp(_m, "auto", 4) ? SKIP3D_AUTO : SKIP3D_OFF);
+#ifdef DIIS_SKIP3D_STATS
+				g_skip3dRedraw = !strncmp(_m, "redraw", 6);   // "force" with the reuse replaced by a redraw
+				if (g_skip3dRedraw) skip3dRequest(SKIP3D_FORCE);
+#endif
+				const char *_q = strchr(_m, ' ');
+#ifdef DIIS_SKIP3D_STATS
+				g_skip3dToggle = _q && !strncmp(_m, "toggle", 6) ? (u32)strtoul(_q, 0, 0) : 0;
+				if (g_skip3dToggle) _q = 0;
+#endif
+				if (_q) skip3dSetPeriod((u32)strtoul(_q, 0, 0));
+				char _l[64];
+				snprintf(_l, sizeof(_l), "skip3d %s (applies next frame)", _m);
+				harness_send(HARNESS_PKT_LOG, _l, strlen(_l));
 #ifdef DIIS_RTDIAG
 			} else if (!strncmp(_rx, "rtdiag", 6)) {
 				rtdCmd(_rx + 6);
@@ -2521,9 +2545,11 @@ void DSExec(){
 
 	if(showfps) ShowFPS();
 
+	skip3dFrameEnd(SkipFrame != 0);
 #if !defined(DIIS_HARNESS) && !defined(DIIS_BENCH) && !defined(DIIS_AUTO_PLAYLIST)
 	frameLimiterTick();
 #endif
+	skip3dFrameStart();
 }
 
 void Pause(){
@@ -2537,8 +2563,8 @@ void Pause(){
 
 #ifdef DIIS_USE_LIBRARY
 // After a ROM is picked: find/create its game folder, move its old saves in,
-// point saves/states/logs at the folder and apply the CPU, render, 3D alpha
-// and timing mode (the game's own override, else the global default from config.ini).
+// point saves/states/logs at the folder and apply the CPU, render, 3D alpha,
+// timing and 3D-skip mode (the game's own override, else the global default from config.ini).
 // Pre-boot (NDS_Init() hasn't run), so they apply at once.
 static void ApplyLibrary(const char *rom)
 {
@@ -2559,6 +2585,9 @@ static void ApplyLibrary(const char *rom)
 #endif
 #ifdef DIIS_RELAXED_UNSET
 	rtRequest(L.timing == LIB_TIMING_RELAXED ? RT_USER_SET : 0);
+#endif
+#ifdef DIIS_SKIP3D_UNSET
+	skip3dRequest(L.skip3d == LIB_SKIP3D_AUTO ? SKIP3D_AUTO : SKIP3D_OFF);
 #endif
 	if (ok) {
 		path.setGameDir(L.dir.c_str());

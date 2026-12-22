@@ -27,6 +27,7 @@
 #include "../GPU.h"
 #include "../MMU.h"
 #if GXDS_CORE == 0
+#include "../skip3d.h"
 #include "../gfx3d.h"    // gfx3d_convertedScreen / g_gfx3dRenderSeq (Engine A's 3D layer input)
 #include "gx_ds_3d_render.h"   // task 13e: GX geometry pass
 #endif
@@ -481,6 +482,12 @@ static bool gxDsBBankMapChanged()
 }
 
 #if GXDS_CORE == 0
+// 3D-frame skipping (gxDsEngineA3dHoldOk): the 3D frame the last composited frame showed, where its
+// layer was (gxDsA3dLayerSig) and on which screen. Invalid after any frame GX didn't composite.
+static struct { bool valid; u32 seq, sig; u8 slot; } s_3dShown;
+static u32 s_3dSwapAge;            // frames since Engine A last changed screens
+u32 g_gxDsCapAge = 0;
+static const u32 k3dHoldAge = 8;   // quiet frames wanted since a capture / a screen swap
 // Task 13: Engine A's 3D-layer input (see "the 3D layer as a composited input texture" below)
 struct GxDsA3dTex {
 	GXTexObj texObj;
@@ -649,6 +656,7 @@ void GXDS_API(InvalidateAll)()
 	s_forceRebakeAll = true;
 	gxDsLzReset();   // task 13j: a reset / savestate load abandons whatever the frame in flight had pending
 #if GXDS_CORE == 0
+	s_3dShown.valid = false; g_gxDsCapAge = s_3dSwapAge = 0;
 	s_3dScanValid = false; s_3d.valid = false; s_3dFx.valid = false; s_3dGxFx.valid = false;   // task 13: reset / savestate load rewrite gfx3d_convertedScreen
 #endif
 }
@@ -6978,8 +6986,50 @@ static bool gxDsBOffFrame()
 	return gxDsBConstFrame(v, s_frameOffset);
 }
 
+#if GXDS_CORE == 0
+// Which lines show the 3D layer, and its scroll on them, as a hash (independent of how the frame
+// splits into bands for other reasons).
+static u32 gxDsA3dLayerSig(int bandCount, const int *bandStarts, const int *bandEnds)
+{
+	u32 h = 2166136261u;
+	int y0 = 0, last = -2;
+	for (int b = 0; b <= bandCount; ++b) {
+		const GxDsBBandRegs *r = b < bandCount ? &GXDS_REGS[b] : NULL;
+		const int k = !r ? -3 : (r->bg3d && (r->bgEnable & 1)) ? (int)r->hofs[0] : -1;
+		if (k == last) continue;
+		if (last != -2) h = (h ^ (u32)last ^ ((u32)y0 << 12) ^ ((u32)bandEnds[b - 1] << 20)) * 16777619u;
+		if (r) y0 = bandStarts[b];
+		last = k;
+	}
+	return h;
+}
+
+bool gxDsEngineA3dHoldOk()
+{
+#ifdef GXDS_FORCE_CPU
+	return false;
+#else
+	GPU *gpu = GXDS_SCREEN.gpu;
+	if (!s_3dShown.valid || !gpu || s_3dShown.seq != g_gfx3dRenderSeq || s_3dShown.slot != (GXDS_SCREEN.offset ? 1 : 0) ||
+	    g_gxDsCapAge < k3dHoldAge || s_3dSwapAge < k3dHoldAge)
+		return false;
+	const _DISPCNT &d = gpu->dispx_st->dispx_DISPCNT.bits;
+	return gpu->dispMode == 1 && d.BG0_3D && d.BG0_Enable && gxRenderModeIsFast();
+#endif
+}
+#endif
+
 static bool gxDsBRenderFrameImpl()
 {
+#if GXDS_CORE == 0
+	const auto shown = s_3dShown;
+	s_3dShown.valid = false;   // set again by a frame that gets to the end
+	static u8 s_lastSlot;
+	const u8 curSlot = GXDS_SCREEN.offset ? 1 : 0;
+	if (curSlot != s_lastSlot) s_3dSwapAge = 0; else if (s_3dSwapAge < 255) ++s_3dSwapAge;
+	s_lastSlot = curSlot;
+	if (g_gxDsCapAge < 255) ++g_gxDsCapAge;
+#endif
 	// Task gpu-overlap: last frame's draws of this engine may still be reading the textures the
 	// bakes below rewrite. Normally long done (a whole emulated frame ago), so this is free.
 	gxFenceWait(s_fenceTok);
@@ -7201,6 +7251,22 @@ static bool gxDsBRenderFrameImpl()
 			}
 		if (GXDS_REGS[b].objEnable) objEnabledAnyBand = true;
 	}
+#if GXDS_CORE == 0
+	// 3D-frame skipping: this frame may show the last one's 3D image only in the same place, and
+	// only on screen. (The CPU lines and the capture unit release the held frame themselves.)
+	const u32 sig3d = any3dBand ? gxDsA3dLayerSig(bandCount, bandStarts, bandEnds) : 0;
+#ifdef DIIS_SKIP3D_STATS
+	const u32 seqReused = g_gfx3dRenderSeq - (g_skip3dRedraw ? 1 : 0);
+#else
+	const u32 seqReused = g_gfx3dRenderSeq;
+#endif
+	if (any3dBand && gfx3d_skipHeld() &&
+	    (capArmed || !gxRenderModeIsFast() || !shown.valid || shown.seq != seqReused || shown.sig != sig3d ||
+	     shown.slot != (GXDS_SCREEN.offset ? 1 : 0))) {
+		gfx3d_skipRelease(SKIP3D_R_LAYOUT);
+		gxFenceWait(s_fenceTok);   // its early texture pass, which this frame takes as already done (gxDsA3dRenderGeomTex)
+	}
+#endif
 	// Task gxfast-engb-ph: OAM is only scanned when some band shows OBJ. GPU.cpp renders no
 	// sprite on a line whose DISPCNT OBJ bit is off, so a frame with OBJ off everywhere
 	// draws none, whatever OAM holds (PH parks a bitmap-OBJ grid there on its BG frames).
@@ -7705,6 +7771,12 @@ static bool gxDsBRenderFrameImpl()
 	s_dsbFr3d = any3dBand;
 #endif
 	(void)anyMb;
+#if GXDS_CORE == 0
+	if (any3dBand && gxRenderModeIsFast()) {
+		s_3dShown.valid = true; s_3dShown.seq = g_gfx3dRenderSeq; s_3dShown.sig = sig3d; s_3dShown.slot = (u8)slot;
+		if (gfx3d_skipHeld()) skip3dShown();
+	}
+#endif
 	return true;
 }
 

@@ -508,6 +508,10 @@ u16 gfx3d_glGetVecRes(u32 index);
 // next3DSkip: the coming gfx3d_VBlankEndSignal will be a skipped 3D frame (frameskip).
 void gfx3d_VBlankSignal(bool next3DSkip);
 void gfx3d_VBlankEndSignal(bool skipFrame);
+// A 3D frame held back in favour of the previous image (skip3d.h): is there one, and draw it after
+// all (why: SKIP3D_R_*; no-op without one). Whatever needs the newest 3D output calls this first.
+bool gfx3d_skipHeld();
+void gfx3d_skipRelease(int why);
 // The software raster of a frame the GX geometry pass can draw is deferred (see
 // gfx3d_VBlankEndSignal). Anything reading gfx3d_convertedScreen directly calls
 // gfx3d_ensureRendered() first; gfx3d_GetLineData*() already do.

@@ -32,6 +32,7 @@
 #include "MMU.h"
 #include "ROMReader.h"
 #include "gfx3d.h"
+#include "skip3d.h"
 #include "utils/decrypt/decrypt.h"
 #include "utils/decrypt/crc.h"
 #include "bios.h"
@@ -2382,6 +2383,7 @@ void NDS_exec(s32 nb)
 	LagFrameFlag=1;
 
 	rtApplyPending();   // relaxed timing flags change only here (relaxed_timing.h)
+	skip3dApplyPending();   // likewise (skip3d.h)
 
 	pzSet(PZ_OTHER);   // perf_zones: anchor the frame; ARM/GPU hooks nest under this
 
