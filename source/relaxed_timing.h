@@ -77,6 +77,9 @@ void rtdDma(int proc, int chan, int what, u32 words);   // what: 0 = copy starte
 void rtdGxPushed(u32 n);                     // the last n FIFO entries were just pushed
 void rtdGxExec(u32 cmd, u32 param);          // one entry executed
 bool rtdGxDrop();                            // mutation: lose this entry
+bool rtdGxStall();                           // mutation: the GE doesn't run yet
+void rtdGxBusy(u32 bits);                    // a GXSTAT read that only the queued busy bits kept waiting
+void rtdGxIrq(int what);                     // GXFIFO IRQ request: 0 = raised, 1 = no-op skipped, 2 = raised by a GXSTAT write
 void rtdGxLevel();                           // FIFO level after a push run
 void rtdGxRan();                             // ... after a pop run
 void rtdIpc(int proc, bool push, u32 val, u32 sizeAfter);

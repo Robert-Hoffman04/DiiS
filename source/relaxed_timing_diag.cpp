@@ -76,6 +76,8 @@ void rtdEvent(int ev, u64 due)
 enum { M_NONE, M_IRQDROP, M_IRQDELAY, M_GXDROP, M_GXSTALL };
 static u32 s_mut, s_mutN, s_mutBit = 0; static int s_mutProc; static u64 s_mutAt; static u32 s_mutFlag;
 
+static void rtdGxPoll();
+
 //--- IRQs
 static u32 s_shadow[2], s_raise[2][32], s_edge[2][32], s_ack[2][32], s_taken[2][32], s_entries[2], s_withdrawn[2];
 static u64 s_since[2], s_prevPoll;
@@ -140,6 +142,7 @@ void rtdIrqPoll(u64 t9, u64 t7, bool hw)
 		else if (s_since[p]) { s_since[p] = 0; s_withdrawn[p]++; }
 	}
 	s_prevPoll = t9 < t7 ? t9 : t7;
+	rtdGxPoll();
 }
 
 //--- scheduler
@@ -161,7 +164,7 @@ void rtdDma(int proc, int chan, int what, u32 words) { s_dma[proc][chan][what]++
 static inline u32 mix(u32 h, u32 v) { return (h ^ v) * 16777619u; }
 #define H0 2166136261u
 static u32 s_pushN, s_pushH = H0, s_execN, s_execH = H0, s_segH = H0, s_segN, s_seg, s_lvl, s_lvlT[4][4], s_dump0, s_dump1;
-static u64 s_gxSince; static u32 s_gxRuns;
+static u64 s_gxSince, s_gxStallTo; static u32 s_gxRuns, s_gxIrq[3], s_gxBusy[2]; static bool s_gxWaitSwap;
 
 static void level()
 {
@@ -185,6 +188,16 @@ bool rtdGxDrop()
 	out("M %u gxfifo entry dropped\n", s_frame);
 	return true;
 }
+bool rtdGxStall()
+{
+	if (s_mut != M_GXSTALL || !gxFIFO.size) return false;
+	if (s_mutN && --s_mutN == 0) { s_gxStallTo = nds_timer + 20000; out("M %u GE delayed\n", s_frame); }
+	if (s_mutN || nds_timer >= s_gxStallTo) return false;
+	NDS_RescheduleGXFIFO(1);
+	return true;
+}
+void rtdGxBusy(u32 bits) { if (bits & 1) s_gxBusy[0]++; if (bits & (1 << 14)) s_gxBusy[1]++; }
+void rtdGxIrq(int what) { s_gxIrq[what]++; }
 void rtdGxExec(u32 cmd, u32 param)
 {
 	s_execH = mix(mix(s_execH, cmd), param); s_execN++;
@@ -200,12 +213,23 @@ void rtdGxRan()
 		s_gxAge.add(l);
 		if (s_bound && l > s_bound) viol("gxlate", l, gxFIFO.size);
 	}
-	s_gxSince = (gxFIFO.size && !isSwapBuffers) ? nds_timer : 0;   // behind a swap: waits for VBlank
+	s_gxSince = (gxFIFO.size && !isSwapBuffers) ? nds_timer : 0;   // behind a swap: rtdIrqPoll() restarts it at the VBlank
 	level();
 	if (gxFIFO.size == 0 && (s_pushN != s_execN || s_pushH != s_execH)) {
 		viol("gxstream", s_pushN, s_execN);
 		s_execN = s_pushN; s_execH = s_pushH;
 	}
+}
+
+// Entries that no GE run ever picks up: rtdGxRan() alone can't see those. The VBlank flush
+// restarts the clock of the entries that waited behind a SWAP_BUFFERS.
+static void rtdGxPoll()
+{
+	if (isSwapBuffers) { s_gxWaitSwap = true; s_gxSince = 0; return; }
+	if (s_gxWaitSwap) { s_gxWaitSwap = false; if (gxFIFO.size && !s_gxSince) s_gxSince = nds_timer; }
+	if (!gxFIFO.size) return;
+	const u32 l = s_gxSince && nds_timer > s_gxSince ? (u32)(nds_timer - s_gxSince) : 0;
+	if (s_bound && l > 2 * s_bound) { viol("gxstuck", l, gxFIFO.size); s_gxSince = nds_timer; }
 }
 
 //--- IPC FIFO (index: sender)
@@ -277,6 +301,7 @@ void rtdFrame()
 	out("A %u calls=%u want=%u short=%u\n", s_frame, s_audCalls, s_audWant, s_audShort);
 	out("X %u push=%u exec=%u seg=%u ipc97=%u/%u ipc79=%u/%u clr=%u/%u entries=%u/%u withdrawn=%u/%u\n", s_frame, s_pushN, s_execN, s_seg,
 	    s_ipcPN[0], s_ipcRN[0], s_ipcPN[1], s_ipcRN[1], s_ipcClr[0], s_ipcClr[1], s_entries[0], s_entries[1], s_withdrawn[0], s_withdrawn[1]);
+	out("Y %u gxirq raised=%u skipped=%u statwrite=%u busy test=%u stack=%u\n", s_frame, s_gxIrq[0], s_gxIrq[1], s_gxIrq[2], s_gxBusy[0], s_gxBusy[1]);
 	if (s_frame % 600 == 0) {
 		for (int p = 0; p < 2; p++)
 			for (int b = 0; b < 32; b++)
@@ -324,7 +349,7 @@ void rtdCmd(const char* a)
 	else if (sscanf(a, "shot %u", &x) == 1) harness_frame_set_every(x);
 	else if (sscanf(a, "dump %u %u", &x, &y) == 2) { s_dump0 = x; s_dump1 = y; }
 	else if (sscanf(a, "mut %15s %u %u %u", w, &x, &y, &z) >= 2) {
-		s_mut = !strcmp(w, "irqdrop") ? M_IRQDROP : !strcmp(w, "irqdelay") ? M_IRQDELAY : !strcmp(w, "gxdrop") ? M_GXDROP : M_NONE;
+		s_mut = !strcmp(w, "irqdrop") ? M_IRQDROP : !strcmp(w, "irqdelay") ? M_IRQDELAY : !strcmp(w, "gxdrop") ? M_GXDROP : !strcmp(w, "gxstall") ? M_GXSTALL : M_NONE;
 		s_mutN = x; s_mutProc = (int)y; s_mutBit = z;
 	}
 }

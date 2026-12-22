@@ -153,6 +153,7 @@ void IPC_FIFOcnt(u8 proc, u16 val)
 // ========================================================= GFX FIFO
 GFX_PIPE	gxPIPE;
 GFX_FIFO	gxFIFO;
+u32		gxFifoPops;
 
 void GFX_PIPEclear()
 {
@@ -166,6 +167,7 @@ void GFX_FIFOclear()
 	gxFIFO.head = 0;
 	gxFIFO.tail = 0;
 	gxFIFO.size = 0;
+	gxFifoPops++;
 }
 
 // The GXFIFO IRQ request. Relaxed timing: when the flag is still set from an earlier request and
@@ -173,7 +175,8 @@ void GFX_FIFOclear()
 static FORCEINLINE void gxfRequestIrq()
 {
 	if ((g_rtFlags & (RT_GEDRAIN | RT_GESYNC)) && (MMU.reg_IF[ARMCPU_ARM9] & (1<<21))
-	    && !(MMU.reg_IME[ARMCPU_ARM9] && (MMU.reg_IE[ARMCPU_ARM9] & (1<<21)))) return;
+	    && !(MMU.reg_IME[ARMCPU_ARM9] && (MMU.reg_IE[ARMCPU_ARM9] & (1<<21)))) { RTD(rtdGxIrq(1);) return; }
+	RTD(rtdGxIrq(0);)
 	setIF(0, (1<<21));
 }
 

@@ -70,6 +70,7 @@ typedef struct
 
 extern GFX_PIPE gxPIPE;
 extern GFX_FIFO gxFIFO;
+extern u32 gxFifoPops;   // changes whenever entries leave gxFIFO (a pop run or a clear)
 extern void GFX_PIPEclear();
 extern void GFX_FIFOclear();
 extern void GFX_FIFOsend(u8 cmd, u32 param);

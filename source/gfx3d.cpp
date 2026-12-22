@@ -3001,6 +3001,7 @@ void gfx3d_execute3D(){
 #ifndef FLUSHMODE_HACK
 	if (isSwapBuffers) return;
 #endif
+	RTD(if (rtdGxStall()) return;)
 
 	//this is a SPEED HACK
 	//fifo is currently emulated more accurately than it probably needs to be.
@@ -3087,6 +3088,7 @@ void gfx3d_execute3D(){
 		} while (--i);
 		gxFIFO.head = head;
 		gxFIFO.size -= n;
+		gxFifoPops++;
 		// Task gedma: the ring position is not observable, so restart at the base once the
 		// FIFO is drained: the next DMA block then refills the same few KB (which are
 		// still in the L1) instead of sweeping the whole 100KB ring.
