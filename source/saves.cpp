@@ -59,6 +59,7 @@
 #include "gba_timers.h"
 #include "gba_apu.h"
 #include "gba_backup.h"
+#include "gba_gpio.h"
 #include "gba_ppu.h"
 
 #include "path.h"
@@ -364,25 +365,28 @@ static void mmu_savestate(EMUFILE* os)
 // module appears here.
 static void gba_modules_savestate(EMUFILE* os)
 {
-	write32le(1, os); // version, in case a module's own sub-format ever needs a coordinated bump
+	write32le(2, os); // version (2: gba_gpio.cpp at the end)
 	gbaDmaSaveState(os);
 	gbaTimersSaveState(os);
 	gbaApuSaveState(os);
 	gbaBackupSaveState(os);
 	gbaPpuSaveState(os);
+	gbaGpioSaveState(os);
 }
 
 static bool gba_modules_loadstate(EMUFILE* is, int size)
 {
 	u32 version;
 	if (!read32le(&version, is)) return false;
-	if (version != 1) return false;
+	if (version != 1 && version != 2) return false;
 
 	if (!gbaDmaLoadState(is, size)) return false;
 	if (!gbaTimersLoadState(is, size)) return false;
 	if (!gbaApuLoadState(is, size)) return false;
 	if (!gbaBackupLoadState(is, size)) return false;
 	if (!gbaPpuLoadState(is, size)) return false;
+	if (version >= 2) return gbaGpioLoadState(is);
+	gbaGpioReset();
 	return true;
 }
 

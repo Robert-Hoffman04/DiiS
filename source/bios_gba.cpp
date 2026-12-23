@@ -60,8 +60,7 @@
 // ----------------------------------------------------------------------
 // Unimplemented-SWI logger. Same shape as bios.cpp's bios_nop() -- logs
 // once per call rather than silently doing nothing, so a game relying on
-// one of these (ArcTan/ArcTan2/BgAffineSet/ObjAffineSet, the Sound driver
-// family, Diff8bitUnFilterVram) shows up in sd:/*.log instead of just
+// one of these (the Sound driver family) shows up in sd:/*.log instead of just
 // misbehaving quietly.
 // ----------------------------------------------------------------------
 static u32 gba_nop()
@@ -181,9 +180,12 @@ static u32 gba_wait4IRQ()
 	return 1;
 }
 
+// Halt ends when IE & IF is non-zero, whatever IME and CPSR.I say (they only decide whether the
+// handler runs), and does not wait at all when it already is.
 static u32 gba_Halt()
 {
-	_MMU_write08<ARMCPU_ARM7>(0x04000301, 0x00); // HALTCNT (no-op today, step 7 gap)
+	if (!cpu->wirq && (T1ReadWord(MMU.GBA_IOREG, 0x200) & T1ReadWord(MMU.GBA_IOREG, 0x202))) return 1;
+	_MMU_write08<ARMCPU_ARM7>(0x04000301, 0x00); // HALTCNT
 	return gba_wait4IRQ();
 }
 
@@ -204,7 +206,7 @@ static u32 gba_IntrWait()
 	// through this codebase's 0x03-bank & 0x7FFF mirroring, step 4).
 	const u32 intrFlagAdr = 0x03007FF8;
 
-	_MMU_write32<ARMCPU_ARM7>(0x04000208, 1); // IME=1 (no-op today, step 7 gap)
+	_MMU_write32<ARMCPU_ARM7>(0x04000208, 1); // IME=1
 
 	u32 intr = _MMU_read32<ARMCPU_ARM7>(intrFlagAdr);
 	u32 intrFlag = (cpu->R[1] & intr);
@@ -213,7 +215,8 @@ static u32 gba_IntrWait()
 	{
 		intr ^= intrFlag;
 		_MMU_write32<ARMCPU_ARM7>(intrFlagAdr, intr);
-		return gba_wait4IRQ();
+		if (cpu->R[0] == 0 && !cpu->wirq) return 1;   // R0 = 0: a flag that was already set will do
+		return gba_wait4IRQ();                        // R0 = 1, first pass: drop it and wait for a new one
 	}
 
 	u32 instructAddr = cpu->instruct_adr;
@@ -265,6 +268,98 @@ static u32 gba_Sqrt()
 {
 	cpu->R[0] = (u32)sqrt((double)(cpu->R[0]));
 	return 1;
+}
+
+// ----------------------------------------------------------------------
+// 0x09 ArcTan / 0x0A ArcTan2. The polynomial, its rounding and the left-over
+// R1 / R3 are the BIOS's own (fixture: tools/gba-refcheck/biosmath.s).
+// ----------------------------------------------------------------------
+static s32 arcTan(s32 tan)
+{
+	static const u16 k[7] = { 0x390, 0x91C, 0xFB6, 0x16AA, 0x2081, 0x3651, 0xA2F9 };
+	const s32 a = -((s32)((u32)tan * (u32)tan) >> 14);
+	s32 b = 0xA9;
+	for (int i = 0; i < 7; i++) b = ((s32)((u32)b * (u32)a) >> 14) + k[i];
+	cpu->R[1] = (u32)a;
+	cpu->R[3] = (u32)b;
+	return (s32)((u32)tan * (u32)b) >> 16;
+}
+
+static u32 gba_ArcTan()
+{
+	cpu->R[0] = (u32)arcTan((s32)cpu->R[0]);
+	return 40;
+}
+
+static u32 gba_ArcTan2()
+{
+	const s32 x = (s32)cpu->R[0], y = (s32)cpu->R[1];
+	s32 r;
+	if (y == 0)      r = x < 0 ? 0x8000 : 0;
+	else if (x == 0) r = y < 0 ? 0xC000 : 0x4000;
+	else if (y > 0 ? (x > 0 ? x >= y : -x >= y) : (x > 0 ? x >= -y : -x > -y))   // |x| is the larger: angle from the x axis
+		r = arcTan((s32)((u32)y << 14) / x) + (x < 0 ? 0x8000 : y < 0 ? 0x10000 : 0);
+	else
+		r = (y < 0 ? 0xC000 : 0x4000) - arcTan((s32)((u32)x << 14) / y);
+	cpu->R[0] = (u32)r;
+	cpu->R[3] = 0x170;   // a BIOS return address
+	return 100;
+}
+
+// ----------------------------------------------------------------------
+// 0x0E BgAffineSet / 0x0F ObjAffineSet
+// ----------------------------------------------------------------------
+
+// sin(2 pi i / 256) in 1.14, truncated towards 0 like the BIOS table.
+static s32 affineSin(u32 i)
+{
+	static s16 t[256];
+	if (!t[64])
+		for (int k = 0; k < 256; k++)
+			t[k] = (s16)((k & 127) ? sin(k * 2.0 * M_PI / 256.0) * 16384.0 : 0.0);
+	return t[i & 0xFF];
+}
+
+static void affineMatrix(s32 sx, s32 sy, u32 angle, s32 m[4])
+{
+	const s32 s = affineSin(angle >> 8), c = affineSin((angle >> 8) + 64);
+	m[0] = (c * sx) >> 14;
+	m[1] = -((s * sx) >> 14);
+	m[2] = (s * sy) >> 14;
+	m[3] = (c * sy) >> 14;
+}
+
+static u32 gba_BgAffineSet()
+{
+	u32 src = cpu->R[0], dst = cpu->R[1];
+	const s32 n = (s32)cpu->R[2];
+	for (s32 i = 0; i < n; i++, src += 20, dst += 16)
+	{
+		s32 m[4];
+		const u32 ox = _MMU_read32<ARMCPU_ARM7>(src), oy = _MMU_read32<ARMCPU_ARM7>(src + 4);
+		const s32 cx = (s16)_MMU_read16<ARMCPU_ARM7>(src + 8), cy = (s16)_MMU_read16<ARMCPU_ARM7>(src + 10);
+		affineMatrix((s16)_MMU_read16<ARMCPU_ARM7>(src + 12), (s16)_MMU_read16<ARMCPU_ARM7>(src + 14),
+		             _MMU_read16<ARMCPU_ARM7>(src + 16), m);
+		for (int k = 0; k < 4; k++) _MMU_write16<ARMCPU_ARM7>(dst + k * 2, (u16)m[k]);
+		_MMU_write32<ARMCPU_ARM7>(dst + 8,  ox - (u32)(m[0] * cx) - (u32)(m[1] * cy));
+		_MMU_write32<ARMCPU_ARM7>(dst + 12, oy - (u32)(m[2] * cx) - (u32)(m[3] * cy));
+	}
+	return n > 0 ? 100 * n : 1;
+}
+
+static u32 gba_ObjAffineSet()
+{
+	u32 src = cpu->R[0], dst = cpu->R[1];
+	const s32 n = (s32)cpu->R[2];
+	const u32 step = cpu->R[3];
+	for (s32 i = 0; i < n; i++, src += 8)
+	{
+		s32 m[4];
+		affineMatrix((s16)_MMU_read16<ARMCPU_ARM7>(src), (s16)_MMU_read16<ARMCPU_ARM7>(src + 2),
+		             _MMU_read16<ARMCPU_ARM7>(src + 4), m);
+		for (int k = 0; k < 4; k++, dst += step) _MMU_write16<ARMCPU_ARM7>(dst, (u16)m[k]);
+	}
+	return n > 0 ? 70 * n : 1;
 }
 
 // ----------------------------------------------------------------------
@@ -975,13 +1070,13 @@ u32 (* ARM7GBA_swi_tab[32])() = {
 	gba_Div,                   // 0x06
 	gba_DivArm,                // 0x07
 	gba_Sqrt,                  // 0x08
-	gba_nop,                   // 0x09 ArcTan (unimplemented -- see file header)
-	gba_nop,                   // 0x0A ArcTan2
+	gba_ArcTan,                // 0x09
+	gba_ArcTan2,               // 0x0A
 	gba_CpuSet,                // 0x0B
 	gba_CpuFastSet,            // 0x0C
 	gba_GetBiosChecksum,       // 0x0D
-	gba_nop,                   // 0x0E BgAffineSet (unimplemented)
-	gba_nop,                   // 0x0F ObjAffineSet (unimplemented)
+	gba_BgAffineSet,           // 0x0E
+	gba_ObjAffineSet,          // 0x0F
 	gba_BitUnPack,             // 0x10
 	gba_LZ77UnCompWram,        // 0x11
 	gba_LZ77UnCompVram,        // 0x12

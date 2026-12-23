@@ -22,6 +22,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <algorithm>
+#include <ogc/system.h>
 #include <math.h>
 #include <malloc.h>
 #include <zlib.h>
@@ -43,6 +44,7 @@
 #include "gba_dma.h"
 #include "gba_irq.h"
 #include "gba_backup.h"
+#include "gba_gpio.h"
 #include "gba_apu.h"
 #include "debug.h"
 #include "Disassembler.h"
@@ -605,6 +607,26 @@ static void NDS_ReleaseRenderers(bool toGBA)
 	}
 }
 
+// The flat GBA ROM buffer (up to 32 MB), as high in the heap as it can go. A DS game played later
+// fills the heap from the bottom, and what it never frees (lazily made render buffers) then stays
+// below this buffer's place: the next GBA game still finds one piece that is large enough. NULL: no room.
+static u8* gbaAllocRom(size_t bytes)
+{
+	const s32 STEP = 2 * 1024 * 1024, KEEP = 8 * 1024 * 1024;   // KEEP: what the other threads can still allocate meanwhile
+	const s32 room = (s32)(SYS_GetArena2Size() + mallinfo().fordblks) - (s32)bytes - KEEP;
+	for (s32 below = room > 0 ? room / STEP * STEP : 0; below >= 0; below -= STEP)
+	{
+		void* volatile filler = below ? malloc(below) : NULL;       // (volatile: or GCC drops the pairs)
+		void* volatile probe = (filler || !below) ? malloc(bytes) : NULL;   // without exceptions a failing new[] would abort
+		const bool ok = probe != NULL;
+		free(probe);
+		u8* p = ok ? new u8[bytes] : NULL;
+		free(filler);
+		if (p) return p;
+	}
+	return NULL;
+}
+
 int NDS_LoadROM(const char *filename, const char *logicalFilename)
 {
 	if (filename == NULL)
@@ -695,7 +717,12 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 			gbaMask |= gbaMask >> 8;
 			gbaMask |= gbaMask >> 16;
 
-			u8* gbaData = new u8[(size_t)gbaMask + 1];
+			u8* gbaData = gbaAllocRom((size_t)gbaMask + 1);
+			if (!gbaData)
+			{
+				printf("GBA ROM: no memory for %u KB\n", (unsigned)((gbaMask + 1) >> 10));
+				return -1;
+			}
 			memset(gbaData, 0, (size_t)gbaMask + 1);   // pad past real file size
 
 			// Raw fopen, bypassing the ROMReader abstraction for this bulk
@@ -745,6 +772,7 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 			// function's own NDS_Reset() call two lines down) would wipe
 			// the player's save.
 			gbaBackupDetect(gbaData, size);
+			gbaGpioDetect(gbaData, size);
 			{
 				char savPath[MAX_PATH];
 				memset(savPath, 0, sizeof(savPath));
@@ -854,6 +882,7 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 
 void NDS_FreeROM(void)
 {
+	gbaBackupClose();
 	if ((u8*)MMU.CART_ROM == (u8*)gameInfo.romdata)
 		gameInfo.romdata = NULL;
 	if (MMU.CART_ROM != MMU.UNUSED_RAM)
@@ -2826,6 +2855,8 @@ void NDS_Reset()
 		gbaKeypadReset();
 		gbaDmaReset();
 		gbaApuReset();
+		gbaBackupReset();
+		gbaGpioReset();
 		gbaIrqInstallTrampoline();
 	}
 	else

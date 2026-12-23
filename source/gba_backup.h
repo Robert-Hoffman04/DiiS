@@ -24,10 +24,10 @@
 
 class EMUFILE;
 
-// GBA cartridge save memory (SRAM/EEPROM). See
+// GBA cartridge save memory (SRAM/EEPROM/Flash). See
 // gba_backup.cpp's file comment for the protocol writeup and sourcing.
 
-enum GbaBackupType { GBA_BACKUP_NONE, GBA_BACKUP_SRAM, GBA_BACKUP_EEPROM };
+enum GbaBackupType { GBA_BACKUP_NONE, GBA_BACKUP_SRAM, GBA_BACKUP_EEPROM, GBA_BACKUP_FLASH };
 
 // Scans the just-loaded ROM image for the GBATEK-documented backup-type ID
 // strings ("EEPROM_Vnnn", "SRAM_Vnnn", "FLASH(512|1M)_Vnnn") that every
@@ -35,10 +35,14 @@ enum GbaBackupType { GBA_BACKUP_NONE, GBA_BACKUP_SRAM, GBA_BACKUP_EEPROM };
 // other GBA emulator uses to pick a save type, since nothing in the ROM
 // header itself declares it. Sets the type gbaEepromAddrHit()/gbaDecodeAddr's
 // callers (MMU.cpp, gba_dma.cpp) consult to route 0x0E000000/0x0D000000
-// accesses. Flash carts are detected only so they're not silently
-// misrouted as plain SRAM -- real chip emulation for them isn't
-// implemented yet (see the .cpp file comment).
+// accesses.
 void gbaBackupDetect(const u8* rom, u32 romSize);
+
+// The Flash chip's command state after a power-on (NDS_Reset()); the contents stay.
+void gbaBackupReset();
+
+// The cart is unloaded (NDS_FreeROM()): writes pending changes at once, frees the Flash buffer.
+void gbaBackupClose();
 
 GbaBackupType gbaBackupType();
 
@@ -52,10 +56,12 @@ void gbaBackupLoadFile(const char* path);
 // Writes the backup buffer to `path` (remembered from gbaBackupLoadFile)
 // if anything has changed since the last flush. Cheap to call
 // unconditionally every frame (checks a dirty flag first before doing any
-// I/O) -- gbaExecFrame() does exactly that.
+// I/O) -- gbaExecFrame() does exactly that. Flash (up to 128 KB) waits for
+// 20 frames without a change first.
 void gbaBackupFlushIfDirty();
 
-// --- SRAM: flat byte-addressable 32 KB window at 0x0E000000/0x0E010000+ -
+// --- SRAM: flat byte-addressable 32 KB window at 0x0E000000/0x0E010000+,
+// or the Flash chip's 64 KB one -------------------------------------------
 u8   gbaSramRead8(u32 offset);
 void gbaSramWrite8(u32 offset, u8 val);
 

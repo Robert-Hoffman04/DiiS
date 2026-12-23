@@ -24,17 +24,9 @@
 
 class EMUFILE;
 
-// GBA APU. DirectSound (FIFO A/B, SOUNDCNT_H's DMA Sound
-// A/B) is fully wired -- the two DMA-fed 8-bit PCM channels almost every
-// commercial GBA game actually uses for music/SFX (a tracker-style engine
-// bitstreams pre-mixed audio through these; the four legacy PSG channels
-// below are typically only used for a handful of simple effects, if at
-// all). The four legacy tone/wave/noise channels (SOUND1..4CNT_*) are
-// register-storage only -- writes are accepted and read back correctly so
-// game code that pokes them doesn't misbehave or hang waiting on a status
-// bit, but they produce no sound. This is a documented gap, not a silent
-// wrong-behavior approximation (same spirit as gba_dma.h's Special-timing
-// note).
+// GBA APU: DirectSound (FIFO A/B, SOUNDCNT_H's DMA Sound A/B), the two
+// DMA-fed 8-bit PCM channels, and the four PSG channels (square with sweep,
+// square, wave, noise: SOUND1..4CNT, wave RAM) through SOUNDCNT_L/H/X.
 //
 // Output timing: each DirectSound channel's current sample only changes
 // when its selected timer overflows (gbaApuOnTimerOverflow, called from
@@ -73,7 +65,8 @@ void gbaApuOutput(s16* buf, u32 numSamples);
 void gbaApuMixAudio(s16* buf, u32 numSamples);
 
 // GBA savestate support: the DirectSound FIFO A/B
-// circular-buffer contents/head/count and the last-latched output sample
+// circular-buffer contents/head/count, the last-latched output sample and
+// the PSG channels' counters
 // -- all private module state with no register backing (SOUNDCNT_H etc.
 // are plain register storage already covered by the GBA_IOREG memory
 // chunk).

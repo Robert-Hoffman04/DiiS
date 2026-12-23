@@ -21,7 +21,7 @@
 // directly from GBATEK's "GBA Cart Backup" pages (ID-string detection,
 // EEPROM bit-serial command framing, the 6-bit/14-bit address-size ->
 // chip-size correspondence) -- not a port of any existing emulator's
-// backup-memory core. Two device classes implemented this pass:
+// backup-memory core. Three device classes:
 //
 //   SRAM  (0x0E000000, 32 KB flat) -- trivial: no protocol, just a byte-
 //   addressable buffer. Covers every "SRAM_Vnnn"-stamped commercial cart.
@@ -32,12 +32,11 @@
 //   `strings` against the real dump), and its save screen was the first
 //   concrete "can't save" report against this port.
 //
-// Flash carts ("FLASH_Vnnn"/"FLASH512_Vnnn"/"FLASH1M_Vnnn") are detected
-// (so they're never misrouted through the SRAM flat-buffer path, which
-// would silently accept writes a real Flash chip would reject without the
-// unlock-command sequence) but not backed by real chip emulation yet --
-// left as an explicit gap rather than modeled
-// incorrectly.
+//   Flash (0x0E000000, 8-bit bus) -- "FLASH_Vnnn"/"FLASH512_Vnnn" 64 KB,
+//   "FLASH1M_Vnnn" 128 KB in two 64 KB banks. Commands are byte writes
+//   framed by the unlock pair [5555]=AA, [2AAA]=55 (flashWrite8()). Games
+//   read the chip ID at boot and may refuse to start without one: Pokemon
+//   Ruby drops its main callback and shows white for ever.
 //
 // EEPROM protocol framing -- why this is done per-DMA-transfer rather than
 // per-16-bit-access:
@@ -89,6 +88,16 @@ static GbaBackupType s_type = GBA_BACKUP_NONE;
 static u8 s_eeprom[8192];
 static u8 s_sram[0x8000];
 
+// Flash: 64 or 128 KB, allocated only while such a cart is loaded.
+static u8* s_flash = NULL;
+static u32 s_flashSize = 0;
+static u32 s_flashBank = 0;          // offset of the 64 KB bank in the window
+static u8  s_flashStep = 0;          // unlock progress: 0 none, 1 after AA, 2 after AA 55
+static u8  s_flashCmd = 0;           // command waiting for its second half: 80 erase, A0 program, B0 bank
+static bool s_flashId = false;       // chip ID mapped at 0 / 1
+static int s_flushDelay = 0;         // frames until a changed Flash is written to the SD card
+static const int FLASH_FLUSH_FRAMES = 20;
+
 static bool s_dirty = false;
 static char s_savePath[512];
 static bool s_haveSavePath = false;
@@ -100,6 +109,9 @@ void gbaBackupDetect(const u8* rom, u32 romSize)
 {
 	s_type = GBA_BACKUP_NONE;
 	s_eepromHavePending = false;
+	delete[] s_flash;
+	s_flash = NULL;
+	s_flashSize = 0;
 
 	// Manual substring search (not strstr/memmem): `rom` is a raw binary
 	// buffer, not a NUL-terminated string, and newlib on this toolchain
@@ -107,10 +119,9 @@ void gbaBackupDetect(const u8* rom, u32 romSize)
 	struct { const char* id; GbaBackupType type; } table[] = {
 		{ "EEPROM_V",    GBA_BACKUP_EEPROM },
 		{ "SRAM_V",      GBA_BACKUP_SRAM   },
-		// Detected only to avoid misrouting as SRAM -- see file comment.
-		{ "FLASH1M_V",   GBA_BACKUP_NONE   },
-		{ "FLASH512_V",  GBA_BACKUP_NONE   },
-		{ "FLASH_V",     GBA_BACKUP_NONE   },
+		{ "FLASH1M_V",   GBA_BACKUP_FLASH  },
+		{ "FLASH512_V",  GBA_BACKUP_FLASH  },
+		{ "FLASH_V",     GBA_BACKUP_FLASH  },
 	};
 
 	for (size_t t = 0; t < sizeof(table) / sizeof(table[0]); t++)
@@ -122,6 +133,7 @@ void gbaBackupDetect(const u8* rom, u32 romSize)
 			if (memcmp(rom + i, table[t].id, idLen) == 0)
 			{
 				s_type = table[t].type;
+				if (s_type == GBA_BACKUP_FLASH) s_flashSize = (t == 2) ? 0x20000 : 0x10000;
 				goto found;
 			}
 		}
@@ -129,7 +141,31 @@ void gbaBackupDetect(const u8* rom, u32 romSize)
 found:
 	memset(s_eeprom, 0xFF, sizeof(s_eeprom));   // erased EEPROM reads as all-1 on real hardware
 	memset(s_sram, 0xFF, sizeof(s_sram));       // erased SRAM/Flash conventionally reads as all-1 too
+	if (s_flashSize)
+	{
+		s_flash = new u8[s_flashSize];
+		memset(s_flash, 0xFF, s_flashSize);
+	}
+	gbaBackupReset();
 	s_dirty = false;
+}
+
+void gbaBackupReset()
+{
+	s_flashBank = 0;
+	s_flashStep = s_flashCmd = 0;
+	s_flashId = false;
+}
+
+void gbaBackupClose()
+{
+	s_flushDelay = 0;
+	gbaBackupFlushIfDirty();
+	s_type = GBA_BACKUP_NONE;
+	s_haveSavePath = false;
+	delete[] s_flash;
+	s_flash = NULL;
+	s_flashSize = 0;
 }
 
 GbaBackupType gbaBackupType() { return s_type; }
@@ -150,6 +186,8 @@ void gbaBackupLoadFile(const char* path)
 		fread(s_sram, 1, sizeof(s_sram), f);
 	else if (s_type == GBA_BACKUP_EEPROM)
 		fread(s_eeprom, 1, sizeof(s_eeprom), f);
+	else if (s_type == GBA_BACKUP_FLASH)
+		fread(s_flash, 1, s_flashSize, f);
 
 	fclose(f);
 	s_dirty = false;
@@ -158,6 +196,7 @@ void gbaBackupLoadFile(const char* path)
 void gbaBackupFlushIfDirty()
 {
 	if (!s_dirty || !s_haveSavePath) return;
+	if (s_type == GBA_BACKUP_FLASH && s_flushDelay > 0) { s_flushDelay--; return; }   // a save is many sectors over many frames: write the file once
 
 	FILE* f = fopen(s_savePath, "wb");
 	if (!f) return;
@@ -166,18 +205,75 @@ void gbaBackupFlushIfDirty()
 		fwrite(s_sram, 1, sizeof(s_sram), f);
 	else if (s_type == GBA_BACKUP_EEPROM)
 		fwrite(s_eeprom, 1, sizeof(s_eeprom), f);
+	else if (s_type == GBA_BACKUP_FLASH)
+		fwrite(s_flash, 1, s_flashSize, f);
 
 	fclose(f);
 	s_dirty = false;
 }
 
+// Flash chip IDs (manufacturer, device), one the game's library knows for each size:
+// Sanyo LE26FV10N1TS (128 KB), Panasonic MN63F805MNP (64 KB).
+static u8 flashRead8(u32 offset)
+{
+	if (s_flashId && offset < 2)
+	{
+		static const u8 id[2][2] = { { 0x32, 0x1B }, { 0x62, 0x13 } };
+		return id[s_flashSize > 0x10000][offset];
+	}
+	return s_flash[s_flashBank + offset];
+}
+
+static void flashChanged() { s_dirty = true; s_flushDelay = FLASH_FLUSH_FRAMES; }
+
+static void flashWrite8(u32 offset, u8 val)
+{
+	if (s_flashStep == 0 && s_flashCmd == 0xA0)
+	{
+		u8& b = s_flash[s_flashBank + offset];
+		s_flashCmd = 0;
+		if (b & ~val) { b &= val; flashChanged(); }   // programming only clears bits; an erase sets them
+		return;
+	}
+	if (s_flashStep == 0 && s_flashCmd == 0xB0)
+	{
+		s_flashCmd = 0;
+		if (offset == 0) s_flashBank = ((u32)(val & 1) << 16) & (s_flashSize - 1);
+		return;
+	}
+	if (s_flashStep == 2)
+	{
+		const bool erase = s_flashCmd == 0x80;
+		s_flashStep = 0;
+		s_flashCmd = 0;
+		if (erase && val == 0x30)
+		{
+			memset(s_flash + s_flashBank + (offset & 0xF000), 0xFF, 0x1000);
+			flashChanged();
+		}
+		else if (offset == 0x5555)
+		{
+			if (erase && val == 0x10) { memset(s_flash, 0xFF, s_flashSize); flashChanged(); }
+			else if (val == 0x90) s_flashId = true;
+			else if (val == 0xF0) s_flashId = false;
+			else if (val == 0x80 || val == 0xA0 || (val == 0xB0 && s_flashSize > 0x10000)) s_flashCmd = val;
+		}
+		return;
+	}
+	if (s_flashStep == 1 && offset == 0x2AAA && val == 0x55) { s_flashStep = 2; return; }
+	s_flashStep = (offset == 0x5555 && val == 0xAA) ? 1 : 0;
+	if (val == 0xF0) { s_flashId = false; s_flashCmd = 0; }   // reset, without the unlock pair
+}
+
 u8 gbaSramRead8(u32 offset)
 {
+	if (s_type == GBA_BACKUP_FLASH) return flashRead8(offset & 0xFFFF);
 	return s_sram[offset & 0x7FFF];
 }
 
 void gbaSramWrite8(u32 offset, u8 val)
 {
+	if (s_type == GBA_BACKUP_FLASH) { flashWrite8(offset & 0xFFFF, val); return; }
 	offset &= 0x7FFF;
 	if (s_sram[offset] == val) return;
 	s_sram[offset] = val;
@@ -279,23 +375,35 @@ void gbaEepromCommandRead(u16* outBits, u32 count)
 // for why s_sram/s_eeprom's contents are deliberately excluded.
 void gbaBackupSaveState(EMUFILE* os)
 {
-	write32le(1, os); // version
+	write32le(2, os); // version (2: Flash command state)
 	write32le((u32)s_type, os);
 	write32le(s_eepromPendingAddr, os);
 	write8le(s_eepromHavePending ? 1 : 0, os);
 	write8le(s_dirty ? 1 : 0, os);
+	write8le((u8)(s_flashBank >> 16), os);
+	write8le(s_flashStep, os);
+	write8le(s_flashCmd, os);
+	write8le(s_flashId ? 1 : 0, os);
 }
 
 bool gbaBackupLoadState(EMUFILE* is, int size)
 {
 	u32 version;
 	if (!read32le(&version, is)) return false;
-	if (version != 1) return false;
+	if (version != 1 && version != 2) return false;
 
 	u32 v; u8 b;
-	if (!read32le(&v, is)) return false; s_type = (GbaBackupType)v;
+	if (!read32le(&v, is)) return false;   // the type: the loaded ROM's own stands (states from before Flash support say NONE)
 	if (!read32le(&s_eepromPendingAddr, is)) return false;
 	if (!read8le(&b, is)) return false; s_eepromHavePending = b != 0;
 	if (!read8le(&b, is)) return false; s_dirty = b != 0;
+	gbaBackupReset();
+	if (version == 2)
+	{
+		if (!read8le(&b, is)) return false; s_flashBank = ((u32)(b & 1) << 16) & (s_flashSize ? s_flashSize - 1 : 0);
+		if (!read8le(&s_flashStep, is)) return false;
+		if (!read8le(&s_flashCmd, is)) return false;
+		if (!read8le(&b, is)) return false; s_flashId = b != 0;
+	}
 	return true;
 }

@@ -88,6 +88,8 @@ void gbaRequestIrq(u16 bits)
 	u16 ie = io16(IO_IE);
 	u16 ime = io16(IO_IME);
 	u16 serviced = ie & ifr;
+	// Halt ends on IE & IF alone: IME, CPSR.I and what the ISR does play no part.
+	if (serviced) NDS_ARM7.waitIRQ = FALSE;
 	if (serviced && (ime & 1))
 	{
 		// Once a real handler is installed, gbaIrqDispatchIfPending() will
@@ -109,10 +111,6 @@ void gbaRequestIrq(u16 bits)
 			u32 flags = T1ReadLong(MMU.GBA_IWRAM, 0x7FF8);
 			T1WriteLong(MMU.GBA_IWRAM, 0x7FF8, flags | serviced);
 		}
-		// Real hardware: Halt/Stop unconditionally wake on any serviced,
-		// enabled interrupt regardless of what the ISR does -- this part
-		// is not the flags-word shortcut, keep it unconditional.
-		NDS_ARM7.waitIRQ = FALSE;
 		if (!NDS_ARM7.CPSR.bits.I) NDS_Reschedule();   // raised by a CPU store (immediate DMA): deliver it now
 	}
 }

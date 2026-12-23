@@ -40,6 +40,8 @@
 #include <string.h>
 #include "saves.h"
 
+time_t rtcHostTime() { time_t tm; RTC_HOST_TIME(tm); return tm; }
+
 typedef struct
 {
 	// RTC registers

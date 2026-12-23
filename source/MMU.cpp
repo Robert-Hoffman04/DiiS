@@ -37,6 +37,7 @@
 #include "gba_io.h"
 #include "gx/gx_frameplan.h"
 #include "gba_backup.h"
+#include "gba_gpio.h"
 #include "render3D.h"
 #include "gfx3d.h"
 #include "rtc.h"
@@ -4889,12 +4890,12 @@ static GBADecodedAddr gbaDecodeAddr(u32 addr)
 			// matching its existing verbatim-copy unit-test methodology.
 			return GBADecodedAddr{ GBA_REGION_CART_ROM, addr & 0x01FFFFFF };
 		case 0x0E: case 0x0F:
-			// SRAM: 32 KB physical (real hardware also only decodes 8 bits
+			// SRAM: 32 KB physical, Flash: a 64 KB window (gba_backup.cpp) (real hardware also only decodes 8 bits
 			// per bus cycle here -- an 8-bit-wide chip -- so a 16/32-bit
 			// CPU access is off-spec; this pass still services one at the
 			// flat byte offset rather than rejecting it, a documented
 			// simplification, not modeled hardware behavior).
-			return GBADecodedAddr{ GBA_REGION_SRAM, addr & 0x00007FFF };
+			return GBADecodedAddr{ GBA_REGION_SRAM, addr & 0x0000FFFF };
 		default:
 			return GBADecodedAddr{ GBA_REGION_UNMAPPED, 0 };
 	}
@@ -5080,7 +5081,7 @@ void FASTCALL _MMU_ARM7GBA_write16(u32 adr, u16 val)
 	if (gbaEepromRegionHit(d, adr)) return;   // see gbaEepromRegionHit's comment
 	if (d.region == GBA_REGION_SRAM) { gbaSramWrite8(d.offset, val); return; }
 	u8* buf = gbaWritableBuffer(d.region);
-	if (!buf) return;
+	if (!buf) { if (d.region == GBA_REGION_CART_ROM) gbaGpioWrite16(d.offset, val); return; }
 	gxLazyGbaData(d.region);
 	T1WriteWord_guaranteedAligned(buf, d.offset, val);
 	gxMarkGbaDirty(d.region, d.offset, 2);
@@ -5095,7 +5096,11 @@ void FASTCALL _MMU_ARM7GBA_write32(u32 adr, u32 val)
 	if (gbaEepromRegionHit(d, adr)) return;
 	if (d.region == GBA_REGION_SRAM) { gbaSramWrite8(d.offset, (u8)val); return; }
 	u8* buf = gbaWritableBuffer(d.region);
-	if (!buf) return;
+	if (!buf)
+	{
+		if (d.region == GBA_REGION_CART_ROM) { gbaGpioWrite16(d.offset, (u16)val); gbaGpioWrite16(d.offset + 2, (u16)(val >> 16)); }
+		return;
+	}
 	gxLazyGbaData(d.region);
 	T1WriteLong_guaranteedAligned(buf, d.offset, val);
 	gxMarkGbaDirty(d.region, d.offset, 4);

@@ -23,9 +23,11 @@
 #ifndef _RTC_H_
 #define _RTC_H_
 #include <stdlib.h>
+#include <time.h>
 #include "types.h"
 
 extern	void rtcInit();
+extern	time_t rtcHostTime();   // the clock both RTCs show (fixed with -DDIIS_DETERMINISTIC_RTC)
 extern	u16 rtcRead();
 extern	void rtcWrite(u16 val);
 #endif
