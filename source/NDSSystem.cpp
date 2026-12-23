@@ -1453,10 +1453,11 @@ struct Sequencer
 	bool nds_vblankEnded;
 	bool reschedule;
 	// Scan cache for everything except dispcnt (which is always enabled and fires every ~1000
-	// cycles): othersNext is the earliest trigger time among the divider, sqrt, gxfifo, DMA and
-	// timer items as of the last findNext(). It stays a valid lower bound until something that
-	// creates or moves an item's event earlier runs, and every such path goes through
-	// NDS_RescheduleEvents() / NDS_RescheduleGXFIFO/Timers/DMA(), which set eventsDirty. Most
+	// cycles) and gxfifo (nsmb-slow: tested on its own; a game that feeds the GXFIFO with CPU stores
+	// moves it thousands of times a frame): othersNext is the earliest trigger time among the
+	// divider, sqrt, DMA and timer items as of the last findNext(). It stays a valid lower bound until
+	// something that creates or moves an item's event earlier runs, and every such path goes through
+	// NDS_RescheduleEvents() / NDS_RescheduleTimers/DMA(), which set eventsDirty. Most
 	// NDS_Reschedule() requests (IRQ flag/mask writes, CPSR writes, setIF) don't touch events
 	// and used to cost two full 20-item scans each.
 	bool eventsDirty;
@@ -1478,7 +1479,9 @@ struct Sequencer
 	void init();
 
 	void execHardware();
+	void execDmaTimers();
 	u64 findNext();
+	u64 scanOthers();
 
 	void save(EMUFILE* os)
 	{
@@ -1528,7 +1531,6 @@ void NDS_RescheduleEvents()
 
 void NDS_RescheduleGXFIFO(u32 cost)
 {
-	sequencer.eventsDirty = true;
 	if(!sequencer.gxfifo.enabled) {
 		MMU.gfx3dCycles = nds_timer;
 		sequencer.gxfifo.enabled = true;
@@ -1927,14 +1929,20 @@ u64 Sequencer::findNext()
 {
 	//this one is always enabled so dont bother to check it
 	u64 next = dispcnt.next();
+	if(gxfifo.enabled) next = _fast_min(next,gxfifo.next());
 
-	if(!eventsDirty) return _fast_min(next,othersNext);
-	eventsDirty = false;
+	if(eventsDirty) { eventsDirty = false; othersNext = scanOthers(); }
+#ifdef DIIS_SCHED_VERIFY   // check build: the cached value is what a full scan gives
+	else if(othersNext != scanOthers()) { static u32 n; if(++n <= 20) harness_profile_emitf("schedverify STALE %u", (unsigned)n); }
+#endif
+	return _fast_min(next,othersNext);
+}
 
+u64 Sequencer::scanOthers()
+{
 	u64 n = kNever;
 	if(divider.isEnabled()) n = _fast_min(n,divider.next());
 	if(sqrtunit.isEnabled()) n = _fast_min(n,sqrtunit.next());
-	if(gxfifo.enabled) n = _fast_min(n,gxfifo.next());
 
 #ifdef EXPERIMENTAL_WIFI_COMM
 	n = _fast_min(n,wifi.next());
@@ -1949,8 +1957,7 @@ u64 Sequencer::findNext()
 	test(1,0); test(1,1); test(1,2); test(1,3);
 #undef test
 
-	othersNext = n;
-	return _fast_min(next,n);
+	return n;
 }
 
 void Sequencer::execHardware()
@@ -1976,8 +1983,18 @@ void Sequencer::execHardware()
 		}
 	}
 
-	// Nothing but dispcnt can be due, and nothing has changed since findNext() (see othersNext).
-	if(!eventsDirty && nds_timer < othersNext) return;
+	// Nothing but dispcnt and gxfifo can be due, and nothing has changed since findNext() (see
+	// othersNext). A GE run that triggers a DMA sets eventsDirty; it starts in this same pass.
+	if(!eventsDirty && nds_timer < othersNext)
+	{
+		if(gxfifo.isTriggered())
+		{
+			RTD(rtdEvent(RTD_EV_GXFIFO, gxfifo.next());)
+			gxfifo.exec();
+			if(eventsDirty) execDmaTimers();
+		}
+		return;
+	}
 	eventsDirty = true;   // an item's exec() moves its own (or another item's) event: rescan in findNext()
 
 #ifdef EXPERIMENTAL_WIFI_COMM
@@ -1996,8 +2013,11 @@ void Sequencer::execHardware()
 	if(divider.isTriggered()) divider.exec();
 	if(sqrtunit.isTriggered()) sqrtunit.exec();
 	if(gxfifo.isTriggered()) gxfifo.exec();
+	execDmaTimers();
+}
 
-
+void Sequencer::execDmaTimers()
+{
 #define test(X,Y) if(dma_##X##_##Y .isTriggered()) { RTD(rtdEvent(RTD_EV_DMA0+X*4+Y, dma_##X##_##Y .next());) dma_##X##_##Y .exec(); }
 	test(0,0); test(0,1); test(0,2); test(0,3);
 	test(1,0); test(1,1); test(1,2); test(1,3);

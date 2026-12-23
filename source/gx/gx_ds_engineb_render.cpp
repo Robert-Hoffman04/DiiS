@@ -122,8 +122,12 @@ void gxDsLazyIoWriteSlow(u32 adr, u32 size)
 				const bool seg = (off < 0x10 || off >= 0x50);
 #endif
 				const u32 reload = latch ? (1u << (((off >> 2) & 1) + (off >= 0x38 ? 2 : 0))) : 0u;
-				const bool scroll = off >= 0x10 && off < 0x20;
-				if (seg && ((adr & 0x1000u) ? gxDsEngineBLazySegWrite(reload, scroll) : gxDsEngineALazySegWrite(reload, scroll)))
+#ifndef DSLZ_MUTATE_SCROLLONLY   // mutation / A-B: affine writes take full segments (4 a frame), as before
+				const bool compact = off >= 0x10 && off < 0x40;
+#else
+				const bool compact = off >= 0x10 && off < 0x20;
+#endif
+				if (seg && ((adr & 0x1000u) ? gxDsEngineBLazySegWrite(reload, compact) : gxDsEngineALazySegWrite(reload, compact)))
 					return;
 			} else if (off < 4) {
 				// Task 2d-bails-3: DISPCNT, a segment too (with GPU_setVideoProp's derived state).

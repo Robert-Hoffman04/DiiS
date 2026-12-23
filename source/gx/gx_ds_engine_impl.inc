@@ -413,18 +413,20 @@ struct GxDsLzRegSeg {
 enum { kLzMaxRegSegs = 4 };
 static GxDsLzRegSeg s_lzSeg[kLzMaxRegSegs];
 static int s_lzSegN = 0;
-// Task kn-perf: a write that only touches the scroll registers (0x10-0x1F; DeSmuME derives nothing
-// from them) is saved as a compact entry instead: its line, reloads and the 16 scroll bytes. Its
-// full state is that of the next full segment (or the flush-time state) with those scroll bytes,
-// since only scroll bytes change between the two (a non-scroll write merged into a compact entry's
-// line converts it to a full segment first). NSMB rewrites BG1HOFS every line (HDMA), which used to
-// hit the 4-segment cap and render all 192 Engine A lines on the CPU although GX handles the frame.
+// Task kn-perf / nsmb-slow: a write that only touches the scroll and affine registers (0x10-0x3F; DeSmuME
+// derives nothing from them but affineInfo[]) is saved as a compact entry instead: its line, reloads,
+// those 48 bytes and affineInfo[]. Its full state is that of the next full segment (or the flush-time
+// state) with those values, since only they change between the two (any other write merged into a compact
+// entry's line converts it to a full segment first). NSMB rewrites BG1HOFS every line (HDMA), its end-of-level
+// scene the whole BG3 matrix and reference point, which used to hit the 4-segment cap and render all
+// 192 Engine A lines on the CPU although GX handles the frame.
 // s_lzEnt lists every segment in line order; full = index into s_lzSeg, or -1 for a compact one.
 struct GxDsLzSegEnt {
 	s16 line;
 	s8 full;
 	u8 reload;
-	u8 scr[16];                        // IO 0x10-0x1F (compact entries)
+	u8 geo[0x30];                      // IO 0x10-0x3F (compact entries)
+	u32 affInfo[2][2];                 // GPU::affineInfo (compact entries)
 };
 enum { kLzMaxSegEnts = 192 };
 static GxDsLzSegEnt s_lzEnt[kLzMaxSegEnts];
@@ -1609,6 +1611,25 @@ static void gxDsLzSegApply(const GxDsLzRegSeg *sg, u32 latch)
 	gpu->blendTable = sg->table;
 }
 
+// Task kn-perf / nsmb-slow: a compact entry's own registers, over the full state it borrowed (`latch` as above).
+static void gxDsLzEntApply(const GxDsLzSegEnt *e, u32 latch)
+{
+	GPU *gpu = GXDS_SCREEN.gpu;
+	u8 *io = MMU.ARM9_REG + GXDS_CORE * 0x1000;
+	memcpy(io + 0x10, e->geo, 0x28 - 0x10);                        // scroll, BG2PA-PD
+	memcpy(io + 0x30, e->geo + (0x30 - 0x10), 8);                  // BG3PA-PD
+#ifndef DSLZ_MUTATE_AFFENT   // mutation: compact entries keep the borrowed (later) reference points (lz_c38 must then differ)
+	for (int k = 0; k < 4; ++k)                                    // BG2X, BG2Y, BG3X, BG3Y
+		if (latch & (1u << k)) {
+			const u32 o = (k < 2 ? 0x28 : 0x38) + (k & 1) * 4;
+			memcpy(io + o, e->geo + (o - 0x10), 4);
+		}
+	for (int w = 0; w < 2; ++w) { gpu->affineInfo[w].x = e->affInfo[w][0]; gpu->affineInfo[w].y = e->affInfo[w][1]; }
+#else
+	(void)gpu; (void)latch;
+#endif
+}
+
 // Task midframewrite: this engine's 1 KB half of the palette (r = 0) / OAM (r = 1).
 static inline u8 *gxDsLzSnapBase(int r)
 {
@@ -1818,21 +1839,20 @@ static void gxDsLzFlush(int why)
 			const GxDsLzRegSeg *src[kLzMaxSegEnts];
 			for (int k = s_lzEntN - 1; k >= 0; --k)
 				src[k] = s_lzEnt[k].full >= 0 ? &s_lzSeg[s_lzEnt[k].full] : (k + 1 < s_lzEntN ? src[k + 1] : &now);
-			u8 *io = MMU.ARM9_REG + GXDS_CORE * 0x1000;
 			int si = 0, applied = -1;
 			while (s_lzRendered < s_lzSeen) {
 				while (si < s_lzEntN && s_lzRendered >= s_lzEnt[si].line) ++si;
 				if (si != applied) {
 #ifndef DSB_MUTATE_LZSEG   // mutation: render every pending line with the current (frame-later) state
 					const GxDsLzRegSeg *sg = si < s_lzEntN ? src[si] : &now;
-					const u32 rl = si < s_lzEntN ? s_lzEnt[si].reload : now.reload;
 #ifdef DSB_MUTATE_LZAFF
-					gxDsLzSegApply(sg, applied < 0 ? 0xFu : 0u);
+					const u32 rl = applied < 0 ? 0xFu : 0u;
 #else
-					gxDsLzSegApply(sg, applied < 0 ? 0xFu : rl);
+					const u32 rl = applied < 0 ? 0xFu : si < s_lzEntN ? s_lzEnt[si].reload : now.reload;
 #endif
-#ifndef DSLZ_MUTATE_SCRSEG   // mutation: compact entries keep the borrowed (later) scroll bytes
-					if (si < s_lzEntN && s_lzEnt[si].full < 0) memcpy(io + 0x10, s_lzEnt[si].scr, 16);
+					gxDsLzSegApply(sg, rl);
+#ifndef DSLZ_MUTATE_SCRSEG   // mutation: compact entries keep the borrowed (later) scroll / affine bytes
+					if (si < s_lzEntN && s_lzEnt[si].full < 0) gxDsLzEntApply(&s_lzEnt[si], rl);
 #endif
 #endif
 					applied = si;
@@ -1939,8 +1959,8 @@ void GXDS_API(LazyVramWrite)()
 // engine, called before it lands); task 2d-bails-2: also scroll / affine / window (0x10-0x4B).
 // `reload` = the reference-point latches the write reloads (GxDsLzRegSeg::reload bits). Returns
 // true when it was absorbed as a new pending-line segment (no flush needed); false = the caller
-// takes the ordinary register barrier.
-bool GXDS_API(LazySegWrite)(u32 reload, bool scroll)
+// takes the ordinary register barrier. `compact`: a scroll / affine write (0x10-0x3F).
+bool GXDS_API(LazySegWrite)(u32 reload, bool compact)
 {
 #if GXDS_LAZY_COMPILED && !defined(DSLZ_MUTATE_NOBARRIER)
 	if (s_lzFlushing || s_lzSeen <= s_lzRendered)
@@ -1952,10 +1972,10 @@ bool GXDS_API(LazySegWrite)(u32 reload, bool scroll)
 		return false;
 	if (s_lzEntN > 0 && s_lzEnt[s_lzEntN - 1].line == s_lzSeen) {
 		GxDsLzSegEnt &e = s_lzEnt[s_lzEntN - 1];
-		if (!scroll && e.full < 0) {
-			// Task kn-perf: a non-scroll write after a compact entry's write at the same line: make it a
-			// full segment. Only scroll writes have landed since it was saved, so its state is the
-			// current one with the saved scroll bytes.
+		if (!compact && e.full < 0) {
+			// Task kn-perf: any other write after a compact entry's write at the same line: make it a
+			// full segment. Only scroll / affine writes have landed since it was saved, so its state is
+			// the current one with the saved bytes.
 			if (s_lzSegN >= kLzMaxRegSegs) {
 #ifdef DSLZ_STATS
 				++s_lzStSegCap;
@@ -1964,14 +1984,15 @@ bool GXDS_API(LazySegWrite)(u32 reload, bool scroll)
 			}
 			GxDsLzRegSeg &sg = s_lzSeg[s_lzSegN];
 			gxDsLzSegSave(&sg, e.line);
-			memcpy(sg.io + (0x10 - 0x08), e.scr, 16);
+			memcpy(sg.io + (0x10 - 0x08), e.geo, sizeof(e.geo));
+			memcpy(sg.affInfo, e.affInfo, sizeof(e.affInfo));
 			sg.reload = e.reload;
 			e.full = (s8)s_lzSegN++;
 		}
 		s_lzSegReloadPend |= (u8)reload; s_lzAffReloadHook |= (u8)reload;
 		return true;                                   // another write before the next line: the saved state already precedes it
 	}
-	if (s_lzEntN >= kLzMaxSegEnts || (!scroll && s_lzSegN >= kLzMaxRegSegs)) {
+	if (s_lzEntN >= kLzMaxSegEnts || (!compact && s_lzSegN >= kLzMaxRegSegs)) {
 #ifdef DSLZ_STATS
 		++s_lzStSegCap;
 #endif
@@ -1980,9 +2001,11 @@ bool GXDS_API(LazySegWrite)(u32 reload, bool scroll)
 	GxDsLzSegEnt &e = s_lzEnt[s_lzEntN++];
 	e.line = (s16)s_lzSeen;
 	e.reload = s_lzSegReloadPend;                      // the reloads at its start (the previous write's)
-	if (scroll) {
+	if (compact) {
+		const GPU *gpu = GXDS_SCREEN.gpu;
 		e.full = -1;
-		memcpy(e.scr, MMU.ARM9_REG + GXDS_CORE * 0x1000 + 0x10, 16);
+		memcpy(e.geo, MMU.ARM9_REG + GXDS_CORE * 0x1000 + 0x10, sizeof(e.geo));
+		for (int w = 0; w < 2; ++w) { e.affInfo[w][0] = gpu->affineInfo[w].x; e.affInfo[w][1] = gpu->affineInfo[w].y; }
 	} else {
 		gxDsLzSegSave(&s_lzSeg[s_lzSegN], s_lzSeen);
 		s_lzSeg[s_lzSegN].reload = e.reload;
@@ -1994,7 +2017,7 @@ bool GXDS_API(LazySegWrite)(u32 reload, bool scroll)
 #endif
 	return true;
 #else
-	(void)scroll;
+	(void)compact;
 	return false;
 #endif
 }

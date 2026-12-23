@@ -588,10 +588,10 @@ void gxDsEngineBLazyDataWrite(u32 adr);
 void gxDsEngineALazyVramWrite();
 void gxDsEngineBLazyVramWrite();
 // Task 2d-bails-1/-2: BGxCNT / scroll / affine / window / colour-effect register write (`reload` = BGxX/BGxY
-// latches it reloads; `scroll`: the write only touches the scroll registers 0x10-0x1F); true = absorbed
+// latches it reloads; `compact`: the write only touches the scroll / affine registers 0x10-0x3F); true = absorbed
 // as a pending-line segment (no flush).
-bool gxDsEngineALazySegWrite(u32 reload, bool scroll);
-bool gxDsEngineBLazySegWrite(u32 reload, bool scroll);
+bool gxDsEngineALazySegWrite(u32 reload, bool compact);
+bool gxDsEngineBLazySegWrite(u32 reload, bool compact);
 #ifdef DSLZ_STATS
 void gxDsEngineALazyStatIo(u32 off);
 void gxDsEngineBLazyStatIo(u32 off);
