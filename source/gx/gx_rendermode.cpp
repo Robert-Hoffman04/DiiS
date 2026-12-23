@@ -38,3 +38,15 @@ void gxSetA3dMode(A3dMode mode)
 {
 	s_gxA3dMode = mode;
 }
+
+static u32 s_gxOldDraws = 0;
+
+u32 gxOldDraws()
+{
+	return s_gxOldDraws;
+}
+
+void gxSetOldDraws(u32 mask)
+{
+	s_gxOldDraws = mask;
+}

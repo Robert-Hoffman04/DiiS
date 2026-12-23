@@ -310,6 +310,7 @@ struct GxDs3dTex {
 	u32 bytes;
 	u16 w, h;
 	u8 gxFmt;              // GX_TF_CI4 / GX_TF_CI8 / GX_TF_RGB5A3 / GX_TF_RGBA8
+	u8 holes;              // a transparent texel: 0 not looked for yet, 1 none, 2 some (gxDs3dTexHoles)
 	GXTexObj obj;          // wrap modes set per polygon, see gxDs3dBindTex
 	GXTlutObj tlutObj;
 };
@@ -579,7 +580,7 @@ static bool gxDs3dPrepareTex(u32 texParam, u32 pal, u32 amode, u32 seq)
 		s_texBytes += bytes;
 	}
 	GxDs3dTex &t = s_tex[k];
-	t.w = w; t.h = h; t.src = item; s_texK[k].seq = seq;
+	t.w = w; t.h = h; t.src = item; t.holes = 0; s_texK[k].seq = seq;
 	gxDs3dGpuReuseWait();   // (a reused slot's texels; a new one may be memory the pass read)
 	const bool color0Trans = (texParam & (1u << 29)) != 0;
 	if (amode) {
@@ -603,6 +604,28 @@ static bool gxDs3dPrepareTex(u32 texParam, u32 pal, u32 amode, u32 seq)
 	}
 	GX_InitTexObjFilterMode(&t.obj, GX_NEAR, GX_NEAR);
 	return true;
+}
+
+// Does an opaque-format texture (converted for this frame) have a transparent texel? Looked up on
+// demand and kept until the texels are converted again.
+static bool gxDs3dTexHoles(u32 texParam, u32 pal)
+{
+	const int k = gxDs3dTexFind(gxDs3dTexKey(texParam), pal, 0);
+	if (k < 0) return true;
+	GxDs3dTex &t = s_tex[k];
+	if (!t.holes) {
+		bool h = false;
+		if (t.gxFmt == GX_TF_RGB5A3) {
+			const u16 *d = (const u16 *)t.data;
+			for (u32 i = 0; i < t.bytes / 2 && !h; ++i) h = d[i] == 0;
+		} else if (texParam & (1u << 29)) {
+			const u8 *d = (const u8 *)t.data;
+			const bool ci8 = t.gxFmt == GX_TF_CI8;
+			for (u32 i = 0; i < t.bytes && !h; ++i) h = ci8 ? d[i] == 0 : (d[i] & 0x0F) == 0 || (d[i] & 0xF0) == 0;
+		}
+		t.holes = h ? 2 : 1;
+	}
+	return t.holes == 2;
 }
 
 // Task rec-prep-opt: the textured polygons' textures in polylist order with consecutive repeats
@@ -2608,7 +2631,8 @@ static int gxDs3dFrameGate(bool requireTex)
 			}
 			anyShadow = true;
 		}
-		if (s_gateFogPass && !(p.polyAttr & 0x8000) && !p.isTranslucent() && gxDs3dPolyMode(p) != 3) s_gateFogRedraw = true;
+		if (s_gateFogPass && !(p.polyAttr & 0x8000) && gxDs3dPolyMode(p) != 3 &&
+		    (!p.isTranslucent() || (gxDs3dTransDraws(p) && !(gxOldDraws() & kGxOldFogMask)))) s_gateFogRedraw = true;
 		if (p.isTranslucent()) {
 			// GxFast only (see the translucent section): GX's 8-bit blend is +-1 LSB.
 			if (!fast) return kGateTranslucent;
@@ -3977,6 +4001,7 @@ struct GxDs3dFastCtx {
 	int toonKey;           // stage installed after the tag stages: 0 none, 1 toon multiply, 2 highlight add, 3 decal scale
 	bool zEqBase;          // every polygon draws with GX_EQUAL / no Z write (the fog redraw), not LESS / write
 	bool prefill;          // Task trans-blendclear: gxDs3dTransPrefill's draws (every fragment, no Z write)
+	bool fogMask;          // gxDs3dFogRedrawMask: a translucent polygon's every fragment, in one pass
 	const u8 *vis;         // Task 3d-percost: s_polyVis when valid for this list, else NULL
 	const float *lastMvP, *lastProjP;   // Task 3d-percost: the POLYMTX entries lastMv/lastProj hold
 	u32 projKey[7];        // Task rec-prep-opt: the projection last loaded here (valid while haveLast)
@@ -4248,6 +4273,107 @@ static void gxDs3dTransAlphaSub(int sub, u8 zf, u8 zwr)
 	}
 }
 
+// Depth-equal polygons (POLYGON_ATTR bit 14) over lane runs. The game sends the same triangles twice:
+// an opaque base, then a layer that the DS draws where its depth equals the base's, within a margin
+// (+-0x200 of 24 bits, W-buffer +-0xFF; GBATEK). The base is a lane run, clipped by GX from its object
+// vertices; the layer is a stored polygon, clipped by GFX3D_Clipper: on a polygon that leaves the
+// screen the two depths differ in the last bits, so GX_EQUAL kept the layer on some triangles and
+// bands and dropped it on others, changing as the camera moved (Spirit Tracks' sea, which has 12
+// triangles far larger than the screen). gxDs3dDeqMatch, after the lane's main pass, finds each
+// layer polygon's lane polygon (same object vertices, matrices, viewport; render sides included).
+// gxDs3dFastPoly then draws it as the lane does (object vertices, GX clips) and, as the base covers
+// everything the layer does, tests GX_LEQUAL with the layer a little nearer (gxDs3dDeqBias), so that
+// a different vertex order in the triangle setup can't bring the difference back. A base texture
+// with transparent texels leaves holes in the base's depth: GX_EQUAL then, without the bias. A polygon
+// without a lane base draws as before.
+enum { kDeqNone = 0, kDeqPath, kDeqBias };
+static const int kDeqMax = 256;
+static struct { const POLY *p; s16 v[4][3]; u8 n, how; } s_deq[kDeqMax];
+static int s_deqN = 0;
+static inline u32 gxDs3dDeqHash(u32 x, u32 y, u32 z) { return ((x * 31 + y) * 31 + z) * 0x9E3779B1u >> 24; }
+
+static void gxDs3dDeqMatch()
+{
+	s_deqN = 0;
+	const GeLaneRun *lr;
+	const GeLaneVtx *lv;
+	const int nlr = gfx3d_laneRuns(gfx3d.polylist, &lr, &lv);
+	if (!nlr || (gxOldDraws() & kGxOldDepthEqual)) return;
+	static s16 head[256], next[kDeqMax * 4];   // chains of 4 * entry + vertex, by vertex hash
+	for (int n = 0; n < gfx3d.polylist->count; ++n) {
+		const POLY &p = gfx3d.polylist->list[n];
+		if (!(p.polyAttr & (1 << 14)) || s_deqN == kDeqMax) continue;
+		if (!s_deqN) memset(head, 0xFF, sizeof(head));
+		const int e = s_deqN;
+		s_deq[e].p = &p; s_deq[e].n = (u8)p.type; s_deq[e].how = kDeqNone;
+		bool ok = true;
+		for (int j = 0; j < p.type && ok; ++j) {
+			const VERT &v = gfx3d.vertlist->list[p.vertIndexes[j]];
+			ok = v.mtxEpoch == gfx3d.vertlist->list[p.vertIndexes[0]].mtxEpoch;   // (gxDs3dMixedObj)
+			for (int k = 0; k < 3; ++k) s_deq[e].v[j][k] = (s16)(s32)(v.objcoord[k] * 4096.0f);   // (4.12: exact)
+		}
+		if (!ok) continue;
+		for (int j = 0; j < p.type; ++j) {
+			const u32 h = gxDs3dDeqHash((u16)s_deq[e].v[j][0], (u16)s_deq[e].v[j][1], (u16)s_deq[e].v[j][2]);
+			next[4 * e + j] = head[h]; head[h] = (s16)(4 * e + j);
+		}
+		++s_deqN;
+	}
+	if (!s_deqN) return;
+	const POLYMTX *const mtx = gfx3d.polylist->mtx;
+	for (int k = 0; k < nlr; ++k) {
+		const GeLaneRun &r = lr[k];
+		const GeLaneVtx *const v = lv + r.v0;
+		for (int i = 0; i < r.npolys; ++i) {
+			int vi[4];
+			const int nv = gxDs3dLanePolyVerts(r.fmt, i, vi);
+			const GeLaneVtx &a = v[vi[0]];
+			for (int q = head[gxDs3dDeqHash(a.x, a.y, a.z)]; q >= 0; q = next[q]) {
+				const int e = q >> 2;
+				if (s_deq[e].how || s_deq[e].n != nv) continue;
+				const POLY &p = *s_deq[e].p;
+				if (((p.polyAttr & ~r.polyAttr) >> 6 & 3) || p.viewport != r.viewport) continue;
+				bool same = true;
+				for (int j = 0; j < nv && same; ++j) {
+					const GeLaneVtx &b = v[vi[j]];
+					same = false;
+					for (int m = 0; m < nv && !same; ++m)
+						same = (s16)b.x == s_deq[e].v[m][0] && (s16)b.y == s_deq[e].v[m][1] && (s16)b.z == s_deq[e].v[m][2];
+					same = same && gxDs3dMtxEq(mtx[b.slot].mv, p.mvMatrix) && gxDs3dMtxEq(mtx[b.slot].proj, p.projMatrix);
+				}
+				if (!same) continue;
+				POLY t;
+				t.texParam = r.texParam;
+				s_deq[e].how = (gxDs3dTexFormat(t) != 0 && gxDs3dTexHoles(r.texParam, r.texPalette)) ? kDeqPath : kDeqBias;
+			}
+		}
+	}
+}
+
+static int gxDs3dDeqHow(const POLY &p)
+{
+	for (int e = 0; e < s_deqN; ++e) if (s_deq[e].p == &p) return s_deq[e].how;
+	return kDeqNone;
+}
+
+// How much nearer a kDeqBias polygon is tested, in GX depth: half the DS's margin at its farthest
+// vertex, within 2..64 steps of the 24-bit depth (the measured difference is 1-2 steps).
+static float gxDs3dDeqBias(const POLY &p, bool wbuf)
+{
+	float steps = 256.0f;
+	if (wbuf) {
+		float w = 0;
+		for (int j = 0; j < p.type; ++j) {
+			const float vw = gfx3d.vertlist->list[p.vertIndexes[j]].coord[3];
+			w = vw > w ? vw : w;
+		}
+		// D = C (1 - K/w): dD = C K dw / w^2, dw = 255/4096
+		if (w > 0.0f) steps = s_wC * s_wK * (0.5f * 255.0f / 4096.0f * 16777216.0f) / (w * w);
+	}
+	steps = steps < 2.0f ? 2.0f : steps > 64.0f ? 64.0f : steps;
+	return steps / 16777216.0f;
+}
+
 // Depth-equal polygons (POLYGON_ATTR bit 14, GxFast only; Task gxfast-depthequal). The CPU
 // passes a fragment iff its quantized depth equals the buffer's (15-bit z, or floor(4096*w)
 // in W mode). GxFast draws them with GX_EQUAL on GX's 24-bit depth, without a depth write
@@ -4384,7 +4510,7 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 		zw = true;   // mutation: translucent polygons always write depth, must fail a3_c34
 #endif
 		// (a bit-11 one too in a tagged run: its a == 31 fragments must not test or write the tag)
-		twoPass = !c.prefill && (!zw || (tag && !c.shIdPass)) && texTrans && gxDs3dPolyAlpha(p) == 31;
+		twoPass = !c.prefill && !c.fogMask && (!zw || (tag && !c.shIdPass)) && texTrans && gxDs3dPolyAlpha(p) == 31;
 		if (!c.blendOn) {
 			// Task trans-blendclear: blending off, a fragment replaces colour and alpha
 			GX_SetBlendMode(s_transMode == kTransBlendOff ? GX_BM_NONE : GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
@@ -4464,6 +4590,26 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 	c.lastMvP = p.mvMatrix; c.lastProjP = p.projMatrix;   // lastMv / lastProj hold their values now
 	// Clipped polygons: clip-space positions under PNMTX1 = identity (see the clipped section);
 	// so are unclipped ones under gxDs3dFastXformVerts (their colours: VERT::color, not fcolor).
+	int deqHow = deq ? gxDs3dDeqHow(p) : kDeqNone;
+	if (deqHow != kDeqNone && c.vtxXf) deqHow = kDeqNone;
+	if (deqHow != kDeqNone) clipped = false;   // as its lane base: GX clips
+	if (deqHow == kDeqBias) {
+		// the projection just loaded (projKey), with the depth moved nearer; c.haveLast off: reloaded next time
+		const bool o = c.ortho;
+		float pv[6];
+		memcpy(pv, c.projKey, sizeof(pv));
+		Mtx44 m;
+		memset(m, 0, sizeof(m));
+		m[0][0] = pv[0]; m[0][o ? 3 : 2] = pv[1];
+		m[1][1] = pv[2]; m[1][o ? 3 : 2] = pv[3];
+		m[2][2] = pv[4]; m[2][3] = pv[5];
+		const float bias = gxDs3dDeqBias(p, c.wbuf);
+		if (o) { m[2][3] -= bias; m[3][3] = 1; }   // depth = z_clip + 1
+		else   { m[2][2] += bias; m[3][2] = -1; }   // depth = z_clip / w + 1, z_clip = m22 (-w) + m23
+		GX_LoadProjectionMtx(m, c.projKey[6]);
+		c.haveLast = false;
+	}
+	const u8 deqZ = deqHow == kDeqBias ? GX_LEQUAL : GX_EQUAL;
 	const bool unclipXf = c.vtxXf && !clipped;
 	clipped |= c.vtxXf;
 	if (c.curMtx != (int)clipped) {
@@ -4522,7 +4668,7 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 	if (mixedObj) GXDS3D_PS(kPsMixed);
 	if (toonLut) GXDS3D_PS(kPsToonLut);
 	if (tag) GXDS3D_PS(kPsTagged);
-	if (deq && !trans) GX_SetZMode(GX_TRUE, GX_EQUAL, GX_FALSE);   // (translucent: per pass below)
+	if (deq && !trans) GX_SetZMode(GX_TRUE, deqZ, GX_FALSE);   // (translucent: per pass below)
 	for (int pass = twoPass ? 0 : 1; pass < (c.shIdPass && twoPass ? 1 : 2); ++pass) {   // ID pass: pass 0 only when there is one
 		// A tagged run's a == 31 fragments neither stamp (no tag written) nor test the ID
 		// (pass 0 without the tag stages; see gxDs3dTransIdPlan).
@@ -4549,7 +4695,7 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 		// fragments' (gxDs3dTransAlphaSub), drawn before the colour; not for the a == 31
 		// fragments of pass 0 (an opaque write, alpha 31 either way) or a tag write.
 		const bool amax = trans && s_transMode == kTransDstAlpha && !c.prefill && !c.shIdPass && !tagWrite && pass == 1;
-		const u8 zf = deq ? GX_EQUAL : GX_LESS;
+		const u8 zf = deq ? deqZ : GX_LESS;
 		const u8 zwr = (!deq && !tagWrite && (pass == 0 || zw)) ? GX_TRUE : GX_FALSE;
 		if (trans && c.shIdPass) {
 			GX_SetZMode(GX_TRUE, GX_EQUAL, GX_FALSE);
@@ -5069,12 +5215,16 @@ static void gxDs3dShadowIdPass(GxDs3dFastCtx &c)
 // colour saved and restored), and R is copied out as an I8 mask that gxDs3dApplyFogFast reads.
 // It replaces redrawing them over the fogged result, which also overwrote the translucent
 // polygons blended over them (Spirit Tracks' sea). Not exact where a later translucent depth
-// write moves the surface (as before). -DDSA_GXGEOM_MUTATE_FOGREDRAW: the redraw.
+// write moves the surface (as before). Translucent polygons without bit 15 are then drawn into the
+// mask as well (from indexlist position n0, against the opaque polygons' depth): the CPU ANDs a
+// translucent fragment's fog flag into the pixel's (NSMB's black end-of-level wipe, which the fog
+// turned red). Shadow polygons without it stay fogged, and a fogged alpha-31 texel over an unfogged
+// translucent polygon doesn't bring the fog back. -DDSA_GXGEOM_MUTATE_FOGREDRAW: the redraw.
 static void *s_fogRBuf = nullptr;
 static GXTexObj s_fogRTex;
 static bool s_fogRMask = false;   // this recording built the mask (gxDs3dApplyFogFast tests it)
 
-static void gxDs3dFogRedrawMask(GxDs3dFastCtx &c)
+static void gxDs3dFogRedrawMask(GxDs3dFastCtx &c, int n0)
 {
 	if (!s_fogRBuf) {
 		const u32 ib = GX_GetTexBufferSize(kScreenW, kScreenH, GX_TF_I8, GX_FALSE, 0);
@@ -5109,6 +5259,15 @@ static void gxDs3dFogRedrawMask(GxDs3dFastCtx &c)
 	}
 	gxDs3dLaneDraw(c, kLaneFogMask);   // Task ge-lane
 	c.zEqBase = false;
+	// The translucent ones (from n0), depth test as they draw, no write. gxDs3dFastPoly sets their Z
+	// mode and alpha compare.
+	c.fogMask = true;
+	for (int n = (gxOldDraws() & kGxOldFogMask) ? gfx3d.polylist->count : n0; n < gfx3d.polylist->count; ++n) {
+		POLY &p = gfx3d.polylist->list[gfx3d.indexlist[n]];
+		if ((p.polyAttr & 0x8000) || gxDs3dPolyMode(p) == 3 || !p.isTranslucent()) continue;
+		gxDs3dFastPoly(c, p, -1);
+	}
+	c.fogMask = false;
 	gxDs3dTagCopy(s_fogRBuf, GX_CTF_R8);
 	GX_PixModeSync();
 	GX_InvalidateTexAll();
@@ -5230,6 +5389,7 @@ static void gxDs3dRenderFastDraw()
 	bool fogMask = s_gateFogPass && s_gateFogRedraw && CommonSettings.GFX3D_Fog;
 #endif
 	gxDs3dLaneDraw(c, kLaneMain);   // Task ge-lane: before the stored polygons (see its section)
+	gxDs3dDeqMatch();   // (the lane's vertices are still in the cache)
 	const int polycount = gfx3d.polylist->count;
 	for (int n = 0; n < polycount; ++n) {
 		// gfx3d.indexlist: opaque polygons first, then the translucent ones in the order
@@ -5245,7 +5405,7 @@ static void gxDs3dRenderFastDraw()
 			continue;
 		}
 		POLY &p = gfx3d.polylist->list[i];
-		if (fogMask && p.isTranslucent()) { gxDs3dFogRedrawMask(c); fogMask = false; }
+		if (fogMask && p.isTranslucent()) { gxDs3dFogRedrawMask(c, n); fogMask = false; }
 		if (prefill && p.isTranslucent()) { gxDs3dTransPrefill(c, n); prefill = false; }
 		if (gxDs3dPolyMode(p) == 3) {   // only in a frame the shadow plan passed
 			if (sh && n == s_shIdAt) gxDs3dShadowIdPass(c);
@@ -5275,7 +5435,7 @@ static void gxDs3dRenderFastDraw()
 	if (c.tagMode > 0) GX_SetNumTevStages(1);
 	s_shRec = false;
 	if (fogMask) {   // no translucent polygon
-		gxDs3dFogRedrawMask(c);
+		gxDs3dFogRedrawMask(c, polycount);
 		if (c.tagMode > 0) GX_SetNumTevStages(1);
 	}
 	if (s_gateFogPass) {
@@ -5285,7 +5445,7 @@ static void gxDs3dRenderFastDraw()
 		// clear (s_fogRMask, gxDs3dFogRedrawMask). Without the mask (heap, or the mutation)
 		// such polygons are drawn again over the fogged result with GX_EQUAL depth, which
 		// puts their unfogged colour back but loses what blended over them.
-		// (Translucent ones without it stay fogged: GxFast gap.)
+		// (Translucent ones without it are in the mask only.)
 		gxDs3dApplyFogFast();
 		if (s_gateFogRedraw && !s_fogRMask) {
 			gxDs3dSetupCommonState();
@@ -5737,6 +5897,16 @@ static void gxDs3dFogQuad(float z)
 	GX_End();
 }
 
+// The fog quads' depth for a clear depth at z: not nearer the far plane than 16 steps of the 24-bit
+// depth. A quad exactly on the plane is inside GX's clip volume by its rule (-w <= z <= 0), and Dolphin
+// draws it, but the last test on the real Wii suggests that one drawn there does nothing (open-items 1c),
+// which would be no fog at all there. Only geometry within those 16 steps of the far plane loses its fog.
+static inline float gxDs3dFogQuadZ(float z)
+{
+	const float in = -(1.0f - 1.0f / 1048576.0f);
+	return (z < in && !(gxOldDraws() & kGxOldFogQuad)) ? in : z;
+}
+
 // The fog pass's Z mask (s_fogMask, see gxDs3dFrameGate's fog block).
 static void gxDs3dFogMaskZ()
 {
@@ -5777,7 +5947,7 @@ void gxDs3dApplyFogFast()
 	// the cleared ones by the clear depth they still hold; kFogMaskCi (a clear image) takes
 	// the reference per pixel from the image's own Z texture (GX_ZT_REPLACE in a second TEV
 	// stage, the Z compare being after texturing), which is what gxDs3dClearDepthImage seeded.
-	const float clearZ = gxDs3dClearZ();
+	const float clearZ = gxDs3dFogQuadZ(gxDs3dClearZ());
 
 	GX_SetNumChans(0);
 	GX_SetCullMode(GX_CULL_NONE);

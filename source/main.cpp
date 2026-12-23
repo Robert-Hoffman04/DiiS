@@ -95,6 +95,7 @@ struct AutoPlaylistEntry {
 	u32  frames;
 	int  relaxed;     // optional 5th field: RT_* mask (relaxed_timing.h), -1 (or empty) = the build's default
 	int  skip3d;      // optional 6th field: SKIP3D_* mode (skip3d.h), likewise
+	u32  gxOld;       // optional 7th field: kGxOld* mask (gx_rendermode.h), 0 (or empty) = every fix on
 };
 static AutoPlaylistEntry s_autoList[32];
 static int s_autoCount = 0;
@@ -124,6 +125,7 @@ static void autoMkdir(const char *p) {
 static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	rtRequest(e.relaxed >= 0 ? (u32)e.relaxed : DIIS_RELAXED);
 	skip3dRequest(e.skip3d >= 0 ? e.skip3d : DIIS_SKIP3D);
+	gxSetOldDraws(e.gxOld);
 	autoMkdir("sd:/autotest");
 	autoMkdir(DIIS_AUTO_OUTDIR);
 	char dir[256];
@@ -163,7 +165,9 @@ static void autoPlaylistLoad() {
 		char *p4 = strchr(p3, '|');
 		char *p5 = p4 ? strchr(p4 + 1, '|') : 0;
 		e.relaxed = p4 && p4[1] && p4[1] != '|' ? (int)strtol(p4 + 1, 0, 0) : -1;
-		e.skip3d = p5 && p5[1] ? (int)strtol(p5 + 1, 0, 0) : -1;
+		char *p6 = p5 ? strchr(p5 + 1, '|') : 0;
+		e.skip3d = p5 && p5[1] && p5[1] != '|' ? (int)strtol(p5 + 1, 0, 0) : -1;
+		e.gxOld = p6 ? (u32)strtoul(p6 + 1, 0, 0) : 0;
 	}
 	fclose(f);
 	autoLogStatus("LOADED %d entries", s_autoCount);
@@ -1434,7 +1438,8 @@ void Execute() {
 				autoLogStatus("STATE %s ok=%d path=%s", e.tag, ok ? 1 : 0, e.state);
 			}
 		}
-		autoLogStatus("DONE %s frames=%u", e.tag, (unsigned)romFrame);
+		if (gxOldDraws()) autoLogStatus("DONE %s frames=%u gxold=%u", e.tag, (unsigned)romFrame, (unsigned)gxOldDraws());
+		else autoLogStatus("DONE %s frames=%u", e.tag, (unsigned)romFrame);
 		s_autoIdx++;
 		if (!quit_game && s_autoIdx < s_autoCount) {
 			const AutoPlaylistEntry &next = s_autoList[s_autoIdx];
@@ -2051,6 +2056,12 @@ static void harness_poll_host()
 					gxSetA3dMode(A3dMode::Gpu);
 				char _l[48];
 				snprintf(_l, sizeof(_l), "alpha3d %s", gxA3dMode() == A3dMode::Gpu ? "gpu" : "cpu");
+				harness_send(HARNESS_PKT_LOG, _l, strlen(_l));
+			} else if (!strncmp(_rx, "gxold", 5)) {
+				// "gxold <kGxOld* mask>" (gx_rendermode.h): old GX draws for an A/B, as the playlist's 7th field.
+				gxSetOldDraws((u32)strtoul(_rx + 5, 0, 0));
+				char _l[48];
+				snprintf(_l, sizeof(_l), "gxold %u", (unsigned)gxOldDraws());
 				harness_send(HARNESS_PKT_LOG, _l, strlen(_l));
 			} else if (!strncmp(_rx, "relaxed", 7)) {
 				// Relaxed timing (relaxed_timing.h): "relaxed <RT_* mask>|on|off [arm9 quota]",

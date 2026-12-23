@@ -35,6 +35,8 @@
 #ifndef GX_RENDERMODE_H
 #define GX_RENDERMODE_H
 
+#include <gctypes.h>
+
 enum class RenderMode {
 	Software,   // CPU compositor only, every engine, no GX work at all
 	GxAccurate, // default: today's exact-or-bail behaviour, unchanged
@@ -71,5 +73,16 @@ enum class A3dMode {
 
 A3dMode gxA3dMode();
 void gxSetA3dMode(A3dMode mode);
+
+// Hardware A/B switch: GX draws put back to their old form, one bit each, to compare old and new in
+// one Wii run. 0 (default) = all fixes on. Set by an autotest playlist line's 7th field or harness
+// PKT_CTRL "gxold <mask>", before the game's first frame (a recorded 3D list keeps its form).
+enum {
+	kGxOldDepthEqual = 1,   // depth-equal polygons without their lane base (gxDs3dDeqMatch)
+	kGxOldFogQuad = 2,      // fog quads exactly on the far plane (gxDs3dFogQuadZ)
+	kGxOldFogMask = 4,      // translucent polygons without POLYGON_ATTR bit 15 fogged (gxDs3dFogRedrawMask)
+};
+u32 gxOldDraws();
+void gxSetOldDraws(u32 mask);
 
 #endif // GX_RENDERMODE_H
