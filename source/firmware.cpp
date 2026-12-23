@@ -813,16 +813,17 @@ int NDS_CreateDummyFirmware( struct NDS_fw_config_data *user_settings)
 	memcpy((MMU.fw.data + 0x3FA40), &FW_WFCProfile1, sizeof(FW_WFCProfile));
 	memcpy((MMU.fw.data + 0x3FB40), &FW_WFCProfile2, sizeof(FW_WFCProfile));
 	memcpy((MMU.fw.data + 0x3FC40), &FW_WFCProfile3, sizeof(FW_WFCProfile));
-	(*(u16*)(MMU.fw.data + 0x3FAFE)) = (u16)calc_CRC16(0, (MMU.fw.data + 0x3FA00), 0xFE);
-	(*(u16*)(MMU.fw.data + 0x3FBFE)) = (u16)calc_CRC16(0, (MMU.fw.data + 0x3FB00), 0xFE);
-	(*(u16*)(MMU.fw.data + 0x3FCFE)) = (u16)calc_CRC16(0, (MMU.fw.data + 0x3FC00), 0xFE);
+	T1WriteWord(MMU.fw.data, 0x3FAFE, (u16)calc_CRC16(0, (MMU.fw.data + 0x3FA00), 0xFE));
+	T1WriteWord(MMU.fw.data, 0x3FBFE, (u16)calc_CRC16(0, (MMU.fw.data + 0x3FB00), 0xFE));
+	T1WriteWord(MMU.fw.data, 0x3FCFE, (u16)calc_CRC16(0, (MMU.fw.data + 0x3FC00), 0xFE));
 
 
 	MMU.fw.data[0x162] = 0x19;
 	memset((MMU.fw.data + 0x163), 0xFF, 0x9D);
 
-	//Wifi settings CRC16
-	(*(u16*)(MMU.fw.data + 0x2A)) = calc_CRC16(0, (MMU.fw.data + 0x2C), 0x138);
+	//Wifi settings CRC16. The flash image is little-endian: stored in host order, the games' ARM7
+	//wireless library found it corrupt and failed WM_PowerOn, which most games answer by halting.
+	T1WriteWord(MMU.fw.data, 0x2A, (u16)calc_CRC16(0, (MMU.fw.data + 0x2C), 0x138));
 
 	if (&CommonSettings.InternalFirmConf != user_settings)
 		memcpy(&CommonSettings.InternalFirmConf, user_settings, sizeof(struct NDS_fw_config_data));

@@ -72,6 +72,7 @@ struct JitCpuProfile {
 	// ioWrite32 is slowWrite for an aligned word store to DIVDENOM / SQRTPARAM
 	// (starts the unit) or REG_IF outside the DTCM window.
 	u32  ioRegBase, irqRegBase, reschedFlag, waitIrq;
+	bool gbaIrqGuard;    // GBA only: stores call JTH_GBA_STGUARD, which refuses the ones to IME / IE that open an IRQ window
 	void (*ioWrite32)(u32 addr, u32 val);
 
 	// Differential-harness store journal (jit_differential.cpp jitDiffJournalNote).

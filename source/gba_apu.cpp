@@ -27,6 +27,7 @@
 #include "MMU.h"
 #include "mem.h"
 #include "readwrite.h"
+#include "SPU.h"           // DESMUME_SAMPLE_RATE
 
 enum
 {
@@ -50,6 +51,19 @@ static int s_fifoHead[2];
 static int s_fifoCount[2];
 static s8  s_fifoLatch[2]; // last byte popped -- held as the current output sample until the next pop
 
+// Output stream. gbaApuStep() renders the FIFO outputs on the emulated timeline into a ring at
+// the SPU's sample rate; the audio thread plays it (gbaApuOutput()). s_ringW is written only by
+// the emulation, s_ringR only by the audio thread.
+struct GbaApuPop { u16 cycle; s8 sample; };
+static GbaApuPop s_pop[2][64];       // samples latched during the current step, in order
+static int s_popN[2];
+static s8  s_stepLatch[2];           // the latches at the start of the step
+static u32 s_eventCycle;
+static u32 s_outPhase;               // cycles * sample rate since the last output sample
+static const u32 GBA_CLOCK = 16777216, RING = 8192;   // RING: stereo samples, a power of two
+static s16 s_ring[RING][2];
+static volatile u32 s_ringW, s_ringR;
+
 void gbaApuReset()
 {
 	for (int w = 0; w < 2; w++)
@@ -57,8 +71,13 @@ void gbaApuReset()
 		s_fifoHead[w] = 0;
 		s_fifoCount[w] = 0;
 		s_fifoLatch[w] = 0;
+		s_stepLatch[w] = 0;
+		s_popN[w] = 0;
 	}
+	s_outPhase = 0;
 }
+
+void gbaApuSetEventTime(u32 cycle) { s_eventCycle = cycle; }
 
 static void fifoPush(int which, u8 val)
 {
@@ -159,7 +178,15 @@ void gbaApuOnTimerOverflow(int timer)
 
 		s8 sample;
 		if (fifoPop(which, &sample))
+		{
 			s_fifoLatch[which] = sample;
+			if (s_popN[which] < 64)
+			{
+				s_pop[which][s_popN[which]].cycle  = (u16)s_eventCycle;
+				s_pop[which][s_popN[which]].sample = sample;
+				s_popN[which]++;
+			}
+		}
 		// else: FIFO underrun -- hold the last latched sample (matches real hardware)
 
 		if (s_fifoCount[which] <= 16) // half empty: request a 4-word (16-byte) DMA refill
@@ -167,7 +194,8 @@ void gbaApuOnTimerOverflow(int timer)
 	}
 }
 
-void gbaApuMixAudio(s16* buf, u32 numSamples)
+// The two FIFO outputs through SOUNDCNT_H / X, as one stereo sample.
+static void mixLatches(const s8 latch[2], s16* outL, s16* outR)
 {
 	u16 cntx = T1ReadWord(MMU.GBA_IOREG, IO_SOUNDCNT_X);
 	s32 left = 0, right = 0;
@@ -177,7 +205,7 @@ void gbaApuMixAudio(s16* buf, u32 numSamples)
 		u16 cnth = T1ReadWord(MMU.GBA_IOREG, IO_SOUNDCNT_H);
 		for (int which = 0; which < 2; which++)
 		{
-			s32 v = (s32)s_fifoLatch[which] * 256; // s8 [-128,127] -> s16-ish range
+			s32 v = (s32)latch[which] * 256; // s8 [-128,127] -> s16-ish range
 			bool volFull = which == 0 ? ((cnth >> 2) & 1) : ((cnth >> 3) & 1);
 			if (!volFull) v >>= 1; // 50% volume
 			bool enR = which == 0 ? ((cnth >> 8) & 1)  : ((cnth >> 12) & 1);
@@ -190,7 +218,69 @@ void gbaApuMixAudio(s16* buf, u32 numSamples)
 	if (left  > 32767) left  = 32767; else if (left  < -32768) left  = -32768;
 	if (right > 32767) right = 32767; else if (right < -32768) right = -32768;
 
-	s16 l = (s16)left, r = (s16)right;
+	*outL = (s16)left; *outR = (s16)right;
+}
+
+void gbaApuStep(u32 cycles)
+{
+	int at[2] = { 0, 0 };
+	u32 w = s_ringW;
+	s16 l = 0, r = 0;
+	bool dirty = true;
+	// next output sample: the cycle where s_outPhase reaches GBA_CLOCK
+	u32 phase = s_outPhase + cycles * DESMUME_SAMPLE_RATE;   // 960 * 48000 fits easily
+	for (u32 due = GBA_CLOCK - s_outPhase; phase >= GBA_CLOCK; phase -= GBA_CLOCK, due += GBA_CLOCK)
+	{
+		const u32 cyc = due / DESMUME_SAMPLE_RATE;
+		for (int f = 0; f < 2; f++)
+			while (at[f] < s_popN[f] && s_pop[f][at[f]].cycle <= cyc) { s_stepLatch[f] = s_pop[f][at[f]++].sample; dirty = true; }
+		if (dirty) { mixLatches(s_stepLatch, &l, &r); dirty = false; }
+		if (w - s_ringR >= RING) continue;   // nobody is playing it (paused, muted): drop
+		s_ring[w % RING][0] = l;
+		s_ring[w % RING][1] = r;
+		w++;
+	}
+	s_ringW = w;
+	s_outPhase = phase;
+	for (int f = 0; f < 2; f++) { s_stepLatch[f] = s_fifoLatch[f]; s_popN[f] = 0; }
+}
+
+// Audio thread. The game runs at the display's rate, not exactly at the GBA's: play up to 1 %
+// faster or slower to keep the ring near TARGET, skip ahead when it is far over (fast forward),
+// hold the last sample when it runs dry (the emulation is too slow).
+void gbaApuOutput(s16* buf, u32 numSamples)
+{
+	static const u32 TARGET = 2048;
+	static u32 s_frac = 0;       // 16.16 position between two ring samples
+	static s16 s_last[2] = { 0, 0 };
+	u32 r = s_ringR;
+	const u32 w = s_ringW;
+	if (w - r > RING - RING / 4) r = w - TARGET;
+	s32 adj = ((s32)(w - r) - (s32)TARGET) * 655 / (s32)TARGET;
+	if (adj > 655) adj = 655; else if (adj < -655) adj = -655;
+	const u32 step = 0x10000 + adj;
+	for (u32 i = 0; i < numSamples; i++)
+	{
+		if (r != w)
+		{
+			for (int c = 0; c < 2; c++)
+				buf[i * 2 + c] = (s16)(s_last[c] + (((s32)s_ring[r % RING][c] - s_last[c]) * (s32)(s_frac >> 4) >> 12));
+			for (s_frac += step; s_frac >= 0x10000 && r != w; s_frac -= 0x10000, r++)
+			{
+				s_last[0] = s_ring[r % RING][0];
+				s_last[1] = s_ring[r % RING][1];
+			}
+			s_frac &= 0xFFFF;
+		}
+		else { buf[i * 2] = s_last[0]; buf[i * 2 + 1] = s_last[1]; }
+	}
+	s_ringR = r;
+}
+
+void gbaApuMixAudio(s16* buf, u32 numSamples)
+{
+	s16 l, r;
+	mixLatches(s_fifoLatch, &l, &r);
 	for (u32 i = 0; i < numSamples; i++)
 	{
 		buf[i * 2]     = l;

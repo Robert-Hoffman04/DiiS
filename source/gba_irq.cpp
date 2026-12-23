@@ -72,6 +72,7 @@
 #include "MMU.h"
 #include "mem.h"
 #include "armcpu.h"
+#include "NDSSystem.h"
 #include <string.h>
 
 enum { IO_IE = 0x200, IO_IF = 0x202, IO_IME = 0x208 };
@@ -112,6 +113,7 @@ void gbaRequestIrq(u16 bits)
 		// enabled interrupt regardless of what the ISR does -- this part
 		// is not the flags-word shortcut, keep it unconditional.
 		NDS_ARM7.waitIRQ = FALSE;
+		if (!NDS_ARM7.CPSR.bits.I) NDS_Reschedule();   // raised by a CPU store (immediate DMA): deliver it now
 	}
 }
 
@@ -137,14 +139,15 @@ void gbaIrqInstallTrampoline()
 	memcpy(MMU.GBA_BIOS + 0x18, s_trampoline, sizeof(s_trampoline));
 }
 
+bool gbaIrqTakeable()
+{
+	// CPSR.I: armcpu_irqException's own gate, checked early to avoid touching state for nothing
+	return (io16(IO_IE) & io16(IO_IF)) && (io16(IO_IME) & 1) && !NDS_ARM7.CPSR.bits.I;
+}
+
 void gbaIrqDispatchIfPending()
 {
-	u16 ie = io16(IO_IE);
-	u16 ifr = io16(IO_IF);
-	u16 ime = io16(IO_IME);
-
-	if (!((ie & ifr) && (ime & 1))) return;
-	if (NDS_ARM7.CPSR.bits.I) return; // armcpu_irqException's own gate, checked early to avoid touching state below for nothing
+	if (!gbaIrqTakeable()) return;
 
 	// Defensive: only take the real exception if the game has actually
 	// registered a handler pointer. On real hardware an enabled-but-

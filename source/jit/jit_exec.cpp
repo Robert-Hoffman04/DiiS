@@ -509,7 +509,7 @@ void jitDispatchPoll9()
 // the zero-progress test, whose bail tracking would stop compiling the block.
 static FORCEINLINE bool jitIrqStoreRefused(const JITResult& r, int core)
 {
-	return r.smcHit && r.smcAddress - 0x04000200u < 0x20u && jitProfile[core]->irqRegBase;
+	return r.smcHit && r.smcAddress - 0x04000200u < 0x20u && (jitProfile[core]->irqRegBase || jitProfile[core]->gbaIrqGuard);
 }
 
 template<int PROCNUM>

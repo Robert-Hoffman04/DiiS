@@ -108,9 +108,13 @@ void gbaTimersStep(int gbaCycles)
 			s_t[i].subCycles -= presc;
 			s_t[i].counter++;
 			if (s_t[i].counter > 0xFFFF)
+			{
+				gbaApuSetEventTime((u32)gbaCycles - s_t[i].subCycles);
 				overflow(i);
+			}
 		}
 	}
+	gbaApuStep((u32)gbaCycles);
 	for (int i = 0; i < 4; i++)
 		syncCounterToBuffer(i);
 }

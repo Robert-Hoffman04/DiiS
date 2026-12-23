@@ -133,6 +133,7 @@ enum JitMemThunk {
 	JTH_ST_U8, JTH_ST_U16, JTH_ST_U32,                                         // full, SMC-guarded
 	JTH_STSLOW_U32,                                                            // slowWrite call only
 	JTH_GXFIFO_N,                                                              // gxfifoWriteN call only
+	JTH_GBA_STGUARD,                                                           // SMC page test + IRQ-window test (emitGbaStoreGuard())
 	JTH_N
 };
 // Interworking exits (ARMv5 BX / LDR pc / LDM{pc}, THUMB POP{pc}): bit0 of the

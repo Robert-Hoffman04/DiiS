@@ -438,152 +438,68 @@ static void WIFI_initCRC32Table()
 
  *******************************************************************************/
 
+// The RF and BB registers are addressed by bit position in 16-bit halves: use shifts, not the
+// bitfields of wifi.h, whose order is reversed on the big-endian Wii.
 static void WIFI_resetRF(rffilter_t *rf) {
 	/* reinitialize RF chip with the default values refer RF2958 docs */
-	/* CFG1 */
-	rf->CFG1.bits.IF_VGA_REG_EN = 1 ;
-	rf->CFG1.bits.IF_VCO_REG_EN = 1 ;
-	rf->CFG1.bits.RF_VCO_REG_EN = 1 ;
-	rf->CFG1.bits.HYBERNATE = 0 ;
-	rf->CFG1.bits.REF_SEL = 0 ;
-	/* IFPLL1 */
-	rf->IFPLL1.bits.DAC = 3 ;
-	rf->IFPLL1.bits.P1 = 0 ;
-	rf->IFPLL1.bits.LD_EN1 = 0 ;
-	rf->IFPLL1.bits.AUTOCAL_EN1 = 0 ;
-	rf->IFPLL1.bits.PDP1 = 1 ;
-	rf->IFPLL1.bits.CPL1 = 0 ;
-	rf->IFPLL1.bits.LPF1 = 0 ;
-	rf->IFPLL1.bits.VTC_EN1 = 1 ;
-	rf->IFPLL1.bits.KV_EN1 = 0 ;
-	rf->IFPLL1.bits.PLL_EN1 = 0 ;
-	/* IFPLL2 */
-	rf->IFPLL2.bits.IF_N = 0x22 ;
-	/* IFPLL3 */
-	rf->IFPLL3.bits.KV_DEF1 = 8 ;
-	rf->IFPLL3.bits.CT_DEF1 = 7 ;
-	rf->IFPLL3.bits.DN1 = 0x1FF ;
-	/* RFPLL1 */
-	rf->RFPLL1.bits.DAC = 3 ;
-	rf->RFPLL1.bits.P = 0 ;
-	rf->RFPLL1.bits.LD_EN = 0 ;
-	rf->RFPLL1.bits.AUTOCAL_EN = 0 ;
-	rf->RFPLL1.bits.PDP = 1 ;
-	rf->RFPLL1.bits.CPL = 0 ;
-	rf->RFPLL1.bits.LPF = 0 ;
-	rf->RFPLL1.bits.VTC_EN = 0 ;
-	rf->RFPLL1.bits.KV_EN = 0 ;
-	rf->RFPLL1.bits.PLL_EN = 0 ;
-	/* RFPLL2 */
-	rf->RFPLL2.bits.NUM2 = 0 ;
-	rf->RFPLL2.bits.N2 = 0x5E ;
-	/* RFPLL3 */
-	rf->RFPLL3.bits.NUM2 = 0 ;
-	/* RFPLL4 */
-	rf->RFPLL4.bits.KV_DEF = 8 ;
-	rf->RFPLL4.bits.CT_DEF = 7 ;
-	rf->RFPLL4.bits.DN = 0x145 ;
-	/* CAL1 */
-	rf->CAL1.bits.LD_WINDOW = 2 ;
-	rf->CAL1.bits.M_CT_VALUE = 8 ;
-	rf->CAL1.bits.TLOCK = 7 ;
-	rf->CAL1.bits.TVCO = 0x0F ;
-	/* TXRX1 */
-	rf->TXRX1.bits.TXBYPASS = 0 ;
-	rf->TXRX1.bits.INTBIASEN = 0 ;
-	rf->TXRX1.bits.TXENMODE = 0 ;
-	rf->TXRX1.bits.TXDIFFMODE = 0 ;
-	rf->TXRX1.bits.TXLPFBW = 2 ;
-	rf->TXRX1.bits.RXLPFBW = 2 ;
-	rf->TXRX1.bits.TXVGC = 0 ;
-	rf->TXRX1.bits.PCONTROL = 0 ;
-	rf->TXRX1.bits.RXDCFBBYPS = 0 ;
-	/* PCNT1 */
-	rf->PCNT1.bits.TX_DELAY = 0 ;
-	rf->PCNT1.bits.PC_OFFSET = 0 ;
-	rf->PCNT1.bits.P_DESIRED = 0 ;
-	rf->PCNT1.bits.MID_BIAS = 0 ;
-	/* PCNT2 */
-	rf->PCNT2.bits.MIN_POWER = 0 ;
-	rf->PCNT2.bits.MID_POWER = 0 ;
-	rf->PCNT2.bits.MAX_POWER = 0 ;
-	/* VCOT1 */
-	rf->VCOT1.bits.AUX1 = 0 ;
-	rf->VCOT1.bits.AUX = 0 ;
-} ;
+	rf->CFG1.val   = 0x00007 ;	/* IF_VGA_REG_EN, IF_VCO_REG_EN, RF_VCO_REG_EN */
+	rf->IFPLL1.val = 0x09003 ;	/* DAC = 3, PDP1, VTC_EN1 */
+	rf->IFPLL2.val = 0x00022 ;	/* IF_N = 0x22 */
+	rf->IFPLL3.val = 0x1FF78 ;	/* KV_DEF1 = 8, CT_DEF1 = 7, DN1 = 0x1FF */
+	rf->RFPLL1.val = 0x01003 ;	/* DAC = 3, PDP */
+	rf->RFPLL2.val = 0x01780 ;	/* NUM2 = 0, N2 = 0x5E */
+	rf->RFPLL3.val = 0x00000 ;
+	rf->RFPLL4.val = 0x14578 ;	/* KV_DEF = 8, CT_DEF = 7, DN = 0x145 */
+	rf->CAL1.val   = 0x1E742 ;	/* LD_WINDOW = 2, M_CT_VALUE = 8, TLOCK = 7, TVCO = 0x0F */
+	rf->TXRX1.val  = 0x00120 ;	/* TXLPFBW = 2, RXLPFBW = 2 */
+	rf->PCNT1.val  = 0x00000 ;
+	rf->PCNT2.val  = 0x00000 ;
+	rf->VCOT1.val  = 0x00000 ;
+}
 
 
 void WIFI_setRF_CNT(u16 val)
 {
 //	printf("write rf cnt %04X\n", val);
-	if (!wifiMac.rfIOStatus.bits.busy)
+	if (!wifiMac.rfIOStatus.val)
 		wifiMac.rfIOCnt.val = val ;
 }
 
 void WIFI_setRF_DATA(u16 val, u8 part)
 {
 //	printf("write rf data %04X %s part\n", val, (part?"high":"low"));
-	if (!wifiMac.rfIOStatus.bits.busy)
+	if (wifiMac.rfIOStatus.val) return ;	/* busy */
+
+	u32 *rfreg = (u32 *)&wifiMac.RF;
+	u32 data = wifiMac.rfIOData.val;		/* bits 0-17 content, 18-22 address */
+	const bool read = BIT7(wifiMac.rfIOCnt.val);
+
+	/* low part of data is ignored on reads */
+	if (read && part == 0) return ;
+	data = part ? ((data & 0x0000FFFF) | ((u32)val << 16)) : ((data & 0xFFFF0000) | val);
+	wifiMac.rfIOData.val = data;
+	/* the actual transfer is done on high part write */
+	if (part == 0) return ;
+
+	const u32 address = (data >> 18) & 0x1F;
+	if (address >= sizeof(wifiMac.RF) / 4)
 	{
-        rfIOData_t *rfreg = (rfIOData_t *)&wifiMac.RF;
-		switch (wifiMac.rfIOCnt.bits.readOperation)
-		{
-			case 1: /* read from RF chip */
-				/* low part of data is ignored on reads */
-				/* on high part, the address is read, and the data at this is written back */
-				if (part==1)
-				{
-					wifiMac.rfIOData.array16[part] = val ;
-					if (wifiMac.rfIOData.bits.address > (sizeof(wifiMac.RF) / 4)) return ; /* out of bound */
-					/* get content of the addressed register */
-					wifiMac.rfIOData.bits.content = rfreg[wifiMac.rfIOData.bits.address].bits.content ;
-				}
-				break ;
-			case 0: /* write to RF chip */
-				wifiMac.rfIOData.array16[part] = val ;
-				if (wifiMac.rfIOData.bits.address > (sizeof(wifiMac.RF) / 4)) return ; /* out of bound */
-				/* the actual transfer is done on high part write */
-				if (part==1)
-				{
-					switch (wifiMac.rfIOData.bits.address)
-					{
-						case 5:		/* write to upper part of the frequency filter */
-						case 6:		/* write to lower part of the frequency filter */
-							{
-								u32 channelFreqN ;
-								rfreg[wifiMac.rfIOData.bits.address].bits.content = wifiMac.rfIOData.bits.content ;
-								/* get the complete rfpll.n */
-								channelFreqN = (u32)wifiMac.RF.RFPLL3.bits.NUM2 + ((u32)wifiMac.RF.RFPLL2.bits.NUM2 << 18) + ((u32)wifiMac.RF.RFPLL2.bits.N2 << 24) ;
-								/* frequency setting is out of range */
-								if (channelFreqN<0x00A2E8BA) return ;
-								/* substract base frequency (channel 1) */
-								channelFreqN -= 0x00A2E8BA ;
-							}
-							return ;
-						case 13:
-							/* special purpose register: TEST1, on write, the RF chip resets */
-							WIFI_resetRF(&wifiMac.RF) ;
-							return ;
-					}
-					/* set content of the addressed register */
-					rfreg[wifiMac.rfIOData.bits.address].bits.content = wifiMac.rfIOData.bits.content ;
-				}
-				break ;
-		}
+		/* special purpose register: TEST1, on write, the RF chip resets */
+		if (!read && address == 13) WIFI_resetRF(&wifiMac.RF) ;
+		return ; /* out of bound */
 	}
+	if (read)	/* the data at the address is written back */
+		wifiMac.rfIOData.val = (data & ~0x3FFFF) | (rfreg[address] & 0x3FFFF) ;
+	else
+		rfreg[address] = data & 0x3FFFF ;
 }
 
 u16 WIFI_getRF_DATA(u8 part)
 {
 //	printf("read rf data %s part\n", (part?"high":"low"));
-	if (!wifiMac.rfIOStatus.bits.busy)
-	{
-		return wifiMac.rfIOData.array16[part] ;
-	} else
-	{   /* data is not (yet) available */
-		return 0 ;
-	}
- }
+	if (wifiMac.rfIOStatus.val) return 0 ;	/* data is not (yet) available */
+	return (u16)(wifiMac.rfIOData.val >> (part ? 16 : 0)) ;
+}
 
 u16 WIFI_getRF_STATUS()
 {
@@ -597,20 +513,22 @@ u16 WIFI_getRF_STATUS()
 
  *******************************************************************************/
 
+// CNT: bits 0-6 address, 12-13 mode (1 = write, 2 = read), 14 enable
 void WIFI_setBB_CNT(u16 val)
 {
 	wifiMac.bbIOCnt.val = val;
 
-	if(wifiMac.bbIOCnt.bits.mode == 1)
-		wifiMac.BB.data[wifiMac.bbIOCnt.bits.address] = wifiMac.bbDataToWrite;
+	if(((val >> 12) & 3) == 1 && (val & 0x7F) < sizeof(wifiMac.BB.data))
+		wifiMac.BB.data[val & 0x7F] = wifiMac.bbDataToWrite;
 }
 
 u8 WIFI_getBB_DATA()
 {
-	if((!wifiMac.bbIOCnt.bits.enable) || (wifiMac.bbIOCnt.bits.mode != 2))
+	const u16 cnt = wifiMac.bbIOCnt.val;
+	if(!BIT14(cnt) || ((cnt >> 12) & 3) != 2 || (cnt & 0x7F) >= sizeof(wifiMac.BB.data))
 		return 0;
 
-	return wifiMac.BB.data[wifiMac.bbIOCnt.bits.address];
+	return wifiMac.BB.data[cnt & 0x7F];
 }
 
 void WIFI_setBB_DATA(u8 val)

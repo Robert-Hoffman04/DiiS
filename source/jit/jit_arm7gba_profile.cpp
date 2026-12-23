@@ -29,6 +29,8 @@
 
 #include "../MMU.h"
 #include "../armcpu.h"
+#include "../gba_irq.h"
+#include "jit_trace.h"      // jitYieldChain
 
 // --- compile-time guest fetch (trace scanning / literal folding) ------------
 // Identical in form to jit_arm7_profile.cpp's arm7_fetch16/32 -- see this
@@ -37,6 +39,7 @@ static u32 arm7gba_fetch16(u32 addr) { return _MMU_read16<ARMCPU_ARM7, MMU_AT_CO
 static u32 arm7gba_fetch32(u32 addr) { return _MMU_read32<ARMCPU_ARM7, MMU_AT_CODE>(addr & ~3u); }
 
 // --- runtime guest memory slow path ----------------------------------------
+// The JIT passes the raw EA; _MMU_ARM7GBA_* align it themselves.
 static u32 arm7gba_slowRead(u32 addr, u32 size)
 {
 	switch (size) {
@@ -53,6 +56,9 @@ static void arm7gba_slowWrite(u32 addr, u32 val, u32 size)
 		case 2:  _MMU_write16<ARMCPU_ARM7>(addr, (u16)val); break;
 		default: _MMU_write32<ARMCPU_ARM7>(addr, val);      break;
 	}
+#if !defined(JIT_DIFFERENTIAL_TESTING)
+	if ((addr >> 24) == 4 && gbaIrqTakeable()) jitYieldChain();   // see arm9_slowWrite()
+#endif
 }
 
 // Same cache as the DS ARM7 profile -- both boot modes share jitCacheArm7.
@@ -238,6 +244,10 @@ JitCpuProfile* jitBuildArm7GBAProfile()
 	s_arm7GbaProfile.pageDescBase = 0;
 	s_arm7GbaProfile.pageDescLo   = 0;
 	s_arm7GbaProfile.pageDescHi   = 0;
+
+#if !defined(JIT_DIFFERENTIAL_TESTING)
+	s_arm7GbaProfile.gbaIrqGuard  = true;
+#endif
 
 	s_arm7GbaProfile.isaLevel    = 4;                       // ARMv4T, same as DS ARM7
 	// GBA's writable/executable banks: EWRAM (0x02) and IWRAM (0x03) -- BIOS

@@ -23,6 +23,8 @@
 #include "gba_keypad.h"
 #include "gba_dma.h"
 #include "gba_apu.h"
+#include "gba_irq.h"
+#include "NDSSystem.h"
 #include "MMU.h"
 #include "readwrite.h"
 
@@ -91,6 +93,12 @@ u32 gbaSramAccessCycles()
 	return gbaCartTiming.sram;
 }
 
+// After a store that may have reached IE or IME: see gbaIrqTakeable().
+static inline void irqWindowCheck(u32 offset)
+{
+	if (((offset & ~1u) == IO_IE || (offset & ~1u) == IO_IME) && gbaIrqTakeable()) NDS_Reschedule();
+}
+
 static void gbaWaitcntWrite16(u16 val)
 {
 	T1WriteWord(MMU.GBA_IOREG, IO_WAITCNT, val);
@@ -111,6 +119,7 @@ void gbaIoWrite8(u32 offset, u8 val)
 		return;
 	}
 	gbaPpuIoWrite8(offset, val);
+	irqWindowCheck(offset);
 }
 
 void gbaIoWrite16(u32 offset, u16 val)
@@ -121,6 +130,7 @@ void gbaIoWrite16(u32 offset, u16 val)
 	if (offset == IO_KEYCNT) { gbaKeypadIoWrite16(val); return; }
 	if (offset == IO_WAITCNT) { gbaWaitcntWrite16(val); return; }
 	gbaPpuIoWrite16(offset, val);
+	irqWindowCheck(offset);
 }
 
 void gbaIoWrite32(u32 offset, u32 val)
@@ -143,4 +153,5 @@ void gbaIoWrite32(u32 offset, u32 val)
 		return;
 	}
 	gbaPpuIoWrite32(offset, val);
+	irqWindowCheck(offset);
 }

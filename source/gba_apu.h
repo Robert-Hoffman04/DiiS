@@ -38,12 +38,9 @@ class EMUFILE;
 //
 // Output timing: each DirectSound channel's current sample only changes
 // when its selected timer overflows (gbaApuOnTimerOverflow, called from
-// gba_timers.cpp). SPU.cpp's isGBA branch in SPU_Emulate_user() pulls
-// whatever numSamples the host audio backend asks for at that moment and
-// fills them all with the *current* latched value (zero-order hold) --
-// correct sample values and panning/volume, not sample-accurate
-// resampling to the host callback's own rate. Good enough for audible,
-// correctly-pitched-on-average output; not a cycle-accurate DAC model.
+// gba_timers.cpp). gbaApuStep() renders that on the emulated timeline at
+// the SPU's sample rate into a ring, which SPU.cpp's isGBA branch in
+// SPU_Emulate_user() plays through gbaApuOutput().
 
 void gbaApuReset();
 
@@ -58,13 +55,21 @@ void gbaApuIoWrite32(u32 offset, u32 val);
 // gbaDmaOnFifoTrigger (gba_dma.h).
 void gbaApuOnTimerOverflow(int timer);
 
+// gbaTimersStep(): the cycle within the current step at which the next overflow happens, and the
+// end of a step of `cycles` GBA cycles (renders its output samples).
+void gbaApuSetEventTime(u32 cycle);
+void gbaApuStep(u32 cycles);
+
 // Called from gba_dma.cpp's Special-timing DMA fire path (gbaDmaOnFifoTrigger)
 // to append exactly one word (4 bytes, one per fifoPush call from that loop)
 // to FIFO A (which=0) or FIFO B (which=1).
 void gbaApuFifoPushByte(int which, u8 val);
 
-// Called from SPU.cpp's SPU_Emulate_user() instead of the DS SPU_MixAudio
-// path when gameInfo.isGBA. Fills numSamples interleaved stereo s16 frames.
+// Called from SPU.cpp's SPU_Emulate_user() (audio thread) instead of the DS
+// SPU_MixAudio path when gameInfo.isGBA. Fills numSamples interleaved stereo s16 frames.
+void gbaApuOutput(s16* buf, u32 numSamples);
+
+// The current mixed output value, numSamples times (the apusoak probe).
 void gbaApuMixAudio(s16* buf, u32 numSamples);
 
 // GBA savestate support: the DirectSound FIFO A/B

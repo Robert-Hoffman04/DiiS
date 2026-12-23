@@ -708,6 +708,16 @@ static FORCEINLINE void MixLR(SPU_struct* SPU, channel_struct *chan, s32 data)
 
 //////////////////////////////////////////////////////////////////////////////
 
+// Back into the loop after running past its end. A loop of no samples (SOUNDxLEN = 0, possible
+// at any time while the channel plays) stays on its start: subtracting 0 would never end.
+static FORCEINLINE void WrapLoop(channel_struct *chan, const double loopstart)
+{
+	const double looplen = chan->double_totlength_shifted - loopstart;
+	if (looplen <= 0) { chan->sampcnt = loopstart; return; }
+	while (chan->sampcnt > chan->double_totlength_shifted)
+		chan->sampcnt -= looplen;
+}
+
 template<int FORMAT> static FORCEINLINE void TestForLoop(SPU_struct *SPU, channel_struct *chan)
 {
 	const int shift = (FORMAT == 0 ? 2 : 1);
@@ -719,8 +729,7 @@ template<int FORMAT> static FORCEINLINE void TestForLoop(SPU_struct *SPU, channe
 		// Do we loop? Or are we done?
 		if (chan->repeat == 1)
 		{
-			while (chan->sampcnt > chan->double_totlength_shifted)
-				chan->sampcnt -= chan->double_totlength_shifted - (double)(chan->loopstart << shift);
+			WrapLoop(chan, (double)(chan->loopstart << shift));
 			//chan->sampcnt = (double)(chan->loopstart << shift);
 		}
 		else
@@ -743,8 +752,7 @@ static FORCEINLINE void TestForLoop2(SPU_struct *SPU, channel_struct *chan)
 		// Do we loop? Or are we done?
 		if (chan->repeat == 1)
 		{
-			while (chan->sampcnt > chan->double_totlength_shifted)
-				chan->sampcnt -= chan->double_totlength_shifted - (double)(chan->loopstart << 3);
+			WrapLoop(chan, (double)(chan->loopstart << 3));
 
 			if(chan->loop_index == K_ADPCM_LOOPING_RECOVERY_INDEX)
 			{
@@ -869,6 +877,10 @@ static void SPU_MixAudio(bool actuallyMix, SPU_struct *SPU, int length)
 		if (chan->status != CHANSTAT_PLAY)
 			continue;
 
+		// GBATEK: a loop with SOUNDxPNT + SOUNDxLEN too small stays busy without sound
+		if (chan->repeat == 1 && chan->format != 3 && chan->totlength == 0)
+			continue;
+
 		SPU->bufpos = 0;
 		SPU->buflength = length;
 
@@ -932,11 +944,9 @@ void SPU_Emulate_user(bool mix)
 
 		int samplesOutput;
 		if (gameInfo.isGBA)
-			// GBA mode has no DS-style SPU channels to synthesize from -- pull
-			// straight from gba_apu.cpp's DirectSound FIFO latches instead of
-			// going through the synchronizer/SPU_MixAudio path above, which
-			// exists for the DS's per-hline channel model this doesn't have.
-			samplesOutput = (gbaApuMixAudio(SPU_user->outbuf, audiosize), audiosize);
+			// GBA mode has no DS-style SPU channels to synthesize from -- play
+			// what gba_apu.cpp rendered on the emulated timeline.
+			samplesOutput = (gbaApuOutput(SPU_user->outbuf, audiosize), audiosize);
 		else if(synchmode == ESynchMode_Synchronous)
 			samplesOutput = synchronizer->output_samples(SPU_user->outbuf, audiosize);
 		else

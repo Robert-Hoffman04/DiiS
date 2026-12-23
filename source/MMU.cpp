@@ -2490,6 +2490,11 @@ static INLINE void write_auxspicnt(const int proc, const int size, const int adr
 //================================================================================================== ARM9 *
 //=========================================================================================================
 //=========================================================================================================
+// The 32-bit IME / IE / IF writes (defined with the write32 code), for the byte writes.
+static FORCEINLINE void arm9WriteIME32(u32 val);
+static FORCEINLINE void arm9WriteIE32(u32 val);
+static FORCEINLINE void arm9WriteIF32(u32 val);
+
 //================================================= MMU write 08
 void FASTCALL _MMU_ARM9_write08(u32 adr, u8 val)
 {
@@ -2546,6 +2551,19 @@ void FASTCALL _MMU_ARM9_write08(u32 adr, u8 val)
 			case eng_3D_GXSTAT:
 				MMU_new.gxstat.write(8,adr,val);
 				break;
+
+			// IME, and IE / IF byte by byte (a byte store to IF acknowledges its flags)
+			case REG_IME: arm9WriteIME32(val); return;
+			case REG_IME+1: case REG_IME+2: case REG_IME+3: return;
+			case REG_IE: case REG_IE+1: case REG_IE+2: case REG_IE+3:
+				{
+					const u32 shift = (adr & 3) * 8;
+					arm9WriteIE32((MMU.reg_IE[ARMCPU_ARM9] & ~(0xFFu << shift)) | ((u32)val << shift));
+					return;
+				}
+			case REG_IF: case REG_IF+1: case REG_IF+2: case REG_IF+3:
+				arm9WriteIF32((u32)val << ((adr & 3) * 8));
+				return;
 
 			case REG_DISPA_WIN0H: 	 
 				GPU_setWIN0_H1(MainScreen.gpu, val);
@@ -3794,6 +3812,10 @@ u8 FASTCALL _MMU_ARM9_read08(u32 adr)
 		{
 			case eng_3D_GXSTAT:
 				return MMU_new.gxstat.read(8,adr);
+			case REG_IE: case REG_IE+1: case REG_IE+2: case REG_IE+3:
+				return (u8)(MMU.reg_IE[ARMCPU_ARM9] >> ((adr & 3) * 8));
+			case REG_IF: case REG_IF+1: case REG_IF+2: case REG_IF+3:
+				return (u8)(MMU.reg_IF[ARMCPU_ARM9] >> ((adr & 3) * 8));
 		}
 	}
 
@@ -3993,6 +4015,11 @@ u32 FASTCALL _MMU_ARM9_read32(u32 adr)
 //================================================================================================== ARM7 *
 //=========================================================================================================
 //=========================================================================================================
+// The 32-bit IME / IE / IF writes (defined with the write32 code), for the byte writes.
+static FORCEINLINE void arm7WriteIME32(u32 val);
+static FORCEINLINE void arm7WriteIE32(u32 val);
+static FORCEINLINE void arm7WriteIF32(u32 val);
+
 //================================================= MMU ARM7 write 08
 void FASTCALL _MMU_ARM7_write08(u32 adr, u8 val)
 {
@@ -4048,6 +4075,19 @@ void FASTCALL _MMU_ARM7_write08(u32 adr, u8 val)
 				return;
 			case REG_AUXSPICNT+1:
 				write_auxspicnt(9,8,1,val);
+				return;
+
+			// IME, and IE / IF byte by byte (a byte store to IF acknowledges its flags)
+			case REG_IME: arm7WriteIME32(val); return;
+			case REG_IME+1: case REG_IME+2: case REG_IME+3: return;
+			case REG_IE: case REG_IE+1: case REG_IE+2: case REG_IE+3:
+				{
+					const u32 shift = (adr & 3) * 8;
+					arm7WriteIE32((MMU.reg_IE[ARMCPU_ARM7] & ~(0xFFu << shift)) | ((u32)val << shift));
+					return;
+				}
+			case REG_IF: case REG_IF+1: case REG_IF+2: case REG_IF+3:
+				arm7WriteIF32((u32)val << ((adr & 3) * 8));
 				return;
 		}
 	}
@@ -4594,7 +4634,13 @@ u8 FASTCALL _MMU_ARM7_read08(u32 adr)
 		if(MMU_new.is_dma(adr)) return MMU_new.read_dma(ARMCPU_ARM7,8,adr); 
 
 		// Address is an IO register
-		//switch(adr) {}
+		switch(adr)
+		{
+			case REG_IE: case REG_IE+1: case REG_IE+2: case REG_IE+3:
+				return (u8)(MMU.reg_IE[ARMCPU_ARM7] >> ((adr & 3) * 8));
+			case REG_IF: case REG_IF+1: case REG_IF+2: case REG_IF+3:
+				return (u8)(MMU.reg_IF[ARMCPU_ARM7] >> ((adr & 3) * 8));
+		}
 	}
 
 	bool unmapped;

@@ -47,4 +47,10 @@ void gbaIrqInstallTrampoline();
 // occupies relative to its own armInnerLoop calls.
 void gbaIrqDispatchIfPending();
 
+// An IRQ would be delivered before the next instruction. A store that makes this
+// true (IE / IME, or an immediate DMA's completion IRQ) requests a reschedule, so
+// gbaExecFrame() delivers it right after the store: the game may close the window
+// again a few instructions later.
+bool gbaIrqTakeable();
+
 #endif

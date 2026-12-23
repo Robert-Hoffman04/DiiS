@@ -11,6 +11,7 @@
 
 #include "jit_trace.h"
 #include "../perf_zones.h"
+#include "../MMU.h"           // GBA_IOREG (emitGbaStoreGuard)
 #include "../harness/harness.h"
 
 #if defined(DIIS_JIT)
@@ -628,6 +629,9 @@ void JitTraceCtx::emitSmcCheckAndBail(u8 eaReg)
 	JIT_STAT_SCOPE(*this, JCS_SMCGUARD, false);
 	JitColdStub& s = addCold(JCOLD_SMCBAIL);
 	s.reg = eaReg;
+	if (cpu.gbaIrqGuard && eaReg == PPC_R12) {             // GBA: with the IME / IE test
+		*emitPtr = PPC_BL((s32)((u8*)cache.memThunk[JTH_GBA_STGUARD] - (u8*)emitPtr)); emitPtr++;
+	} else
 	emitSmcPageTest(emitPtr, eaReg, PPC_R11, PPC_R10, (u32)cache.smcPageFlags);
 	s.smc[s.nSmc++] = emitPtr; *emitPtr++ = PPC_BNE(0);    // compiled code on the page -> bail
 }
@@ -1002,6 +1006,44 @@ static void emitIrqStoreRefusal(u32*& p, const JitCpuProfile& cpu, u32 size)
 	*masked = PPC_BNE((u32)((p - masked) * 4));
 }
 
+// The same for the GBA, whose stores are emitted inline: emitSmcCheckAndBail() calls this for its
+// page test (r12 = EA; cr0 NE = bail; r10, r11 clobbered). IE / IF / IME are 16-bit little-endian
+// at GBA_IOREG + 0x200 / 202 / 208. It doesn't know the value: a store to IME with an enabled IRQ
+// pending, or to IE with IME set and any IRQ pending, bails; needlessly at worst.
+static void emitGbaStoreGuard(u32*& p, u32 flags)
+{
+	const u32 regs = (u32)(uintptr_t)&MMU.GBA_IOREG[0x200];
+	auto load16 = [&](u8 r, u32 off) { jitImm32(p, r, regs + off); *p++ = PPC_LHBRX(r, 0, r); };
+	emitSmcPageTest(p, PPC_R12, PPC_R11, PPC_R10, flags);
+	*p++ = PPC_BNELR();
+	*p++ = PPC_ADDIS(PPC_R11, PPC_R12, 0xFC00);              // off = EA - 0x04000200
+	*p++ = PPC_ADDI(PPC_R11, PPC_R11, -0x200);
+	*p++ = PPC_CMPLI(0, PPC_R11, 0x0A);
+	u32* other = p++;                                         // BGE: not 0x200..0x209
+	*p++ = PPC_ANDI_(PPC_R10, PPC_REG_FLAGS, 0x80);
+	u32* masked = p++;                                        // BNE: IRQs masked
+	*p++ = PPC_ANDI_(PPC_R10, PPC_R11, 8);
+	u32* toIme = p++;                                         // BNE: IME
+	*p++ = PPC_CMPLI(0, PPC_R11, 2);
+	u32* notIe = p++;                                         // BGE: IF / WAITCNT
+	load16(PPC_R10, 8);
+	*p++ = PPC_ANDI_(PPC_R10, PPC_R10, 1);
+	*p++ = PPC_BEQLR();                                       // IME clear
+	load16(PPC_R10, 2);
+	*p++ = PPC_CMPWI(0, PPC_R10, 0);
+	*p++ = PPC_BLR();
+	*toIme = PPC_BNE((u32)((p - toIme) * 4));
+	load16(PPC_R10, 0);
+	load16(PPC_R11, 2);
+	*p++ = PPC_AND(PPC_R10, PPC_R10, PPC_R11) | 1;
+	*p++ = PPC_BLR();
+	*other  = PPC_BGE((u32)((p - other) * 4));
+	*masked = PPC_BNE((u32)((p - masked) * 4));
+	*notIe  = PPC_BGE((u32)((p - notIe) * 4));
+	*p++ = PPC_CMPW(0, PPC_R12, PPC_R12);
+	*p++ = PPC_BLR();
+}
+
 // The shared thunks. See JitMemThunk (jit_cache.h) for the calling contract.
 // Their C-call paths do exactly what the old inline slow paths did (guest PC
 // -> gpr[15], r3 saved at 92(r1), slowRead / slowWrite, word ROR by 8*(EA&3)),
@@ -1173,6 +1215,10 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 			*p++ = PPC_CMPW(0, PPC_R3, PPC_R3);
 			*p++ = PPC_BLR();
 		}
+#if !defined(JIT_DIFFERENTIAL_TESTING)
+		c.memThunk[JTH_GBA_STGUARD] = p;
+		emitGbaStoreGuard(p, flags);
+#endif
 		return;
 	}
 

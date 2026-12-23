@@ -2272,6 +2272,34 @@ static const s32 GBA_HDRAW_TICKS  = 240 * 4 * 2;
 static const s32 GBA_HBLANK_TICKS = 68  * 4 * 2;
 static const int GBA_LINES_TOTAL  = 228;
 
+// Runs the ARM7 for `ticks` (one HDraw or HBlank), delivering IRQs in between.
+//
+// armInnerLoop stops as soon as sequencer.reschedule is set (NDS_Reschedule(): a
+// mode switch / CPSR write, or a GBA store that makes an IRQ takeable). That is
+// the point to deliver a pending IRQ, and the rest of the segment is then run:
+// ending the segment there instead both missed IRQs in short IME / IE / CPSR.I
+// windows and dropped the segment's remaining cycles on every mode switch. The
+// flag is cleared before each call, or a stray request (armcpu_init's own, during
+// NDS_Reset) would stop the core for good.
+//
+// Real ARM-level IRQ dispatch happens only here, between armInnerLoop calls,
+// never nested inside one -- see gba_irq.cpp's file comment for why that
+// placement is load-bearing, not cosmetic.
+static void gbaRunSegment(bool jit, s32 ticks)
+{
+	const u64 base = nds_timer;   // armInnerLoop keeps nds_timer advanced as it runs
+	s32 arm7 = (s32)(nds_arm7_timer - nds_timer);
+	const s32 target = arm7 + ticks;
+	do
+	{
+		gbaIrqDispatchIfPending();   // also what the PPU / timers raised at the end of the last segment
+		sequencer.reschedule = false;
+		arm7 = (jit ? armInnerLoop<false,true,true>(base, target, 0, arm7)
+		            : armInnerLoop<false,true,false>(base, target, 0, arm7)).second;
+		nds_arm7_timer = base + arm7;
+	} while (arm7 < target);
+}
+
 // Runs exactly one GBA video frame's worth of ARM7 execution, rendering
 // each visible scanline as its HDraw period ends -- so mid-frame register
 // rewrites (raster effects) take effect, matching how the DS side already
@@ -2297,50 +2325,13 @@ static void gbaExecFrame(bool jit)
 	gbaKeypadCheckIrq();
 	for (int line = 0; line < GBA_LINES_TOTAL; line++)
 	{
-		// armInnerLoop keeps the global `nds_timer` advanced as it runs
-		// (nds_timer = nds_timer_base + timer, each iteration of its own
-		// while loop) -- same as the DS for(;;) loop below relies on, so
-		// there is nothing else to do with it here.
-		//
-		// armInnerLoop's own while loop also bails out as soon as
-		// sequencer.reschedule is set (NDS_Reschedule(), called from all
-		// over -- armcpu_init, MMU register writes, etc. -- regardless of
-		// GBA/DS mode). The DS for(;;) loop below clears it once per
-		// iteration before calling armInnerLoop; this loop must do the
-		// same per chunk, or the first stray reschedule request from
-		// anywhere (observed: armcpu_init's own NDS_Reschedule() call
-		// during NDS_Reset, i.e. before this function is ever even
-		// called) permanently truncates every remaining chunk of every
-		// remaining frame to zero executed cycles -- found by
-		// instrumenting a direct-boot that looked stuck: PC advanced a
-		// few instructions into frame 1, then never moved again.
-		sequencer.reschedule = false;
-		u64 base = nds_timer;
-		s32 arm7in = (s32)(nds_arm7_timer - nds_timer);
-		s32 target = arm7in + GBA_HDRAW_TICKS;
-		s32 arm7out = (jit ? armInnerLoop<false,true,true>(base, target, 0, arm7in)
-		                   : armInnerLoop<false,true,false>(base, target, 0, arm7in)).second;
-		nds_arm7_timer = base + arm7out;
-
-		// §4.3 item 1: real ARM-level IRQ dispatch, deferred to exactly
-		// this point (between armInnerLoop calls, never nested inside
-		// one) -- see gba_irq.cpp's file comment for why that placement
-		// is load-bearing, not cosmetic.
-		gbaIrqDispatchIfPending();
+		gbaRunSegment(jit, GBA_HDRAW_TICKS);
 
 		gbaPpuHDrawEnd(line);
 		gbaDmaOnHblank(line); // HBlank starts right after HDraw ends, for every line (incl. VBlank lines, matching GBATEK); `line` == current VCOUNT at this point in the loop (gba_ppu.cpp's gbaPpuHBlankEnd only advances VCOUNT to line+1 after this call), also gates DMA3 Video Capture Special timing
 		gbaTimersStep(GBA_HDRAW_TICKS / 2);
 
-		sequencer.reschedule = false;
-		base = nds_timer;
-		arm7in = (s32)(nds_arm7_timer - nds_timer);
-		target = arm7in + GBA_HBLANK_TICKS;
-		arm7out = (jit ? armInnerLoop<false,true,true>(base, target, 0, arm7in)
-		               : armInnerLoop<false,true,false>(base, target, 0, arm7in)).second;
-		nds_arm7_timer = base + arm7out;
-
-		gbaIrqDispatchIfPending();
+		gbaRunSegment(jit, GBA_HBLANK_TICKS);
 
 		gbaPpuHBlankEnd(line);
 		if (line == GBA_SCREEN_H - 1) gbaDmaOnVblank(); // VBlank starts as line 159's HBlank ends (VCOUNT -> 160)

@@ -1327,6 +1327,7 @@ void gbaPpuHDrawEnd(int line)
 		gbaPpuFrameDecision();
 	s_inHblank = true;
 	setDispstatFlags(/*vblank*/ line >= GBA_SCREEN_H, /*hblank*/ true);
+	if (io16(IO_DISPSTAT) & 0x0010) gbaRequestIrq(1 << 1); // HBlank IRQ, on every line (the VBlank ones too)
 	if (line < GBA_SCREEN_H) { advanceAffine(0); advanceAffine(1); }
 }
 
@@ -1351,6 +1352,7 @@ void gbaPpuHBlankEnd(int line)
 	io16w(IO_VCOUNT, s_vcount);
 	setDispstatFlags(/*vblank*/ s_vcount >= GBA_SCREEN_H, /*hblank*/ false);
 	if (s_vcount == GBA_SCREEN_H) gbaFireVBlankIrqIfNeeded();
+	if ((io16(IO_DISPSTAT) & 0x0024) == 0x0024) gbaRequestIrq(1 << 2); // VCount match IRQ (Minish Cap runs its sound driver from it)
 }
 
 // GBA savestate support. See gba_ppu.h's comment.
