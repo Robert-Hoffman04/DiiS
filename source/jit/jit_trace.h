@@ -85,6 +85,15 @@ static inline u32 jitQuotaStart(s32 quota)
 {
 	return (u32)(JIT_YIELD_NUMBER - quota);
 }
+// From a slowWrite / ioWrite32 C call: end the running chain at its next block
+// entry. Raises the r3 stash (restored by the caller after this call) to the
+// quota guard's zero point; the dispatchers subtract the bias again, so the
+// emulated cycle count is unchanged.
+static inline void jitYieldChain()
+{
+	s32* const r3 = (s32*)(g_jitTraceFrame + 92);
+	if (*r3 < JIT_YIELD_NUMBER) { g_jitYieldBias += (u32)(JIT_YIELD_NUMBER - *r3); *r3 = JIT_YIELD_NUMBER; }
+}
 #define JIT_MAX_BAILOUTS           256
 #define JIT_EPILOGUE_RESERVE_WORDS 64
 #define JIT_BAILOUT_STUB_WORDS     20

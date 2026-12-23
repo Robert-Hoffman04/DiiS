@@ -552,6 +552,7 @@ void JitTraceCtx::emitMemPrologue()
 	JIT_STAT_SCOPE(*this, JCS_MEMSLOW, false);
 	*emitPtr++ = PPC_LWZ(PPC_R10, 1, 80);        // gpr base
 	*emitPtr++ = PPC_STW(PPC_R29, PPC_R10, 15 * 4);   // guest PC -> gpr[15]
+	*emitPtr++ = PPC_STW(PPC_REG_FLAGS, PPC_R10, 16 * 4);   // CPSR (irqTakeable() reads I)
 	*emitPtr++ = PPC_STW(PPC_R3, 1, 92);         // save cycle accumulator
 }
 
@@ -964,6 +965,43 @@ static inline int jitLoadThunk(u32 size, bool signExt, bool wordRotate)
 	     : (wordRotate ? JTH_LD_U32ROT : JTH_LD_U32);
 }
 
+// A single store to IME / IE (r12 = EA, r11 = value) that makes an IRQ takeable is
+// refused (blr with cr0 NE, nothing done), like a store onto a code page: the
+// site's cold bail ends the run in front of it and the dispatcher interprets it
+// (jitIrqStoreStep(), jit_exec.cpp), so the IRQ is taken right after the store
+// even if the same block closes the window again (IME = 1; IME = 0). Takeable:
+// CPSR.I clear, IME set, IE & IF non-zero with the new value. Byte / half stores
+// to IE count as enabling everything: a needless refusal is only slow. Clobbers r9, r10.
+static void emitIrqStoreRefusal(u32*& p, const JitCpuProfile& cpu, u32 size)
+{
+	*p++ = PPC_ADDIS(PPC_R10, PPC_R12, 0xFC00);              // off = EA - 0x04000208
+	*p++ = PPC_ADDI(PPC_R10, PPC_R10, -0x208);
+	*p++ = PPC_CMPLI(0, PPC_R10, 0x0C);
+	u32* out = p++;                                           // BGE: not 0x208..0x213
+	*p++ = PPC_ANDI_(PPC_R9, PPC_REG_FLAGS, 0x80);
+	u32* masked = p++;                                        // BNE: IRQs masked
+	jitImm32(p, PPC_R9, cpu.irqRegBase);
+	*p++ = PPC_ANDI_(PPC_R10, PPC_R10, 8);
+	u32* toIe = p++;                                          // BNE: IE
+	*p++ = PPC_ANDI_(PPC_R10, PPC_R11, 1);
+	u32* ime0 = p++;                                          // BEQ: IME = 0
+	*p++ = PPC_LWZ(PPC_R10, PPC_R9, 8);                       // IE
+	u32* toTest = p++;
+	*toIe = PPC_BNE((u32)((p - toIe) * 4));
+	*p++ = PPC_LWZ(PPC_R10, PPC_R9, 0);                       // IME
+	*p++ = PPC_CMPWI(0, PPC_R10, 0);
+	u32* ime1 = p++;                                          // BEQ: IME clear
+	*p++ = size == 4 ? PPC_OR(PPC_R10, PPC_R11, PPC_R11) : PPC_LI(PPC_R10, -1);
+	*toTest = PPC_B((u32)((p - toTest) * 4));
+	*p++ = PPC_LWZ(PPC_R9, PPC_R9, 16);                       // IF
+	*p++ = PPC_AND(PPC_R10, PPC_R10, PPC_R9) | 1;
+	*p++ = PPC_BNELR();
+	*out  = PPC_BGE((u32)((p - out) * 4));
+	*ime0 = PPC_BEQ((u32)((p - ime0) * 4));
+	*ime1 = PPC_BEQ((u32)((p - ime1) * 4));
+	*masked = PPC_BNE((u32)((p - masked) * 4));
+}
+
 // The shared thunks. See JitMemThunk (jit_cache.h) for the calling contract.
 // Their C-call paths do exactly what the old inline slow paths did (guest PC
 // -> gpr[15], r3 saved at 92(r1), slowRead / slowWrite, word ROR by 8*(EA&3)),
@@ -988,6 +1026,7 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 		*p++ = PPC_STW(0, 1, 112);
 		*p++ = PPC_LWZ(PPC_R10, 1, 80);                    // gpr base
 		*p++ = PPC_STW(PPC_R29, PPC_R10, 15 * 4);          // guest PC -> gpr[15]
+		*p++ = PPC_STW(PPC_REG_FLAGS, PPC_R10, 16 * 4);    // CPSR (irqTakeable() reads I)
 		*p++ = PPC_STW(PPC_R3, 1, 92);                     // cycle accumulator
 	};
 	auto callEpilogue = [&]() {
@@ -1124,6 +1163,7 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 				for (int i = 0; i < nSlow; i++) *toSlow[i] = PPC_BNE((u32)((p - toSlow[i]) * 4));
 			}
 #endif
+			if (k != JTH_STSLOW_U32 && cpu.irqRegBase) emitIrqStoreRefusal(p, cpu, size);
 			callPrologue();
 			*p++ = PPC_OR(PPC_R3, PPC_R12, PPC_R12);
 			*p++ = PPC_OR(PPC_R4, PPC_R11, PPC_R11);
@@ -1276,6 +1316,7 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 			*notGx   = PPC_BGT((u32)((p - notGx) * 4));
 			*notGxAl = PPC_BNE((u32)((p - notGxAl) * 4));
 		}
+		if (cpu.irqRegBase) emitIrqStoreRefusal(p, cpu, size);
 		if (size > 1 && cpu.ioRegBase) {
 			// Task jit-divio: aligned half / word stores to the divider / sqrt
 			// block and IME / IE (16-bit: IME only), done here as

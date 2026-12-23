@@ -58,7 +58,8 @@ extern jit_cpu_state g_jitSt7, g_jitSt9;
 // nested dispatch: armInnerLoop is not re-entered from inside a trace.
 extern JITResult g_jitRes7, g_jitRes9;
 
-// Rare exits of a fast-path run: SMC invalidation, the zero-progress bail, and
+// Rare exits of a fast-path run: SMC invalidation, a refused IRQ-register store
+// (jitIrqStoreStep()), the zero-progress bail, and
 // otherwise the normal resume. Returns what jitRunArm*() would have.
 u32 jitRunArm7Rare(u32 pc, bool thumb, u32 entryLen);
 u32 jitRunArm9Rare(u32 pc, bool thumb, u32 entryLen);
@@ -99,7 +100,7 @@ static FORCEINLINE u32 jitDispatchArm9(s32 budget)
 		r.smcHit    = 0;
 		{ PZ_SCOPE(PZ_JIT9_EXEC); ExecuteJITTrace(b->execute, &r, &g_jitSt9, start); }
 		r.cycles -= start;
-		if (__builtin_expect(g_jit9DmaYieldBias != 0, 0)) { r.cycles -= g_jit9DmaYieldBias; g_jit9DmaYieldBias = 0; }
+		if (__builtin_expect(g_jitYieldBias != 0, 0)) { r.cycles -= g_jitYieldBias; g_jitYieldBias = 0; }
 		if (__builtin_expect(r.smcHit != 0 || r.instructions == 0, 0))
 			return jitRunArm9Rare(pc, thumb, entryLen);
 		jitPointPipeline(cpu, r.nextPC, JIT_ARM9);
@@ -131,6 +132,7 @@ static FORCEINLINE u32 jitDispatchArm7(s32 budget)
 		r.smcHit    = 0;
 		{ PZ_SCOPE(PZ_JIT7_EXEC); ExecuteJITTrace(b->execute, &r, &g_jitSt7, start); }
 		r.cycles -= start;
+		if (__builtin_expect(g_jitYieldBias != 0, 0)) { r.cycles -= g_jitYieldBias; g_jitYieldBias = 0; }
 		if (__builtin_expect(r.smcHit != 0 || r.instructions == 0, 0))
 			return jitRunArm7Rare(pc, thumb, entryLen);
 		jitPointPipeline(cpu, r.nextPC, JIT_ARM7);

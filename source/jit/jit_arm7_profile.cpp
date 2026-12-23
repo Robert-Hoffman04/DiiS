@@ -23,6 +23,8 @@
 #include "../MMU_timing.h"
 #include "../perf_zones.h"
 #include "jit_arm7_prof.h"
+#include "jit_trace.h"      // jitYieldChain
+#include <cstddef>
 #ifdef DIIS_ARM7PROF
 #include <ogc/lwp_watchdog.h>
 #define A7P_T0 const u64 _a7t0 = gettime();
@@ -65,13 +67,16 @@ static void arm7_slowWrite(u32 addr, u32 val, u32 size)
 	PZ_SCOPE(PZ_JIT7_MEM);
 	A7P_T0
 #if !defined(JIT_DIFFERENTIAL_TESTING) && !defined(JIT_NO_ARM7_IRQ_SHORTCUT)
-	if ((addr >> 12) == 0x04000 && MMU_ARM7_hotWrite(addr, val, size)) { A7P_MEM(addr, size, true); return; }
+	if ((addr >> 12) != 0x04000 || !MMU_ARM7_hotWrite(addr, val, size))
 #endif
 	switch (size) {
 		case 1:  _MMU_write08<ARMCPU_ARM7>(addr, (u8)val);  break;
 		case 2:  _MMU_write16<ARMCPU_ARM7>(addr, (u16)val); break;
 		default: _MMU_write32<ARMCPU_ARM7>(addr, val);      break;
 	}
+#if !defined(JIT_DIFFERENTIAL_TESTING)
+	if (irqTakeable(ARMCPU_ARM7)) jitYieldChain();   // see arm9_slowWrite()
+#endif
 	A7P_MEM(addr, size, true);
 }
 
@@ -285,6 +290,8 @@ JitCpuProfile* jitBuildArm7Profile()
 #if defined(JIT_DIFFERENTIAL_TESTING)
 	// Those inline stores bypass the _MMU_write* journal choke points.
 	s_arm7Profile.journalNote = jitDiffJournalNote;
+#else
+	s_arm7Profile.irqRegBase  = (u32)(uintptr_t)&MMU.reg_IME[ARMCPU_ARM7];   // emitIrqStoreRefusal()
 #endif
 
 	s_arm7Profile.isaLevel    = 4;                          // ARMv4T

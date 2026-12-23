@@ -1915,11 +1915,11 @@ static INLINE void write_timer(int proc, int timerIndex, u16 val)
 	NDS_RescheduleTimers();
 }
 
-// Relaxed timing: the GXSTAT busy bits of commands still in the FIFO, as on hardware (melonDS
-// counts them too): bit 0 for a box / position / vector test, bit 14 for a matrix push / pop.
-// Games poll these for the result, and a longer ARM9 run, or a SWAP_BUFFERS ahead of the command
-// (the batch stops there), keeps it queued longer than the exact timeline does. The FIFO only
-// grows until its next pop run (gxFifoPops), so each read scans just the entries added since.
+// The GXSTAT busy bits of commands still in the FIFO, as on hardware (melonDS counts them too):
+// bit 0 for a box / position / vector test, bit 14 for a matrix push / pop. Games poll these for
+// the result; without them a poll before the command runs takes the previous one's (HeartGold's
+// box tests). The FIFO only grows until its next pop run (gxFifoPops), so each read scans just
+// the entries added since.
 static u32 gxstatQueuedBusy()
 {
 	static u32 s_pops, s_size, s_busy;   // s_size entries from the head are scanned
@@ -1942,11 +1942,8 @@ u32 TGXSTAT::read32()
 {
 	u32 ret = 0;
 
-	if(g_rtFlags)
-	{
-		ret |= gxstatQueuedBusy();
-		RTD(if(ret & ~(u32)tb) rtdGxBusy(ret);)
-	}
+	ret |= gxstatQueuedBusy();
+	RTD(if(ret & ~(u32)tb) rtdGxBusy(ret);)
 
 	ret |= tb|(tr<<1);
 
@@ -1982,9 +1979,10 @@ u32 TGXSTAT::read32()
 void TGXSTAT::write32(const u32 val)
 {
 	gxfifo_irq = (val>>30)&3;
-	// Relaxed timing: no GE event may follow to notice that the newly selected condition already
-	// holds (off, every GXFIFO write is followed by one), so raise it here, as hardware does.
-	if((g_rtFlags & (RT_GEDRAIN | RT_GESYNC)) &&
+	// The IRQ is level-triggered: if the selected condition already holds, no GE event may follow
+	// to notice it, so raise it here, as hardware does. Once per write at most, and not when it is
+	// raised already (an acknowledge while the condition holds re-raises it, validateIF_arm9()).
+	if(!(MMU.reg_IF[ARMCPU_ARM9] & (1<<21)) &&
 	   ((gxfifo_irq == 1 && gxFIFO.size <= 127) || (gxfifo_irq == 2 && gxFIFO.size == 0)))
 	{
 		RTD(rtdGxIrq(2);)

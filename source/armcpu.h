@@ -266,6 +266,13 @@ static INLINE void setIF(int PROCNUM, u32 flag)
 	}
 }
 
+// The CPU would take an IRQ before its next instruction (execHardware_interrupts()).
+static INLINE bool irqTakeable(int PROCNUM)
+{
+	return MMU.reg_IME[PROCNUM] && (MMU.reg_IE[PROCNUM] & MMU.reg_IF[PROCNUM])
+	    && !(PROCNUM == 0 ? NDS_ARM9 : NDS_ARM7).CPSR.bits.I;
+}
+
 static INLINE void NDS_makeIrq(int PROCNUM, u32 num)
 {
 	setIF(PROCNUM, 1<<num);

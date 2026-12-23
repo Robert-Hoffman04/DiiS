@@ -47,11 +47,11 @@ extern "C" void ExecuteJITTrace(JITBlockFunc execute, JITResult* out, jit_cpu_st
 extern "C" void ExecuteJITTrace_Return();
 // The running trace's stack frame (r1 inside ExecuteJITTrace), stored by the
 // trampoline on entry. Its 92(r1) slot holds r3 (the cycle accumulator) across
-// every slowRead/slowWrite C call; arm9_slowWrite's DMA-start yield edits it.
+// every slowRead/slowWrite C call; jitYieldChain() edits it.
 extern "C" u8* g_jitTraceFrame;
-// Cycles arm9_slowWrite added to r3 to make the chain yield (see there);
-// jitRunArm9() takes them back out of JITResult.cycles.
-extern u32 g_jit9DmaYieldBias;
+// Cycles jitYieldChain() (jit_trace.h) added to r3 to make the chain yield; the
+// dispatchers take them back out of JITResult.cycles.
+extern u32 g_jitYieldBias;
 
 // Lifecycle -- called from NDS_Init() / NDS_DeInit().
 void jitInit();

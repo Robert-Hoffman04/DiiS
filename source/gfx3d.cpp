@@ -4231,6 +4231,7 @@ bool gfx3d_loadstate(EMUFILE* is, int size){
 	++s_shinGen;
 	gfx3d_lightProductsDirty();
 	++s_texVramGen;   // the state brings its own VRAM
+	gxFifoPops++;     // ... and its own GXFIFO contents (gxstatQueuedBusy())
 #ifndef DSA_GXGEOM_NOCLIPCODES
 	s_vtxCodeOk = false;   // tempVertInfo.map comes from the state, s_vtxCode does not
 #endif

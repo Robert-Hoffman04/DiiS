@@ -283,6 +283,8 @@ static void jit9ProfileReport()
 //            CPSR.I went 1->0 (a pending IRQ must be able to fire now, as the
 //            interpreter would let it at the next armInnerLoop turn);
 //            waitIRQ set (MCR halt / HLE Halt / IntrWait);
+//            an IRQ takeable now (irqTakeable()), whoever asked for
+//            the reschedule: the next instructions may close the window;
 //            an SMC kill or a cache flush happened (a store onto compiled
 //            code -- possibly this very block -- or CP15 moving the DTCM,
 //            whose base is baked into compiled ARM9 loads/stores);
@@ -355,6 +357,7 @@ static FORCEINLINE u32 jitInterpFallback(u32 opcode, u32 pc)
 	if (((oldCPSR ^ newCPSR) & 0x20) ||                        // T flipped
 	    (oldCPSR & ~newCPSR & 0x80) ||                         // IRQs unmasked
 	    cpu.waitIRQ ||
+	    irqTakeable(PROCNUM) ||
 	    g_jitSmcKills != smcBefore ||
 	    jc.getArenaOffset() != arenaBefore ||                  // flushCache() (CP15 TCM move)
 	    (!reschedBefore && ((oldCPSR ^ newCPSR) & 0xFF) == 0 && NDS_ReschedulePending()))
@@ -396,7 +399,7 @@ static FORCEINLINE void jitResultInit(JITResult& r)
 u8 g_jitPipeStale[2] = { 0, 0 };
 
 extern "C" { u8* g_jitTraceFrame = nullptr; }   // jit_trampoline.S, see jit.h
-u32 g_jit9DmaYieldBias = 0;
+u32 g_jitYieldBias = 0;
 
 // jitPointPipeline() lives in jit_dispatch.h (shared with the inline fast path).
 
@@ -498,6 +501,27 @@ void jitDispatchPoll9()
 }
 #endif
 
+// A store thunk refused a store that opens an IRQ window (emitIrqStoreRefusal(),
+// jit_trace.cpp): it is reported like an SMC refusal, but with an IRQ-register EA,
+// which can't hold code. The run ended in front of the store with everything before
+// it done, so interpret that one instruction here: the store requests a reschedule,
+// armInnerLoop stops and the IRQ is taken before the next instruction. Called before
+// the zero-progress test, whose bail tracking would stop compiling the block.
+static FORCEINLINE bool jitIrqStoreRefused(const JITResult& r, int core)
+{
+	return r.smcHit && r.smcAddress - 0x04000200u < 0x20u && jitProfile[core]->irqRegBase;
+}
+
+template<int PROCNUM>
+static __attribute__((noinline)) u32 jitIrqStoreStep(const JITResult& r)
+{
+	const int core = PROCNUM == ARMCPU_ARM9 ? JIT_ARM9 : JIT_ARM7;
+	jitPointPipeline(PROCNUM == ARMCPU_ARM9 ? NDS_ARM9 : NDS_ARM7, r.nextPC, core);
+	jitSyncPipeline(core);
+	PZ_SCOPE(PROCNUM == ARMCPU_ARM9 ? PZ_ARM9_INTERP : PZ_ARM7_INTERP);
+	return r.cycles + armcpu_exec<PROCNUM>();
+}
+
 // Zero-progress exit (cold): the block bailed on its first
 // instruction, which must go to the interpreter or the same block is re-entered
 // forever. If it is a lone terminator (length 1) that keeps bailing -- a
@@ -520,6 +544,7 @@ static __attribute__((noinline)) u32 jitRunArm7Bail0(u32 pc, bool thumb, u32 ent
 u32 jitRunArm7Rare(u32 pc, bool thumb, u32 entryLen)
 {
 	const JITResult& r = g_jitRes7;
+	if (jitIrqStoreRefused(r, JIT_ARM7)) return jitIrqStoreStep<ARMCPU_ARM7>(r);
 	if (r.smcHit)
 		jitCacheArm7.invalidateSMCTarget(r.smcAddress);
 	if (r.instructions == 0)
@@ -588,6 +613,7 @@ u32 jitRunArm7(s32 budget)
 	{ PZ_SCOPE(PZ_JIT7_EXEC); ExecuteJITTrace(b->execute, &r, &g_jitSt7, start); }
 	JCC_EXEC_END(0);
 	r.cycles -= start;
+	if (JIT_UNLIKELY(g_jitYieldBias)) { r.cycles -= g_jitYieldBias; g_jitYieldBias = 0; }
 #ifdef DIIS_ARM7PROF
 	a7pRun(pc | (thumb ? 1u : 0u), r.cycles, r.instructions, (u32)(gettime() - _a7t0), r.nextPC);
 #endif
@@ -595,6 +621,7 @@ u32 jitRunArm7(s32 budget)
 	g_jitAttempts++;   // liveness telemetry, read only by jitMaybeReport()
 #endif
 
+	if (JIT_UNLIKELY(jitIrqStoreRefused(r, JIT_ARM7))) return jitIrqStoreStep<ARMCPU_ARM7>(r);
 	if (JIT_UNLIKELY(r.smcHit))
 		jitCacheArm7.invalidateSMCTarget(r.smcAddress);
 
@@ -692,6 +719,7 @@ static __attribute__((noinline)) u32 jitRunArm9Bail0(u32 pc, bool thumb, u32 ent
 u32 jitRunArm9Rare(u32 pc, bool thumb, u32 entryLen)
 {
 	const JITResult& r = g_jitRes9;
+	if (jitIrqStoreRefused(r, JIT_ARM9)) return jitIrqStoreStep<ARMCPU_ARM9>(r);
 	if (r.smcHit)
 		jitCacheArm9.invalidateSMCTarget(r.smcAddress);
 	if (r.instructions == 0)
@@ -784,7 +812,7 @@ u32 jitRunArm9(s32 budget)
 	{ PZ_SCOPE(PZ_JIT9_EXEC); ExecuteJITTrace(b->execute, &r, &g_jitSt9, start); }
 	JCC_EXEC_END(1);
 	r.cycles -= start;
-	if (JIT_UNLIKELY(g_jit9DmaYieldBias)) { r.cycles -= g_jit9DmaYieldBias; g_jit9DmaYieldBias = 0; }
+	if (JIT_UNLIKELY(g_jitYieldBias)) { r.cycles -= g_jitYieldBias; g_jitYieldBias = 0; }
 
 #ifdef DIIS_JIT_TRACE_FIRST
 	{
@@ -867,6 +895,7 @@ u32 jitRunArm9(s32 budget)
 	}
 #endif
 
+	if (JIT_UNLIKELY(jitIrqStoreRefused(r, JIT_ARM9))) return jitIrqStoreStep<ARMCPU_ARM9>(r);
 	if (JIT_UNLIKELY(r.smcHit))
 		jitCacheArm9.invalidateSMCTarget(r.smcAddress);
 
