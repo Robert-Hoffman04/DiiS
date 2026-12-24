@@ -61,6 +61,7 @@
 #include "jit/jit_dispatch.h"   // inline JIT dispatch fast path for armInnerLoop
 #endif
 #include "perf_zones.h"   // no-op macros unless -DDIIS_PERFZONES
+#include "perf_run.h"
 #ifdef DSLZ_FRAMECRC
 #include "harness/harness_profile.h"
 #endif
@@ -186,6 +187,7 @@ static VMemFile* VMem_File(u32 pos)
 // file when allowEof, else retries like the old fill and gives up the same way).
 static int VMem_ReadAt(u32 pos, u8* dst, u32 len, bool allowEof, bool* seekFailed)
 {
+	PR_WAIT(PRW_SD);
 	VMemFile* h = VMem_File(pos);
 	if (!h) exit(0);
 	h->used = ++vmem_clock;

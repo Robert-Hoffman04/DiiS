@@ -59,6 +59,7 @@
 #include "mem_opt.h"
 #include "gx/gx_ds_present.h"
 #include "gx/gx_fence.h"      // Task gpu-overlap
+#include "perf_run.h"
 #ifdef DIIS_JIT
 // F1 runtime CPU mode (Interpreter / JIT): the startup picker's CPU line, the
 // harness "cpumode" command, and the wrestler probes' per-core overrides.
@@ -98,8 +99,12 @@ struct AutoPlaylistEntry {
 	int  skip3d;      // optional 6th field: SKIP3D_* mode (skip3d.h), likewise
 	u32  gxOld;       // optional 7th field: kGxOld* mask (gx_rendermode.h), 0 (or empty) = every fix on
 	int  memOpt;      // optional 8th field: MO_* mask (mem_opt.h), -1 (or empty) = the build's default
+	char pass[16];    // optional 9th field: the measuring pass (perf_run.h; needs -DDIIS_PERFRUN)
+	char label[160];  // optional 10th field: text shown left of the DS screens, empty = none
+	bool skip;        // done, or crashed, in an earlier start of the same run (autoResume)
 };
-static AutoPlaylistEntry s_autoList[32];
+#define AUTO_MAX 64
+static AutoPlaylistEntry s_autoList[AUTO_MAX];
 static int s_autoCount = 0;
 static int s_autoIdx = 0;
 
@@ -135,7 +140,69 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	snprintf(dir, sizeof(dir), "%s%s/", DIIS_AUTO_OUTDIR, e.tag);
 	autoMkdir(dir);
 	sdLogSetDir(dir);
+	FPSOverlay_Label(e.label);
+#ifdef DIIS_PERFRUN
+	int mode, arg;
+	if (!prParseMode(e.pass, &mode, &arg)) autoLogStatus("ERROR %s: unknown pass %s", e.tag, e.pass);
+	prEntryBegin(e.tag, dir, e.pass, mode, arg, e.frames);
+#endif
 }
+
+// A console that crashed or was switched off goes on where it was: status.log (written before and
+// after every entry) says which entries are done and which one it did not survive, and those are
+// skipped. A run that got to its end starts over.
+static void autoResume() {
+	char path[256];
+	snprintf(path, sizeof(path), "%sstatus.log", DIIS_AUTO_OUTDIR);
+	FILE *f = fopen(path, "r");
+	if (!f) return;
+	char line[600], verb[16], tag[64];
+	char last[AUTO_MAX] = {0};   // per entry: S(tart), D(one), Q(uit), C(rashed)
+	while (fgets(line, sizeof(line), f)) {
+		if (!strncmp(line, "ALL DONE", 8)) { memset(last, 0, sizeof(last)); continue; }
+		if (sscanf(line, "%15s %63s", verb, tag) != 2) continue;
+		if (strcmp(verb, "START") && strcmp(verb, "DONE") && strcmp(verb, "QUIT") && strcmp(verb, "CRASHED")) continue;
+		for (int i = 0; i < s_autoCount; i++)
+			if (!strcmp(s_autoList[i].tag, tag)) last[i] = verb[0];
+	}
+	fclose(f);
+	int skipped = 0;
+	for (int i = 0; i < s_autoCount; i++) {
+		if (last[i] == 'S') autoLogStatus("CRASHED %s", s_autoList[i].tag);
+		s_autoList[i].skip = last[i] == 'S' || last[i] == 'D' || last[i] == 'C';
+		skipped += s_autoList[i].skip;
+	}
+	if (skipped) autoLogStatus("RESUME skipping %d of %d", skipped, s_autoCount);
+}
+
+// The first entry from i on that is to run, s_autoCount if none.
+static int autoNext(int i) {
+	while (i < s_autoCount && s_autoList[i].skip) i++;
+	return i;
+}
+
+#ifdef DIIS_PERFRUN
+// No frame for DIIS_PERFRUN_HANG_S seconds: say where it hangs and leave, so that the next start of
+// the app goes on with the next entry.
+#ifndef DIIS_PERFRUN_HANG_S
+#define DIIS_PERFRUN_HANG_S 120
+#endif
+static void *autoWatchdog(void *) {
+	u32 last = 0, still = 0;
+	for (;;) {
+		sleep(5);
+		const u32 n = prFramesDone();
+		still = n == last ? still + 5 : 0;
+		last = n;
+		if (still < DIIS_PERFRUN_HANG_S) continue;
+		char where[256];
+		prWhere(where, sizeof(where));
+		autoLogStatus("HANG %s %s", s_autoIdx < s_autoCount ? s_autoList[s_autoIdx].tag : "?", where);
+		SYS_ResetSystem(SYS_RETURNTOMENU, 0, 0);
+	}
+	return NULL;
+}
+#endif
 
 static void autoPlaylistLoad() {
 	autoMkdir("sd:/autotest");
@@ -146,7 +213,7 @@ static void autoPlaylistLoad() {
 		return;
 	}
 	char line[600];
-	while (s_autoCount < 32 && fgets(line, sizeof(line), f)) {
+	while (s_autoCount < AUTO_MAX && fgets(line, sizeof(line), f)) {
 		char *nl = strpbrk(line, "\r\n");
 		if (nl) *nl = 0;
 		if (!line[0] || line[0] == '#') continue;
@@ -172,10 +239,17 @@ static void autoPlaylistLoad() {
 		e.skip3d = p5 && p5[1] && p5[1] != '|' ? (int)strtol(p5 + 1, 0, 0) : -1;
 		e.gxOld = p6 ? (u32)strtoul(p6 + 1, 0, 0) : 0;
 		char *p7 = p6 ? strchr(p6 + 1, '|') : 0;
-		e.memOpt = p7 && p7[1] ? (int)strtol(p7 + 1, 0, 0) : -1;
+		e.memOpt = p7 && p7[1] && p7[1] != '|' ? (int)strtol(p7 + 1, 0, 0) : -1;
+		char *p8 = p7 ? strchr(p7 + 1, '|') : 0;
+		char *p9 = p8 ? strchr(p8 + 1, '|') : 0;
+		if (p9) *p9 = 0;
+		snprintf(e.pass, sizeof(e.pass), "%s", p8 ? p8 + 1 : "");
+		snprintf(e.label, sizeof(e.label), "%s", p9 ? p9 + 1 : "");
+		e.skip = false;
 	}
 	fclose(f);
 	autoLogStatus("LOADED %d entries", s_autoCount);
+	autoResume();
 }
 #endif
 
@@ -699,11 +773,22 @@ int main(int argc, char **argv){
 	}
 	gxSetRenderMode(RenderMode::GxFast);
 	gxSetA3dMode(A3dMode::Gpu);
-	s_autoIdx = 0;
-	autoPrepEntryDir(s_autoList[0]);
-	strncpy(rom_filename, s_autoList[0].rom, MAXPATHLEN - 1);
+	s_autoIdx = autoNext(0);
+	if (s_autoIdx == s_autoCount) {
+		autoLogStatus("ALL DONE");
+		exit(0);
+	}
+#ifdef DIIS_PERFRUN
+	prInit();
+	{
+		static lwp_t dog = LWP_THREAD_NULL;
+		LWP_CreateThread(&dog, autoWatchdog, NULL, NULL, 32 * 1024, 80);
+	}
+#endif
+	autoLogStatus("START %s rom=%s", s_autoList[s_autoIdx].tag, s_autoList[s_autoIdx].rom);
+	autoPrepEntryDir(s_autoList[s_autoIdx]);
+	strncpy(rom_filename, s_autoList[s_autoIdx].rom, MAXPATHLEN - 1);
 	rom_filename[MAXPATHLEN - 1] = 0;
-	autoLogStatus("START %s rom=%s", s_autoList[0].tag, s_autoList[0].rom);
 #endif
 	printf("Placing ROM into virtual NDS...\n");
 	if (NDS_LoadROM(rom_filename, cflash_disk_image_file) < 0) {
@@ -951,7 +1036,7 @@ static void Draw(void) {
 	u16 *sTop = (u16*)&GPU_screen;
 	u16 *sBottom = sTop+256*192;
 	u16 *dBottom = BottomScreen;
-	LWP_MutexLock(vidmutex);
+	{ PR_WAIT(PRW_VIDLOCK); LWP_MutexLock(vidmutex); }
 	// Task gpu-overlap: draw_thread no longer drains the GPU under vidmutex, so its last present
 	// may still be sampling the textures rewritten below (DsDirectTex's GX_InitTexObj is CPU-only).
 	// Task mkds-perf: waited for only where one is rewritten. A DS frame presenting both screens
@@ -1158,6 +1243,7 @@ static void do_screen_layout()
 
 static void *draw_thread(void*){
 	u32 lastSeq = s_presentSeq, lastRetrace = s_presentRetraces;
+	prThreadIs("present");
 
 	while(1){
 		// Present handshake: wait until the back XFB is free (the last finished one was taken by
@@ -1218,6 +1304,8 @@ static void *draw_thread(void*){
 #ifdef DSP_SWAPLOG
 		s_swPresents += 1;
 #endif
+
+		PR_GPU_BEGIN();
 
 		// Transform for scaling and rotate
 
@@ -1349,6 +1437,9 @@ static void *draw_thread(void*){
 
 		// On-screen FPS counter, top-left corner (outside the DS screen area).
 		FPSOverlay_Draw();
+#ifdef DIIS_AUTO_PLAYLIST
+		FPSOverlay_LabelDraw();
+#endif
 
 		// Task gpu-overlap: no GX_DrawDone under vidmutex. It used to drain the compositor's
 		// queued work too, holding vidmutex (and so the emulation thread's next compositor
@@ -1379,6 +1470,7 @@ static void *draw_thread(void*){
 		GX_CopyDisp(xfbCopyDst(currfb),GX_TRUE);
 		GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_TRUE, rmode->vfilter);
 		GXDBG_MAIN("draw_thread: GX_CopyDisp done");
+		PR_GPU_TAG(PRG_PRESENT);
 		const u16 presentTok = g_gxFencePresent = gxFenceIssue();
 
 		LWP_MutexUnlock(vidmutex);
@@ -1444,21 +1536,29 @@ void Execute() {
 				autoLogStatus("STATE %s ok=%d path=%s", e.tag, ok ? 1 : 0, e.state);
 			}
 		}
+#ifdef DIIS_PERFRUN
+		prEntryEnd();
+		autoLogStatus("LOG %s %s", e.tag, prEntrySummary());
+#endif
+		if (quit_game && romFrame < e.frames) {
+			autoLogStatus("QUIT %s frames=%u", e.tag, (unsigned)romFrame);
+			break;
+		}
 		if (g_memOpt) autoLogStatus("MEMOPT %s %u", e.tag, (unsigned)g_memOpt);
 		if (gxOldDraws()) autoLogStatus("DONE %s frames=%u gxold=%u", e.tag, (unsigned)romFrame, (unsigned)gxOldDraws());
 		else autoLogStatus("DONE %s frames=%u", e.tag, (unsigned)romFrame);
-		s_autoIdx++;
+		s_autoIdx = autoNext(s_autoIdx + 1);
 		if (!quit_game && s_autoIdx < s_autoCount) {
 			const AutoPlaylistEntry &next = s_autoList[s_autoIdx];
-			autoPrepEntryDir(next);
 			autoLogStatus("START %s rom=%s", next.tag, next.rom);
+			autoPrepEntryDir(next);
 			if (NDS_LoadROM(next.rom, NULL) < 0) {
 				autoLogStatus("ERROR %s load failed", next.tag);
 				break;
 			}
 		}
 	}
-	autoLogStatus("ALL DONE");
+	if (s_autoIdx == s_autoCount) autoLogStatus("ALL DONE");
 #else
 	while(!quit_game){
 
@@ -2312,6 +2412,9 @@ void DSExec(){
 	if (!SkipFrameTracker) { PZ_SCOPE(PZ_DRAW); Draw(); } // only update when !Frame skip tracker
 #endif
 	pzFrameTick();
+#ifdef DIIS_PERFRUN
+	prFrameTick();
+#endif
 	pzSet(PZ_HOST);   // Task pzones: loop glue until the next NDS_exec() re-anchors to PZ_OTHER
 	gxStatsFrameTick();
 

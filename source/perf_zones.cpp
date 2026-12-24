@@ -13,8 +13,10 @@
 
 #include "harness/harness.h"    // §3.2: PKT_PROFILE sink (self-stubs otherwise)
 
+#ifndef DIIS_PERFRUN
 u64 g_pzAcc[PZ_COUNT];
 u64 g_pzHits[PZ_COUNT];
+#endif
 
 #if defined(JIT_CORE_COST_HISTO) && defined(DIIS_JIT)
 extern "C" void jitCoreCostEmit(u32 frame);   // jit/jit_exec.cpp
@@ -23,7 +25,13 @@ extern "C" void jitCoreCostEmit(u32 frame);   // jit/jit_exec.cpp
 extern "C" void a7pEmit(u32 frame);           // jit/jit_arm7_prof.cpp (Task ph-arm7)
 #endif
 
+#ifdef DIIS_PERFRUN
+PerfZone g_pzCur = PZ_OTHER;
+#define s_cur g_pzCur
+#else
 static PerfZone s_cur  = PZ_OTHER;
+#endif
+#ifndef DIIS_PERFRUN             // (perf_run.cpp picks the events there)
 static u64      s_last = 0;      // timebase of the last bank(); 0 => not started
 
 #ifdef DIIS_PERFZONES_PMC
@@ -103,7 +111,53 @@ static inline void bank(void)
 	s_pmcLast[0] = p0; s_pmcLast[1] = p1; s_pmcLast[2] = p2; s_pmcLast[3] = p3;
 #endif
 }
+#endif // !DIIS_PERFRUN
 
+#ifdef DIIS_PERFRUN
+// Everything a switch touches in two lines: the counts at the last switch, the zone's totals.
+struct PzCell { u32 v[6], pad[2]; };   // ticks, hits, pmc1..4
+static PzCell s_cell[PZ_COUNT] __attribute__((aligned(32)));
+static struct { u32 tb, pmc[4]; } s_at __attribute__((aligned(32)));
+u8 g_pzMap[PZ_COUNT];
+
+static inline void bankCell(u32 *v)
+{
+	u32 tb, p0, p1, p2, p3;
+	asm volatile("mftb %0\n\tmfspr %1, 953\n\tmfspr %2, 954\n\tmfspr %3, 957\n\tmfspr %4, 958"
+	             : "=&r"(tb), "=&r"(p0), "=&r"(p1), "=&r"(p2), "=&r"(p3));
+	v[0] += tb - s_at.tb;     s_at.tb = tb;
+	v[2] += p0 - s_at.pmc[0]; s_at.pmc[0] = p0;
+	v[3] += p1 - s_at.pmc[1]; s_at.pmc[1] = p1;
+	v[4] += p2 - s_at.pmc[2]; s_at.pmc[2] = p2;
+	v[5] += p3 - s_at.pmc[3]; s_at.pmc[3] = p3;
+}
+
+void pzRunStart(const u8 *only, u32 n)
+{
+	for (int i = 0; i < PZ_COUNT; i++) g_pzMap[i] = only ? 0xFF : i;
+	for (u32 i = 0; only && i < n; i++) g_pzMap[only[i]] = only[i];
+	if (only) g_pzMap[PZ_SCHED] = g_pzMap[PZ_HOST] = PZ_OTHER;   // plain switches, not scopes
+	s_cur = PZ_OTHER;
+	bankCell(s_cell[PZ_OTHER].v);
+	memset(s_cell, 0, sizeof(s_cell));
+}
+
+void pzRunHarvest(u32 (*out)[6])
+{
+	bankCell(s_cell[s_cur].v);
+	for (int i = 0; i < PZ_COUNT && out; i++) memcpy(out[i], s_cell[i].v, sizeof(out[i]));
+	memset(s_cell, 0, sizeof(s_cell));
+}
+
+void pzSetNow(PerfZone zone)
+{
+	const u32 z = g_pzMap[zone];
+	if (z == (u32)s_cur) return;
+	bankCell(s_cell[s_cur].v);
+	s_cur = (PerfZone)z;
+	s_cell[z].v[1]++;
+}
+#else
 PerfZone pzGet(void) { return s_cur; }
 
 void pzSet(PerfZone z)
@@ -122,6 +176,7 @@ void pzHarvest(u64 out_ticks[PZ_COUNT], u64 out_hits[PZ_COUNT])
 		out_hits[i]  = g_pzHits[i];  g_pzHits[i] = 0;
 	}
 }
+#endif // !DIIS_PERFRUN
 
 static const char* k_name[PZ_COUNT] = {
 	"other",
@@ -138,6 +193,10 @@ static const char* k_name[PZ_COUNT] = {
 	"j7_exec", "j7_mem", "j7_fb",
 };
 const char* pzName(int z) { return (z >= 0 && z < PZ_COUNT) ? k_name[z] : "?"; }
+
+#ifdef DIIS_PERFRUN
+u32 g_pzFrameCls;
+#else   // perf_run.cpp logs whole passes from RAM instead of the rows below
 
 //---------------------------------------------------------------------------
 // Per-block frame-time breakdown. Row every PZ_BLOCK frames:
@@ -394,5 +453,7 @@ void pzFrameTick(void)
 #endif
 	}
 }
+
+#endif // !DIIS_PERFRUN
 
 #endif // DIIS_PERFZONES

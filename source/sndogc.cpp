@@ -29,6 +29,7 @@
 #include "sndogc.h"
 #include "debug.h"
 #include "lwp_entry.h"
+#include "perf_run.h"
 #include <unistd.h>
 
 #define NEW_SOUND_SYSTEM
@@ -78,6 +79,7 @@ static volatile bool audiodone = false;	// audio_thread -> DeInit: loop left
 static void *audio_thread(void*)
 {
 	u8 *sdata, *soundbuf;
+	prThreadIs("audio");
 	while(!audiostop)
 	{
 		SPU_Emulate_user();

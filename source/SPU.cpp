@@ -43,6 +43,7 @@
 #include "armcpu.h"
 #include "NDSSystem.h"
 #include "gba_apu.h"
+#include "perf_run.h"
 
 #include "metaspu/metaspu.h"
 
@@ -953,6 +954,9 @@ void SPU_Emulate_user(bool mix)
 			samplesOutput = (SPU_MixAudio(mix,SPU_user,audiosize), audiosize);
 
 		RTD(rtdAudio(audiosize, (u32)samplesOutput);)
+#ifdef DIIS_PERFRUN
+		g_prAudReq += audiosize; g_prAudGot += (u32)samplesOutput;
+#endif
 		SNDCore->UpdateAudio(SPU_user->outbuf, samplesOutput);
 //		WAV_WavSoundUpdate(SPU_user->outbuf, samplesOutput, WAVMODE_USER);
 	}

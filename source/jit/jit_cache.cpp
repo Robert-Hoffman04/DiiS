@@ -43,6 +43,7 @@
 #if defined(DIIS_JIT)
 
 #include <ogc/cache.h>
+#include "../perf_run.h"
 #if defined(DIIS_JIT_TRACE_FIRST) || defined(DIIS_ARM_TIME_SPLIT)
 #include <stdio.h>
 #endif
@@ -255,6 +256,9 @@ BasicBlock* JITCache::registerBlock(u32 pc, u32 length, JITBlockFunc execute, bo
 	block->length = length;
 	block->execute = execute;
 	block->nextSMC = nullptr;
+#ifdef DIIS_PERFRUN
+	prJitBlock((const void*)execute, pc, length, this == &jitCacheArm9 ? 0 : 1);
+#endif
 
 	// Register with SMC tracker
 	if (execute != nullptr && length > 0) {
@@ -381,6 +385,9 @@ void JITCache::flushCache() {
 	jitIlineOnFlush(this);
 #endif
 	JIT_LOG_CACHE_FLUSH();
+#ifdef DIIS_PERFRUN
+	prJitFlush(this == &jitCacheArm9 ? 0 : 1);
+#endif
 	g_jitFbHit = true;   // an interpreter fallback in flight must leave its block
 
 	arenaOffset = 0;

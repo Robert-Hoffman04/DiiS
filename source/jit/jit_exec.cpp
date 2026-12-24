@@ -512,6 +512,7 @@ static FORCEINLINE void jitRunBlock(BasicBlock* b, JITResult& r, u32 start, u32 
 	{ PZ_SCOPE(PROCNUM == ARMCPU_ARM9 ? PZ_JIT9_EXEC : PZ_JIT7_EXEC);
 	  ExecuteJITTrace(b->execute, &r, PROCNUM == ARMCPU_ARM9 ? &g_jitSt9 : &g_jitSt7, start); }
 	JIT_DIFF_RAN(r.instructions);
+	PR_INSN(PROCNUM == ARMCPU_ARM9 ? 0 : 1, r.instructions);
 	r.cycles -= seed;
 	if (JIT_UNLIKELY(g_jitYieldBias)) jitTakeYieldBias(r);
 }

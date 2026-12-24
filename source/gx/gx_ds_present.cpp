@@ -62,6 +62,7 @@ void gxFenceWait(u16 t)
 {
 	if (gxFenceReached(t)) { gxRaceCheckWaited(t); return; }
 	PZ_SUB_SCOPE(PZ_GX_FENCE);
+	PR_WAIT(PRW_FENCE);
 	while (!gxFenceReached(t)) {}
 	gxRaceCheckWaited(t);
 }
@@ -74,8 +75,13 @@ void gxFenceWait(u16 t)
 // thread each time (+1.2 ms/frame in zone `host` on hardware). Now the PE token interrupt
 // (draw-sync callback, fired for every GX_SetDrawSync token the GPU reaches) wakes it once.
 static lwpq_t s_fenceQueue = LWP_TQUEUE_NULL;
-static void gxFenceSyncCb(u16)
+static void gxFenceSyncCb(u16 t)
 {
+#ifdef DIIS_PERFRUN
+	prGpuDone(t);
+#else
+	(void)t;
+#endif
 	LWP_ThreadBroadcast(s_fenceQueue);
 }
 

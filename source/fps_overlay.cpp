@@ -13,6 +13,9 @@
 #include <ogc/lwp_watchdog.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef DIIS_AUTO_PLAYLIST
+#include <malloc.h>
+#endif
 
 #include "fps_overlay.h"
 
@@ -169,3 +172,65 @@ void FPSOverlay_Draw() {
 		draw_glyph(glyph_index(*p), x, oy, gw, gh);
 	}
 }
+
+#ifdef DIIS_AUTO_PLAYLIST
+//---------------------------------------------------------------------------
+// Autotest: what this entry is and what to look for, for the person at the TV.
+// Word-wrapped in libogc's 8x16 console font into one texture left of the DS
+// screens (x 12..188), below the FPS counter.
+//---------------------------------------------------------------------------
+extern "C" const u8 console_font_8x16[];
+#define LABEL_W    256
+#define LABEL_H    256
+#define LABEL_COLS 22
+#define LABEL_ROWS (LABEL_H / 16)
+static u16 *s_labelTex;                 // RGB5A3, allocated for the first label
+static volatile int s_labelRows;        // 0: none
+static volatile bool s_labelNew;
+
+void FPSOverlay_Label(const char *text) {
+	s_labelRows = 0;
+	if (!text || !text[0]) return;
+	if (!s_labelTex) s_labelTex = (u16 *)memalign(32, LABEL_W * LABEL_H * 2);
+	if (!s_labelTex) return;
+	memset(s_labelTex, 0, LABEL_W * LABEL_H * 2);
+	int row = 0, col = 0;
+	for (const char *w = text; *w && row < LABEL_ROWS; ) {
+		int n = 0;
+		while (w[n] && w[n] != ' ') n++;
+		if (col && col + n > LABEL_COLS) { col = 0; if (++row == LABEL_ROWS) break; }
+		for (int i = 0; i < n && col < LABEL_COLS; i++, col++)
+			for (int y = 0; y < 16; y++)
+				for (int x = 0; x < 8; x++) {
+					if (!(console_font_8x16[(u8)w[i] * 16 + y] & (0x80 >> x))) continue;
+					const int px = col * 8 + x, py = row * 16 + y;
+					s_labelTex[((py / 4) * (LABEL_W / 4) + px / 4) * 16 + (py % 4) * 4 + px % 4] = 0xFFFF;
+				}
+		w += n;
+		while (*w == ' ') w++;
+		col++;
+	}
+	DCFlushRange(s_labelTex, LABEL_W * LABEL_H * 2);
+	s_labelNew = true;
+	s_labelRows = row + 1;
+}
+
+// Under vidmutex, right after FPSOverlay_Draw() (same state).
+void FPSOverlay_LabelDraw() {
+	const int rows = s_labelRows;
+	if (!rows) return;
+	if (s_labelNew) { GX_InvalidateTexAll(); s_labelNew = false; }
+	GXTexObj t;
+	GX_InitTexObj(&t, s_labelTex, LABEL_W, LABEL_H, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	GX_InitTexObjFilterMode(&t, GX_NEAR, GX_NEAR);
+	GX_LoadTexObj(&t, GX_TEXMAP0);
+	const float w = LABEL_COLS * 8, h = rows * 16, x = 12, y = 64;
+	const float s1 = w / LABEL_W, t1 = h / LABEL_H;
+	GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
+		GX_Position2f32(x,     y);     GX_TexCoord2f32(0,  0);
+		GX_Position2f32(x,     y + h); GX_TexCoord2f32(0,  t1);
+		GX_Position2f32(x + w, y + h); GX_TexCoord2f32(s1, t1);
+		GX_Position2f32(x + w, y);     GX_TexCoord2f32(s1, 0);
+	GX_End();
+}
+#endif

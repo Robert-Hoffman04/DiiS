@@ -3585,6 +3585,9 @@ bool gfx3d_skipHeld(){ return s_skHold; }
 static void gfx3d_renderFlushed();
 
 static void gfx3d_doFlush(){
+#ifdef DIIS_PERFRUN
+	g_prSwaps++;
+#endif
 	skipFlush();
 	// The lists/state below are the deferred raster's inputs: resolve it first (see gfx3d_VBlankEndSignal).
 	gfx3d_resolveDeferredRender(s_flushFromVBlank);

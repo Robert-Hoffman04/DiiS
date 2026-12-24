@@ -5901,6 +5901,7 @@ static void gxDsA3dFlipGeomTex()
 // The geometry pass itself (overlay and texture forms). Leaves the 2D state set up.
 static void gxDsA3dGeomDraw()
 {
+	PR_GPU_MARK(PRG_SETUP3D);
 	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
 	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
 	if (gxRenderModeIsFast()) {
@@ -5914,6 +5915,7 @@ static void gxDsA3dGeomDraw()
 	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
 	gxDsBSetup2DState();
 	s_tevK = -2;
+	PR_GPU_MARK(PRG_3D);
 }
 
 #ifndef DSA_GXTEX_DIRECTCOPY
@@ -6116,7 +6118,7 @@ static void gxDsA3dRenderGeomTex()
 		DCInvalidateRange(s_3dScratch, cb);
 		GX_CopyTex(s_3dScratch, GX_FALSE);   // the bands' backdrop quads repaint every pixel
 		GX_PixModeSync();
-		{ PZ_SUB_SCOPE(PZ_GX_WAIT); GX_DrawDone(); }
+		{ PZ_SUB_SCOPE(PZ_GX_WAIT); PR_WAIT(PRW_DRAWDONE); GX_DrawDone(); }
 		gxDsA3dMoveCopy(s_3dGx.texData, s_3dScratch, cb);
 		gxDsA3dStampPad(s_3dGx.texData, sizeof(u16));
 #ifdef DSA_GXGEOM_A3DDIAG
@@ -6164,7 +6166,7 @@ static void gxDsA3dEnsureGeomTexFx(int fadeMode, int fadeLvl)
 	// NDS colour the fade tables were built for (gxDsBFadeColor), so one table serves all three.
 	const u8 *t = (fadeMode == 2) ? s_fadeUp[fadeLvl] : s_fadeDown[fadeLvl];
 	if (s_3dGxDirect) {
-		if (s_3dGxPending) { PZ_SUB_SCOPE(PZ_GX_WAIT); GX_DrawDone(); s_3dGxPending = false; }
+		if (s_3dGxPending) { PZ_SUB_SCOPE(PZ_GX_WAIT); PR_WAIT(PRW_DRAWDONE); GX_DrawDone(); s_3dGxPending = false; }
 		DCInvalidateRange(s_3dGx.texData, (u32)k3dW * k3dH * sizeof(u16));
 	}
 	const u32 *src = (const u32 *)s_3dGx.texData;
@@ -6282,6 +6284,7 @@ static void gxDsA3dGpuFade()
 	GX_SetPixelFmt(rmode->aa ? GX_PF_RGB565_Z16 : GX_PF_RGB8_Z24, GX_ZC_LINEAR);   // main.cpp InitVideo's choice
 	GX_InvalidateTexAll();
 	// Any later CPU writer of these buffers waits for this (a bail's readback, the next frame's bakes).
+	PR_GPU_TAG(PRG_FADE3D);
 	s_fenceTok = g_gxFence3d = gxFenceIssue();
 	gxDsA3dStampPad(t.texData, sizeof(u16));
 	GX_InitTexObj(&t.texObj, t.texData, k3dW, k3dTexH, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
@@ -6589,7 +6592,8 @@ void gxDsEngineA3dEarlyTex()
 	holes = false;
 #endif
 	gxFenceWait(s_fenceTok);   // the recording below may rewrite s_dl, which the GPU may still read
-	LWP_MutexLock(vidmutex);
+	{ PR_WAIT(PRW_VIDLOCK); LWP_MutexLock(vidmutex); }
+	PR_GPU_BEGIN();
 	gxDsBSetup2DState();
 	s_tevK = -1;
 	gxDs3dSetPassRgba6(holes);
@@ -6621,6 +6625,7 @@ void gxDsEngineA3dEarlyTex()
 		GX_CopyTex(s_3dScratch, GX_TRUE);
 		GX_PixModeSync();
 	}
+	PR_GPU_TAG(PRG_COPY3D);
 	s_fenceTok = g_gxFence3d = gxFenceIssue();
 	GX_InvalidateTexAll();
 	GxRestorePresentState();
@@ -6730,7 +6735,8 @@ bool gxDsEngineA3dReadback(bool *lazy)
 	if (!rgba && s_3dRbAlpha) { free(s_3dRbAlpha); s_3dRbAlpha = NULL; }
 	// (GPU-texture setup failed AND this allocation failed: no RGBA8 copy, the frame keeps a stale raster)
 	const bool rgbaOk = rgba && s_3dRbAlpha;
-	LWP_MutexLock(vidmutex);
+	{ PR_WAIT(PRW_VIDLOCK); LWP_MutexLock(vidmutex); }
+	PR_GPU_BEGIN();
 	gxDsBSetup2DState();
 	if (cover || alphaRb) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
 	gxDs3dSetPassRgba6(cover || alphaRb);
@@ -6780,7 +6786,7 @@ bool gxDsEngineA3dReadback(bool *lazy)
 #ifdef DSA_RASTERSKIP_STATS
 		stW0 = gettime();
 #endif
-		if (!gpuMode) { PZ_SUB_SCOPE(PZ_GX_WAIT); GX_DrawDone(); }
+		if (!gpuMode) { PZ_SUB_SCOPE(PZ_GX_WAIT); PR_WAIT(PRW_DRAWDONE); GX_DrawDone(); }
 #ifdef DSA_RASTERSKIP_STATS
 		stW1 = gettime();
 #endif
@@ -6853,7 +6859,7 @@ bool gxDsEngineA3dReadback(bool *lazy)
 #ifdef DSA_RASTERSKIP_STATS
 		stW0 = gettime();
 #endif
-		{ PZ_SUB_SCOPE(PZ_GX_WAIT); GX_DrawDone(); }
+		{ PZ_SUB_SCOPE(PZ_GX_WAIT); PR_WAIT(PRW_DRAWDONE); GX_DrawDone(); }
 #ifdef DSA_RASTERSKIP_STATS
 		stW1 = gettime();
 #endif
@@ -6908,6 +6914,7 @@ bool gxDsEngineA3dReadback(bool *lazy)
 		// writers of s_3dScratch (gxDsA3dEnsureTex / EnsureAlphaTex) run in the compositor after
 		// its entry wait on s_fenceTok, so a fence is enough.
 	}
+	PR_GPU_TAG(PRG_COPY3D);
 	s_fenceTok = g_gxFence3d = gxFenceIssue();
 	if (feed) s_3dTexFence = gpuMode ? s_fenceTok : 0;   // (a later readback of the same frame leaves s_3d alone)
 	GX_InvalidateTexAll();
@@ -6953,7 +6960,8 @@ static bool gxDsBConstFrame(const u8 *lineV, u16 off)
 #endif
 	if (!GXDS_API(RenderInit)() || vidmutex == LWP_MUTEX_NULL)
 		return false;
-	{ PZ_SUB_SCOPE(PZ_VIDLOCK); LWP_MutexLock(vidmutex); }
+	{ PZ_SUB_SCOPE(PZ_VIDLOCK); PR_WAIT(PRW_VIDLOCK); LWP_MutexLock(vidmutex); }
+	PR_GPU_BEGIN();
 #if GXDS_CORE == 0
 	s_inVidLock = true;
 #endif
@@ -6998,6 +7006,7 @@ static bool gxDsBConstFrame(const u8 *lineV, u16 off)
 	GX_CopyTex(s_copyBackBuf, GX_TRUE);
 	GX_PixModeSync();
 	GX_InvalidateTexAll();
+	PR_GPU_TAG(GXDS_CORE == 0 ? PRG_2DA : PRG_2DB);
 	s_fenceTok = gxFenceIssue();
 	GxRestorePresentState();
 #if GXDS_CORE == 0
@@ -7509,7 +7518,8 @@ static bool gxDsBRenderFrameImpl()
 	// from the video thread and is already serialized against Draw() by this
 	// mutex; taking it here extends that same contract to cover Engine B's
 	// composite pass rather than inventing a new one.
-	{ PZ_SUB_SCOPE(PZ_VIDLOCK); LWP_MutexLock(vidmutex); }
+	{ PZ_SUB_SCOPE(PZ_VIDLOCK); PR_WAIT(PRW_VIDLOCK); LWP_MutexLock(vidmutex); }
+	PR_GPU_BEGIN();
 #if GXDS_CORE == 0
 	s_inVidLock = true;
 #endif
@@ -7580,7 +7590,7 @@ static bool gxDsBRenderFrameImpl()
 #endif
 #ifdef DSA_GXGEOM_DEBUGWHY
 		{
-			{ PZ_SUB_SCOPE(PZ_GX_WAIT); GX_DrawDone(); }
+			{ PZ_SUB_SCOPE(PZ_GX_WAIT); PR_WAIT(PRW_DRAWDONE); GX_DrawDone(); }
 			GXColor peek;
 			GX_PeekARGB(132, 107, &peek);
 			harness_profile_emitf("gxds3dPEEK (132,107) argb=%d,%d,%d,%d", peek.a, peek.r, peek.g, peek.b);
@@ -7669,6 +7679,7 @@ static bool gxDsBRenderFrameImpl()
 	GX_CopyTex(s_copyBackBuf, GX_TRUE);
 	GX_PixModeSync();
 	GX_InvalidateTexAll();
+	PR_GPU_TAG(GXDS_CORE == 0 ? PRG_2DA : PRG_2DB);
 	s_fenceTok = gxFenceIssue();
 #if GXDS_CORE == 0
 	g_gxFence3d = s_fenceTok;

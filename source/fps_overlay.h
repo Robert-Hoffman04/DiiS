@@ -15,4 +15,9 @@ void FPSOverlay_Tick();
 // after the DS screen quads and before GX_DrawDone().
 void FPSOverlay_Draw();
 
+// Autotest builds (-DDIIS_AUTO_PLAYLIST): a text left of the DS screens. Label() between two
+// playlist entries (NULL or "": none), LabelDraw() right after Draw().
+void FPSOverlay_Label(const char *text);
+void FPSOverlay_LabelDraw();
+
 #endif // FPS_OVERLAY_H

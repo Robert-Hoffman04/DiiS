@@ -95,8 +95,22 @@ extern u64 g_pzAcc[PZ_COUNT];
 // count of transitions *into* each zone since the last pzHarvest()
 extern u64 g_pzHits[PZ_COUNT];
 
+#ifdef DIIS_PERFRUN
+// Zones that a measuring pass turns on (perf_run.h): off, a zone switch is one nop.
+#include "perf_run.h"
+extern PerfZone g_pzCur;
+extern u8 g_pzMap[PZ_COUNT];             // the zone each one books to, 0xFF: the zone around it
+void pzSetNow(PerfZone z) __attribute__((noinline, cold));
+static inline PerfZone pzGet(void)       { return g_pzCur; }
+static inline void     pzSet(PerfZone z) { if (__builtin_expect(prKey<PRK_ZONES>(), 0) && g_pzMap[z] != 0xFF) pzSetNow(z); }
+// Only the n zones of `only` (NULL: all) switch from now on; time in the others stays with the zone
+// around them. pzRunHarvest(): { ticks, hits, pmc1..4 } per zone since the last call.
+void pzRunStart(const u8 *only, u32 n);
+void pzRunHarvest(u32 (*out)[6]);
+#else
 PerfZone pzGet(void);
 void     pzSet(PerfZone z);           // bank elapsed to the old zone iff z changed
+#endif
 
 // snapshot the totals into caller storage and zero them; also banks the
 // in-flight interval so the snapshot is complete up to the call.
@@ -113,15 +127,27 @@ extern u64 g_pzPmc[PZ_COUNT][4];
 
 // -DDIIS_BENCH frame loop calls this once per emulated frame; every 60th
 // call it appends a CSV row (ticks, converted to us) to sd:/perf/<rom>_perfzones.log.
+#ifdef DIIS_PERFRUN
+static inline void pzFrameTick(void) {}
+#else
 void pzFrameTick(void);
+#endif
 
 // RAII zone switch that restores the previous zone on scope exit. Used at
 // call sites that are entered from more than one parent zone (the GPU/SPU/
 // Draw hooks, which run from the sequencer with an ARM zone still current).
 struct PzScope {
 	PerfZone prev;
+#ifdef DIIS_PERFRUN
+	explicit PzScope(PerfZone z) : prev(PZ_COUNT)
+	{
+		if (__builtin_expect(prKey<PRK_ZONES>(), 0) && g_pzMap[z] != 0xFF) { prev = g_pzCur; pzSetNow(z); }
+	}
+	~PzScope() { if (__builtin_expect(prKey<PRK_ZONES>(), 0) && prev != PZ_COUNT) pzSetNow(prev); }
+#else
 	explicit PzScope(PerfZone z) : prev(pzGet()) { pzSet(z); }
 	~PzScope() { pzSet(prev); }
+#endif
 };
 #define PZ_CONCAT_(a, b) a##b
 #define PZ_CONCAT(a, b)  PZ_CONCAT_(a, b)

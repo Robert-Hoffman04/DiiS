@@ -31,6 +31,7 @@
 #include "jit_arm9_region.h"
 #include "../armcpu.h"
 #include "../perf_zones.h"
+#include "../perf_run.h"
 #include "../relaxed_timing.h"
 #include "../harness/harness.h"
 
@@ -116,6 +117,7 @@ static FORCEINLINE u32 jitDispatchArm9Now(s32 budget)
 		r.smcHit    = 0;
 		{ PZ_SCOPE(PZ_JIT9_EXEC); ExecuteJITTrace(b->execute, &r, &g_jitSt9, start); }
 		JIT_DIFF_RAN(r.instructions);
+		PR_INSN(0, r.instructions);
 		r.cycles -= start;
 		if (__builtin_expect(g_jitYieldBias != 0, 0)) jitTakeYieldBias(r);
 		if (__builtin_expect(r.smcHit != 0 || r.instructions == 0, 0))
@@ -149,6 +151,7 @@ static FORCEINLINE u32 jitDispatchArm7Now(s32 budget)
 		r.smcHit    = 0;
 		{ PZ_SCOPE(PZ_JIT7_EXEC); ExecuteJITTrace(b->execute, &r, &g_jitSt7, start); }
 		JIT_DIFF_RAN(r.instructions);
+		PR_INSN(1, r.instructions);
 		r.cycles -= start;
 		if (__builtin_expect(g_jitYieldBias != 0, 0)) jitTakeYieldBias(r);
 		if (__builtin_expect(r.smcHit != 0 || r.instructions == 0, 0))

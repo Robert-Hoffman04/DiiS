@@ -18,6 +18,7 @@
 #include "../types.h"
 #include <gccore.h>
 #include "gx_race_check.h"   // -DGX_RACE_CHECK (no-op otherwise)
+#include "../perf_run.h"      // -DDIIS_PERFRUN: GPU batch log (no-op otherwise)
 
 extern u16 g_gxFenceNext;      // next token to issue (0: not initialised yet)
 extern u16 g_gxFence3d;        // last batch that read the GX 3D pass's buffers (Engine A / readback)
@@ -39,6 +40,9 @@ static inline u16 gxFenceIssue()
 	GX_SetDrawSync(t);
 	GX_Flush();
 	gxRaceCheckFence(t);
+#ifdef DIIS_PERFRUN
+	if (__builtin_expect(g_prGpuOn, 0)) prGpuBatchEnd(t);
+#endif
 #ifdef DIIS_FENCESTATS
 	gxFenceStatIssue(t);
 #endif
