@@ -276,6 +276,7 @@ bool BackupDevice::load_state(EMUFILE* is)
 
 BackupDevice::BackupDevice()
 {
+	quietFrames = 30;
 	reset();
 }
 
@@ -378,14 +379,24 @@ void BackupDevice::apply_known_game_save_type()
 	if(filename.length()) flush();
 }
 
+//writes what the game saved and has not reached the file yet
 void BackupDevice::close_rom()
 {
-	flush();
+	if(flushPending && filename.length()) flush();
+	flushPending = lazyFlushPending = false;	//(lazy: only read, nothing to lose)
+}
+
+bool BackupDevice::saving()
+{
+	return quietFrames < 30 && ++quietFrames < 30;
 }
 
 void BackupDevice::release()
 {
-	flushPending = lazyFlushPending = false;
+	close_rom();
+	//the reset before the next load_rom() must not open this game's save with the next ROM in the
+	//slot: another save type (apply_known_game_save_type()) would put a blank one in its place
+	std::string().swap(filename);
 	std::vector<u8>().swap(data);
 	std::vector<u8>().swap(data_autodetect);
 }
@@ -493,6 +504,7 @@ u8 BackupDevice::data_command(u8 val, int cpu)
 				else
 				{
 					data[addr] = val;
+					quietFrames = 0;
 					flushPending = true;
 					//printf("writ: %08X\n",addr);
 				}

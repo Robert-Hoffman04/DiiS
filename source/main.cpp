@@ -44,6 +44,7 @@
 #include "FrontEnd.h"
 #include "version.h"
 #include "log_console.h"
+#include "gba_backup.h"
 #include "saves.h"
 #include "rasterize.h"
 #include "perf_zones.h"
@@ -565,6 +566,7 @@ int main(int argc, char **argv){
 	char filename[MAXPATHLEN];
 	char *rom_filename = filename;
   
+	moBoot();   // before the first other allocation and before any thread, video or SD
 	init();
 
 	log_console_init(&viMode, 0, XFB_PAD + 20, 30, rmode->fbWidth - 40, rmode->xfbHeight - 60);
@@ -572,7 +574,6 @@ int main(int argc, char **argv){
 	//log_console_enable_log(true);
 
 	VIDEO_WaitVSync();
-	if (DIIS_MEMOPT) moRequest(DIIS_MEMOPT);   // (test builds; an autotest entry / harness command sets its own)
 
 #ifdef DIIS_USE_LIBRARY
 	// DiiS/ lives on whichever device boot.dol was started from (argv[0] from
@@ -788,8 +789,8 @@ int main(int argc, char **argv){
 	autoPlaylistLoad();
 	g_memReleasedHook = autoReleasedHook;
 	{
-		char buf[128];
-		memMem1Info(buf, sizeof(buf));
+		char buf[256];
+		moBootInfo(buf, sizeof(buf));
 		autoLogStatus("MEM1 %s", buf);
 	}
 	if (s_autoCount == 0) {
@@ -1592,7 +1593,12 @@ void Execute() {
 	}
 	if (s_autoIdx == s_autoCount) autoLogStatus("ALL DONE");
 #else
-	while(!quit_game){
+	// A save is many pages over many frames: quitting in the middle of one would leave half of it, so
+	// the game runs on until it has been quiet for half a second (10 s at most).
+	u32 held = 0;
+	for(;;){
+		const bool saving = MMU_new.backupDevice.saving() || gbaBackupSaving();
+		if(quit_game && (!saving || ++held > 600)) break;
 
 		if(SkipFrameTracker) NDS_SkipNextFrame();
 

@@ -423,7 +423,9 @@ struct MMU_struct
 		// ITCM / DTCM / main RAM are 64 KB aligned: the JIT's inline access
 		// path then forms each host base with a single lis (no ori). Same
 		// heap as before (memalign returns the unused head / tail slack).
-		ARM9_ITCM = (u8*)memalign(0x10000, 0x8000);
+		// moBoot() (mem_opt.h) has taken them from MEM1 before all else.
+		u8 *const ds = moDsMem();
+		ARM9_ITCM = ds ? ds + MO_DS_ITCM : (u8*)memalign(0x10000, 0x8000);
 		
 		if (!ARM9_ITCM)
 		{
@@ -431,7 +433,7 @@ struct MMU_struct
 			return -1;
 		}
     
-		ARM9_DTCM = (u8*)memalign(0x10000, 0x4000);
+		ARM9_DTCM = ds ? ds + MO_DS_DTCM : (u8*)memalign(0x10000, 0x4000);
 
 		if (!ARM9_DTCM)
 		{
@@ -444,14 +446,13 @@ struct MMU_struct
 			-- nope sorry this is Wii you only get 4MB - Scanff
 			
 		*/
-		MAIN_MEM = (u8*)memalign(0x10000, 0x400000);
+		MAIN_MEM = ds ? ds + MO_DS_MAIN : (u8*)memalign(0x10000, 0x400000);
 
 		if (!MAIN_MEM)
 		{
 			MMU_Free();
 			return -3;
 		}
-		moReserveMem1();   // (mem_opt.h: the MEM1 left, before the cold blocks below take it)
 		// 400k
 		ARM9_REG = new u8[0x40000];
 
@@ -461,7 +462,7 @@ struct MMU_struct
 			return -4;
 		}
 
-		ARM9_BIOS = new u8[0x8000];
+		ARM9_BIOS = ds ? ds + MO_DS_BIOS : new u8[0x8000];
 
 		if (!ARM9_BIOS)
 		{
@@ -485,6 +486,9 @@ struct MMU_struct
 	{
 		//ARM9 mem
 		
+		if (moDsMem())   // (kept for good)
+			ARM9_ITCM = ARM9_DTCM = MAIN_MEM = ARM9_BIOS = 0;
+
 		if (ARM9_ITCM)
 		{
 			free(ARM9_ITCM);

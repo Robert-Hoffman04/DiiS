@@ -60,6 +60,9 @@ void gbaBackupLoadFile(const char* path);
 // 20 frames without a change first.
 void gbaBackupFlushIfDirty();
 
+// The game is still writing flash sectors (the file follows a while after the last one).
+bool gbaBackupSaving();
+
 // --- SRAM: flat byte-addressable 32 KB window at 0x0E000000/0x0E010000+,
 // or the Flash chip's 64 KB one -------------------------------------------
 u8   gbaSramRead8(u32 offset);

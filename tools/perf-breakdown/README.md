@@ -26,3 +26,7 @@ branch, `bpu_dep_cyc` branch unit waiting for LR or CR, `loadstore`, `fpu`, `int
 
 Dolphin reproduces the sampler, zones, time stamps and cycles. It has no instruction, cache or branch counts
 and no GX counters except pixels (`PerfQueriesEnable`), so those tables only fill on a Wii.
+
+The Wii does not clear its GX pixel counters: `gpum.bin` holds running totals, and the report shows each batch's
+step from the batch before it. (Logs written before 2026-12-24 also hold memory-request counts; they were never
+plausible and are not shown.)

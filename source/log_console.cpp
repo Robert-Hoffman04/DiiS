@@ -30,6 +30,7 @@ distribution.
 #include <string.h>
  
 #include "log_console.h"
+#include "mem_opt.h"
  
 static bool gecko = false;
 static const devoptab_t *dot_video = NULL;
@@ -40,6 +41,20 @@ static u16 log_next = 0;
 static bool log_active = true;
 static bool video_active = true;
  
+// The console's picture (499 KB), copied over the shown XFB at each retrace: CON_InitEx() with the
+// picture in MEM2 instead of malloc's MEM1.
+static u8 *con_buf = NULL;
+static int con_x, con_y, con_w, con_h, con_stride;
+
+static void con_retrace(u32)
+{
+	u8 *dst = (u8 *)VIDEO_GetCurrentFramebuffer();
+	if (!dst) return;
+	dst += con_y * con_stride + con_x * VI_DISPLAY_PIX_SZ;
+	for (int i = 0; i < con_h; i++, dst += con_stride)
+		memcpy(dst, con_buf + i * con_w * VI_DISPLAY_PIX_SZ, con_w * VI_DISPLAY_PIX_SZ);
+}
+
 static ssize_t __out_write(struct _reent *r, void *fd, const char *ptr, size_t len) {
 	 
 	if (!ptr || len <= 0)
@@ -90,9 +105,19 @@ const devoptab_t dot_out = {
 void log_console_init(GXRModeObj *vmode, u16 logsize, u16 x, u16 y, u16 w, u16 h)
 {
 	 
-	CON_InitEx(vmode, x, y, w, h);
-	rcb = VIDEO_SetPostRetraceCallback(NULL);
-	VIDEO_SetPostRetraceCallback(rcb);
+	con_x = x;
+	con_y = y;
+	con_w = w & ~7;    // whole characters
+	con_h = h & ~15;
+	con_stride = vmode->fbWidth * VI_DISPLAY_PIX_SZ;
+	VIDEO_SetPostRetraceCallback(NULL);
+	if (!con_buf)
+		con_buf = moMem2(con_w * con_h * VI_DISPLAY_PIX_SZ);
+	if (con_buf) {
+		CON_Init(con_buf, 0, 0, con_w, con_h, con_w * VI_DISPLAY_PIX_SZ);
+		rcb = con_retrace;
+		VIDEO_SetPostRetraceCallback(rcb);
+	}
 	 
 	gecko = usb_isgeckoalive(1);
 	 

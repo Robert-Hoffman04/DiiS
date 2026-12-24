@@ -396,6 +396,7 @@ void NDS_DeInit(void) {
 #ifdef DIIS_JIT
 	jitShutdown();
 #endif
+	MMU_new.backupDevice.close_rom();	// (a GBA game's save: gbaBackupClose() in NDS_FreeROM())
 	if(MMU.CART_ROM != MMU.UNUSED_RAM)
 		NDS_FreeROM();
 
@@ -626,7 +627,6 @@ static void NDS_ReleaseGame()
 	// The new ROM's name was taken while the last game still filled the heap: copies further down.
 	path.path = std::string(path.path.c_str());
 	path.RomName = std::string(path.RomName.c_str());
-	MMU_new.backupDevice.filename = std::string(MMU_new.backupDevice.filename.c_str());
 	if (g_memReleasedHook) g_memReleasedHook();
 }
 

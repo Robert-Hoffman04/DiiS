@@ -20,12 +20,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <ogc/lwp_watchdog.h>
 #include <ogc/machine/processor.h>
 #include <tuxedo/thread.h>
 #include <tuxedo/tick.h>
 
+#include "mem_opt.h"
 #include "perf_zones.h"
 #include "armcpu.h"
 #include "MMU.h"
@@ -128,8 +130,22 @@ static u32 prKeySet(u32 key, bool on)
 
 // ---- files -------------------------------------------------------------------
 
+// What the card must hold when the entry is over (s_out), see prCheckFiles().
+static const char *const k_files[] = { "entry.txt", "frames.bin", "zones.bin", "samples.bin", "jitmap.bin", "ram.bin", "gpu.bin", "gpum.bin" };
+static const u32 kFiles = sizeof(k_files) / sizeof(k_files[0]);
+static u32 s_out[kFiles];
+
+static u32 *outSize(const char *name)
+{
+	u32 i = 0;
+	while (i < kFiles - 1 && strcmp(k_files[i], name)) i++;
+	return &s_out[i];
+}
+
 static bool prWrite(const char *name, const void *p, u32 bytes, bool append)
 {
+	u32 &out = *outSize(name);
+	out = append ? out + bytes : bytes;
 	char path[320];
 	snprintf(path, sizeof(path), "%s%s", s_dir, name);
 	FILE *f = fopen(path, append ? "ab" : "wb");
@@ -138,6 +154,21 @@ static bool prWrite(const char *name, const void *p, u32 bytes, bool append)
 	const bool ok = fwrite(p, 1, bytes, f) == bytes;
 	if (fclose(f) != 0 || !ok) { s_writeErr++; return false; }
 	return true;
+}
+
+// libfat ignores read and write errors in its directory code: a file whose entry was lost that way
+// closes without an error (probably run15's lost mk1/frames.bin). So look each one up; the first one missing or
+// short, NULL if none.
+static const char *prCheckFiles()
+{
+	for (u32 i = 0; i < kFiles; i++) {
+		if (!s_out[i]) continue;
+		char path[320];
+		struct stat st;
+		snprintf(path, sizeof(path), "%s%s", s_dir, k_files[i]);
+		if (stat(path, &st) != 0 || (u32)st.st_size != s_out[i]) return k_files[i];
+	}
+	return NULL;
 }
 
 // ---- waits, threads ------------------------------------------------------------
@@ -264,8 +295,9 @@ struct PrGpuRec {
 };
 struct PrGpuMetrics {
 	u32 gp[4];          // the two GP counters of the metric set (set 0: XF / raster clocks, all four)
-	u32 pix[6];         // top in / out, bottom in / out, colour out, copy clocks
-	u32 mem[10];        // memory requests: CP, TC, CPU rd, CPU wr, DSP, IO, VI, PE, RF, FI
+	u32 pix[6];         // top in / out, bottom in / out, colour out, copy clocks: running totals, a real
+	                    // Wii does not clear them on BP 0x57 (the tool takes differences)
+	u32 unused[10];
 };
 static PrGpuRec *s_gpu;
 static PrGpuMetrics *s_gpuM;
@@ -287,7 +319,6 @@ static struct { u8 p0, p1; } const k_met[] = {
 static const u32 kMetN = sizeof(k_met) / sizeof(k_met[0]);   // odd: 3D and in-between frames both meet every set
 
 static vu16 *const s_peReg = (vu16 *)0xCC001000;
-static vu16 *const s_miReg = (vu16 *)0xCC004000;
 
 static inline void bpWrite(u32 v) { wgPipe->U8 = 0x61; wgPipe->U32 = v; }
 static inline void xfWrite(u16 reg, u32 v) { wgPipe->U8 = 0x10; wgPipe->U32 = reg; wgPipe->U32 = v; }
@@ -295,8 +326,6 @@ static inline void xfWrite(u16 reg, u32 v) { wgPipe->U8 = 0x10; wgPipe->U32 = re
 static void metricsClear()
 {
 	GX_ClearGPMetric();
-	bpWrite(0x57000AAA);                               // pixel counters
-	for (int i = 25; i < 45; i++) s_miReg[i] = 0;      // memory request counters
 }
 
 static void metricsSelect(u32 set)
@@ -329,7 +358,6 @@ void prGpuBatchEnd(u16 token)
 		if (s_metSet == 0) GX_ReadXfRasMetric(&m.gp[0], &m.gp[1], &m.gp[2], &m.gp[3]);
 		else { GX_ReadGPMetric(&a, &b); m.gp[0] = a; m.gp[1] = b; }
 		for (int i = 0; i < 6; i++) m.pix[i] = (u32)s_peReg[13 + 2 * i] << 16 | s_peReg[12 + 2 * i];
-		for (int i = 0; i < 10; i++) m.mem[i] = (u32)s_miReg[25 + 2 * i] << 16 | s_miReg[26 + 2 * i];
 		metricsClear();
 	}
 	u32 level;
@@ -432,12 +460,12 @@ void prEntryBegin(const char *tag, const char *dir, const char *modeName, int mo
 	snprintf(s_modeName, sizeof(s_modeName), "%s", modeName[0] ? modeName : "truth");
 	snprintf(s_summary, sizeof(s_summary), "no log (memory)");
 	s_run = false;
+	memset(s_out, 0, sizeof(s_out));
 	s_writeErr = s_gaps = 0;
 	s_smpN = s_smpTotal = s_smpLost = s_jitN = s_jitTotal = s_jitLost = 0;
 	s_gpuN = s_gpuDone = s_gpuLost = s_frameN = 0;
-	// Taken once malloc has left MEM1: a block this big would strand the MEM1 the heap still
-	// has, and the emulator's own first allocations belong there, as in a release build.
-	if (!s_mem && (u32)sbrk(0) >= 0x90000000u) s_mem = (u8 *)memalign(32, DIIS_PERFRUN_MEM);
+	// (not from malloc, which may still be in MEM1: a block this big would strand the rest of it)
+	if (!s_mem) s_mem = moMem2(DIIS_PERFRUN_MEM);
 	if (!s_mem) return;
 
 	s_mode = mode;
@@ -549,6 +577,28 @@ static void entryText(FILE *f)
 	        (unsigned)SYS_GetArena2Size(), (unsigned)mi.fordblks, (unsigned)s_writeErr);
 }
 
+static void prWriteAll()
+{
+	prWrite("frames.bin", s_frames, s_frameN * sizeof(PrFrame), false);
+	if (s_zones) prWrite("zones.bin", s_zones, s_frameN * sizeof(*s_zones), false);
+	if (s_mode == PR_SAMPLE) {
+		samplesOut();
+		prWrite("ram.bin", MMU.MAIN_MEM, 4 * 1024 * 1024, false);
+		prWrite("ram.bin", MMU.ARM9_ITCM, 0x8000, true);
+		prWrite("ram.bin", MMU.ARM7_ERAM, 0x10000, true);
+		prWrite("ram.bin", MMU.SWIRAM, 0x8000, true);
+	}
+	if (s_gpuCap) {
+		prWrite("gpu.bin", s_gpu, s_gpuN * sizeof(PrGpuRec), false);
+		if (s_mode == PR_GPUM) prWrite("gpum.bin", s_gpuM, s_gpuN * sizeof(PrGpuMetrics), false);
+	}
+	char path[320];
+	snprintf(path, sizeof(path), "%sentry.txt", s_dir);
+	FILE *f = fopen(path, "w");
+	if (f) { entryText(f); s_out[0] = (u32)ftell(f); if (fclose(f) != 0) s_writeErr++; }
+	else s_writeErr++;
+}
+
 void prEntryEnd()
 {
 	if (!s_run) return;
@@ -566,34 +616,26 @@ void prEntryEnd()
 	s_run = s_jitOn = false;
 
 	// (the files of an earlier try at this entry go away even if the new ones cannot be written)
-	static const char *const all[] = { "entry.txt", "frames.bin", "zones.bin", "samples.bin", "jitmap.bin", "ram.bin", "gpu.bin", "gpum.bin" };
-	for (u32 i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+	for (u32 i = 0; i < kFiles; i++) {
 		if ((i == 3 || i == 4) && s_gaps) continue;
 		char path[320];
-		snprintf(path, sizeof(path), "%s%s", s_dir, all[i]);
+		snprintf(path, sizeof(path), "%s%s", s_dir, k_files[i]);
 		remove(path);
 	}
-	prWrite("frames.bin", s_frames, s_frameN * sizeof(PrFrame), false);
-	if (s_zones) prWrite("zones.bin", s_zones, s_frameN * sizeof(*s_zones), false);
-	if (s_mode == PR_SAMPLE) {
-		samplesOut();
-		prWrite("ram.bin", MMU.MAIN_MEM, 4 * 1024 * 1024, false);
-		prWrite("ram.bin", MMU.ARM9_ITCM, 0x8000, true);
-		prWrite("ram.bin", MMU.ARM7_ERAM, 0x10000, true);
-		prWrite("ram.bin", MMU.SWIRAM, 0x8000, true);
+	const u32 before = s_writeErr;
+	bool again = false;
+	const char *bad;
+	for (;;) {
+		prWriteAll();
+		bad = prCheckFiles();
+		if ((!bad && s_writeErr == before) || again) break;
+		again = true;   // once more (not samples.bin / jitmap.bin, which are appended to)
+		s_writeErr = before;
 	}
-	if (s_gpuCap) {
-		prWrite("gpu.bin", s_gpu, s_gpuN * sizeof(PrGpuRec), false);
-		if (s_mode == PR_GPUM) prWrite("gpum.bin", s_gpuM, s_gpuN * sizeof(PrGpuMetrics), false);
-	}
-	char path[320];
-	snprintf(path, sizeof(path), "%sentry.txt", s_dir);
-	FILE *f = fopen(path, "w");
-	if (f) { entryText(f); if (fclose(f) != 0) s_writeErr++; }
-	else s_writeErr++;
-	snprintf(s_summary, sizeof(s_summary), "mode=%s logged=%u samples=%u lost=%u jit=%u gpu=%u write_errors=%u write_ms=%u", s_modeName,
+	if (bad) s_writeErr++;
+	snprintf(s_summary, sizeof(s_summary), "mode=%s logged=%u samples=%u lost=%u jit=%u gpu=%u write_errors=%u%s%s rewritten=%u write_ms=%u", s_modeName,
 	         (unsigned)s_frameN, (unsigned)s_smpTotal, (unsigned)(s_smpLost + s_jitLost + s_gpuLost), (unsigned)s_jitTotal, (unsigned)s_gpuN,
-	         (unsigned)s_writeErr, (unsigned)ticks_to_millisecs(gettime() - t0));
+	         (unsigned)s_writeErr, bad ? " missing=" : "", bad ? bad : "", (unsigned)again, (unsigned)ticks_to_millisecs(gettime() - t0));
 }
 
 const char *prEntrySummary() { return s_summary; }

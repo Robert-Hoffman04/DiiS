@@ -77,8 +77,9 @@ public:
 	void movie_mode();
 
 	void reset();
-	void close_rom();
-	void release();		// ROM change: frees the save's memory (load_rom() follows)
+	void close_rom();	// writes a save that is still pending: before the ROM, a reset or the program ends
+	bool saving();		// call once per frame: the game is (or was until half a second ago) writing its save
+	void release();		// ROM change: close_rom(), then frees the save's memory (load_rom() follows)
 
 	bool save_state(EMUFILE* os);
 	bool load_state(EMUFILE* is);
@@ -136,6 +137,7 @@ private:
 	void flush();
 
 	bool flushPending, lazyFlushPending;
+	u32 quietFrames;	// since the last byte written, counted by saving()
 };
 
 #define NDS_FW_SIZE_V1 (256 * 1024)		/* size of fw memory on nds v1 */

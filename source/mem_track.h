@@ -20,11 +20,6 @@
 
 void memFreeInfo(u32 *freeBytes, u32 *largest);
 
-// MEM1 as built and after boot: end of the static data, DS main RAM (it must win its 4 MB there: the JIT's
-// data accesses go to it), how much the static data can still grow before it no longer fits, and what
-// is left at MEM1's end.
-void memMem1Info(char *buf, int len);
-
 // NDS_LoadROM(): the last game's memory is released, the next one's not yet made.
 extern void (*g_memReleasedHook)();
 

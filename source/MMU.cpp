@@ -1185,6 +1185,7 @@ void MMU_Reset()
 
 	//HACK!!!
 	//until we improve all our session tracking stuff, we need to save the backup memory filename
+	MMU_new.backupDevice.close_rom();	// (a save still pending would go with the object)
 	std::string bleh = MMU_new.backupDevice.filename;
 	reconstruct(&MMU_new);	// destroy it first: a bare placement new leaked the backup memory every reset / state load
 	MMU_new.backupDevice.load_rom(bleh.c_str());

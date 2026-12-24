@@ -24,15 +24,6 @@ void memFreeInfo(u32 *freeBytes, u32 *largest)
 	*largest = lo;
 }
 
-extern "C" char __bss_end[];
-void memMem1Info(char *buf, int len)
-{
-	const u32 top = 0x81800000u, ram = (u32)MMU.MAIN_MEM;
-	const s32 grow = ram < top ? (s32)(top - (ram + 0x400000u)) : -1;   // (in 64 KB steps, main RAM's alignment)
-	snprintf(buf, len, "static_end=%08x main_ram=%08x grow=%d tail=%u", (unsigned)(u32)__bss_end, (unsigned)ram, (int)grow,
-	         (unsigned)SYS_GetArena1Size());
-}
-
 #ifdef DIIS_MEMTRACK
 #include <ogc/machine/processor.h>
 #include <algorithm>

@@ -52,7 +52,6 @@ METRICS = [None, ("vertices", "texels"), ("triangles", "texture unit idle clocks
            ("lighting clocks", "texture cache misses"), ("covered quads", "FIFO reads, 32 B"), ("empty quads", "display list reads, 32 B"),
            ("XF register load clocks", "vertex cache misses"), ("GP clocks", "GP clocks (2)")]
 PIX = ["Z-top in", "Z-top out", "Z-bottom in", "Z-bottom out", "colour in", "copy clocks"]
-MEM = ["CP", "texture", "CPU read", "CPU write", "DSP", "I/O", "video out", "pixel engine", "refresh", "FI"]
 
 
 def words(path):
@@ -663,7 +662,7 @@ def gpu_report(R, es, T, idx, Tm, dol):
         tags = e.kv["gpu_tags"].split(",")
         g, m = e.words("gpu.bin"), e.words("gpum.bin")
         N = len(idx)
-        acc = collections.defaultdict(lambda: [0.0] * 18)
+        acc = collections.defaultdict(lambda: [0.0] * 8)
         gp = collections.defaultdict(lambda: [0.0] * 4)
         nset = collections.Counter((i % 11) for i in idx)
         any_ = False
@@ -675,8 +674,8 @@ def gpu_report(R, es, T, idx, Tm, dol):
             v = acc[tag]
             v[0] += (iss - beg) & 0xFFFFFFFF
             v[1] += (done - beg) & 0xFFFFFFFF
-            for j in range(16):
-                v[2 + j] += m[k * 20 + 4 + j]
+            for j in range(6):   # running totals: this batch's part is the step from the one before
+                v[2 + j] += (m[k * 20 + 4 + j] - m[k * 20 - 16 + j]) & 0xFFFFFFFF if k else 0
                 any_ = any_ or m[k * 20 + 4 + j]
             for j in range(4):
                 gp[tag, st][j] += m[k * 20 + j]
@@ -694,7 +693,6 @@ def gpu_report(R, es, T, idx, Tm, dol):
                 for j in (0, 1):
                     rows.append([METRICS[s][j]] + ["{:,.0f}".format(gp[t, s][j] / max(1, nset[s])) for t in used])
             rows += [["pixels: " + p if j < 5 else p] + ["{:,.0f}".format(acc[t][2 + j] * (4 if j < 5 else 1) / N) for t in used] for j, p in enumerate(PIX)]
-            rows += [["memory requests: " + p] + ["{:,.0f}".format(acc[t][8 + j] / N) for t in used] for j, p in enumerate(MEM)]
             R.table(["counter"] + used, [r for r in rows if any(x != "0" for x in r[1:])])
         else:
             R("All GPU counters read 0%s." % (" (Dolphin does not have them)" if dol else ""))

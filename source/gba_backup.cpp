@@ -193,6 +193,8 @@ void gbaBackupLoadFile(const char* path)
 	s_dirty = false;
 }
 
+bool gbaBackupSaving() { return s_type == GBA_BACKUP_FLASH && s_dirty && s_flushDelay > 0; }
+
 void gbaBackupFlushIfDirty()
 {
 	if (!s_dirty || !s_haveSavePath) return;
