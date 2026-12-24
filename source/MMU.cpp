@@ -955,6 +955,57 @@ void SetUp_Lookups()
 	p=i;
 };
 
+// WRAMCNT: 0 = all 32 KB at the ARM9, 1 = second half ARM9 / first half ARM7, 2 = the other
+// way round, 3 = all at the ARM7. A CPU's part repeats over 0x03000000-0x03FFFFFF (ARM7:
+// -0x037FFFFF); with none, the ARM7 finds its own WRAM there and the ARM9 nothing.
+void MMU_SetWRAMCNT(u8 val)
+{
+	static const struct { s32 ofs; u32 mask; } bank9[4] = { { 0, 0x7FFF }, { 0x4000, 0x3FFF }, { 0, 0x3FFF }, { -1, 3 } },
+	                                           bank7[4] = { { -1, 0xFFFF }, { 0, 0x3FFF }, { 0x4000, 0x3FFF }, { 0, 0x7FFF } };
+	val &= 3;
+	u8* const mem9 = bank9[val].ofs < 0 ? MMU.UNUSED_RAM : MMU.SWIRAM + bank9[val].ofs;
+	u8* const mem7 = bank7[val].ofs < 0 ? MMU.ARM7_ERAM  : MMU.SWIRAM + bank7[val].ofs;
+	if (MMU.MMU_MEM[ARMCPU_ARM9][0x30] == mem9 && MMU.MMU_MEM[ARMCPU_ARM7][0x30] == mem7 &&
+	    MMU.MMU_MASK[ARMCPU_ARM9][0x30] == bank9[val].mask && MMU.MMU_MASK[ARMCPU_ARM7][0x30] == bank7[val].mask) return;
+	for (int i = 0x30; i < 0x40; i++) { MMU.MMU_MEM[ARMCPU_ARM9][i] = mem9; MMU.MMU_MASK[ARMCPU_ARM9][i] = bank9[val].mask; }
+	for (int i = 0x30; i < 0x38; i++) { MMU.MMU_MEM[ARMCPU_ARM7][i] = mem7; MMU.MMU_MASK[ARMCPU_ARM7][i] = bank7[val].mask; }
+#ifdef DIIS_JIT
+	jitWramRemapped();
+#endif
+}
+
+void MMU_SetDTCM(u32 region, u32 ctrl)
+{
+	const u32 n = std::max<u32>((region >> 1) & 0x1F, 3);        // 512 << n bytes, 4 KB at least
+	const u32 mask  = n >= 23 ? 0 : ~((512u << n) - 1);          // more than 16 KB repeat
+	const u32 base  = region & 0x0FFFF000;
+	const u32 write = (ctrl & (1u << 16)) ? base : 1;
+	const u32 read  = (ctrl & (1u << 17)) ? 1 : write;           // load mode: reads see what is below
+	if (MMU.DTCMRegion == write && MMU.DTCMReadRegion == read && MMU.DTCMMask == mask) return;
+	MMU.DTCMRegion = write;
+	MMU.DTCMReadRegion = read;
+	MMU.DTCMMask = mask;
+	MMU.DTCMOdd = write != read || (write != 1 && mask != ~0x3FFFu);
+#ifdef DIIS_JIT
+	// A moved TCM window silently changes which guest bytes back every cached
+	// ARM9 block -- drop the lot.
+	jitCacheArm9.flushCache();
+#endif
+}
+
+void MMU_AfterStateLoad()
+{
+	const armcp15_t* cp = (const armcp15_t*)NDS_ARM9.coproc[15];
+	const u32 base = cp->DTCMRegion & 0x0FFFF000;
+	const u32 saved = MMU.DTCMRegion;
+	MMU.DTCMMask = 0;                                               // (force the update)
+	// A game that never placed the window runs with MMU_Reset()'s, which cp15 doesn't show.
+	// (States of builds before 2026-12-19 have no size bits: 16 KB.)
+	if (saved == base || saved == 1) MMU_SetDTCM((cp->DTCMRegion & 0x3E) ? cp->DTCMRegion : cp->DTCMRegion | 0xA, cp->ctrl);
+	else MMU_SetDTCM(saved | 0xA, 1u << 16);
+	MMU_SetWRAMCNT(T1ReadByte(MMU.ARM9_REG, 0x247));
+}
+
 void MMU_Init(){
 
 	//LOG("MMU init\n");
@@ -977,7 +1028,8 @@ void MMU_Init(){
 
 	//MMU.DTCMRegion = 0x027C0000;
 	//even though apps may change dtcm immediately upon startup, this is the correct hardware starting value:
-	MMU.DTCMRegion = 0x08000000;
+	MMU.DTCMRegion = MMU.DTCMReadRegion = 0x08000000;
+	MMU.DTCMMask = ~0x3FFFu;
 	MMU.ITCMRegion = 0x00000000;
 	
 	IPC_FIFOinit(ARMCPU_ARM9);
@@ -1064,8 +1116,15 @@ void MMU_Reset()
 	GFX_FIFOclear();
 	DISP_FIFOinit();
 	
-	MMU.DTCMRegion = 0x027C0000;
+	MMU.DTCMRegion = MMU.DTCMReadRegion = 0x027C0000;
+	MMU.DTCMMask = ~0x3FFFu;
+	MMU.DTCMOdd = 0;
 	MMU.ITCMRegion = 0x00000000;
+	// The BIOS hands the shared WRAM to the ARM7 before it starts the game (whose ARM7
+	// binary is usually loaded there).
+	T1WriteByte(MMU.ARM9_REG, 0x247, 3);
+	T1WriteByte(MMU.ARM7_REG, 0x241, 3);
+	MMU_SetWRAMCNT(3);
 	
 	memset(MMU.timer,         0, sizeof(u16) * 2 * 4);
 	memset(MMU.timerMODE,     0, sizeof(s32) * 2 * 4);
@@ -2257,16 +2316,16 @@ void DmaController::exec()
 // todo <= 0x200000, so checking both ends of each span covers it.
 static bool dmaGxFifoBlockOk(u32 src, u32 srcinc, u32 dst, u32 dstinc, u32 todo)
 {
-#if defined(HAVE_LUA) || (defined(DIIS_JIT) && defined(JIT_DIFFERENTIAL_TESTING))
+#if defined(HAVE_LUA)
 	return false;
 #else
 	const u32 dstLast = dst + (todo-1)*dstinc;
 	if (dst - 0x04000400u >= 0x40u || dstLast - 0x04000400u >= 0x40u) return false;
-	if ((dst & ~0x3FFFu) == MMU.DTCMRegion) return false;
+	if (MMU_inDTCM_W(dst)) return false;
 	const u32 srcLast = src + (todo-1)*srcinc;
 	if ((src >> 24) != 0x02 || (srcLast >> 24) != 0x02) return false;
 	const u32 lo = std::min(src, srcLast) & ~0x3FFFu, hi = std::max(src, srcLast) & ~0x3FFFu;
-	if (MMU.DTCMRegion >= lo && MMU.DTCMRegion <= hi) return false;
+	if (MMU.DTCMOdd || (MMU.DTCMRegion >= lo && MMU.DTCMRegion <= hi)) return false;
 	return true;
 #endif
 }
@@ -2689,6 +2748,7 @@ void FASTCALL _MMU_ARM9_write08(u32 adr, u8 val)
 			case REG_WRAMCNT:	
 				/* Update WRAMSTAT at the ARM7 side */
 				T1WriteByte(MMU.MMU_MEM[ARMCPU_ARM7][0x40], 0x241, val);
+				MMU_SetWRAMCNT(val);
 				break;
 
 			case REG_VRAMCNTA:
@@ -3095,6 +3155,7 @@ void FASTCALL _MMU_ARM9_write16(u32 adr, u16 val)
 				MMU_VRAMmapControl(adr-REG_VRAMCNTA, val & 0xFF);
 				/* Update WRAMSTAT at the ARM7 side */
 				T1WriteByte(MMU.MMU_MEM[ARMCPU_ARM7][0x40], 0x241, val >> 8);
+				MMU_SetWRAMCNT(val >> 8);
 				break;
 			case REG_VRAMCNTH:
 				MMU_VRAMmapControl(adr-REG_VRAMCNTA, val & 0xFF);
@@ -3339,7 +3400,7 @@ static FORCEINLINE void arm9WriteIF32(u32 val)
 bool MMU_ARM9_hotRead(u32 adr, u32 size, u32* out)
 {
 	if (adr & (size - 1)) return false;
-	if ((adr & ~0x3FFFu) == MMU.DTCMRegion) return false;
+	if (MMU_inDTCM_R(adr)) return false;
 	const u32 off = adr & 0xFFF;
 	if (off - 0x280u < 0x40u) {          // divider / sqrt: plain I/O page reads
 		if (size == 4) { *out = T1ReadLong_guaranteedAligned(MMU.MMU_MEM[ARMCPU_ARM9][0x40], adr & MMU.MMU_MASK[ARMCPU_ARM9][0x40]); return true; }
@@ -3369,20 +3430,20 @@ bool MMU_ARM9_hotWrite(u32 adr, u32 val, u32 size)
 	const u32 off = adr & 0xFFF;
 	if (size == 4) {
 		if (off - 0x400u < 0x40u) {          // GXFIFO
-			if ((adr & ~0x3FFFu) == MMU.DTCMRegion) return false;
+			if (MMU_inDTCM_W(adr)) return false;
 			T1WriteLong(MMU.ARM9_REG, off, val);
 			gfx3d_sendCommandToFIFO(val);
 			return true;
 		}
 		if (off - 0x280u < 0x40u) {          // divider / sqrt
-			if ((adr & ~0x3FFFu) == MMU.DTCMRegion) return false;
+			if (MMU_inDTCM_W(adr)) return false;
 			T1WriteLong(MMU.MMU_MEM[ARMCPU_ARM9][0x40], adr & MMU.MMU_MASK[ARMCPU_ARM9][0x40], val);
 			if ((off & ~4u) == 0x298) execdiv();         // DIVDENOM low / high
 			else if ((off & ~4u) == 0x2B8) execsqrt();   // SQRTPARAM low / high
 			return true;
 		}
 		if (adr != REG_IME && adr != REG_IE && adr != REG_IF) return false;
-		if ((adr & ~0x3FFFu) == MMU.DTCMRegion) return false;
+		if (MMU_inDTCM_W(adr)) return false;
 		if (adr == REG_IME)     arm9WriteIME32(val);
 		else if (adr == REG_IE) arm9WriteIE32(val);
 		else                    arm9WriteIF32(val);
@@ -3390,12 +3451,12 @@ bool MMU_ARM9_hotWrite(u32 adr, u32 val, u32 size)
 	}
 	if (size != 2) return false;
 	if (off - 0x280u < 0x40u) {              // divider / sqrt: 16-bit stores start nothing
-		if ((adr & ~0x3FFFu) == MMU.DTCMRegion) return false;
+		if (MMU_inDTCM_W(adr)) return false;
 		T1WriteWord(MMU.MMU_MEM[ARMCPU_ARM9][0x40], adr & MMU.MMU_MASK[ARMCPU_ARM9][0x40], (u16)val);
 		return true;
 	}
 	if (adr != REG_IME) return false;
-	if ((adr & ~0x3FFFu) == MMU.DTCMRegion) return false;
+	if (MMU_inDTCM_W(adr)) return false;
 	arm9WriteIME32((u16)val);                // _MMU_ARM9_write16's REG_IME case, same code
 	return true;
 }
@@ -3656,6 +3717,7 @@ void FASTCALL _MMU_ARM9_write32(u32 adr, u32 val)
 				MMU_VRAMmapControl(adr-REG_VRAMCNTA+2, (val >> 16) & 0xFF);
 				/* Update WRAMSTAT at the ARM7 side */
 				T1WriteByte(MMU.MMU_MEM[ARMCPU_ARM7][0x40], 0x241, (val >> 24) & 0xFF);
+				MMU_SetWRAMCNT((val >> 24) & 0xFF);
 				break;
 			case REG_VRAMCNTH:
 				MMU_VRAMmapControl(adr-REG_VRAMCNTA, val & 0xFF);

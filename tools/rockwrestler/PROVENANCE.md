@@ -69,6 +69,9 @@ button input anywhere in `src7/`) -- so only `src9/framework/menu.cpp` and
    `wait_busy` at the top of `arm7_waitloop` after boot and after every
    ARM7-side test; the autorun walk reached IPCSYNC a fraction of a frame
    after boot, so the ARM7 never answered and every IPC/memory test timed out.
+6. The autorun loop tells the compiler that a test clobbers r4-r11 (the assembly
+   tests do): otherwise the walk past the last test, once that one passes, runs off
+   the submenu table.
 
 No interworking hazard here of the kind `tools/arm7wrestler` hit: this
 ROM's driver-level test calls (`call_fncptr`, ARM `bx r0`) and the ARM9

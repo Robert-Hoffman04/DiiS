@@ -73,6 +73,8 @@ void jitFlushAllCaches()
 // at all, so g_jitAttempts can stay near zero while this is churning.
 u64 g_jitSmcChecks = 0;
 u64 g_jitSmcKills  = 0;
+u32  g_jitFbPC  = 0;
+bool g_jitFbHit = false;
 
 JITCache::JITCache() {
 	jitArena = nullptr;
@@ -81,6 +83,7 @@ JITCache::JITCache() {
 	smcPageFlags = nullptr;
 	linkerStubAddress = nullptr;
 	linkerReturnAddress = nullptr;
+	linkerMissAddress = nullptr;
 	linkerStubDynamicThumbAddress = nullptr;
 	linkerStubDynamicArmAddress = nullptr;
 	linkerStubDynamicThumbR12Address = nullptr;
@@ -226,7 +229,7 @@ BasicBlock* JITCache::registerBlock(u32 pc, u32 length, JITBlockFunc execute, bo
 	if (block->execute != nullptr && block->length > 0) {
 		u8 oldBank = (evictedPC >> 24) & 0xFF;
 		if (smcTrackedBank(oldBank)) {
-			u32 oldPage = (evictedPC >> 10) & 0xFFFF;
+			u32 oldPage = (smcCanon(evictedPC) >> 10) & 0xFFFF;
 			BasicBlock* curr = smcRegistry[oldPage];
 			BasicBlock* prev = nullptr;
 
@@ -243,10 +246,8 @@ BasicBlock* JITCache::registerBlock(u32 pc, u32 length, JITBlockFunc execute, bo
 				curr = curr->nextSMC;
 			}
 
-			// If the bucket is now empty, clear the global page flag
-			if (smcRegistry[oldPage] == nullptr) {
-				smcPageFlags[oldPage] = 0;
-			}
+			// If the bucket is now empty, clear the page flag
+			if (smcRegistry[oldPage] == nullptr) smcSetPage(evictedPC, false);
 		}
 	}
 
@@ -259,22 +260,12 @@ BasicBlock* JITCache::registerBlock(u32 pc, u32 length, JITBlockFunc execute, bo
 	if (execute != nullptr && length > 0) {
 		u8 bank = (pc >> 24) & 0xFF;
 		if (smcTrackedBank(bank)) {
-			u32 startPage = (pc >> 10) & 0xFFFF;
-			smcPageFlags[startPage] = 1;
+			const u32 canon = smcCanon(pc);
+			const u32 startPage = (canon >> 10) & 0xFFFF;
+			if (smcRegistry[startPage] == nullptr || !(smcPageFlags[(pc >> 10) & 0xFFFF] & SMC_PAGE_CODE)) smcSetPage(pc, true);
 			// Intrusively push block to registry head
 			block->nextSMC = smcRegistry[startPage];
 			smcRegistry[startPage] = block;
-			// Mirrored region: remember this alias so a write through any
-			// other one reaches the block (invalidateSMCTarget()).
-			if (SmcMirror* m = const_cast<SmcMirror*>(smcMirrorFor(pc))) {
-				const u32 base = pc & ~m->mask;
-				u32 i = 0;
-				while (i < m->count && m->bases[i] != base) i++;
-				if (i == m->count) {
-					if (m->count < kMaxMirrorBases) m->bases[m->count++] = base;
-					else m->all = true;
-				}
-			}
 		}
 	}
 
@@ -290,7 +281,7 @@ BasicBlock* JITCache::registerBlock(u32 pc, u32 length, JITBlockFunc execute, bo
 // (emitDynamicExit) already knows this at compile time for every exit site, so
 // there is no runtime mode test here, just two fixed-expectation stub bodies.
 static u32* emitDynamicLinkerStub(u32*& emitPtr, BasicBlock* blockTable,
-                                   u32 maskBegin, u32* linkerReturnAddress,
+                                   u32 maskBegin, u32* linkerMissAddress,
                                    bool expectThumb, u32*& entryR12)
 {
 	// Task jit-exitaddi: the pipeline-PC write every dynamic exit used to emit
@@ -369,7 +360,7 @@ static u32* emitDynamicLinkerStub(u32*& emitPtr, BasicBlock* blockTable,
 	*missExec  = PPC_BEQ((u32)((fallback - missExec) * 4));
 	*missPc1   = PPC_BNE((u32)((fallback - missPc1) * 4));
 	*missMode1 = PPC_BNE((u32)((fallback - missMode1) * 4));
-	{ s32 o = (s32)((u8*)linkerReturnAddress - (u8*)emitPtr); *emitPtr++ = PPC_B(o); }
+	{ s32 o = (s32)((u8*)linkerMissAddress - (u8*)emitPtr); *emitPtr++ = PPC_B(o); }
 
 	return entry;
 }
@@ -390,9 +381,9 @@ void JITCache::flushCache() {
 	jitIlineOnFlush(this);
 #endif
 	JIT_LOG_CACHE_FLUSH();
+	g_jitFbHit = true;   // an interpreter fallback in flight must leave its block
 
 	arenaOffset = 0;
-	for (u32 r = 0; r < smcMirrorCount; r++) { smcMirror[r].count = 0; smcMirror[r].all = false; }
 
 	// Defensive null-guards (matching the `if (jitArena)` below): flushCache()
 	// is now also called from outside jit_trace.cpp's own lifecycle (P4 --
@@ -400,7 +391,8 @@ void JITCache::flushCache() {
 	// being invoked before initialize() has ever run.
 	if (blockTable)   memset(blockTable, 0, BLOCK_TABLE_SLOTS * sizeof(BasicBlock));
 	if (smcRegistry)  memset(smcRegistry, 0, SMC_MAP_SIZE * sizeof(BasicBlock*));
-	if (smcPageFlags) memset(smcPageFlags, 0, SMC_MAP_SIZE * sizeof(u8));
+	if (smcPageFlags) { memset(smcPageFlags, 0, SMC_MAP_SIZE * sizeof(u8)); smcPageFlags[0] = SMC_PAGE_IO; }
+	smcRebuildShared();
 
 	if (jitArena) {
 		u32* emitPtr = jitArena;
@@ -486,15 +478,20 @@ void JITCache::flushCache() {
 		*emitPtr++ = PPC_BNE(0);
 		*emitPtr++ = PPC_B((s32)((u8*)hitBody - (u8*)emitPtr));
 
-		// 9. CACHE MISS / FALLBACK YIELD TARGET
+		// 9. CACHE MISS / FALLBACK YIELD TARGET: tell C it was a miss (it goes on
+		// in the same dispatch, jitRunRare()), then the plain return.
 		u32* missTarget = emitPtr;
-		linkerReturnAddress = missTarget;
+		linkerMissAddress = missTarget;
 
 		// Correctly route code collisions and fail blocks out to the C++ handler
 		*branchToWay1    = PPC_BNE((u32)((tryWay1 - branchToWay1) * 4));
 		*branchFailBlock = PPC_BEQ((u32)((missTarget - branchFailBlock) * 4));
 		*branchMissWay1  = PPC_BNE((u32)((missTarget - branchMissWay1) * 4));
 
+		*emitPtr++ = PPC_LWZ(PPC_R10, 1, 88);              // JITResult* out
+		*emitPtr++ = PPC_LI(PPC_R11, JIT_HIT_MISS);
+		*emitPtr++ = PPC_STW(PPC_R11, PPC_R10, 16);        // smcHit
+		linkerReturnAddress = emitPtr;
 		*emitPtr++ = PPC_LIS(PPC_R12, (u32)&ExecuteJITTrace_Return >> 16);
 		*emitPtr++ = PPC_ORI(PPC_R12, PPC_R12, (u32)&ExecuteJITTrace_Return & 0xFFFF);
 		*emitPtr++ = PPC_MTCTR(PPC_R12);
@@ -502,12 +499,12 @@ void JITCache::flushCache() {
 
 		// A4-P5: the two guarded dynamic-dispatch stubs, right after the
 		// static one (same hash calc inputs still in scope: blockTable,
-		// maskBegin, and linkerReturnAddress == missTarget above).
+		// maskBegin, and linkerMissAddress above).
 		linkerStubDynamicThumbAddress =
-			emitDynamicLinkerStub(emitPtr, blockTable, maskBegin, linkerReturnAddress, /*expectThumb=*/true,
+			emitDynamicLinkerStub(emitPtr, blockTable, maskBegin, linkerMissAddress, /*expectThumb=*/true,
 			                      linkerStubDynamicThumbR12Address);
 		linkerStubDynamicArmAddress =
-			emitDynamicLinkerStub(emitPtr, blockTable, maskBegin, linkerReturnAddress, /*expectThumb=*/false,
+			emitDynamicLinkerStub(emitPtr, blockTable, maskBegin, linkerMissAddress, /*expectThumb=*/false,
 			                      linkerStubDynamicArmR12Address);
 		jitEmitInterworkStubs(*this, emitPtr);
 
@@ -572,20 +569,79 @@ void JITCache::invalidateSMCTarget(u32 targetEA) {
 		}
 	}
 #endif
-	// Mirrored region (ARM9 ITCM, GBA EWRAM/IWRAM): the write reaches the same
-	// offset in every alias, so invalidate it in each one that holds code.
-	if (const SmcMirror* m = smcMirrorFor(targetEA)) {
-		const u32 off = targetEA & m->mask;
-		if (m->all) {
-			for (u32 base = m->lo; base - m->lo < m->hi - m->lo; base += m->mask + 1)
-				invalidateSMCRange(base | off);
-		} else {
-			for (u32 i = 0; i < m->count; i++)
-				invalidateSMCRange(m->bases[i] | off);
-		}
-		return;
+	// Maximum trace span is (JIT_TRACE_MAX_INSTRUCTIONS+1)*4 bytes (ARM; THUMB is
+	// half). Maximum write size is 36 bytes.
+	const SmcMirror* const m = smcMirrorFor(targetEA);
+	const u32 canon = m ? m->lo | (targetEA & m->mask) : targetEA;
+	const u32 back  = (JIT_TRACE_MAX_INSTRUCTIONS + 1) * 4;
+	const u32 pages = (((canon & 0x3FFu) + 1024 - back) >> 10) ? 1 : 2;   // back < 1 KB
+	const u32 count = pages + (((canon & 0x3FFu) + 36) >> 10);
+	{	// nearly every write: no code on any of these pages (flags of the last copy)
+		const u32 ea = m ? (m->hi - 1 - m->mask) | (targetEA & m->mask) : targetEA;
+		u32 f = smcPageFlags[((ea - back) >> 10) & 0xFFFF] | smcPageFlags[(ea >> 10) & 0xFFFF] | smcPageFlags[((ea + 36) >> 10) & 0xFFFF];
+		// (where the window leaves the region, take the walk)
+		if (!(f & SMC_PAGE_CODE) && !(m && ((canon & m->mask) < back || (canon & m->mask) + 36 > m->mask))) return;
 	}
-	invalidateSMCRange(targetEA);
+
+	for (u32 i = 0; i < count; i++) {
+		// The page in the first copy; a run over the region's end wraps, as the memory does.
+		u32 pageEA = (canon & ~0x3FFu) + ((i + 1 - pages) << 10);
+		if (m) pageEA = m->lo | (pageEA & m->mask);
+		const u32 page = (pageEA >> 10) & 0xFFFF;
+		BasicBlock* curr = smcRegistry[page];
+		BasicBlock* prev = nullptr;
+
+		while (curr) {
+			const u32 blockStartPC = curr->startPC, blockBytes = curr->byteLength();
+
+			// Overlap Detection: Write Range vs Block Range
+			if (smcOverlap(targetEA, 36, blockStartPC, blockBytes)) {
+				if (curr->execute) {
+					// Surgical Trampoline Patch: overwrite the first instruction with a
+					// branch to the block's own quota-yield stub (r4 = startPC), whose exit
+					// then reports a miss: the dispatcher recompiles the block and goes
+					// on. Chained predecessors jump here directly (their
+					// patched `b`, no linker stub), so r4 is not the resume PC on entry:
+					// a plain branch to linkerReturn exited with whatever r4 held -- a
+					// host pointer left by a C call -- as the guest's next PC.
+					u32* codePtr = (u32*)curr->execute;
+					u32* exitTo = jitBlockYieldStub(codePtr);
+					if (exitTo) {                                  // lis r4 ; ori r4 ; b
+						exitTo[2] = PPC_B((s32)((u8*)linkerMissAddress - (u8*)(exitTo + 2)));
+						DCStoreRange(exitTo + 2, 4);
+						ICInvalidateRange(exitTo + 2, 4);
+					} else exitTo = linkerReturnAddress;
+					s32 branchOffset = (s32)((u8*)exitTo - (u8*)codePtr);
+					*codePtr = PPC_B(branchOffset);
+
+					// Hardware Cache Sync on 4-byte patched instruction
+					DCStoreRange(codePtr, 4);
+					ICInvalidateRange(codePtr, 4);
+					// execute=null + length=0 reads as a genuine miss so the next
+					// lookup recompiles (vs. a length-1 "don't JIT" marker).
+					curr->execute = nullptr;
+					curr->length = 0;
+					g_jitSmcKills++;
+					if (g_jitFbPC - blockStartPC < blockBytes) g_jitFbHit = true;
+				}
+
+				// Remove block from the SMC bucket linked list
+				BasicBlock* next = curr->nextSMC;
+				if (prev) {
+					prev->nextSMC = next;
+				} else {
+					smcRegistry[page] = next;
+				}
+				curr = next;
+			} else {
+				prev = curr;
+				curr = curr->nextSMC;
+			}
+		}
+
+		// Clear smcPageFlags byte if bucket list is now completely empty
+		if (smcRegistry[page] == nullptr && (smcPageFlags[page] & SMC_PAGE_CODE)) smcSetPage(pageEA, false);
+	}
 }
 
 void JITCache::setSmcMirrors(const JitCpuProfile* profile)
@@ -604,72 +660,38 @@ void JITCache::setSmcMirrors(const JitCpuProfile* profile)
 		smcMirror[r].mask = profile->smcMirror[r].mask;
 	}
 	smcMirrorCount = n;
-	// Blocks registered under the old regions have no alias record.
+	// Blocks registered under the old regions are filed under other pages.
 	if (isInitialized) flushCache();
 }
 
-void JITCache::invalidateSMCRange(u32 targetEA) {
-	// Maximum trace span is (JIT_TRACE_MAX_INSTRUCTIONS+1)*4 bytes (ARM; THUMB is
-	// half). Maximum write size is 36 bytes. Branchless minimum boundary clamp at 0.
-	s32 offsetDiff = (s32)(targetEA - ((JIT_TRACE_MAX_INSTRUCTIONS + 1) * 4));
-	u32 startEA = offsetDiff & ~(offsetDiff >> 31);
-	u32 endEA = targetEA + 36;
-
-	u32 startPage = (startEA >> 10) & 0xFFFF;
-	u32 endPage = (endEA >> 10) & 0xFFFF;
-
-	for (u32 page = startPage; page <= endPage; page++) {
-		BasicBlock* curr = smcRegistry[page];
-		BasicBlock* prev = nullptr;
-
-		while (curr) {
-			u32 blockStartPC = curr->startPC;
-			u32 blockEndPC = blockStartPC + curr->byteLength();
-
-			// Overlap Detection: Write Range vs Block Range
-			if (targetEA < blockEndPC && endEA > blockStartPC) {
-				if (curr->execute) {
-					// Surgical Trampoline Patch: overwrite the first instruction with a
-					// branch to the block's own quota-yield stub (r4 = startPC, then the
-					// shared yield tail). Chained predecessors jump here directly (their
-					// patched `b`, no linker stub), so r4 is not the resume PC on entry:
-					// a plain branch to linkerReturn exited with whatever r4 held -- a
-					// host pointer left by a C call -- as the guest's next PC.
-					u32* codePtr = (u32*)curr->execute;
-					u32* exitTo = jitBlockYieldStub(codePtr);
-					if (!exitTo) exitTo = linkerReturnAddress;
-					s32 branchOffset = (s32)((u8*)exitTo - (u8*)codePtr);
-					*codePtr = PPC_B(branchOffset);
-
-					// Hardware Cache Sync on 4-byte patched instruction
-					DCStoreRange(codePtr, 4);
-					ICInvalidateRange(codePtr, 4);
-					// execute=null + length=0 reads as a genuine miss so the next
-					// lookup recompiles (vs. a length-1 "don't JIT" marker).
-					curr->execute = nullptr;
-					curr->length = 0;
-					g_jitSmcKills++;
-				}
-
-				// Remove block from the SMC bucket linked list
-				BasicBlock* next = curr->nextSMC;
-				if (prev) {
-					prev->nextSMC = next;
-				} else {
-					smcRegistry[page] = next;
-				}
-				curr = next;
-			} else {
-				prev = curr;
-				curr = curr->nextSMC;
-			}
-		}
-
-		// Clear smcPageFlags byte if bucket list is now completely empty
-		if (smcRegistry[page] == nullptr) {
-			smcPageFlags[page] = 0;
-		}
+void JITCache::smcSetPage(u32 ea, bool on)
+{
+	const SmcMirror* const m = smcMirrorFor(ea);
+	const u32 first = smcCanon(ea) >> 10;
+	const u32 step  = m ? (m->mask + 1) >> 10 : 1;
+	const u32 end   = m ? m->hi >> 10 : first + 1;
+	const bool skipFirst = on && m && m->lo == 0 && ea > m->mask;
+	for (u32 p = first + (skipFirst ? step : 0); p < end; p += step) {
+		u8& f = smcPageFlags[p & 0xFFFF];
+		f = on ? f | SMC_PAGE_CODE : f & ~SMC_PAGE_CODE;
 	}
+	// The ARM9's inline main-RAM stores have to see the ARM7's code (the ARM7's
+	// main-RAM store thunk reads both caches' flags itself).
+	if (this == &jitCacheArm7 && (ea >> 24) == 0x02 && jitCacheArm9.smcPageFlags)
+		for (u32 p = first; p < end; p += step) {
+			u8& f = jitCacheArm9.smcPageFlags[p & 0xFFFF];
+			f = on ? f | SMC_PAGE_OTHER : f & ~SMC_PAGE_OTHER;
+		}
+}
+
+// After a flush of either cache: SMC_PAGE_OTHER of the ARM9's flags from the ARM7's.
+void JITCache::smcRebuildShared()
+{
+	u8* const f9 = jitCacheArm9.smcPageFlags;
+	const u8* const f7 = jitCacheArm7.smcPageFlags;
+	if (!f9) return;
+	for (u32 p = 0x02000000u >> 10; p < 0x03000000u >> 10; p++)
+		f9[p] = (f9[p] & ~SMC_PAGE_OTHER) | (f7 && (f7[p] & SMC_PAGE_CODE) ? SMC_PAGE_OTHER : 0);
 }
 
 // =========================================================================

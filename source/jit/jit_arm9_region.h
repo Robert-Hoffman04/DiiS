@@ -39,7 +39,7 @@ static inline bool jitArm9CanEnter(u32 pc, bool thumb)
 #endif
 	// DTCM window (relocatable via CP15; default 0x027C0000). Excluded first
 	// because it overlays the main-RAM range.
-	if ((pc & ~0x3FFFu) == MMU.DTCMRegion) return false;
+	if (MMU_inDTCM_W(pc)) return false;
 
 	if (pc < 0x02000000)                    return true;   // ITCM window
 	if ((pc & 0x0F000000) == 0x02000000)    return true;   // main RAM (shared)

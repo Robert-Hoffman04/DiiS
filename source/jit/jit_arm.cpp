@@ -864,6 +864,7 @@ void emitLoadStoreTail(JitTraceCtx& ctx, u8 hVal, u32 size, bool isLoad,
 
 	if (isLoad) {
 		ctx.emitSlowLoad(PPC_R10, PPC_R12, size, signExt);
+		if (size == 2) ctx.emitUnalignedHalf(PPC_R10, signExt, 96);
 		if (wordRotate) {                              // ROR(R10, 8*(EA&3))
 			*p++ = PPC_LWZ(PPC_R12, 1, 96);
 			*p++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 30, 31); // EA & 3
@@ -876,7 +877,7 @@ void emitLoadStoreTail(JitTraceCtx& ctx, u8 hVal, u32 size, bool isLoad,
 		if (writeback) *p++ = PPC_LWZ(ctx.hostRegFor(rn), 1, 104);   // base writeback (pinned)
 		*p++ = PPC_OR(ctx.hostRegFor(rd), PPC_R10, PPC_R10);         // result last: wins if rd == rn
 	} else {
-		ctx.emitSmcCheckAndBail(PPC_R12);
+		ctx.emitSmcCheckAndBail(size);
 		*p++ = PPC_LWZ(PPC_R12, 1, 96);
 		*p++ = PPC_LWZ(PPC_R10, 1, 100);
 		ctx.emitSlowStore(PPC_R12, PPC_R10, size);
@@ -1022,7 +1023,8 @@ void emitSingleDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 		// pool. Not when the ARM9 DTCM window overlays the address (it has
 		// priority in _MMU_read*<ARM9>; its base is baked, any move flushes).
 		const u32 dtcmR = ctx.cpu.arm9DtcmRegionPtr ? *(const volatile u32*)(uintptr_t)ctx.cpu.arm9DtcmRegionPtr : 1;
-		const bool inDtcm = ((dtcmR & 0x3FFFu) == 0) && ((ea & ~0x3FFFu) == dtcmR);
+		const bool inDtcm = (ctx.cpu.arm9DtcmOddPtr && *(const volatile u32*)(uintptr_t)ctx.cpu.arm9DtcmOddPtr) ||
+		                    (((dtcmR & 0x3FFFu) == 0) && ((ea & ~0x3FFFu) == dtcmR));
 		const bool litMain = ctx.cpu.mainMemBase != 0 && (ea & 0x0F000000u) == 0x02000000u;
 		const bool litItcm = ctx.cpu.arm9ItcmBase != 0 && ea < 0x02000000u;
 		// Task ph-arm7: ARM7 private WRAM (0x038xxxxx-0x03Fxxxxx, 64 KB mirrored,
@@ -1107,7 +1109,7 @@ void emitSingleDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 		} else {
 			emitLoadImm32(p, PPC_R12, ea);
 			*p++ = PPC_STW(PPC_R12, 1, 96);
-			ctx.emitSmcCheckAndBail(PPC_R12);
+			ctx.emitSmcCheckAndBail(size);
 			*p++ = PPC_LWZ(PPC_R12, 1, 96);
 			ctx.emitSlowStore(PPC_R12, ctx.hostRegFor(rd), size);
 			ctx.emitMemEpilogue();
@@ -1507,7 +1509,7 @@ void emitBlockDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 	// thunk carries the prologue / slowWrite / epilogue).
 	if (!L && ctx.arm7Thunks()) {
 		*p++ = PPC_LWZ(PPC_R12, 1, 96);
-		ctx.emitSmcCheckAndBail(PPC_R12);
+		ctx.emitSmcCheckAndBail(4 * n);
 		u32 slot = 0;
 		for (int i = 0; i < 15; i++) {
 			if (!(list & (1u << i))) continue;
@@ -1522,7 +1524,7 @@ void emitBlockDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 	}
 
 	ctx.emitMemPrologue();
-	if (!L) { *p++ = PPC_LWZ(PPC_R12, 1, 96); ctx.emitSmcCheckAndBail(PPC_R12); }
+	if (!L) { *p++ = PPC_LWZ(PPC_R12, 1, 96); ctx.emitSmcCheckAndBail(4 * n); }
 
 	// r0..r14 in ascending order at lowAddr + 4*slot -- pinned regs directly
 	u32 slot = 0;
@@ -1761,7 +1763,7 @@ void emitSwap(JitTraceCtx& ctx, u32 op)
 
 	ctx.emitMemPrologue();
 	*p++ = PPC_LWZ(PPC_R12, 1, 96);
-	ctx.emitSmcCheckAndBail(PPC_R12);
+	ctx.emitSmcCheckAndBail(size);
 
 	*p++ = PPC_LWZ(PPC_R12, 1, 96);
 	ctx.emitSlowLoad(PPC_R10, PPC_R12, size, false);
@@ -2146,7 +2148,7 @@ void emitDoubleDataTransfer(JitTraceCtx& ctx, u32 op)
 
 	if (store) {
 		*p++ = PPC_LWZ(PPC_R12, 1, 96);
-		ctx.emitSmcCheckAndBail(PPC_R12);
+		ctx.emitSmcCheckAndBail(8);
 		*p++ = PPC_LWZ(PPC_R12, 1, 96);
 		ctx.emitSlowStore(PPC_R12, ctx.hostRegFor(rd), 4);
 		*p++ = PPC_LWZ(PPC_R12, 1, 96);

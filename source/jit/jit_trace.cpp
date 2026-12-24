@@ -12,6 +12,7 @@
 #include "jit_trace.h"
 #include "../perf_zones.h"
 #include "../MMU.h"           // GBA_IOREG (emitGbaStoreGuard)
+#include "../armcpu.h"
 #include "../harness/harness.h"
 
 #if defined(DIIS_JIT)
@@ -376,6 +377,17 @@ void jitInit()
 // false harmlessly if it hasn't, or if this allocation itself fails (OOM --
 // jitRunArm9() falls back to the interpreter either way, same as any other
 // jitCompileTrace() failure).
+void jitArm7WramMirror();   // jit_arm7_profile.cpp
+void jitArm9WramMirror();   // jit_arm9_profile.cpp
+void jitWramRemapped()
+{
+	jitArm7WramMirror();
+	jitArm9WramMirror();
+	if (jitProfile[JIT_ARM7]) jitCacheArm7.setSmcMirrors(jitProfile[JIT_ARM7]);
+	if (jitProfile[JIT_ARM9]) jitCacheArm9.setSmcMirrors(jitProfile[JIT_ARM9]);
+	jitFlushAllCaches();
+}
+
 bool jitEnsureArm9()
 {
 	if (jitProfile[JIT_ARM9]) return true;
@@ -578,6 +590,20 @@ void JitTraceCtx::emitSlowLoad(u8 destReg, u8 eaReg, u32 size, bool signExtend)
 	if (signExtend && size == 2) *emitPtr++ = PPC_EXTSH(destReg, destReg);
 }
 
+// An odd LDRH / LDRSH on the ARM7TDMI (LDRH_VALUE / LDRSH_VALUE, MMU.h): the half
+// rotated by 8, or its high byte sign-extended. Clobbers r12, cr0.
+static void emitHalfFix(u32*& p, u8 reg, bool signExtend, s32 eaSlot)
+{
+	*p++ = PPC_LWZ(PPC_R12, 1, eaSlot);
+	*p++ = PPC_ANDI_(PPC_R12, PPC_R12, 1);
+	*p++ = PPC_BEQ(8);
+	*p++ = signExtend ? PPC_SRAWI(reg, reg, 8) : PPC_RLWINM(reg, reg, 24, 0, 31);
+}
+void JitTraceCtx::emitUnalignedHalf(u8 destReg, bool signExtend, s32 eaSlot)
+{
+	if (cpu.isaLevel < 5) emitHalfFix(emitPtr, destReg, signExtend, eaSlot);
+}
+
 void JitTraceCtx::emitSlowStore(u8 eaReg, u8 valReg, u32 size)
 {
 	JIT_STAT_SCOPE(*this, JCS_MEMSLOW, false);
@@ -605,40 +631,41 @@ static inline void jitCallC(u32*& p, u32 fn)                   // clobbers r12, 
 	*p++ = PPC_BCTRL();
 }
 // cr0 <- smcPageFlags[(src >> 10) & 0xFFFF] vs 0 (NE: compiled code lives on
-// the page). rIdx / rVal are scratch; rIdx may be src, never r0.
-static inline void emitSmcPageTest(u32*& p, u8 src, u8 rIdx, u8 rVal, u32 flags)
+// the page; see SMC_PAGE_*). rIdx / rVal are scratch; rIdx may be src, never r0.
+static inline void emitSmcPageTest(u32*& p, u8 src, u8 rIdx, u8 rVal, u32 flags, bool ignoreIo = false)
 {
 	*p++ = PPC_RLWINM(rIdx, src, 22, 16, 31);
 	*p++ = PPC_ADDIS(rIdx, rIdx, (flags + 0x8000) >> 16);
 	*p++ = PPC_LBZ(rVal, rIdx, (s32)(s16)(flags & 0xFFFF));
-	*p++ = PPC_CMPWI(0, rVal, 0);
+	*p++ = ignoreIo ? PPC_ANDI_(rVal, rVal, 0xFF & ~SMC_PAGE_IO) : PPC_CMPWI(0, rVal, 0);
 }
 static inline u8 jitAlignBit(u32 size) { return size == 4 ? 29 : size == 2 ? 30 : 31; }
 
-// Store paths: if a compiled block currently lives on the written 1KB page,
-// bail (resume PC = this instruction) with smcHit set so the caller can call
-// JitCpuProfile::smcInvalidate. eaReg must still be live (it is reported as
-// smcAddress). The page test is inline; the bail sequence is a cold stub at the
-// block's tail (emitColdStubs()). Clobbers r10, r11. Does not end the block --
-// the not-taken path continues compiling.
-void JitTraceCtx::emitSmcCheckAndBail(u8 eaReg)
+// Store paths, EA in r12: if a compiled block lives on the written 1KB page, a
+// cold stub at the block's tail (emitColdStubs()) asks jitSmcStore() whether the
+// `bytes` written touch the running block itself. If so it bails (resume PC = this
+// instruction) with smcHit set and the caller invalidates; if not the site's store
+// goes ahead, its C call kills whatever it hits. Clobbers r4..r7, r10, r11. Does not
+// end the block -- the not-taken path continues compiling.
+void JitTraceCtx::emitSmcCheckAndBail(u32 bytes)
 {
 #ifdef JIT_GOFIXPH_NO_SMC
-	(void)eaReg; return;   // GO-FIX-PH diagnostic: skip the inline SMC guard
+	(void)bytes; return;   // GO-FIX-PH diagnostic: skip the inline SMC guard
 #endif
 	JIT_STAT_SCOPE(*this, JCS_SMCGUARD, false);
-	JitColdStub& s = addCold(JCOLD_SMCBAIL);
-	s.reg = eaReg;
-	if (cpu.gbaIrqGuard && eaReg == PPC_R12) {             // GBA: with the IME / IE test
+	JitColdStub& s = addCold(JCOLD_SMCCHECK);
+	s.n = (u8)bytes;
+	if (cpu.gbaIrqGuard) {                                  // GBA: with the IME / IE test
 		*emitPtr = PPC_BL((s32)((u8*)cache.memThunk[JTH_GBA_STGUARD] - (u8*)emitPtr)); emitPtr++;
 	} else
-	emitSmcPageTest(emitPtr, eaReg, PPC_R11, PPC_R10, (u32)cache.smcPageFlags);
-	s.smc[s.nSmc++] = emitPtr; *emitPtr++ = PPC_BNE(0);    // compiled code on the page -> bail
+	emitSmcPageTest(emitPtr, PPC_R12, PPC_R11, PPC_R10, (u32)cache.smcPageFlags);
+	s.smc[s.nSmc++] = emitPtr; *emitPtr++ = PPC_BNE(0);    // compiled code on the page
+	s.back = emitPtr;
 }
 
-// ARM7 store through the cache's ST thunk. See jit_trace.h. The bail is the
-// same cold JCOLD_SMCBAIL stub emitSmcCheckAndBail registers (r12 = the EA);
-// the thunk has done nothing on that path but the page test.
+// ARM7 store through the cache's ST thunk. See jit_trace.h. A refusal goes to a
+// cold JCOLD_SMCSTORE stub (r11 = the value, r12 = the EA); the thunk has done
+// nothing on that path but its tests.
 void JitTraceCtx::emitArm7ThunkStore(u8 valReg, u32 size)
 {
 	{
@@ -648,9 +675,10 @@ void JitTraceCtx::emitArm7ThunkStore(u8 valReg, u32 size)
 	*emitPtr = PPC_BL((s32)((u8*)cache.memThunk[t] - (u8*)emitPtr)); emitPtr++;
 	}
 	JIT_STAT_SCOPE(*this, JCS_SMCGUARD, false);
-	JitColdStub& s = addCold(JCOLD_SMCBAIL);
-	s.reg = PPC_R12;
-	s.smc[s.nSmc++] = emitPtr; *emitPtr++ = PPC_BNE(0);    // SMC refusal -> bail
+	JitColdStub& s = addCold(JCOLD_SMCSTORE);
+	s.n = (u8)size;
+	s.smc[s.nSmc++] = emitPtr; *emitPtr++ = PPC_BNE(0);    // refused
+	s.back = emitPtr;
 }
 
 void JitTraceCtx::emitArm7ThunkStoreWord(u8 valReg)
@@ -724,8 +752,10 @@ int JitTraceCtx::emitPageResolve(u32 spanBytes, u8 alignMe, u32** missSlots)
 	const u32 lo   = cpu.pageDescLo;
 	const u32 span = cpu.pageDescHi - cpu.pageDescLo;
 
-	// lo <= (EA >> 20) <= hi
-	*p++ = PPC_SRWI(PPC_R10, PPC_R12, 20);
+	// lo <= (EA >> 20) <= hi. A half load also keeps EA bit 0 on top of the page
+	// number: an odd one goes to the slow path (emitHalfFix()).
+	if (alignMe == 30) *p++ = PPC_RLWINM(PPC_R10, PPC_R12, 12, 19, 31);
+	else               *p++ = PPC_SRWI(PPC_R10, PPC_R12, 20);
 	*p++ = PPC_ADDI(PPC_R10, PPC_R10, -(s32)lo);        // page - lo
 	*p++ = PPC_CMPLI(0, PPC_R10, span);                 // unsigned > span => out of window
 	missSlots[nMiss++] = p;
@@ -787,12 +817,13 @@ static void patchMissSlots(u32* const* missSlots, int nMiss, const u32* target)
 
 // The ARM9 region decode baked at emit time (a TCM move flushes the cache).
 namespace {
-struct Arm9Regions { u32 region; s32 tag; bool reach, inMain, inItcm, narrowMain; u32 mainMb; };
+struct Arm9Regions { u32 region; s32 tag; bool odd, reach, inMain, inItcm, narrowMain; u32 mainMb; };
 }
 static Arm9Regions jitArm9Regions(const JitCpuProfile& cpu)
 {
 	Arm9Regions g;
 	g.region = *(const volatile u32*)(uintptr_t)cpu.arm9DtcmRegionPtr;
+	g.odd    = *(const volatile u32*)(uintptr_t)cpu.arm9DtcmOddPtr != 0;
 	// _MMU_*<ARM9> compares (addr & ~0x3FFF) == MMU.DTCMRegion against the
 	// full value, so a window base with any of bits 0..13 set never matches.
 	g.reach  = (g.region & 0x3FFFu) == 0;
@@ -849,6 +880,10 @@ static int emitArm9Predicted(JitTraceCtx& c, int pred, u8 alignMe, u32 span, boo
 	JIT_STAT_SCOPE(c, JCS_MEMGUARD, false);
 	u32*& p = c.emitPtr;
 	const Arm9Regions g = jitArm9Regions(c.cpu);
+	if (g.odd) {                                                        // MMU.DTCMOdd: the thunk's C path
+		s.miss[s.nMiss++] = p; *p++ = PPC_B(0);
+		return JIT_MEMP_DTCM;
+	}
 	if (pred == JIT_MEMP_DTCM && !g.reach) pred = JIT_MEMP_MAIN;
 	if (pred == JIT_MEMP_ITCM && span)     pred = JIT_MEMP_MAIN;
 	auto miss = [&](u32 w) { s.miss[s.nMiss++] = p; *p++ = w; };
@@ -1014,7 +1049,7 @@ static void emitGbaStoreGuard(u32*& p, u32 flags)
 {
 	const u32 regs = (u32)(uintptr_t)&MMU.GBA_IOREG[0x200];
 	auto load16 = [&](u8 r, u32 off) { jitImm32(p, r, regs + off); *p++ = PPC_LHBRX(r, 0, r); };
-	emitSmcPageTest(p, PPC_R12, PPC_R11, PPC_R10, flags);
+	emitSmcPageTest(p, PPC_R12, PPC_R11, PPC_R10, flags, true);
 	*p++ = PPC_BNELR();
 	*p++ = PPC_ADDIS(PPC_R11, PPC_R12, 0xFC00);              // off = EA - 0x04000200
 	*p++ = PPC_ADDI(PPC_R11, PPC_R11, -0x200);
@@ -1044,6 +1079,62 @@ static void emitGbaStoreGuard(u32*& p, u32 flags)
 	*p++ = PPC_BLR();
 }
 
+// True if a store of `bytes` of val to IME / IE makes an IRQ takeable: the C form of
+// emitIrqStoreRefusal()'s test, for the DS cores. cpu.CPSR must be current.
+static bool irqStoreOpens(int core, u32 ea, u32 val, u32 bytes)
+{
+	const u32 off = ea - 0x04000208u;
+	if (off >= 0x0Cu || (core == JIT_ARM9 ? NDS_ARM9 : NDS_ARM7).CPSR.bits.I) return false;
+	u32 ie;
+	if (off & 8) { if (!MMU.reg_IME[core]) return false; ie = bytes == 4 ? val : ~0u; }
+	else         { if (!(val & 1))         return false; ie = MMU.reg_IE[core]; }
+	return (ie & MMU.reg_IF[core]) != 0;
+}
+
+// Behind JTH_SMC_STORE: a store onto a page that holds compiled code (or shares its
+// page flag: the flags cover 64 MB), or one a thunk refused. Returns non-zero, and
+// does nothing, if it touches the running block [start, start + len) itself -- the
+// rest of that block may be stale after it -- or opens an IRQ window; the site then
+// leaves the block in front of it. Otherwise does the store (JIT_SMC_CHECK_ONLY: the
+// site does), whose write hook kills the blocks it hits, and the block goes on:
+// which other blocks are compiled at the moment must not show in the timeline.
+//
+// `site` is the word behind the call: cycles << 16 | instructions << 10 (both up to the
+// store) | JIT_SMC_THUMB | JIT_SMC_CHECK_ONLY | bytes. For a refusal the resume state
+// goes to the trace frame, where the thunk picks it up.
+#define JIT_SMC_THUMB      0x200
+#define JIT_SMC_CHECK_ONLY 0x100
+template<int CORE>
+static bool jitSmcRefused(u32 ea, u32 val, u32 site, u32 start, u32 len)
+{
+	const JitCpuProfile& cpu = *jitProfile[CORE];
+	const u32 bytes = site & 0xFFu;
+	if ((ea >> 24) == 4) {
+		if (cpu.gbaIrqGuard) return true;
+		if (!(site & JIT_SMC_CHECK_ONLY)) { if (irqStoreOpens(CORE, ea, val, bytes)) return true; }
+		else if (ea < 0x04000214u && ea + bytes > 0x04000208u && MMU.reg_IF[CORE] && !(CORE == JIT_ARM9 ? NDS_ARM9 : NDS_ARM7).CPSR.bits.I) {
+			// A block store or SWP over IME / IE, values unknown here: leave it to the
+			// interpreter whenever an IRQ is waiting. Reported as a store to IME.
+			*(u32*)(g_jitTraceFrame + 124) = 0x04000208u;
+			return true;
+		}
+	}
+	return (CORE == JIT_ARM9 ? jitCacheArm9 : jitCacheArm7).smcOverlap(ea, bytes, start, len);
+}
+template<int CORE>
+static u32 jitSmcStore(u32 ea, u32 val, u32 site, u32 start, u32 len)
+{
+	if (jitSmcRefused<CORE>(ea, val, site, start, len)) {
+		const u32 insns = (site >> 10) & 0x3Fu;
+		*(u32*)(g_jitTraceFrame + 92) += site >> 16;                                // r3
+		*(u32*)(g_jitTraceFrame + 116) = start + insns * (site & JIT_SMC_THUMB ? 2 : 4);   // resume PC
+		*(u32*)(g_jitTraceFrame + 120) = insns;
+		return 1;
+	}
+	if (!(site & JIT_SMC_CHECK_ONLY)) jitProfile[CORE]->slowWrite(ea, val, site & 0xFFu);
+	return 0;
+}
+
 // The shared thunks. See JitMemThunk (jit_cache.h) for the calling contract.
 // Their C-call paths do exactly what the old inline slow paths did (guest PC
 // -> gpr[15], r3 saved at 92(r1), slowRead / slowWrite, word ROR by 8*(EA&3)),
@@ -1054,6 +1145,9 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 	const u32 regionPtr = cpu.arm9DtcmRegionPtr;
 	const u32 mainMb    = cpu.arm9MainMask ? (u32)__builtin_clz(cpu.arm9MainMask) : 0;
 	const u32 flags     = (u32)c.smcPageFlags;
+	// MMU.DTCMOdd: DTCM only through slowRead / slowWrite. A change flushes the cache from
+	// inside a running block, so the thunks must keep their size: a branch over the first word.
+	const bool odd      = cpu.arm9DtcmOddPtr && *(const volatile u32*)(uintptr_t)cpu.arm9DtcmOddPtr;
 
 	// cr0 EQ <=> EA (r12) is in the DTCM window, read live. Clobbers r10, rTmp.
 	auto liveDtcmTest = [&](u8 rTmp) {
@@ -1090,6 +1184,71 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 		*p++ = PPC_MTLR(0);
 	};
 
+	// jitSmcStore(): r12 = EA, r11 = value, r6 / r7 = the block's start / byte length, the
+	// site word at LR. Returns behind it (r3, r12 kept), or, refused, leaves the trace
+	// through the SMC tail.
+	c.memThunk[JTH_SMC_STORE] = p;
+	callPrologue();
+	*p++ = PPC_STW(PPC_R12, 1, 124);
+	*p++ = PPC_OR(PPC_R3, PPC_R12, PPC_R12);
+	*p++ = PPC_OR(PPC_R4, PPC_R11, PPC_R11);
+	*p++ = PPC_OR(PPC_R5, 0, 0);                             // r0 = LR (callPrologue)
+	*p++ = PPC_LWZ(PPC_R5, PPC_R5, 0);
+	jitCallC(p, cpu.isaLevel >= 5 ? (u32)&jitSmcStore<JIT_ARM9> : (u32)&jitSmcStore<JIT_ARM7>);
+	*p++ = PPC_CMPWI(0, PPC_R3, 0);
+	callEpilogue();
+	*p++ = PPC_LWZ(PPC_R12, 1, 124);
+	*p++ = PPC_BNE(20);
+	*p++ = PPC_MFLR(PPC_R10);
+	*p++ = PPC_ADDI(PPC_R10, PPC_R10, 4);
+	*p++ = PPC_MTLR(PPC_R10);
+	*p++ = PPC_BLR();
+	*p++ = PPC_LWZ(PPC_R4, 1, 116);
+	*p++ = PPC_LWZ(PPC_R10, 1, 120);
+	*p++ = PPC_ADD(PPC_R31, PPC_R31, PPC_R10);
+	*p = PPC_B((s32)((u8*)c.smcTailAddress - (u8*)p)); p++;
+
+#if defined(JIT_DIFFERENTIAL_TESTING)
+	// The I/O registers resolved in the thunks go past the MMU hooks: report the
+	// load (value in r10) / bracket the store. All keep r3 and r10..r12 as said.
+	auto keepCall = [&](u32 fn, bool args, u8 valReg, u32 size) {
+		callPrologue();
+		*p++ = PPC_STW(PPC_R11, 1, 120);
+		*p++ = PPC_STW(PPC_R12, 1, 124);
+		if (args) {
+			*p++ = PPC_OR(PPC_R4, valReg, valReg);
+			*p++ = PPC_OR(PPC_R3, PPC_R12, PPC_R12);
+			*p++ = PPC_LI(PPC_R5, (s32)size);
+		}
+		jitCallC(p, fn);
+		callEpilogue();
+		*p++ = PPC_LWZ(PPC_R11, 1, 120);
+		*p++ = PPC_LWZ(PPC_R12, 1, 124);
+	};
+	u32* const diffStoreDone = p;                       // instead of a finished store's blr
+	keepCall((u32)&jitDiffFastEnd, false, 0, 0);
+	*p++ = PPC_CMPW(0, PPC_R12, PPC_R12);
+	*p++ = PPC_BLR();
+	u32* diffLoadDone[5] = {};                          // by size: instead of a finished load's blr
+	for (u32 size = 2; size <= 4; size += 2) {
+		diffLoadDone[size] = p;
+		*p++ = PPC_STW(PPC_R10, 1, 108);
+		callPrologue();
+		*p++ = PPC_LWZ(PPC_R4, 1, 108);
+		*p++ = PPC_OR(PPC_R3, PPC_R12, PPC_R12);
+		*p++ = PPC_LI(PPC_R5, (s32)size);
+		jitCallC(p, (u32)&jitDiffThunkRead9);
+		callEpilogue();
+		*p++ = PPC_LWZ(PPC_R10, 1, 108);
+		*p++ = PPC_BLR();
+	}
+	auto storeDone = [&]() { *p = PPC_B((s32)((u8*)diffStoreDone - (u8*)p)); p++; };
+	auto loadDone  = [&](u32 size) { *p = PPC_B((s32)((u8*)diffLoadDone[size] - (u8*)p)); p++; };
+#else
+	auto storeDone = [&]() { *p++ = PPC_BLR(); };
+	auto loadDone  = [&](u32) { *p++ = PPC_BLR(); };
+#endif
+
 	if (!cpu.arm9DtcmBase) {
 		// ARM7 (no TCM): loads are the old out-of-window slowRead path of
 		// emitInlineLoad / emitInlineBlockLoad (reached from their cold stubs),
@@ -1100,13 +1259,14 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 			const bool rot  = k == JTH_LD_U32ROT;
 			c.memThunk[k] = p;
 			callPrologue();
-			if (rot) *p++ = PPC_STW(PPC_R12, 1, 116);
+			if (rot || size == 2) *p++ = PPC_STW(PPC_R12, 1, 116);
 			*p++ = PPC_OR(PPC_R3, PPC_R12, PPC_R12);
 			*p++ = PPC_LI(PPC_R4, (s32)size);
 			jitCallC(p, (u32)cpu.slowRead);
 			*p++ = PPC_OR(PPC_R10, PPC_R3, PPC_R3);
 			if (sx && size == 1) *p++ = PPC_EXTSB(PPC_R10, PPC_R10);
 			if (sx && size == 2) *p++ = PPC_EXTSH(PPC_R10, PPC_R10);
+			if (size == 2) emitHalfFix(p, PPC_R10, sx, 116);
 			if (rot) {                                          // ROR(R10, 8 * (EA & 3))
 				*p++ = PPC_LWZ(PPC_R12, 1, 116);
 				*p++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 30, 31);
@@ -1121,7 +1281,7 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 			const u32 size = k == JTH_ST_U8 ? 1 : k == JTH_ST_U16 ? 2 : 4;
 			c.memThunk[k] = p;
 			if (k != JTH_STSLOW_U32) {
-				emitSmcPageTest(p, PPC_R12, PPC_R9, PPC_R10, flags);
+				emitSmcPageTest(p, PPC_R12, PPC_R9, PPC_R10, flags, true);
 				*p++ = PPC_BNELR();
 			}
 #if !defined(JIT_NO_ARM7_MAIN_STORE)
@@ -1215,10 +1375,8 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 			*p++ = PPC_CMPW(0, PPC_R3, PPC_R3);
 			*p++ = PPC_BLR();
 		}
-#if !defined(JIT_DIFFERENTIAL_TESTING)
 		c.memThunk[JTH_GBA_STGUARD] = p;
 		emitGbaStoreGuard(p, flags);
-#endif
 		return;
 	}
 
@@ -1275,7 +1433,7 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 			u32* toIrq = p++;
 			jitImm32(p, PPC_R11, cpu.ioRegBase + 0x200);
 			emitLoadOp(p, PPC_R10, PPC_R11, PPC_R10, size, sx);
-			*p++ = PPC_BLR();
+			loadDone(size);
 			*toIrq = PPC_BLT((u32)((p - toIrq) * 4));
 			for (u32 r = 0; r < (size == 4 ? 3u : 1u); r++) {
 				static const u8 regOff[3] = { 0x08, 0x10, 0x14 };    // IME, IE, IF
@@ -1287,13 +1445,14 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 					*p++ = PPC_LHZX(PPC_R10, 0, PPC_R11);              // (u16)reg_IME
 					if (sx) *p++ = PPC_EXTSH(PPC_R10, PPC_R10);
 				}
-				*p++ = PPC_BLR();
+				loadDone(size);
 				if (r + 1 < (size == 4 ? 3u : 1u)) *next = PPC_BNE((u32)((p - next) * 4));
 				else toC[nC++] = next;
 			}
 			for (int i = 0; i < nC; i++)
 				*toC[i] = (i == 0 ? PPC_BGE(0) : PPC_BNE(0)) | (u32)(((p - toC[i]) * 4) & 0xFFFC);
 		}
+		if (odd) *c.memThunk[k] = PPC_B((u32)((p - c.memThunk[k]) * 4));
 		callPrologue();
 		if (rot) *p++ = PPC_STW(PPC_R12, 1, 116);
 		*p++ = PPC_OR(PPC_R3, PPC_R12, PPC_R12);
@@ -1340,7 +1499,8 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 		*p++ = PPC_BLR();
 		// SMC guard + slowWrite C call (every other region, ITCM included)
 		*toSlow = PPC_BNE((u32)((p - toSlow) * 4));
-		emitSmcPageTest(p, PPC_R12, PPC_R9, PPC_R10, flags);
+		if (odd) *c.memThunk[k] = PPC_B((u32)((p - c.memThunk[k]) * 4));
+		emitSmcPageTest(p, PPC_R12, PPC_R9, PPC_R10, flags, true);
 		*p++ = PPC_BNELR();
 		if (k == JTH_ST_U32 && cpu.gxWrite32) {
 			// Task jit-ioport: an aligned word to the GXFIFO / command ports
@@ -1389,12 +1549,22 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 				*p++ = PPC_CMPLI(0, PPC_R9, 0xB8);                    // SQRTPARAM
 				toCall[nCall++] = p++;
 			}
+#if defined(JIT_DIFFERENTIAL_TESTING)
+			*p++ = PPC_STW(PPC_R10, 1, 108);
+			keepCall((u32)&jitDiffThunkBegin9, true, PPC_R11, size);
+			*p++ = PPC_LWZ(PPC_R10, 1, 108);
+#endif
 			jitImm32(p, PPC_R9, cpu.ioRegBase + 0x200);
 			emitStoreOp(p, PPC_R11, PPC_R9, PPC_R10, size);
 			*p++ = PPC_CMPW(0, PPC_R12, PPC_R12);
-			*p++ = PPC_BLR();
+			storeDone();
 			*toIrq = PPC_BLT((u32)((p - toIrq) * 4));
 			// IME, then IE (32-bit) -- both end in the waitIRQ release below
+#if defined(JIT_DIFFERENTIAL_TESTING)
+			*p++ = PPC_STW(PPC_R10, 1, 108);                          // (the C calls below for the rest bracket anew)
+			keepCall((u32)&jitDiffThunkBegin9, true, PPC_R11, size);
+			*p++ = PPC_LWZ(PPC_R10, 1, 108);
+#endif
 			*p++ = PPC_CMPLI(0, PPC_R10, 0x08);
 			u32* notIme = p++;
 			if (size == 2) *p++ = PPC_RLWINM(PPC_R11, PPC_R11, 0, 16, 31);
@@ -1438,7 +1608,7 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 			*p++ = PPC_LI(PPC_R10, 1);
 			*p++ = PPC_STB(PPC_R10, PPC_R9, 0);
 			*p++ = PPC_CMPW(0, PPC_R12, PPC_R12);
-			*p++ = PPC_BLR();
+			storeDone();
 			if (size == 4) {
 				*notIme = PPC_BNE((u32)((p - notIme) * 4));
 				*p++ = PPC_CMPLI(0, PPC_R10, 0x14);                   // IF
@@ -1740,6 +1910,7 @@ void JitTraceCtx::emitArm9Store(u32 size, bool writeback, u8 rn, u8 hVal)
 		emitSmcPageTest(p, PPC_R12, PPC_R9, PPC_R8, (u32)cache.smcPageFlags);
 		s.smc[s.nSmc++] = p; *p++ = PPC_BNE(0);
 	}
+	s.n = (u8)size;
 	s.op = p;                                                      // DTCM: no SMC test
 	{
 	JIT_STAT_SCOPE(*this, JCS_MEMHIT, false);
@@ -1754,8 +1925,7 @@ void JitTraceCtx::emitArm9Store(u32 size, bool writeback, u8 rn, u8 hVal)
 // P16: ARM9 inline block store (STM / PUSH / STMIA, non-pc). See jit_trace.h.
 // Low EA in PPC_R12 (and still there afterwards); each source register is read
 // straight from its pinned host register. Hit: the predicted region covering
-// the whole run (main RAM: SMC test of the low end, then of the high end, whose
-// bail reports EA + span as the old one did), one journal note for the span,
+// the whole run (main RAM: SMC test of both ends), one journal note for the span,
 // n sequential stwbrx. Everything else: the cold stub repeats the old
 // whole-run decision (see emitColdStubs()).
 void JitTraceCtx::emitArm9BlockStore(const u8* regs, u32 n)
@@ -1778,7 +1948,7 @@ void JitTraceCtx::emitArm9BlockStore(const u8* regs, u32 n)
 		if (span) {                                                    // the run may cross a 1 KB page
 			*p++ = PPC_ADDI(PPC_R9, PPC_R12, (s32)span);
 			emitSmcPageTest(p, PPC_R9, PPC_R9, PPC_R8, fp);
-			s.smcHigh[s.nSmcHigh++] = p; *p++ = PPC_BNE(0);
+			s.smc[s.nSmc++] = p; *p++ = PPC_BNE(0);
 		}
 	}
 	{
@@ -1929,6 +2099,7 @@ int JitTraceCtx::emitArm7UserBlockXfer(const u8* regs, u32 n, bool load, s32 usr
 static u32* emitColdRunRegion(u32*& p, const Arm9Regions& g, u32 dtcmBase, u32 span, u32** toSlow, int& nSlow)
 {
 	u32* toAcc = nullptr;
+	if (g.odd) { toSlow[nSlow++] = p; *p++ = PPC_B(0); return nullptr; }
 	if (g.reach) {
 		emitDtcmTest(p, g, PPC_R12);
 		u32* notDtcm = p++;
@@ -1979,10 +2150,26 @@ void JitTraceCtx::emitColdStubs()
 	};
 	auto call = [&](int t) { *p = PPC_BL((s32)((u8*)cache.memThunk[t] - (u8*)p)); p++; };
 	const u32 fp = (u32)cache.smcPageFlags;
+	// jitSmcStore() for the store of stub s, with this block's range; then on to `next`.
+	auto callSelf = [&](const JitColdStub& s, u32 size, const u32* next) {
+		JIT_STAT_SCOPE(*this, JCS_SMCBAIL, true);
+		*p = PPC_BL((s32)((u8*)smcSelf - (u8*)p)); p++;
+		*p++ = (s.cycles << 16) | (s.icount << 10) | (thumbMode ? JIT_SMC_THUMB : 0) | size;
+		branchTo(PPC_B(0), next);
+	};
+	smcSelf = nullptr;
 
 	for (u32 i = 0; i < coldCount; i++) {
 		JitColdStub& s = cold[i];
 		JIT_STAT_SCOPE(*this, JCS_MEMSLOW, true);
+		if (s.type >= JCOLD_STORE && s.type != JCOLD_BLOCKLOAD && !smcSelf) {
+			static_assert(JIT_TRACE_MAX_INSTRUCTIONS < 64, "site word");
+			smcSelf = p;
+			*p++ = PPC_LIS(PPC_R6, startPC >> 16);
+			*p++ = PPC_ORI(PPC_R6, PPC_R6, startPC & 0xFFFF);
+			*p++ = PPC_LI(PPC_R7, (s32)(instrCount * (thumbMode ? 2 : 4)));
+			*p = PPC_B((s32)((u8*)cache.memThunk[JTH_SMC_STORE] - (u8*)p)); p++;
+		}
 		for (u32 k = 0; k < s.nMiss; k++) aim(s.miss[k]);
 		if (s.dtcmAlt) {
 			// A main-RAM site's EA in the DTCM window: the predicted DTCM
@@ -2005,9 +2192,19 @@ void JitTraceCtx::emitColdStubs()
 			branchTo(PPC_B(0), s.back);
 			break;
 		case JCOLD_STORE:
+			for (u32 k = 0; k < s.nSmc; k++) aim(s.smc[k]);           // (the thunk tests the page again)
 			*p++ = PPC_OR(PPC_R11, s.reg, s.reg);
 			call(s.thunk);
-			branchTo(PPC_BEQ(0), s.back);                             // NE: SMC refusal -> bail below
+			branchTo(PPC_BEQ(0), s.back);                             // NE: refused
+			callSelf(s, s.n, s.back);
+			break;
+		case JCOLD_SMCCHECK:
+			for (u32 k = 0; k < s.nSmc; k++) aim(s.smc[k]);
+			callSelf(s, JIT_SMC_CHECK_ONLY | s.n, s.back);
+			break;
+		case JCOLD_SMCSTORE:
+			for (u32 k = 0; k < s.nSmc; k++) aim(s.smc[k]);
+			callSelf(s, s.n, s.back);
 			break;
 		case JCOLD_BLOCKLOAD:
 			if (cpu.arm9DtcmBase) {
@@ -2046,7 +2243,8 @@ void JitTraceCtx::emitColdStubs()
 			// The old whole-run decision: the whole run in the DTCM window ->
 			// inline stores; else in main RAM within one 1 MB page and not
 			// ending in DTCM -> SMC test of both ends, inline stores; else SMC
-			// test of both ends and a slowWrite per word.
+			// test of both ends and a slowWrite per word. Code on either end's
+			// page: the slowWrites too, unless the run hits this block (bail).
 			const Arm9Regions g = jitArm9Regions(cpu);
 			u32* toSlow[4]; int nSlow = 0;
 			*p++ = PPC_STW(PPC_R12, 1, 96);                           // low EA
@@ -2056,7 +2254,7 @@ void JitTraceCtx::emitColdStubs()
 			if (s.span) {
 				*p++ = PPC_ADDI(PPC_R9, PPC_R12, (s32)s.span);
 				emitSmcPageTest(p, PPC_R9, PPC_R9, PPC_R8, fp);
-				s.smcHigh[s.nSmcHigh++] = p; *p++ = PPC_BNE(0);
+				s.smc[s.nSmc++] = p; *p++ = PPC_BNE(0);
 			}
 			jitImm32(p, PPC_R10, cpu.mainMemBase);
 			*p++ = PPC_RLWINM(PPC_R11, PPC_R12, 0, g.mainMb, 29);
@@ -2074,8 +2272,9 @@ void JitTraceCtx::emitColdStubs()
 			if (s.span) {
 				*p++ = PPC_ADDI(PPC_R9, PPC_R12, (s32)s.span);
 				emitSmcPageTest(p, PPC_R9, PPC_R9, PPC_R8, fp);
-				s.smcHigh[s.nSmcHigh++] = p; *p++ = PPC_BNE(0);
+				s.smc[s.nSmc++] = p; *p++ = PPC_BNE(0);
 			}
+			u32* const words = p;
 			u32* toGxDone = nullptr;
 			if (cache.memThunk[JTH_GXFIFO_N] && s.n <= 16) {
 				// Task jit-ioport: an aligned run inside the GXFIFO port
@@ -2109,27 +2308,14 @@ void JitTraceCtx::emitColdStubs()
 			if (toGxDone) *toGxDone = PPC_B((u32)((p - toGxDone) * 4));
 			*p++ = PPC_LWZ(PPC_R12, 1, 96);                           // low EA, as the hot path leaves it
 			branchTo(PPC_B(0), s.back);
+			for (u32 k = 0; k < s.nSmc; k++) aim(s.smc[k]);
+			*p++ = PPC_STW(PPC_R12, 1, 96);
+			callSelf(s, JIT_SMC_CHECK_ONLY | (4u * s.n), words);
 			break;
 		}
-		default:   // JCOLD_SMCBAIL: the bail only
+		default:
 			break;
 		}
-		if (s.type == JCOLD_LOAD || s.type == JCOLD_BLOCKLOAD) continue;
-
-		// ---- SMC bail: resume at the store with the cycles / instructions
-		// before it, r12 = the refused EA (reported as smcAddress) ----
-		JIT_STAT_SCOPE(*this, JCS_SMCBAIL, true);
-		if (s.nSmcHigh) {                                              // high end: report EA + span
-			for (u32 k = 0; k < s.nSmcHigh; k++) aim(s.smcHigh[k]);
-			*p++ = PPC_ADDI(PPC_R12, PPC_R12, (s32)s.span);
-		}
-		for (u32 k = 0; k < s.nSmc; k++) aim(s.smc[k]);
-		if (s.type == JCOLD_SMCBAIL && s.reg != PPC_R12) *p++ = PPC_OR(PPC_R12, s.reg, s.reg);
-		if (s.cycles) *p++ = PPC_ADDI(PPC_R3, PPC_R3, (s32)s.cycles);
-		if (s.icount) *p++ = PPC_ADDI(PPC_R31, PPC_R31, (s32)s.icount);
-		*p++ = PPC_LIS(PPC_R4, s.pc >> 16);
-		*p++ = PPC_ORI(PPC_R4, PPC_R4, s.pc & 0xFFFF);
-		*p = PPC_B((s32)((u8*)cache.smcTailAddress - (u8*)p)); p++;
 	}
 }
 
@@ -2283,21 +2469,6 @@ void JitTraceCtx::emitInterworkExit(int kind, u32 metaCount, u32 termCycles)
 	ensureFlagsLoaded();
 	flagsDirty = true;
 	flushDirtyFlags();
-}
-
-void JitTraceCtx::emitInterpreterBail(u32 metaCount)
-{
-	JIT_STAT_SCOPE(*this, JCS_EXIT, false);
-	u32*& p = emitPtr;
-	// No state flush here: guest R0..R15 + flags are resident and the single
-	// trampoline landing pad this branch reaches writes them back to cpu.R[]
-	// before the interpreter resumes at currentPC.
-	emitAddCycles(cyclesAccum);
-	emitResultMetadata(metaCount, 1);
-	*p++ = PPC_LIS(PPC_R4, currentPC >> 16);
-	*p++ = PPC_ORI(PPC_R4, PPC_R4, currentPC & 0xFFFF);
-	s32 retOff = (s32)((u8*)cache.linkerReturnAddress - (u8*)p);
-	*p++ = PPC_B(retOff);
 }
 
 // In-block interpreter fallback (JIT_INTERP_FALLBACK, see
@@ -3404,8 +3575,9 @@ static JITBlockFunc jitIlineShadow(JITCache& cache, u32* code, u32 n)
 	memset(s_ilFlag, 0, n);
 	for (u32 i = 0; i < n; i++) {
 		const u32 w = code[i];
-		if ((w >> 26) == 18 && (w & 3) == 1 && i + 1 < n &&
-		    (u8*)(code + i) + ((s32)(w << 6) >> 6 & ~3) == (u8*)cache.linkerStubAddress)
+		// a data word follows `bl linkerStub` and `bl` to the block's own jitSmcStore() stub
+		const u32* const t = (const u32*)((u8*)(code + i) + ((s32)(w << 6) >> 6 & ~3));
+		if ((w >> 26) == 18 && (w & 3) == 1 && i + 1 < n && (t == cache.linkerStubAddress || (t >= code && t < code + n)))
 			s_ilFlag[i + 1] = 2;
 	}
 	u32 probes = 0;

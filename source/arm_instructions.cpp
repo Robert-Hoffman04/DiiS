@@ -2533,7 +2533,7 @@ TEMPLATE static u32 FASTCALL  OP_SWPB(const u32 i)
 TEMPLATE static u32 FASTCALL  OP_LDRH_P_IMM_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)] + IMM_OFF;
-	cpu->R[REG_POS(i,12)] = (u32)READ16(cpu->mem_if->data, adr);
+	cpu->R[REG_POS(i,12)] = LDRH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2541,7 +2541,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRH_P_IMM_OFF(const u32 i)
 TEMPLATE static u32 FASTCALL  OP_LDRH_M_IMM_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)] - IMM_OFF;
-	cpu->R[REG_POS(i,12)] = (u32)READ16(cpu->mem_if->data, adr);
+	cpu->R[REG_POS(i,12)] = LDRH_VALUE<PROCNUM>(adr);
 	
     return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2549,7 +2549,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRH_M_IMM_OFF(const u32 i)
 TEMPLATE static u32 FASTCALL  OP_LDRH_P_REG_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)] + cpu->R[REG_POS(i,0)];
-	cpu->R[REG_POS(i,12)] = (u32)READ16(cpu->mem_if->data, adr);
+	cpu->R[REG_POS(i,12)] = LDRH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2557,7 +2557,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRH_P_REG_OFF(const u32 i)
 TEMPLATE static u32 FASTCALL  OP_LDRH_M_REG_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)] - cpu->R[REG_POS(i,0)];
-	cpu->R[REG_POS(i,12)] = (u32)READ16(cpu->mem_if->data, adr);
+	cpu->R[REG_POS(i,12)] = LDRH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2566,7 +2566,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRH_PRE_INDE_P_IMM_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)] + IMM_OFF;
 	cpu->R[REG_POS(i,16)] = adr;
-	cpu->R[REG_POS(i,12)] = (u32)READ16(cpu->mem_if->data, adr);
+	cpu->R[REG_POS(i,12)] = LDRH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2575,7 +2575,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRH_PRE_INDE_M_IMM_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)] - IMM_OFF;
 	cpu->R[REG_POS(i,16)] = adr;
-	cpu->R[REG_POS(i,12)] = (u32)READ16(cpu->mem_if->data, adr);
+	cpu->R[REG_POS(i,12)] = LDRH_VALUE<PROCNUM>(adr);
 	
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
@@ -2585,7 +2585,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRH_PRE_INDE_P_REG_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)] + cpu->R[REG_POS(i,0)];
 	cpu->R[REG_POS(i,16)] = adr;
-	cpu->R[REG_POS(i,12)] =(u32)READ16(cpu->mem_if->data, adr);
+	cpu->R[REG_POS(i,12)] =LDRH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2594,7 +2594,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRH_PRE_INDE_M_REG_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)] - cpu->R[REG_POS(i,0)];
 	cpu->R[REG_POS(i,16)] = adr;
-	cpu->R[REG_POS(i,12)] = (u32)READ16(cpu->mem_if->data, adr);
+	cpu->R[REG_POS(i,12)] = LDRH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2603,7 +2603,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRH_POS_INDE_P_IMM_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)];
 	cpu->R[REG_POS(i,16)] += IMM_OFF;
-	cpu->R[REG_POS(i,12)] = (u32)READ16(cpu->mem_if->data, adr);
+	cpu->R[REG_POS(i,12)] = LDRH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2612,7 +2612,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRH_POS_INDE_M_IMM_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)];
 	cpu->R[REG_POS(i,16)] -= IMM_OFF;
-	cpu->R[REG_POS(i,12)] = (u32)READ16(cpu->mem_if->data, adr);
+	cpu->R[REG_POS(i,12)] = LDRH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2621,7 +2621,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRH_POS_INDE_P_REG_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)];
 	cpu->R[REG_POS(i,16)] += cpu->R[REG_POS(i,0)];
-	cpu->R[REG_POS(i,12)] = (u32)READ16(cpu->mem_if->data, adr);
+	cpu->R[REG_POS(i,12)] = LDRH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2630,7 +2630,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRH_POS_INDE_M_REG_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)];
 	cpu->R[REG_POS(i,16)] -= cpu->R[REG_POS(i,0)];
-	cpu->R[REG_POS(i,12)] = (u32)READ16(cpu->mem_if->data, adr);
+	cpu->R[REG_POS(i,12)] = LDRH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2750,7 +2750,7 @@ TEMPLATE static u32 FASTCALL  OP_STRH_POS_INDE_M_REG_OFF(const u32 i)
 TEMPLATE static u32 FASTCALL  OP_LDRSH_P_IMM_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)] + IMM_OFF;
-	cpu->R[REG_POS(i,12)] = (s32)((s16)READ16(cpu->mem_if->data, adr));
+	cpu->R[REG_POS(i,12)] = LDRSH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2758,7 +2758,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRSH_P_IMM_OFF(const u32 i)
 TEMPLATE static u32 FASTCALL  OP_LDRSH_M_IMM_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)] - IMM_OFF;
-	cpu->R[REG_POS(i,12)] = (s32)((s16)READ16(cpu->mem_if->data, adr));
+	cpu->R[REG_POS(i,12)] = LDRSH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2766,7 +2766,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRSH_M_IMM_OFF(const u32 i)
 TEMPLATE static u32 FASTCALL  OP_LDRSH_P_REG_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)] + cpu->R[REG_POS(i,0)];
-	cpu->R[REG_POS(i,12)] = (s32)((s16)READ16(cpu->mem_if->data, adr));
+	cpu->R[REG_POS(i,12)] = LDRSH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2774,7 +2774,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRSH_P_REG_OFF(const u32 i)
 TEMPLATE static u32 FASTCALL  OP_LDRSH_M_REG_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)] - cpu->R[REG_POS(i,0)];
-	cpu->R[REG_POS(i,12)] = (s32)((s16)READ16(cpu->mem_if->data, adr));
+	cpu->R[REG_POS(i,12)] = LDRSH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2783,7 +2783,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRSH_PRE_INDE_P_IMM_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)] + IMM_OFF;
 	cpu->R[REG_POS(i,16)] = adr;
-	cpu->R[REG_POS(i,12)] = (s32)((s16)READ16(cpu->mem_if->data, adr));
+	cpu->R[REG_POS(i,12)] = LDRSH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2792,7 +2792,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRSH_PRE_INDE_M_IMM_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)] - IMM_OFF;
 	cpu->R[REG_POS(i,16)] = adr;
-	cpu->R[REG_POS(i,12)] = (s32)((s16)READ16(cpu->mem_if->data, adr));
+	cpu->R[REG_POS(i,12)] = LDRSH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2801,7 +2801,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRSH_PRE_INDE_P_REG_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)] + cpu->R[REG_POS(i,0)];
 	cpu->R[REG_POS(i,16)] = adr;
-	cpu->R[REG_POS(i,12)] = (s32)((s16)READ16(cpu->mem_if->data, adr));
+	cpu->R[REG_POS(i,12)] = LDRSH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2810,7 +2810,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRSH_PRE_INDE_M_REG_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)] - cpu->R[REG_POS(i,0)];
 	cpu->R[REG_POS(i,16)] = adr;
-	cpu->R[REG_POS(i,12)] = (s32)((s16)READ16(cpu->mem_if->data, adr));
+	cpu->R[REG_POS(i,12)] = LDRSH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2819,7 +2819,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRSH_POS_INDE_P_IMM_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)];
 	cpu->R[REG_POS(i,16)] += IMM_OFF;
-	cpu->R[REG_POS(i,12)] = (s32)((s16)READ16(cpu->mem_if->data, adr));
+	cpu->R[REG_POS(i,12)] = LDRSH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2828,7 +2828,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRSH_POS_INDE_M_IMM_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)];
 	cpu->R[REG_POS(i,16)] -= IMM_OFF;
-	cpu->R[REG_POS(i,12)] = (s32)((s16)READ16(cpu->mem_if->data, adr));
+	cpu->R[REG_POS(i,12)] = LDRSH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2837,7 +2837,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRSH_POS_INDE_P_REG_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)];
 	cpu->R[REG_POS(i,16)] += cpu->R[REG_POS(i,0)];
-	cpu->R[REG_POS(i,12)] = (s32)((s16)READ16(cpu->mem_if->data, adr));
+	cpu->R[REG_POS(i,12)] = LDRSH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }
@@ -2846,7 +2846,7 @@ TEMPLATE static u32 FASTCALL  OP_LDRSH_POS_INDE_M_REG_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_POS(i,16)];
 	cpu->R[REG_POS(i,16)] -= cpu->R[REG_POS(i,0)];
-	cpu->R[REG_POS(i,12)] = (s32)((s16)READ16(cpu->mem_if->data, adr));
+	cpu->R[REG_POS(i,12)] = LDRSH_VALUE<PROCNUM>(adr);
 	
 	return MMU_aluMemAccessCycles<PROCNUM,16,MMU_AD_READ>(3,adr);
 }

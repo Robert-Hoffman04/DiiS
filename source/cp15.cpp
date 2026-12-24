@@ -456,6 +456,9 @@ BOOL armcp15_moveARM2CP(armcp15_t *armcp15, u32 val, u8 CRn, u8 CRm, u8 opcode1,
 				//zero 31-jan-2010: change from 0x0FFF0000 to 0xFFFF0000 per gbatek
 				armcp15->cpu->intVector = 0xFFFF0000 * (BIT13(val));
 				armcp15->cpu->LDTBit = !BIT15(val); //TBit
+				// DTCM on / off, load mode. (A game that has not placed the window yet
+				// has MMU_Reset()'s, not the one cp15 shows.)
+				MMU_SetDTCM(MMU.DTCMRegion == 0x027C0000 ? 0x027C000A : armcp15->DTCMRegion, armcp15->ctrl);
 
 				return TRUE;
 			}
@@ -572,14 +575,11 @@ BOOL armcp15_moveARM2CP(armcp15_t *armcp15, u32 val, u8 CRn, u8 CRm, u8 opcode1,
 					{
 						case 0:
 
-							// reads back base + virtual size (GBATEK: bits 12-31, 1-5);
-							// the 16 KB window itself is placed at the base only
+							// reads back base + virtual size (GBATEK: bits 12-31, 1-5)
 							armcp15->DTCMRegion = val & 0xFFFFF03E;
-							MMU.DTCMRegion = val & 0x0FFFF000;
+							MMU_SetDTCM(armcp15->DTCMRegion, armcp15->ctrl);
 #ifdef DIIS_JIT
-							// A moved TCM window silently changes which guest
-							// bytes back every cached ARM9 block -- drop the lot.
-							jitCacheArm9.flushCache();
+							jitCacheArm9.flushCache();   // the register's value is baked into MRCs
 #endif
 							return TRUE;
 						case 1:

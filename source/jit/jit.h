@@ -34,9 +34,13 @@ struct JITResult {
 	u32 nextPC;
 	u32 instructions;
 	u32 bailedOut;   // 1 if a guard failed, 0 on a clean exit / quota yield
-	u32 smcHit;      // 1 if an SMC guard tripped
+	u32 smcHit;      // JIT_HIT_*: a store was refused, or the chain ran into code that is not compiled
 	u32 smcAddress;  // written EA when smcHit
 } __attribute__((aligned(32)));
+
+// JITResult::smcHit
+#define JIT_HIT_SMC   1   // a store onto the running block (or one that opens an IRQ window) was refused, not done
+#define JIT_HIT_MISS  2   // no block at nextPC: jitRunRare() compiles it and goes on in the same dispatch
 
 #if defined(DIIS_JIT)
 
@@ -107,6 +111,10 @@ static inline void jitApplyPendingMode()
 	}
 }
 
+// WRAMCNT moved the shared WRAM (MMU_SetWRAMCNT()): the ARM7's page descriptors and
+// both cores' mirror regions follow, all compiled code is dropped.
+void jitWramRemapped();
+
 // Live execution. Called from armInnerLoop() when the ARM7 is due to step.
 // Runs one JIT block from NDS_ARM7.instruct_adr and points the interpreter
 // pipeline at the resume PC (the opcode fetch itself is deferred -- see
@@ -122,8 +130,7 @@ extern bool jitArm7Enabled;
 u32 jitRunArm7(s32 budget);
 
 // ARM9 counterpart. Spliced into armInnerLoop()'s ARM9 arm. jitArm9Enabled
-// follows the runtime mode like jitArm7Enabled (a JIT_DIFFERENTIAL_TESTING
-// build ignores it and always runs the checked path). `budget` is in ARM9
+// follows the runtime mode like jitArm7Enabled. `budget` is in ARM9
 // cycles, capped by JIT_ARM9_QUOTA_CAP -- see jitRunArm7().
 extern bool jitArm9Enabled;
 u32 jitRunArm9(s32 budget);
@@ -150,35 +157,10 @@ static inline void jitSyncPipeline(int core)
 }
 
 #if defined(JIT_DIFFERENTIAL_TESTING)
-// Differential-harness guest-memory journal (jit_differential.cpp). The three
-// MMU write choke points (_MMU_write08/16/32 in MMU.h) call jitDiffJournalWrite()
-// *before* mutating memory, so the interpreter reference run inside
-// jitRunArm*Checked() can be rolled back byte-for-byte and store-containing
-// blocks are actually compared. A store the journal cannot roll back (I/O,
-// VRAM, palette, OAM) is dropped while armed (returns false): the reference
-// and trial passes are dry, so only the real JIT run applies it -- once, as in
-// a normal build. A no-op returning true (one predictable-branch load) unless
-// the harness has armed the journal around a reference run; never compiled
-// into a shipping build. jitDiffJournalNote() is the record-only half, called
-// by the JIT's inline RAM stores (always restorable).
-void jitDiffJournalNote(int procnum, u32 addr, u32 size);
-bool jitDiffJournalWrite(int procnum, u32 addr, u32 size);
-
-// Read side of the same harness gap: the interpreter reference run, the trial
-// JIT run and the real JIT run each execute the block's loads, so a read with a
-// side effect (IPC FIFO pop at 0x04100000, card data port, WiFi RX buffer) would
-// be applied three times. Called from the _MMU_read* choke points; when the
-// journal is armed, a data read from the I/O bank returns true: the caller
-// returns 0 without touching the device, and the block is marked untrusted so
-// the comparison is skipped (pure VRAM/palette/OAM reads stay real and
-// trusted). `at` is MMU_ACCESS_TYPE as int (MMU_AT_CODE reads are ignored).
-bool jitDiffJournalNoteRead(int procnum, int at, u32 addr);
-
-// Boot-time proof that the journal records + rolls back correctly (the PH boot
-// path runs almost no ARM7 THUMB blocks, so the live harness alone can't
-// exercise it). Logs [jit] journal selftest ... to sd:/jit.log. Call after
-// MMU_Init().
-bool jitDiffJournalSelfTest();
+#include "jit_differential.h"   // the MMU choke points' hooks
+#define JIT_DIFF(...) __VA_ARGS__
+#else
+#define JIT_DIFF(...)
 #endif
 
 // One-shot ABI round-trip check (hand-emitted block -> trampoline -> linker

@@ -63,8 +63,7 @@ struct JitCpuProfile {
 	void (*gxfifoWriteN)(u32 addr, u32 n);
 	u32  gxStoreBuf;     // host address of gxfifoWriteN's u32[16]
 	// ARM9 IRQ registers and divider / sqrt block, resolved in the thunks (task
-	// jit-divio). All 0 in a JIT_DIFFERENTIAL_TESTING build, which keeps every I/O
-	// access on the journaled slowRead / slowWrite path; the DS ARM7 has only
+	// jit-divio); the DS ARM7 has only
 	// irqRegBase (&MMU.reg_IME[1]), for emitIrqStoreRefusal(), the GBA nothing.
 	// ioRegBase: host MMU.ARM9_REG (0x04000000 I/O page, little-endian);
 	// irqRegBase: host &MMU.reg_IME[0], reg_IE[0] / reg_IF[0] at +8 / +16;
@@ -78,7 +77,7 @@ struct JitCpuProfile {
 	// Differential-harness store journal (jit_differential.cpp jitDiffJournalNote).
 	// Set ONLY in a JIT_DIFFERENTIAL_TESTING build; 0 in every shipping build. An
 	// inline store writes MMU.MAIN_MEM / MMU.ARM9_DTCM straight through stwbrx,
-	// bypassing the _MMU_write* choke points that arm the trial-JIT rollback, so
+	// bypassing the _MMU_write* choke points the comparison journals, so
 	// the P16 inline store path emits a call to this before each stwbrx to record
 	// the pre-write bytes. When 0 the emitter skips the call entirely.
 	void (*journalNote)(int procnum, u32 addr, u32 size);
@@ -139,6 +138,7 @@ struct JitCpuProfile {
 	// host base for the ARM9 too. All 0 on the ARM7.
 	u32  arm9DtcmBase;
 	u32  arm9DtcmRegionPtr;
+	u32  arm9DtcmOddPtr;    // &MMU.DTCMOdd: non-zero = no inline access at all, everything through slowRead / slowWrite
 	u32  arm9MainMask;
 	// Host address of MMU.ARM9_ITCM (32 KB, mirrored over
 	// 0x00000000-0x01FFFFFF), a third inline region for ARM9 loads only. The
@@ -152,9 +152,9 @@ struct JitCpuProfile {
 
 	// Mirrored code regions: guest [lo, hi) repeats (mask + 1) bytes of memory,
 	// so a write through one alias must invalidate code compiled at any other.
-	// The cache records which aliases hold compiled code (JITCache::setSmcMirrors).
-	// ARM9: ITCM. GBA ARM7: EWRAM and IWRAM. DS ARM7: none.
-	struct { u32 lo, hi, mask; } smcMirror[2];
+	// (JITCache::setSmcMirrors). ARM9: ITCM, main RAM, shared WRAM. DS ARM7: main
+	// RAM, shared WRAM, its own WRAM. GBA ARM7: EWRAM and IWRAM.
+	struct { u32 lo, hi, mask; } smcMirror[4];
 	u32  smcMirrorCount;
 };
 

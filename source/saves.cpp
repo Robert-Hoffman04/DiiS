@@ -1361,6 +1361,7 @@ static void loadstate()
 	// no need to restore 0x60 since control and MMU.ARM9_REG are both in the savestates, and restoring it could mess up the ack bits anyway
 
 	SetupMMU();
+	MMU_AfterStateLoad();
 
 #ifdef DIIS_JIT
 	// P4: a state load (or rewind) overwrites MAIN_MEM/SWIRAM/ARM7_ERAM in bulk

@@ -23,7 +23,7 @@
 #include <stdio.h>
 #endif
 
-// The block-exit helpers (emitStaticExit / emitDynamicExit / emitInterpreterBail)
+// The block-exit helpers (emitStaticExit / emitDynamicExit)
 // and the condition skip (emitCondSkip) are JitTraceCtx methods shared
 // with jit_arm.cpp -- see jit_trace.cpp.
 
@@ -165,8 +165,7 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 				if (isBlx) {
 					// OP_BLX_THUMB: R14 = next_instruction | 1, unconditionally
 					// (same value whichever mode bit0 selects), so emit it
-					// before the branch to keep the dirty-reg flush consistent
-					// on both the THUMB and the ARM (interpreter-bail) paths.
+					// before the branch, for both paths.
 					const u32 retLR = (currentPC + 2) | 1;
 					const u8 hLR = ctx.writeReg(14, true, lockedMask);
 					*emitPtr++ = PPC_LIS(hLR, retLR >> 16);
@@ -174,11 +173,16 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 				}
 				*emitPtr++ = PPC_RLWINM(PPC_R11, PPC_R12, 0, 31, 31);  // bit0
 				*emitPtr++ = PPC_CMPWI(0, PPC_R11, 0);
-				u32* toArm = emitPtr++;                                 // BEQ -> ARM bail
+				u32* toArm = emitPtr++;                                 // BEQ -> ARM
 				*emitPtr++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 0, 30);   // & ~1
 				ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, ctx.cpu.cyclesForThumb(opcode), /*targetThumb=*/true);
+				// bit0 == 0: ARM, T cleared; the target as OP_BX_THUMB / OP_BLX_THUMB
+				// leave it, at their cost.
 				*toArm = PPC_BEQ((u32)((emitPtr - toArm) * 4));
-				ctx.emitInterpreterBail(ctx.instrCount);              // bit0==0: ARM switch
+				*emitPtr++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 0, isBlx ? 30 : 29);
+				*emitPtr++ = PPC_LI(PPC_R10, 0x20);
+				*emitPtr++ = PPC_ANDC(PPC_REG_FLAGS, PPC_REG_FLAGS, PPC_R10);
+				ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, isBlx ? 4 : 3, /*targetThumb=*/false);
 				ctx.instrCount++; ctx.currentPC += 2;
 				ctx.endBlock = true; ctx.blockTerminatedEarly = true;
 				break;
@@ -436,13 +440,14 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 		*emitPtr++ = PPC_LWZ(PPC_R12, 1, 96);
 
 		if (isStore) {
-			ctx.emitSmcCheckAndBail(PPC_R12);
+			ctx.emitSmcCheckAndBail(size);
 			*emitPtr++ = PPC_LWZ(PPC_R12, 1, 96);
 			*emitPtr++ = PPC_LWZ(PPC_R10, 1, 100);
 			ctx.emitSlowStore(PPC_R12, PPC_R10, size);
 			ctx.emitMemEpilogue();
 		} else {
 			ctx.emitSlowLoad(PPC_R10, PPC_R12, size, signExt);
+			if (size == 2) ctx.emitUnalignedHalf(PPC_R10, signExt, 96);
 			if (wordRotate) {                              // ROR(R10, 8*(EA&3))
 				*emitPtr++ = PPC_LWZ(PPC_R12, 1, 96);
 				*emitPtr++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 30, 31); // EA & 3
@@ -488,7 +493,7 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 			ctx.emitMemEpilogue();
 			*emitPtr++ = PPC_OR(ctx.hostRegFor(rd), PPC_R10, PPC_R10);
 		} else {
-			ctx.emitSmcCheckAndBail(PPC_R12);
+			ctx.emitSmcCheckAndBail(4);
 			*emitPtr++ = PPC_LWZ(PPC_R12, 1, 96);
 			*emitPtr++ = PPC_LWZ(PPC_R10, 1, 100);
 			ctx.emitSlowStore(PPC_R12, PPC_R10, 4);
@@ -610,7 +615,7 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 			*emitPtr++ = PPC_STW(PPC_R12, 1, 96);
 			if (!thk) ctx.emitMemPrologue();
 			*emitPtr++ = PPC_LWZ(PPC_R12, 1, 96);
-			ctx.emitSmcCheckAndBail(PPC_R12);
+			ctx.emitSmcCheckAndBail(4 * nregs);
 			// guard passed -- commit the real decrement into the pinned SP now
 			// (a bail before this point re-runs the whole PUSH against the
 			// undecremented SP, avoiding the double-decrement stack corruption).
@@ -709,7 +714,7 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 		const bool thk = !isLoad && ctx.arm7Thunks();
 		*emitPtr++ = PPC_STW(PPC_R12, 1, 96);
 		if (!thk) ctx.emitMemPrologue();
-		if (!isLoad) { *emitPtr++ = PPC_LWZ(PPC_R12, 1, 96); ctx.emitSmcCheckAndBail(PPC_R12); }
+		if (!isLoad) { *emitPtr++ = PPC_LWZ(PPC_R12, 1, 96); ctx.emitSmcCheckAndBail(4u * (u32)__builtin_popcount(list)); }
 
 		u32 slot = 0;
 		for (int i = 0; i < 8; i++) {

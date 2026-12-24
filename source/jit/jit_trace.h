@@ -269,20 +269,20 @@ struct JitDeferredBailout {
 // holding their condition with a zero displacement.
 enum JitColdType {
 	JCOLD_LOAD,        // bl LD thunk ; mr reg, r10 ; b back
-	JCOLD_STORE,       // mr r11, reg ; bl ST thunk ; beq back ; SMC bail
+	JCOLD_STORE,       // mr r11, reg ; bl ST thunk ; beq back ; the store on a code page
 	JCOLD_BLOCKLOAD,   // (ARM9) whole-run DTCM / main RAM inline, else per-word LD thunk loop ; b back
 	JCOLD_BLOCKSTORE,  // the whole-run region decision + its SMC bails
-	JCOLD_SMCBAIL      // SMC bail only (emitSmcCheckAndBail)
+	JCOLD_SMCCHECK,    // code on the page: on with the site's own store unless it hits this block
+	JCOLD_SMCSTORE     // the same after an ARM7 ST thunk refused, with the store done here
 };
 #define JIT_MAX_COLD 128   // <= 3 per guest instruction
 struct JitColdStub {
 	u8   type, thunk, reg, n;
-	u8   nMiss, nSmc, nSmcHigh;
+	u8   nMiss, nSmc;
 	u8   regs[16];         // block transfers: host registers, ascending address
 	u32  span;             // ARM9 block transfers: 4 * (n - 1)
 	u32* miss[6];          // -> stub entry
-	u32* smc[3];           // -> SMC bail, r12 = the refused EA (block store: hot 1 + cold 2)
-	u32* smcHigh[3];       // -> SMC bail reporting r12 + span (block store: hot 1 + cold 2)
+	u32* smc[6];           // code on the page of the store at r12 (block store: either end; hot 2 + cold 4)
 	u32* back;             // resume point in the hot path
 	u32* op;               // dtcmAlt: the site's access op (r10 = base, r11 = offset)
 	u8   dtcmAlt;          // main-RAM single access: try the DTCM window before the thunk
@@ -385,6 +385,7 @@ struct JitTraceCtx {
 	bool        coldOverflow;                     // the block cannot be used (see emitColdStubs())
 	JitColdStub& addCold(u8 type);                // records cycles / icount / pc for its bail
 	void emitColdStubs();                         // jitCompileTrace(), after the last exit
+	u32* smcSelf;                                 // this block's stub onto JTH_SMC_STORE (emitColdStubs())
 
 #ifdef JIT_CODE_STATS
 	u32  statWords[JCS_N];     // words charged per category (JCS_OTHER filled at finalize)
@@ -430,7 +431,8 @@ struct JitTraceCtx {
 	void emitMemEpilogue();                       // restore r3
 	void emitSlowLoad(u8 destReg, u8 eaReg, u32 size, bool signExtend);
 	void emitSlowStore(u8 eaReg, u8 valReg, u32 size);
-	void emitSmcCheckAndBail(u8 eaReg);           // store paths: page-flag guard
+	void emitUnalignedHalf(u8 destReg, bool signExtend, s32 eaSlot);   // ARM7: after a half load, EA at eaSlot(r1)
+	void emitSmcCheckAndBail(u32 bytes);          // store paths, EA in r12: page-flag guard
 
 	// ARM7 (DS profile): the cache's shared thunks (JitMemThunk) carry the
 	// SMC guard + slowWrite sequence instead of every store site. True only
@@ -601,8 +603,6 @@ struct JitTraceCtx {
 	// then `b cache.interworkStub[kind]` (JitInterwork, jit_cache.h), which
 	// sets CPSR.T and leaves through the guarded dynamic stub of the mode.
 	void emitInterworkExit(int kind, u32 metaCount, u32 termCycles);
-	// Bail to the interpreter at ctx.currentPC (this instruction re-run there).
-	void emitInterpreterBail(u32 metaCount);
 	// Execute the refused instruction at ctx.currentPC in place through the
 	// interpreter's handler (JIT_INTERP_FALLBACK, see above) and fall through
 	// to the next instruction when it neither redirected control nor changed

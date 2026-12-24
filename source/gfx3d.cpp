@@ -3925,7 +3925,16 @@ static void gfx3d_renderFlushed(){
 
 //#define _3D_LOG
 
+// Differential JIT builds compare the commands an I/O shortcut sends with the generic path's
+// (jit/jit_differential.h); a dry run only records them.
+#if defined(DIIS_JIT) && defined(JIT_DIFFERENTIAL_TESTING)
+#define JIT_DIFF_GX(port, val) if (jitDiffGx(port, val)) return;
+#else
+#define JIT_DIFF_GX(port, val)
+#endif
+
 void gfx3d_sendCommandToFIFO(u32 val){
+	JIT_DIFF_GX(0x400, val)
 	gxf_hardware.receive<false>(val);
 }
 
@@ -3969,6 +3978,9 @@ void gfx3d_sendCommandWordsToFIFO(u32 off, const u32 *vals, u32 n){
 	for (u32 i = 0; i < n; i++)
 	{
 		T1WriteLong(MMU.ARM9_REG, off + 4*i, vals[i]);
+#if defined(DIIS_JIT) && defined(JIT_DIFFERENTIAL_TESTING)
+		jitDiffGx(0x400, vals[i]);
+#endif
 		gxf_hardware.receive<true>(vals[i]);
 	}
 	GFX_FIFObatchEnd();
@@ -3976,6 +3988,7 @@ void gfx3d_sendCommandWordsToFIFO(u32 off, const u32 *vals, u32 n){
 
 void gfx3d_sendCommand(u32 cmd, u32 param){
 	cmd = (cmd & 0x01FF) >> 2;
+	JIT_DIFF_GX(cmd, param)
 
 	//printf("gxFIFO: send 0x%02X: val=0x%08X, size=%03i (direct)\n", cmd, param, gxFIFO.size);
 

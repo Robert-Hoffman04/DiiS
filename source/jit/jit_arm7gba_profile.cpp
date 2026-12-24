@@ -56,9 +56,7 @@ static void arm7gba_slowWrite(u32 addr, u32 val, u32 size)
 		case 2:  _MMU_write16<ARMCPU_ARM7>(addr, (u16)val); break;
 		default: _MMU_write32<ARMCPU_ARM7>(addr, val);      break;
 	}
-#if !defined(JIT_DIFFERENTIAL_TESTING)
 	if ((addr >> 24) == 4 && gbaIrqTakeable()) jitYieldChain();   // see arm9_slowWrite()
-#endif
 }
 
 // Same cache as the DS ARM7 profile -- both boot modes share jitCacheArm7.
@@ -245,9 +243,7 @@ JitCpuProfile* jitBuildArm7GBAProfile()
 	s_arm7GbaProfile.pageDescLo   = 0;
 	s_arm7GbaProfile.pageDescHi   = 0;
 
-#if !defined(JIT_DIFFERENTIAL_TESTING)
 	s_arm7GbaProfile.gbaIrqGuard  = true;
-#endif
 
 	s_arm7GbaProfile.isaLevel    = 4;                       // ARMv4T, same as DS ARM7
 	// GBA's writable/executable banks: EWRAM (0x02) and IWRAM (0x03) -- BIOS

@@ -222,6 +222,9 @@ extern "C" void cpp_menu()
         autorun_wait_arm7();
         voidfncptr f = (voidfncptr)entry->ptr;
         call_fncptr(f); // use call_fncptr so compiler doesn't generate blx
+        // The assembly tests (armv4.s conditioncodes: r4) don't keep the callee-saved registers;
+        // without this the walk past the last test ran off autorun_submenus.
+        asm volatile("" ::: "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "lr", "memory");
 
         // reached only on success -- see cpp_fail_test() for the failure path
         RW_BASE[1]++; // total_run

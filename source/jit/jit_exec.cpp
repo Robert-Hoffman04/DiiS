@@ -65,29 +65,6 @@ u64 g_jitPredBcc7  = 0;
 u64 g_jitPredBcc9  = 0;
 extern u64 g_jitSmcKills; // jit_cache.cpp -- real (non-empty-bucket) SMC invalidations
 
-// Repeated-bail demotion (always on). The bail-and-demote path below only
-// registers a permanent "don't JIT" marker for a lone-terminator block
-// (insnCount()==1) -- a BX/POP{pc} that immediately mispredicts. It misses a
-// compiled multi-instruction block whose first instruction bails every visit
-// (e.g. an IRQ-poll/spin-wait with a dynamic-branch entry), which then
-// re-pays the full getBlock+trampoline cost forever. This tracks a small
-// fixed-size "PC currently failing" table per core and demotes a PC the same
-// way once it racks up BAIL_DEMOTE_THRESHOLD consecutive zero-progress hits,
-// regardless of compiled length. Direct-mapped, not LRU: a collision only
-// delays demotion by resetting the counter, never demotes incorrectly.
-struct BailTrack { u32 pc; u8 count; };
-static BailTrack s_bailTrack7[64];
-static BailTrack s_bailTrack9[64];
-static const u8 BAIL_DEMOTE_THRESHOLD = 4;
-
-static inline bool trackRepeatedBail(BailTrack* tbl, u32 pc)
-{
-	BailTrack& e = tbl[(pc >> 2) & 63];
-	if (e.pc != pc) { e.pc = pc; e.count = 1; return false; }
-	if (e.count < 0xFF) e.count++;
-	return e.count >= BAIL_DEMOTE_THRESHOLD;
-}
-
 // -DJIT_CORE_COST_HISTO (off by default, zero-cost when undefined): per-core
 // dispatch accounting -- calls, forward progress, and fixed per-call overhead
 // (cache report, canary poll, canEnter + getBlock lookup, occasional compile)
@@ -220,10 +197,6 @@ static void jitMaybeReport()
 #endif
 }
 
-#if defined(JIT_DIFFERENTIAL_TESTING)
-#include "jit_differential.h"
-#endif
-
 #if defined(DIIS_HARNESS) && defined(HARNESS_PROFILE)
 // §3.3: periodic per-core JIT cache-pressure stat block over PKT_PROFILE. Both
 // cores report (ARM7 always, ARM9 whenever its dispatcher runs). Throttled by a
@@ -285,9 +258,9 @@ static void jit9ProfileReport()
 //            waitIRQ set (MCR halt / HLE Halt / IntrWait);
 //            an IRQ takeable now (irqTakeable()), whoever asked for
 //            the reschedule: the next instructions may close the window;
-//            an SMC kill or a cache flush happened (a store onto compiled
-//            code -- possibly this very block -- or CP15 moving the DTCM,
-//            whose base is baked into compiled ARM9 loads/stores);
+//            this very block was killed (a store onto its code) or the
+//            cache was flushed (CP15 moving the DTCM, whose base is baked
+//            into compiled ARM9 loads/stores);
 //            a reschedule was newly requested by anything other than a CPSR
 //            write that leaves IRQs masked (e.g. an I/O store that starts a
 //            timer/DMA or touches IE/IME -- armInnerLoop checks
@@ -330,13 +303,12 @@ static FORCEINLINE u32 jitInterpFallback(u32 opcode, u32 pc)
 	const u64 _a7t0 = gettime();
 #endif
 	armcpu_t& cpu = (PROCNUM == ARMCPU_ARM9) ? NDS_ARM9 : NDS_ARM7;
-	JITCache& jc  = (PROCNUM == ARMCPU_ARM9) ? jitCacheArm9 : jitCacheArm7;
 	const u32 step = THUMB ? 2u : 4u;
 
 	const u32  oldCPSR       = cpu.CPSR.val;
 	const bool reschedBefore = NDS_ReschedulePending();
-	const u64  smcBefore     = g_jitSmcKills;
-	const u32  arenaBefore   = jc.getArenaOffset();
+	g_jitFbPC  = pc;
+	g_jitFbHit = false;
 
 	cpu.instruction      = opcode;
 	cpu.instruct_adr     = pc;
@@ -358,8 +330,7 @@ static FORCEINLINE u32 jitInterpFallback(u32 opcode, u32 pc)
 	    (oldCPSR & ~newCPSR & 0x80) ||                         // IRQs unmasked
 	    cpu.waitIRQ ||
 	    irqTakeable(PROCNUM) ||
-	    g_jitSmcKills != smcBefore ||
-	    jc.getArenaOffset() != arenaBefore ||                  // flushCache() (CP15 TCM move)
+	    g_jitFbHit ||                                          // own block killed, or flushCache()
 	    (!reschedBefore && ((oldCPSR ^ newCPSR) & 0xFF) == 0 && NDS_ReschedulePending()))
 		ret |= JIT_FALLBACK_EXIT_TO_C;
 	else if (cpu.next_instruction != pc + step)
@@ -501,15 +472,23 @@ void jitDispatchPoll9()
 }
 #endif
 
+static FORCEINLINE BasicBlock* jitGetOrCompile(JITCache& jc, int core, u32 pc, bool thumb)
+{
+	BasicBlock* b = jc.getBlock(pc);
+	if (!b || (b->execute == nullptr && b->insnCount() == 0) || b->thumbCompiled() != thumb)
+		b = jitCompileTrace(pc, jc, *jitProfile[core], thumb);
+	return b;
+}
+
 // A store thunk refused a store that opens an IRQ window (emitIrqStoreRefusal(),
 // jit_trace.cpp): it is reported like an SMC refusal, but with an IRQ-register EA,
 // which can't hold code. The run ended in front of the store with everything before
 // it done, so interpret that one instruction here: the store requests a reschedule,
-// armInnerLoop stops and the IRQ is taken before the next instruction. Called before
-// the zero-progress test, whose bail tracking would stop compiling the block.
+// armInnerLoop stops and the IRQ is taken before the next instruction. Tested
+// before zero progress.
 static FORCEINLINE bool jitIrqStoreRefused(const JITResult& r, int core)
 {
-	return r.smcHit && r.smcAddress - 0x04000200u < 0x20u && (jitProfile[core]->irqRegBase || jitProfile[core]->gbaIrqGuard);
+	return r.smcHit == JIT_HIT_SMC && r.smcAddress - 0x04000200u < 0x20u && (jitProfile[core]->irqRegBase || jitProfile[core]->gbaIrqGuard);
 }
 
 template<int PROCNUM>
@@ -519,39 +498,69 @@ static __attribute__((noinline)) u32 jitIrqStoreStep(const JITResult& r)
 	jitPointPipeline(PROCNUM == ARMCPU_ARM9 ? NDS_ARM9 : NDS_ARM7, r.nextPC, core);
 	jitSyncPipeline(core);
 	PZ_SCOPE(PROCNUM == ARMCPU_ARM9 ? PZ_ARM9_INTERP : PZ_ARM7_INTERP);
+	JIT_DIFF_RAN(1);
 	return r.cycles + armcpu_exec<PROCNUM>();
 }
 
-// Zero-progress exit (cold): the block bailed on its first
-// instruction, which must go to the interpreter or the same block is re-entered
-// forever. If it is a lone terminator (length 1) that keeps bailing -- a
-// BX/POP{pc} into ARM, the common ARM7 idle-loop shape -- demote it to a "don't
-// JIT" marker so future visits skip straight to the interpreter instead of
-// paying the compile+trampoline cost.
-static __attribute__((noinline)) u32 jitRunArm7Bail0(u32 pc, bool thumb, u32 entryLen)
+// Runs a block and leaves plain elapsed cycles in r (the quota seed `start` and a
+// jitYieldChain() bias taken out again; a chain that was told to stop stops at a
+// block that is not compiled, too).
+template<int PROCNUM>
+static FORCEINLINE void jitRunBlock(BasicBlock* b, JITResult& r, u32 start, u32 seed)
 {
-	const bool len1 = (entryLen == 1);
-	if (len1 || trackRepeatedBail(s_bailTrack7, pc))
-		jitCacheArm7.registerBlock(pc, 1, nullptr, thumb);
-	JCC_BAIL0(0, len1, pc, entryLen);
-	NDS_ARM7.R[15] = pc + (thumb ? 4 : 8);
-	g_jitBail0++;
-	jitMaybeReport();
-	return 0;
+	jitResultInit(r);
+	{ PZ_SCOPE(PROCNUM == ARMCPU_ARM9 ? PZ_JIT9_EXEC : PZ_JIT7_EXEC);
+	  ExecuteJITTrace(b->execute, &r, PROCNUM == ARMCPU_ARM9 ? &g_jitSt9 : &g_jitSt7, start); }
+	JIT_DIFF_RAN(r.instructions);
+	r.cycles -= seed;
+	if (JIT_UNLIKELY(g_jitYieldBias)) jitTakeYieldBias(r);
 }
 
-// The fast path's rare exits (jit_dispatch.h): the tail of jitRunArm7() below.
-u32 jitRunArm7Rare(u32 pc, bool thumb, u32 entryLen)
+// Everything but a plain return (cold), for the fast path (jit_dispatch.h) and
+// jitRunArm*(): r is the finished run, entered at pc with `quota` cycles.
+//
+// Code that is not compiled (JIT_HIT_MISS: never run before, killed by a store,
+// evicted or flushed) does not end the chain: it is compiled here and the chain
+// goes on with the cycles it has, as if the block had been there. So where a
+// dispatch ends -- which the ARM9 / ARM7 interleave, and through it the whole
+// timeline, depends on -- follows from the guest's code and the quota alone, not
+// from what the cache holds (arena size, flushes, earlier runs).
+template<int PROCNUM>
+static __attribute__((noinline)) u32 jitRunRare(u32 pc, bool thumb, s32 quota)
 {
-	const JITResult& r = g_jitRes7;
-	if (jitIrqStoreRefused(r, JIT_ARM7)) return jitIrqStoreStep<ARMCPU_ARM7>(r);
-	if (r.smcHit)
-		jitCacheArm7.invalidateSMCTarget(r.smcAddress);
-	if (r.instructions == 0)
-		return jitRunArm7Bail0(pc, thumb, entryLen);
-	jitPointPipeline(NDS_ARM7, r.nextPC, JIT_ARM7);
+	const int core = PROCNUM == ARMCPU_ARM9 ? JIT_ARM9 : JIT_ARM7;
+	armcpu_t& cpu  = PROCNUM == ARMCPU_ARM9 ? NDS_ARM9 : NDS_ARM7;
+	JITCache& jc   = PROCNUM == ARMCPU_ARM9 ? jitCacheArm9 : jitCacheArm7;
+	JITResult& r   = PROCNUM == ARMCPU_ARM9 ? g_jitRes9 : g_jitRes7;
+	const u32 seed = jitQuotaStart(quota);
+
+	while (r.smcHit == JIT_HIT_MISS && (s32)r.cycles < quota) {
+		const u32  npc = r.nextPC;
+		const bool t   = cpu.CPSR.bits.T != 0;
+		if (PROCNUM == ARMCPU_ARM9 && !jitArm9CanEnter(npc, t)) break;
+		BasicBlock* b = jitGetOrCompile(jc, core, npc, t);
+		if (!b || b->execute == nullptr) break;            // the interpreter's
+		cpu.R[15] = npc + (t ? 4 : 8);
+		jitRunBlock<PROCNUM>(b, r, seed + r.cycles, seed);
+		if (r.instructions == 0) r.instructions = 1;       // refused at once; the chain before it did run
+	}
+	if (jitIrqStoreRefused(r, core)) return jitIrqStoreStep<PROCNUM>(r);
+	if (r.smcHit == JIT_HIT_SMC) jc.invalidateSMCTarget(r.smcAddress);
+	if (r.instructions == 0) {
+		// The block refused its first instruction (a store onto itself), which must
+		// go to the interpreter or the same block is re-entered forever.
+		JCC_BAIL0(core == JIT_ARM9 ? 1 : 0, false, pc, 0);
+		cpu.R[15] = pc + (thumb ? 4 : 8);
+		g_jitBail0++;
+		if (PROCNUM == ARMCPU_ARM7) jitMaybeReport();
+		return 0;
+	}
+	jitPointPipeline(cpu, r.nextPC, core);
 	return r.cycles ? r.cycles : 1;
 }
+
+u32 jitRunArm7Rare(u32 pc, bool thumb, s32 quota) { return jitRunRare<ARMCPU_ARM7>(pc, thumb, quota); }
+u32 jitRunArm9Rare(u32 pc, bool thumb, s32 quota) { return jitRunRare<ARMCPU_ARM9>(pc, thumb, quota); }
 
 u32 jitRunArm7(s32 budget)
 {
@@ -598,32 +607,21 @@ u32 jitRunArm7(s32 budget)
 	const s32 quota = jitQuotaClamp(budget, JIT_ARM7_QUOTA_CAP);
 	const u32 start = jitQuotaStart(quota);
 
-#if defined(JIT_DIFFERENTIAL_TESTING)
-	return jitRunArm7Checked(&cpu, b, pc, start);
-#endif
-
 	cpu.R[15] = pc + (thumb ? 4 : 8);             // pipeline offset the block expects
 
-	JITResult r;
-	jitResultInit(r);
+	JITResult& r = g_jitRes7;
 	JCC_EXEC_BEGIN();
 #ifdef DIIS_ARM7PROF
 	const u64 _a7t0 = gettime();
 #endif
-	{ PZ_SCOPE(PZ_JIT7_EXEC); ExecuteJITTrace(b->execute, &r, &g_jitSt7, start); }
+	jitRunBlock<ARMCPU_ARM7>(b, r, start, start);
 	JCC_EXEC_END(0);
-	r.cycles -= start;
-	if (JIT_UNLIKELY(g_jitYieldBias)) { r.cycles -= g_jitYieldBias; g_jitYieldBias = 0; }
 #ifdef DIIS_ARM7PROF
 	a7pRun(pc | (thumb ? 1u : 0u), r.cycles, r.instructions, (u32)(gettime() - _a7t0), r.nextPC);
 #endif
 #ifdef DIIS_JIT_TRACE_FIRST
 	g_jitAttempts++;   // liveness telemetry, read only by jitMaybeReport()
 #endif
-
-	if (JIT_UNLIKELY(jitIrqStoreRefused(r, JIT_ARM7))) return jitIrqStoreStep<ARMCPU_ARM7>(r);
-	if (JIT_UNLIKELY(r.smcHit))
-		jitCacheArm7.invalidateSMCTarget(r.smcAddress);
 
 #ifdef DIIS_JIT_TRACE_FIRST
 	if (g_jitAttempts <= 60) {
@@ -681,8 +679,11 @@ u32 jitRunArm7(s32 budget)
 	}
 #endif
 
-	if (JIT_UNLIKELY(r.instructions == 0))
-		return jitRunArm7Bail0(pc, thumb, entryLen);
+	if (JIT_UNLIKELY(r.smcHit != 0 || r.instructions == 0)) {
+		const u32 c = jitRunRare<ARMCPU_ARM7>(pc, thumb, quota);
+		if (c) JCC_RAN(0, r.cycles, r.instructions, entryLen);
+		return c;
+	}
 
 	// Point the interpreter pipeline at the resume PC. Most exits stay in
 	// THUMB (any mode switch via BX/hi-reg bailed out before executing, see
@@ -704,37 +705,10 @@ u32 jitRunArm7(s32 budget)
 	return r.cycles ? r.cycles : 1;
 }
 
-// Zero-progress exit, cold -- see jitRunArm7Bail0().
-static __attribute__((noinline)) u32 jitRunArm9Bail0(u32 pc, bool thumb, u32 entryLen)
-{
-	const bool len1 = (entryLen == 1);
-	if (len1 || trackRepeatedBail(s_bailTrack9, pc))
-		jitCacheArm9.registerBlock(pc, 1, nullptr, thumb);
-	JCC_BAIL0(1, len1, pc, entryLen);
-	NDS_ARM9.R[15] = pc + (thumb ? 4 : 8);
-	return 0;
-}
-
-// The fast path's rare exits (jit_dispatch.h): the tail of jitRunArm9() below.
-u32 jitRunArm9Rare(u32 pc, bool thumb, u32 entryLen)
-{
-	const JITResult& r = g_jitRes9;
-	if (jitIrqStoreRefused(r, JIT_ARM9)) return jitIrqStoreStep<ARMCPU_ARM9>(r);
-	if (r.smcHit)
-		jitCacheArm9.invalidateSMCTarget(r.smcAddress);
-	if (r.instructions == 0)
-		return jitRunArm9Bail0(pc, thumb, entryLen);
-	jitPointPipeline(NDS_ARM9, r.nextPC, JIT_ARM9);
-	return r.cycles ? r.cycles : 1;
-}
-
 // ARM9 counterpart. Structurally identical to jitRunArm7() above (same shared
 // scanner, trampoline and resume-pipeline logic) but against NDS_ARM9 /
 // jitCacheArm9 / the ARM9 profile. canEnterThumb() is a real region check and
-// the THUMB emitter table is reused as-is (+ BLX). In a JIT_DIFFERENTIAL_TESTING
-// build the enable check is bypassed so a full boot+gameplay capture runs
-// every ARM9 THUMB block through jitRunArm9Checked() against the hardened
-// harness.
+// the THUMB emitter table is reused as-is (+ BLX).
 //
 // jitArm9Enabled (defined above, next to jitArm7Enabled) follows the runtime
 // CPU mode -- the old -DDIIS_JIT_ARM9_ON opt-in is gone now that the ARM9
@@ -744,9 +718,7 @@ u32 jitRunArm9Rare(u32 pc, bool thumb, u32 entryLen)
 // never reaches this function at all) never pays for it.
 u32 jitRunArm9(s32 budget)
 {
-#if !defined(JIT_DIFFERENTIAL_TESTING)
 	if (!jitArm9Enabled) return 0;
-#endif
 
 	// Lazy allocation (jit_trace.cpp): the ~17 MB ARM9 slot is only ever
 	// touched from here, and this function is only ever called from the DS
@@ -800,19 +772,12 @@ u32 jitRunArm9(s32 budget)
 	const s32 quota = jitQuotaClamp(budget, g_rtArm9QuotaCap);
 	const u32 start = jitQuotaStart(quota);
 
-#if defined(JIT_DIFFERENTIAL_TESTING)
-	return jitRunArm9Checked(&cpu, b, pc, start);
-#endif
-
 	cpu.R[15] = pc + (thumb ? 4 : 8);
 
-	JITResult r;
-	jitResultInit(r);
+	JITResult& r = g_jitRes9;
 	JCC_EXEC_BEGIN();
-	{ PZ_SCOPE(PZ_JIT9_EXEC); ExecuteJITTrace(b->execute, &r, &g_jitSt9, start); }
+	jitRunBlock<ARMCPU_ARM9>(b, r, start, start);
 	JCC_EXEC_END(1);
-	r.cycles -= start;
-	if (JIT_UNLIKELY(g_jitYieldBias)) { r.cycles -= g_jitYieldBias; g_jitYieldBias = 0; }
 
 #ifdef DIIS_JIT_TRACE_FIRST
 	{
@@ -895,12 +860,11 @@ u32 jitRunArm9(s32 budget)
 	}
 #endif
 
-	if (JIT_UNLIKELY(jitIrqStoreRefused(r, JIT_ARM9))) return jitIrqStoreStep<ARMCPU_ARM9>(r);
-	if (JIT_UNLIKELY(r.smcHit))
-		jitCacheArm9.invalidateSMCTarget(r.smcAddress);
-
-	if (JIT_UNLIKELY(r.instructions == 0))
-		return jitRunArm9Bail0(pc, thumb, entryLen);
+	if (JIT_UNLIKELY(r.smcHit != 0 || r.instructions == 0)) {
+		const u32 c = jitRunRare<ARMCPU_ARM9>(pc, thumb, quota);
+		if (c) JCC_RAN(1, r.cycles, r.instructions, entryLen);
+		return c;
+	}
 
 	const u32 npc = r.nextPC;
 

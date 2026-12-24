@@ -68,12 +68,10 @@ static u32 arm9_slowRead(u32 addr, u32 size)
 {
 	addr &= ~(size - 1);
 	PZ_SCOPE(arm9MemZone(addr));
-#if !defined(JIT_DIFFERENTIAL_TESTING)
 	// IME / IE / IF, the divider / sqrt block, ROMCTRL and the card data port skip the
 	// generic decode.
 	u32 v;
-	if (((addr >> 12) == 0x04000 || addr == 0x04100010u) && MMU_ARM9_hotRead(addr, size, &v)) return v;
-#endif
+	if (((addr >> 12) == 0x04000 || addr == 0x04100010u) && MMU_ARM9_hotRead(addr, size, &v)) { JIT_DIFF(jitDiffFastRead(ARMCPU_ARM9, addr, v, size);) return v; }
 	switch (size) {
 		case 1:  return _MMU_read08<ARMCPU_ARM9>(addr);
 		case 2:  return _MMU_read16<ARMCPU_ARM9>(addr);
@@ -90,7 +88,6 @@ static FORCEINLINE void arm9_write(u32 addr, u32 val, u32 size)
 	}
 }
 
-#if !defined(JIT_DIFFERENTIAL_TESTING)
 // RT_QUOTA (relaxed_timing.h): a divider / sqrt store that reached C (it may have started the
 // unit, done in 26-68 cycles) ends the chain, or the game's busy-bit poll spins through the
 // longer quota. (Nothing else needs it: DMA stores yield anyway, timers run far longer.)
@@ -115,29 +112,26 @@ static __attribute__((noinline)) void arm9_slowWriteDma(u32 addr, u32 val, u32 s
 	if (!MMU_new.dma[ARMCPU_ARM9][(addr - 0x040000B0u) / 12].dmaCheck) return;
 	jitYieldChain();
 }
-#endif
 
 static void arm9_slowWrite(u32 addr, u32 val, u32 size)
 {
 	addr &= ~(size - 1);   // as the interpreter's WRITE32/WRITE16 -- see arm9_slowRead()
 	PZ_SCOPE(arm9MemZone(addr));
-#if !defined(JIT_DIFFERENTIAL_TESTING)
 	// A store that makes an IRQ takeable (GXSTAT / IPCFIFOCNT selecting a condition that holds, a
 	// block store to IME / IE) ends the chain; the thunks refuse the single stores to IME / IE
 	// that do (emitIrqStoreRefusal()). (cpu.CPSR is current here: the call sequence stores it.)
-	// IME / IE / IF, GXFIFO and the divider / sqrt block skip the generic decode
-	// (the differential build keeps the journaled _MMU_write* path).
+	// IME / IE / IF, GXFIFO and the divider / sqrt block skip the generic decode.
+	JIT_DIFF(if ((addr >> 12) == 0x04000) jitDiffFastBegin(ARMCPU_ARM9, addr, &val, 1, size);)
 	if ((addr >> 12) == 0x04000 && MMU_ARM9_hotWrite(addr, val, size)) {
+		JIT_DIFF(jitDiffFastEnd();)
 		arm9_quotaMathStore(addr);
 		if (irqTakeable(ARMCPU_ARM9)) jitYieldChain();
 		return;
 	}
+	JIT_DIFF(jitDiffFastCancel();)
 	if (addr - 0x040000B0u < 0x30u) { arm9_slowWriteDma(addr, val, size); return; }
 	arm9_write(addr, val, size);
 	if (irqTakeable(ARMCPU_ARM9)) jitYieldChain();
-#else
-	arm9_write(addr, val, size);
-#endif
 }
 
 // Task jit-ioport: the geometry engine's ports, reached straight from the store
@@ -146,18 +140,15 @@ static void arm9_slowWrite(u32 addr, u32 val, u32 size)
 // for these addresses: MMU_ARM9_hotWrite()'s GXFIFO case, and
 // _MMU_ARM9_write32()'s command-port case (0x04000440..0x040005CF; nothing
 // before it in _MMU_write32 / _MMU_ARM9_write32 acts on them). The thunk has
-// sent the DTCM window inline already. The differential build keeps the
-// journaled _MMU_write32 path.
+// sent the DTCM window inline already.
 static void arm9_gxWrite32(u32 addr, u32 val)
 {
 	PZ_SCOPE(PZ_JIT9_M_GXFIFO);
-#if !defined(JIT_DIFFERENTIAL_TESTING)
+	JIT_DIFF(jitDiffFastBegin(ARMCPU_ARM9, addr, &val, 1, 4);)
 	T1WriteLong(MMU.ARM9_REG, addr & 0xFFF, val);
 	if (addr < 0x04000440u) gfx3d_sendCommandToFIFO(val);
 	else                    gfx3d_sendCommand(addr, val);
-#else
-	arm9_write(addr, val, 4);
-#endif
+	JIT_DIFF(jitDiffFastEnd();)
 }
 
 static u32 s_gxStoreBuf[16] __attribute__((aligned(64)));
@@ -165,13 +156,15 @@ static u32 s_gxStoreBuf[16] __attribute__((aligned(64)));
 static void arm9_gxfifoWriteN(u32 addr, u32 n)
 {
 	PZ_SCOPE(PZ_JIT9_M_GXFIFO);
-#if !defined(JIT_DIFFERENTIAL_TESTING)
-	if ((addr & ~0x3FFFu) != MMU.DTCMRegion) { gfx3d_sendCommandWordsToFIFO(addr & 0xFFF, s_gxStoreBuf, n); return; }
-#endif
+	if (!MMU_inDTCM_W(addr)) {
+		JIT_DIFF(jitDiffFastBegin(ARMCPU_ARM9, addr, s_gxStoreBuf, n, 4);)
+		gfx3d_sendCommandWordsToFIFO(addr & 0xFFF, s_gxStoreBuf, n);
+		JIT_DIFF(jitDiffFastEnd();)
+		return;
+	}
 	for (u32 k = 0; k < n; k++) arm9_write(addr + 4 * k, s_gxStoreBuf[k], 4);
 }
 
-#if !defined(JIT_DIFFERENTIAL_TESTING)
 // Task jit-divio: the store thunks keep the IRQ registers and the divider /
 // sqrt block off slowWrite (JitCpuProfile::ioRegBase); the stores that start
 // the divider / sqrt unit (DIVDENOM / SQRTPARAM words) and REG_IF stores come
@@ -180,11 +173,12 @@ static void arm9_gxfifoWriteN(u32 addr, u32 n)
 static void arm9_ioWrite32(u32 addr, u32 val)
 {
 	PZ_SCOPE(PZ_JIT9_M_IO);
+	JIT_DIFF(jitDiffFastBegin(ARMCPU_ARM9, addr, &val, 1, 4);)
 	MMU_ARM9_hotWrite(addr, val, 4);
+	JIT_DIFF(jitDiffFastEnd();)
 	arm9_quotaMathStore(addr);
 	if (irqTakeable(ARMCPU_ARM9)) jitYieldChain();   // IF: the GXFIFO condition re-raised it
 }
-#endif
 
 static void arm9_smcInvalidate(u32 addr) { jitCacheArm9.invalidateSMCTarget(addr); }
 
@@ -377,6 +371,15 @@ static u32 arm9_litLoadCycles(u32 ea, u32 size)
 
 static JitCpuProfile s_arm9Profile;
 
+void jitArm9WramMirror()
+{
+	// (nothing mapped: any size does, the window reads as empty)
+	const u32 mask = MMU.MMU_MASK[ARMCPU_ARM9][0x30];
+	s_arm9Profile.smcMirror[2].lo   = 0x03000000u;               // shared WRAM (WRAMCNT)
+	s_arm9Profile.smcMirror[2].hi   = 0x04000000u;
+	s_arm9Profile.smcMirror[2].mask = mask < 0x3FFFu ? 0x7FFFu : mask;
+}
+
 JitCpuProfile* jitBuildArm9Profile()
 {
 	s_arm9Profile.state.gpr       = &NDS_ARM9.R[0];
@@ -415,7 +418,11 @@ JitCpuProfile* jitBuildArm9Profile()
 	s_arm9Profile.smcMirror[0].lo   = 0x00000000u;
 	s_arm9Profile.smcMirror[0].hi   = 0x02000000u;
 	s_arm9Profile.smcMirror[0].mask = 0x7FFFu;
-	s_arm9Profile.smcMirrorCount    = 1;
+	s_arm9Profile.smcMirror[1].lo   = 0x02000000u;               // main RAM
+	s_arm9Profile.smcMirror[1].hi   = 0x03000000u;
+	s_arm9Profile.smcMirror[1].mask = _MMU_MAIN_MEM_MASK;
+	jitArm9WramMirror();
+	s_arm9Profile.smcMirrorCount    = 3;
 
 	// P16: two-region inline load guard (main RAM + DTCM inline; every other
 	// region via the slowRead C call). MMU.MAIN_MEM / MMU.ARM9_DTCM are allocated
@@ -427,11 +434,11 @@ JitCpuProfile* jitBuildArm9Profile()
 	s_arm9Profile.arm9MainMask      = _MMU_MAIN_MEM_MASK;
 	s_arm9Profile.arm9DtcmBase      = (u32)(uintptr_t)MMU.ARM9_DTCM;
 	s_arm9Profile.arm9DtcmRegionPtr = (u32)(uintptr_t)&MMU.DTCMRegion;
+	s_arm9Profile.arm9DtcmOddPtr    = (u32)(uintptr_t)&MMU.DTCMOdd;
 	// ITCM loads inline too (allocated with MAIN_MEM /
 	// ARM9_DTCM, same lifetime). Stores still use slowWrite.
 	s_arm9Profile.arm9ItcmBase      = (u32)(uintptr_t)MMU.ARM9_ITCM;
 
-#if !defined(JIT_DIFFERENTIAL_TESTING)
 	// Task jit-divio: IME / IE / IF and the divider / sqrt block in the thunks,
 	// as MMU_ARM9_hotRead / hotWrite do them (see jitEmitMemThunks). ARM9_REG
 	// is a fixed array; MMU_MEM[ARM9][0x40] is it with mask 0xFFFFFF.
@@ -443,11 +450,10 @@ JitCpuProfile* jitBuildArm9Profile()
 	s_arm9Profile.reschedFlag = (u32)(uintptr_t)NDS_RescheduleFlagPtr();
 	s_arm9Profile.waitIrq     = (u32)(uintptr_t)&NDS_ARM9.waitIRQ;
 	s_arm9Profile.ioWrite32   = arm9_ioWrite32;
-#endif
 
 #if defined(JIT_DIFFERENTIAL_TESTING)
-	// P16 inline stores bypass the _MMU_write* journal choke points; feed the
-	// trial-JIT rollback directly. Null (and the call is not emitted) otherwise.
+	// P16 inline stores bypass the _MMU_write* choke points; journal them
+	// directly. Null (and the call is not emitted) otherwise.
 	s_arm9Profile.journalNote = jitDiffJournalNote;
 #endif
 

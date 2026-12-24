@@ -80,6 +80,12 @@
 #define BLOCK_TABLE_WAYS				2
 #define BLOCK_TABLE_SLOTS				(HASH_TABLE_SIZE * BLOCK_TABLE_WAYS)
 
+// smcPageFlags[] bits. Compiled stores test the byte inline; anything set sends them to
+// jitSmcStore() (jit_trace.cpp), except that the single-store thunks ignore SMC_PAGE_IO.
+#define SMC_PAGE_CODE					1	// a block of this cache starts on the page
+#define SMC_PAGE_IO						2	// 0x04000000-0x040003FF: a block store / SWP there may open an IRQ window
+#define SMC_PAGE_OTHER					4	// ARM9 cache, main RAM: the ARM7 has a block there
+
 // Block-table index hash. Was ((pc>>1) ^ (pc>>13)) & (HASH_TABLE_SIZE-1): a
 // -DJIT_HASH_HISTO capture (SM64DS) showed that shift-xor mix
 // collapsing the hot ARM9 working set into ~55 buckets - one bucket alone took
@@ -134,6 +140,7 @@ enum JitMemThunk {
 	JTH_STSLOW_U32,                                                            // slowWrite call only
 	JTH_GXFIFO_N,                                                              // gxfifoWriteN call only
 	JTH_GBA_STGUARD,                                                           // SMC page test + IRQ-window test (emitGbaStoreGuard())
+	JTH_SMC_STORE,                                                             // store onto a page with code: see jitSmcStore()
 	JTH_N
 };
 // Interworking exits (ARMv5 BX / LDR pc / LDM{pc}, THUMB POP{pc}): bit0 of the
@@ -177,18 +184,14 @@ class JITCache {
 		BasicBlock** smcRegistry;
 		bool isInitialized;
 		u32 smcBankMask;   // bit b set => guest bank b holds JIT-tracked code
-		// Mirrored code regions (JitCpuProfile::smcMirror): the alias bases
-		// (pc & ~mask) that have had a block registered since the last flush.
-		// A write anywhere in the region is replayed at the same offset in each
-		// of them. Past kMaxMirrorBases, `all` replays it in every alias.
-		static const u32 kMaxMirrorBases = 16;
-		struct SmcMirror {
-			u32 lo, hi, mask;
-			u32 count;
-			bool all;
-			u32 bases[kMaxMirrorBases];
-		};
-		SmcMirror smcMirror[2];
+		// Mirrored code regions (JitCpuProfile::smcMirror). The registry files a
+		// block of one under its address in the first copy, and the page flags of
+		// every copy are kept the same, so a write through any alias finds it. Only
+		// ITCM's first copy (0x00000000-0x00007FFF) has its flags set just for code
+		// running there: they are also those of 0x04000000-0x04007FFF, where every
+		// I/O store would take the slow way.
+		struct SmcMirror { u32 lo, hi, mask; };
+		SmcMirror smcMirror[4];
 		u32 smcMirrorCount;
 
 		inline const SmcMirror* smcMirrorFor(u32 ea) const {
@@ -196,15 +199,16 @@ class JITCache {
 				if (ea - smcMirror[r].lo < smcMirror[r].hi - smcMirror[r].lo) return &smcMirror[r];
 			return nullptr;
 		}
-		inline bool smcPageOrBelow(u32 ea) const {
-			const u32 page = (ea >> 10) & 0xFFFF;
-			return (smcPageFlags[page] | smcPageFlags[(page - 1) & 0xFFFF]) != 0;
+		inline u32 smcCanon(u32 ea) const {
+			const SmcMirror* m = smcMirrorFor(ea);
+			return m ? m->lo | (ea & m->mask) : ea;
 		}
+		void smcSetPage(u32 ea, bool on);        // SMC_PAGE_CODE of the page at ea, in all its copies
+		void smcRebuildShared();
 
 		inline bool smcTrackedBank(u32 bank) const {
 			return (smcBankMask >> (bank & 31)) & 1u;
 		}
-		void invalidateSMCRange(u32 targetEA);
 
 	public:
 		JITCache();
@@ -212,6 +216,9 @@ class JITCache {
 
 		u32* linkerStubAddress;
 		u32* linkerReturnAddress;
+		// Exits that found no compiled block for r4: reports JIT_HIT_MISS and falls
+		// into linkerReturnAddress. A killed block's entry leads here too.
+		u32* linkerMissAddress;
 		// A4-P5: guarded dynamic-exit dispatch. BX/LDR-pc/POP{pc}/BLX-style exits
 		// have a runtime-computed target (can't self-patch a fixed branch), but
 		// each exit site's RESULTING mode is still a compile-time constant (the
@@ -231,7 +238,7 @@ class JITCache {
 		u32* linkerStubDynamicArmAddress;
 		u32* linkerStubDynamicThumbR12Address;
 		u32* linkerStubDynamicArmR12Address;
-		u8* smcPageFlags;
+		u8* smcPageFlags;          // SMC_PAGE_* per 1 KB page, covering 64 MB
 		// Shared SMC-bail tail (both caches): r3/r31/r4 already hold the bail's
 		// cycles / instruction count / resume PC and r12 the refused EA; sets
 		// out->smcAddress, bailedOut, smcHit and leaves through
@@ -265,20 +272,22 @@ class JITCache {
 		inline size_t getArenaOffset() const { return arenaOffset; }
 		void flushCache();
 		void invalidateSMCTarget(u32 targetEA);
+		// True if a write of `bytes` at ea touches the block [start, start + len).
+		inline bool smcOverlap(u32 ea, u32 bytes, u32 start, u32 len) const {
+			const SmcMirror* m = smcMirrorFor(start);
+			if (m && smcMirrorFor(ea) != m) return false;
+			return ((ea + bytes - 1 - start) & (m ? m->mask : 0xFFFFFFFFu)) < len + bytes - 1;
+		}
 		// Takes the profile's mirrored regions; flushes if they change.
 		void setSmcMirrors(const JitCpuProfile* profile);
 		// Pre-test for invalidateSMCTarget(): true if compiled code may sit on
-		// the page of adr or the one below (its trace lookback), at adr or at
-		// any alias of it holding code.
+		// the page of adr or the one below (its trace lookback), at any alias.
 		inline bool smcAliasFlagged(u32 adr) const {
 			if (!smcPageFlags) return false;
 			const SmcMirror* m = smcMirrorFor(adr);
-			if (!m) return smcPageOrBelow(adr);
-			if (m->all) return true;
-			const u32 off = adr & m->mask;
-			for (u32 i = 0; i < m->count; i++)
-				if (smcPageOrBelow(m->bases[i] | off)) return true;
-			return false;
+			if (m) adr = (m->hi - 1 - m->mask) | (adr & m->mask);   // the last copy: always flagged
+			const u32 page = (adr >> 10) & 0xFFFF;
+			return ((smcPageFlags[page] | smcPageFlags[(page - 1) & 0xFFFF]) & SMC_PAGE_CODE) != 0;
 		}
 
 #if defined(DIIS_HARNESS) && defined(HARNESS_PROFILE)
@@ -384,6 +393,14 @@ class JITCache {
 // page-flag map and linker-stub pair.
 extern JITCache jitCacheArm7;
 extern JITCache jitCacheArm9;
+
+// In-block interpreter fallback (jitInterpFallback()): the address of the
+// instruction it runs, and whether that killed a block holding it or flushed the
+// cache -- the running block may be stale, so it must be left. Kills of any other
+// block don't matter to it (and must not show: which blocks exist is not emulated
+// state).
+extern u32  g_jitFbPC;
+extern bool g_jitFbHit;
 
 // Emits this cache's JitMemThunk set at p (jit_trace.cpp). Called by
 // flushCache() when thunkProfile is set.

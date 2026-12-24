@@ -48,9 +48,9 @@ static u32 arm7_slowRead(u32 addr, u32 size)
 	PZ_SCOPE(PZ_JIT7_MEM);
 	A7P_T0
 	u32 v;
-#if !defined(JIT_DIFFERENTIAL_TESTING) && !defined(JIT_NO_ARM7_IRQ_SHORTCUT)
+#if !defined(JIT_NO_ARM7_IRQ_SHORTCUT)
 	// IME / IE / IF and SPICNT / SPIDATA skip the generic decode (as the ARM9 does).
-	if ((addr >> 12) == 0x04000 && MMU_ARM7_hotRead(addr, size, &v)) { A7P_MEM(addr, size, false); return v; }
+	if ((addr >> 12) == 0x04000 && MMU_ARM7_hotRead(addr, size, &v)) { JIT_DIFF(jitDiffFastRead(ARMCPU_ARM7, addr, v, size);) A7P_MEM(addr, size, false); return v; }
 #endif
 	switch (size) {
 		case 1:  v = _MMU_read08<ARMCPU_ARM7>(addr); break;
@@ -66,17 +66,20 @@ static void arm7_slowWrite(u32 addr, u32 val, u32 size)
 	addr &= ~(size - 1);
 	PZ_SCOPE(PZ_JIT7_MEM);
 	A7P_T0
-#if !defined(JIT_DIFFERENTIAL_TESTING) && !defined(JIT_NO_ARM7_IRQ_SHORTCUT)
-	if ((addr >> 12) != 0x04000 || !MMU_ARM7_hotWrite(addr, val, size))
+#if !defined(JIT_NO_ARM7_IRQ_SHORTCUT)
+	JIT_DIFF(if ((addr >> 12) == 0x04000) jitDiffFastBegin(ARMCPU_ARM7, addr, &val, 1, size);)
+	if ((addr >> 12) == 0x04000 && MMU_ARM7_hotWrite(addr, val, size)) { JIT_DIFF(jitDiffFastEnd();) }
+	else
 #endif
+	{
+	JIT_DIFF(jitDiffFastCancel();)
 	switch (size) {
 		case 1:  _MMU_write08<ARMCPU_ARM7>(addr, (u8)val);  break;
 		case 2:  _MMU_write16<ARMCPU_ARM7>(addr, (u16)val); break;
 		default: _MMU_write32<ARMCPU_ARM7>(addr, val);      break;
 	}
-#if !defined(JIT_DIFFERENTIAL_TESTING)
+	}
 	if (irqTakeable(ARMCPU_ARM7)) jitYieldChain();   // see arm9_slowWrite()
-#endif
 	A7P_MEM(addr, size, true);
 }
 
@@ -245,6 +248,27 @@ static JitPageDesc s_arm7Pages[ARM7_PAGE_DESC_HI - ARM7_PAGE_DESC_LO + 1];
 
 static JitCpuProfile s_arm7Profile;
 
+// The parts that follow WRAMCNT: page descriptors and mirrors of 0x03000000-0x037FFFFF.
+void jitArm7WramMirror()
+{
+	for (u32 pg = ARM7_PAGE_DESC_LO; pg <= ARM7_PAGE_DESC_HI; pg++) {
+		s_arm7Pages[pg - ARM7_PAGE_DESC_LO].hostBase = (u32)(uintptr_t)MMU.MMU_MEM[ARMCPU_ARM7][pg];
+		s_arm7Pages[pg - ARM7_PAGE_DESC_LO].mask     = MMU.MMU_MASK[ARMCPU_ARM7][pg];
+	}
+	auto set = [](int i, u32 lo, u32 hi, u32 mask) {
+		s_arm7Profile.smcMirror[i].lo = lo; s_arm7Profile.smcMirror[i].hi = hi; s_arm7Profile.smcMirror[i].mask = mask;
+	};
+	set(0, 0x02000000u, 0x03000000u, _MMU_MAIN_MEM_MASK);
+	if (MMU.MMU_MEM[ARMCPU_ARM7][0x30] == MMU.ARM7_ERAM) {   // no shared WRAM: its own WRAM all over
+		set(1, 0x03000000u, 0x04000000u, 0xFFFFu);
+		s_arm7Profile.smcMirrorCount = 2;
+	} else {
+		set(1, 0x03000000u, 0x03800000u, MMU.MMU_MASK[ARMCPU_ARM7][0x30]);
+		set(2, 0x03800000u, 0x04000000u, 0xFFFFu);
+		s_arm7Profile.smcMirrorCount = 3;
+	}
+}
+
 JitCpuProfile* jitBuildArm7Profile()
 {
 	s_arm7Profile.state.gpr       = &NDS_ARM7.R[0];
@@ -271,15 +295,10 @@ JitCpuProfile* jitBuildArm7Profile()
 
 	// P14: cached page descriptors for the ARM7's directly-mapped RAM window,
 	// pages 0x20..0x3F: main RAM (0x02xxxxxx), shared WRAM (0x030xxxxx..0x037xxxxx)
-	// and ARM7 ERAM (0x038xxxxx..0x03Fxxxxx). DeSmuME's MMU_MEM/MMU_MASK tables
-	// for these ARM7 pages are fixed for the life of an NDS_Init in this build
-	// (REG_WRAMCNT updates only the WRAMSTAT mirror byte, not the ARM7 page map),
-	// so a one-time capture here is safe. If a future change makes WRAMCNT remap
-	// the ARM7 window, this table must be rebuilt on that write.
-	for (u32 pg = ARM7_PAGE_DESC_LO; pg <= ARM7_PAGE_DESC_HI; pg++) {
-		s_arm7Pages[pg - ARM7_PAGE_DESC_LO].hostBase = (u32)(uintptr_t)MMU.MMU_MEM[ARMCPU_ARM7][pg];
-		s_arm7Pages[pg - ARM7_PAGE_DESC_LO].mask     = MMU.MMU_MASK[ARMCPU_ARM7][pg];
-	}
+	// and ARM7 ERAM (0x038xxxxx..0x03Fxxxxx), copied from DeSmuME's
+	// MMU_MEM/MMU_MASK tables; jitWramRemapped() rebuilds them (and drops the
+	// compiled code) when WRAMCNT moves the shared WRAM.
+	jitArm7WramMirror();
 	s_arm7Profile.pageDescBase = (u32)(uintptr_t)s_arm7Pages;
 	s_arm7Profile.pageDescLo   = ARM7_PAGE_DESC_LO;
 	s_arm7Profile.pageDescHi   = ARM7_PAGE_DESC_HI;
@@ -290,9 +309,8 @@ JitCpuProfile* jitBuildArm7Profile()
 #if defined(JIT_DIFFERENTIAL_TESTING)
 	// Those inline stores bypass the _MMU_write* journal choke points.
 	s_arm7Profile.journalNote = jitDiffJournalNote;
-#else
-	s_arm7Profile.irqRegBase  = (u32)(uintptr_t)&MMU.reg_IME[ARMCPU_ARM7];   // emitIrqStoreRefusal()
 #endif
+	s_arm7Profile.irqRegBase  = (u32)(uintptr_t)&MMU.reg_IME[ARMCPU_ARM7];   // emitIrqStoreRefusal()
 
 	s_arm7Profile.isaLevel    = 4;                          // ARMv4T
 	// DS ARM7 executes from main RAM (0x02xxxxxx) and WRAM / shared WRAM

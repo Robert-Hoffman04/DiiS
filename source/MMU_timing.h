@@ -307,7 +307,7 @@ FORCEINLINE u32 _MMU_accesstime(u32 addr, bool sequential)
 		return MC; // ITCM
 
 #ifdef ACCOUNT_FOR_DATA_TCM_SPEED
-	if(PROCNUM==ARMCPU_ARM9 && AT==MMU_AT_DATA && (addr&(~0x3FFF)) == MMU.DTCMRegion)
+	if(PROCNUM==ARMCPU_ARM9 && AT==MMU_AT_DATA && (DIRECTION == MMU_AD_READ ? MMU_inDTCM_R(addr) : MMU_inDTCM_W(addr)))
 		return MC; // DTCM
 #endif
 

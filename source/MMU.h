@@ -366,8 +366,13 @@ struct MMU_struct
 
 	u8 ARM9_RW_MODE;
 
+	// The DTCM window (MMU_SetDTCM()): addr is in it if (addr & DTCMMask) == DTCMRegion.
+	// Reads test DTCMReadRegion instead, the same unless cp15 has load mode on. A window
+	// that is switched off is 1, which nothing matches. DTCMOdd: anything but the usual
+	// 16 KB, reads and writes alike -- compiled ARM9 code then leaves DTCM to the C path.
 	u32 DTCMRegion;
 	u32 ITCMRegion;
+	u32 DTCMMask, DTCMReadRegion, DTCMOdd;
 
 	u16 timer[2][4];
 	s32 timerMODE[2][4];
@@ -700,6 +705,12 @@ u32 FASTCALL _MMU_ARM7GBA_read32(u32 adr);
 
 extern u32 partie;
 
+static FORCEINLINE bool MMU_inDTCM_R(u32 addr) { return (addr & MMU.DTCMMask) == MMU.DTCMReadRegion; }
+static FORCEINLINE bool MMU_inDTCM_W(u32 addr) { return (addr & MMU.DTCMMask) == MMU.DTCMRegion; }
+void MMU_SetDTCM(u32 region, u32 ctrl);   // cp15 c9,c1,0 and c1,c0,0
+void MMU_SetWRAMCNT(u8 val);              // the shared WRAM banks of both CPUs
+void MMU_AfterStateLoad();                // both, from the loaded registers
+
 extern u32 _MMU_MAIN_MEM_MASK;
 extern u32 _MMU_MAIN_MEM_MASK16;
 extern u32 _MMU_MAIN_MEM_MASK32;
@@ -723,13 +734,13 @@ FORCEINLINE u8 _MMU_read08(const int PROCNUM, const MMU_ACCESS_TYPE AT, const u3
 	// must keep working exactly as before regardless).
 	if (PROCNUM==ARMCPU_ARM7 && MMU.isGBA) return _MMU_ARM7GBA_read08(addr);
 #if defined(DIIS_JIT) && defined(JIT_DIFFERENTIAL_TESTING)
-	if (jitDiffJournalNoteRead(PROCNUM, (int)AT, addr)) return 0;   // dry pass: no device read
+	{ u32 v; if (AT == MMU_AT_DATA && jitDiffRead(PROCNUM, addr, 1, &v)) return v; }
 #endif
 	//special handling for DMA: read 0 from TCM
 	if(PROCNUM==ARMCPU_ARM9 && AT == MMU_AT_DMA)
 	{
 		if(addr<0x02000000) return 0; //itcm
-		if((addr&(~0x3FFF)) == MMU.DTCMRegion) return 0; //dtcm
+		if(MMU_inDTCM_W(addr)) return 0; //dtcm
 	}
 
 #ifdef HAVE_LUA
@@ -737,7 +748,7 @@ FORCEINLINE u8 _MMU_read08(const int PROCNUM, const MMU_ACCESS_TYPE AT, const u3
 #endif
 
 	if(PROCNUM==ARMCPU_ARM9)
-		if((addr&(~0x3FFF)) == MMU.DTCMRegion)
+		if(MMU_inDTCM_R(addr))
 		{
 			//Returns data from DTCM (ARM9 only)
 			return T1ReadByte(MMU.ARM9_DTCM, addr & 0x3FFF);
@@ -755,13 +766,13 @@ FORCEINLINE u16 _MMU_read16(const int PROCNUM, const MMU_ACCESS_TYPE AT, const u
 	// roadmap #20 (GBA compat), §12.3 step 4: see _MMU_read08's comment.
 	if (PROCNUM==ARMCPU_ARM7 && MMU.isGBA) return _MMU_ARM7GBA_read16(addr);
 #if defined(DIIS_JIT) && defined(JIT_DIFFERENTIAL_TESTING)
-	if (jitDiffJournalNoteRead(PROCNUM, (int)AT, addr)) return 0;   // dry pass: no device read
+	{ u32 v; if (AT == MMU_AT_DATA && jitDiffRead(PROCNUM, addr, 2, &v)) return v; }
 #endif
 	//special handling for DMA: read 0 from TCM
 	if(PROCNUM==ARMCPU_ARM9 && AT == MMU_AT_DMA)
 	{
 		if(addr<0x02000000) return 0; //itcm
-		if((addr&(~0x3FFF)) == MMU.DTCMRegion) return 0; //dtcm
+		if(MMU_inDTCM_W(addr)) return 0; //dtcm
 	}
 
 #ifdef HAVE_LUA
@@ -781,7 +792,7 @@ FORCEINLINE u16 _MMU_read16(const int PROCNUM, const MMU_ACCESS_TYPE AT, const u
 	}
 
 	if(PROCNUM==ARMCPU_ARM9)
-		if((addr&(~0x3FFF)) == MMU.DTCMRegion)
+		if(MMU_inDTCM_R(addr))
 		{
 			//Returns data from DTCM (ARM9 only)
 			return T1ReadWord_guaranteedAligned(MMU.ARM9_DTCM, addr & 0x3FFE);
@@ -800,13 +811,13 @@ FORCEINLINE u32 _MMU_read32(const int PROCNUM, const MMU_ACCESS_TYPE AT, const u
 	// roadmap #20 (GBA compat), §12.3 step 4: see _MMU_read08's comment.
 	if (PROCNUM==ARMCPU_ARM7 && MMU.isGBA) return _MMU_ARM7GBA_read32(addr);
 #if defined(DIIS_JIT) && defined(JIT_DIFFERENTIAL_TESTING)
-	if (jitDiffJournalNoteRead(PROCNUM, (int)AT, addr)) return 0;   // dry pass: no device read
+	{ u32 v; if (AT == MMU_AT_DATA && jitDiffRead(PROCNUM, addr, 4, &v)) return v; }
 #endif
 	//special handling for DMA: read 0 from TCM
 	if(PROCNUM==ARMCPU_ARM9 && AT == MMU_AT_DMA)
 	{
 		if(addr<0x02000000) return 0; //itcm
-		if((addr&(~0x3FFF)) == MMU.DTCMRegion) return 0; //dtcm
+		if(MMU_inDTCM_W(addr)) return 0; //dtcm
 	}
 
 #ifdef HAVE_LUA
@@ -838,15 +849,15 @@ FORCEINLINE u32 _MMU_read32(const int PROCNUM, const MMU_ACCESS_TYPE AT, const u
 			return T1ReadLong_guaranteedAligned( MMU.MAIN_MEM, addr & _MMU_MAIN_MEM_MASK32);
 		else if((addr & 0xFF800000) == 0x03800000)
 			return T1ReadLong_guaranteedAligned(MMU.ARM7_ERAM, addr&0xFFFC);
-		else if((addr & 0xFF800000) == 0x03000000)
-			return T1ReadLong_guaranteedAligned(MMU.SWIRAM, addr&0x7FFC);
+		else if((addr & 0xFF800000) == 0x03000000)   // shared WRAM, as WRAMCNT maps it
+			return T1ReadLong_guaranteedAligned(MMU.MMU_MEM[ARMCPU_ARM7][0x30], addr & MMU.MMU_MASK[ARMCPU_ARM7][0x30] & ~3);
 	}
 
 
 	//for other arm9 cases, we have to check from dtcm first because it is patched on top of the main memory range
 	if(PROCNUM==ARMCPU_ARM9)
 	{
-		if((addr&(~0x3FFF)) == MMU.DTCMRegion)
+		if(MMU_inDTCM_R(addr))
 		{
 			//Returns data from DTCM (ARM9 only)
 			return T1ReadLong_guaranteedAligned(MMU.ARM9_DTCM, addr & 0x3FFC);
@@ -866,17 +877,17 @@ FORCEINLINE void _MMU_write08(const int PROCNUM, const MMU_ACCESS_TYPE AT, const
 	// roadmap #20 (GBA compat), §12.3 step 4: see _MMU_read08's comment.
 	if (PROCNUM==ARMCPU_ARM7 && MMU.isGBA) { _MMU_ARM7GBA_write08(addr, val); return; }
 #if defined(DIIS_JIT) && defined(JIT_DIFFERENTIAL_TESTING)
-	if (!jitDiffJournalWrite(PROCNUM, addr, 1)) return;   // dry pass: unrestorable store dropped
+	if (AT == MMU_AT_DATA && !jitDiffWrite(PROCNUM, addr, val, 1)) return;
 #endif
 	//special handling for DMA: discard writes to TCM
 	if(PROCNUM==ARMCPU_ARM9 && AT == MMU_AT_DMA)
 	{
 		if(addr<0x02000000) return; //itcm
-		if((addr&(~0x3FFF)) == MMU.DTCMRegion) return; //dtcm
+		if(MMU_inDTCM_W(addr)) return; //dtcm
 	}
 
 	if(PROCNUM==ARMCPU_ARM9)
-		if((addr&(~0x3FFF)) == MMU.DTCMRegion)
+		if(MMU_inDTCM_W(addr))
 		{
 			T1WriteByte(MMU.ARM9_DTCM, addr & 0x3FFF, val);
 #ifdef HAVE_LUA
@@ -915,17 +926,17 @@ FORCEINLINE void _MMU_write16(const int PROCNUM, const MMU_ACCESS_TYPE AT, const
 	// roadmap #20 (GBA compat), §12.3 step 4: see _MMU_read08's comment.
 	if (PROCNUM==ARMCPU_ARM7 && MMU.isGBA) { _MMU_ARM7GBA_write16(addr, val); return; }
 #if defined(DIIS_JIT) && defined(JIT_DIFFERENTIAL_TESTING)
-	if (!jitDiffJournalWrite(PROCNUM, addr, 2)) return;   // dry pass: unrestorable store dropped
+	if (AT == MMU_AT_DATA && !jitDiffWrite(PROCNUM, addr, val, 2)) return;
 #endif
 	//special handling for DMA: discard writes to TCM
 	if(PROCNUM==ARMCPU_ARM9 && AT == MMU_AT_DMA)
 	{
 		if(addr<0x02000000) return; //itcm
-		if((addr&(~0x3FFF)) == MMU.DTCMRegion) return; //dtcm
+		if(MMU_inDTCM_W(addr)) return; //dtcm
 	}
 
 	if(PROCNUM==ARMCPU_ARM9)
-		if((addr&(~0x3FFF)) == MMU.DTCMRegion)
+		if(MMU_inDTCM_W(addr))
 		{
 			T1WriteWord_guaranteedAligned(MMU.ARM9_DTCM, addr & 0x3FFE, val);
 #ifdef HAVE_LUA
@@ -957,17 +968,17 @@ FORCEINLINE void _MMU_write32(const int PROCNUM, const MMU_ACCESS_TYPE AT, const
 	// roadmap #20 (GBA compat), §12.3 step 4: see _MMU_read08's comment.
 	if (PROCNUM==ARMCPU_ARM7 && MMU.isGBA) { _MMU_ARM7GBA_write32(addr, val); return; }
 #if defined(DIIS_JIT) && defined(JIT_DIFFERENTIAL_TESTING)
-	if (!jitDiffJournalWrite(PROCNUM, addr, 4)) return;   // dry pass: unrestorable store dropped
+	if (AT == MMU_AT_DATA && !jitDiffWrite(PROCNUM, addr, val, 4)) return;
 #endif
 	//special handling for DMA: discard writes to TCM
 	if(PROCNUM==ARMCPU_ARM9 && AT == MMU_AT_DMA)
 	{
 		if(addr<0x02000000) return; //itcm
-		if((addr&(~0x3FFF)) == MMU.DTCMRegion) return; //dtcm
+		if(MMU_inDTCM_W(addr)) return; //dtcm
 	}
 
 	if(PROCNUM==ARMCPU_ARM9)
-		if((addr&(~0x3FFF)) == MMU.DTCMRegion)
+		if(MMU_inDTCM_W(addr))
 		{
 			T1WriteLong_guaranteedAligned(MMU.ARM9_DTCM, addr & 0x3FFC, val);
 #ifdef HAVE_LUA
@@ -1045,6 +1056,19 @@ FORCEINLINE void _MMU_write16(u32 addr, u16 val) { _MMU_write16(PROCNUM, AT, add
 
 template<int PROCNUM, MMU_ACCESS_TYPE AT>
 FORCEINLINE void _MMU_write32(u32 addr, u32 val) { _MMU_write32(PROCNUM, AT, addr, val); }
+
+// LDRH / LDRSH results. The ARM7TDMI rotates an unaligned LDRH and turns an unaligned
+// LDRSH into LDRSB; the ARM9 ignores address bit 0.
+template<int PROCNUM> FORCEINLINE u32 LDRH_VALUE(u32 adr)
+{
+	const u32 h = _MMU_read16<PROCNUM>(adr & ~1u);
+	return (PROCNUM == ARMCPU_ARM7 && (adr & 1)) ? (h >> 8) | (h << 24) : h;
+}
+template<int PROCNUM> FORCEINLINE u32 LDRSH_VALUE(u32 adr)
+{
+	const s32 h = (s16)_MMU_read16<PROCNUM>(adr & ~1u);
+	return (u32)((PROCNUM == ARMCPU_ARM7 && (adr & 1)) ? h >> 8 : h);
+}
 
 void FASTCALL MMU_DumpMemBlock(u8 proc, u32 address, u32 size, u8 *buffer);
 
