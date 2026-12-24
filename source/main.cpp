@@ -56,6 +56,7 @@
 #include "harness/harness.h"
 #include "gx/gx_gba_render.h"
 #include "gx/gx_rendermode.h"
+#include "mem_opt.h"
 #include "gx/gx_ds_present.h"
 #include "gx/gx_fence.h"      // Task gpu-overlap
 #ifdef DIIS_JIT
@@ -96,6 +97,7 @@ struct AutoPlaylistEntry {
 	int  relaxed;     // optional 5th field: RT_* mask (relaxed_timing.h), -1 (or empty) = the build's default
 	int  skip3d;      // optional 6th field: SKIP3D_* mode (skip3d.h), likewise
 	u32  gxOld;       // optional 7th field: kGxOld* mask (gx_rendermode.h), 0 (or empty) = every fix on
+	int  memOpt;      // optional 8th field: MO_* mask (mem_opt.h), -1 (or empty) = the build's default
 };
 static AutoPlaylistEntry s_autoList[32];
 static int s_autoCount = 0;
@@ -126,6 +128,7 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	rtRequest(e.relaxed >= 0 ? (u32)e.relaxed : DIIS_RELAXED);
 	skip3dRequest(e.skip3d >= 0 ? e.skip3d : DIIS_SKIP3D);
 	gxSetOldDraws(e.gxOld);
+	moRequest(e.memOpt >= 0 ? (u32)e.memOpt : DIIS_MEMOPT);
 	autoMkdir("sd:/autotest");
 	autoMkdir(DIIS_AUTO_OUTDIR);
 	char dir[256];
@@ -168,6 +171,8 @@ static void autoPlaylistLoad() {
 		char *p6 = p5 ? strchr(p5 + 1, '|') : 0;
 		e.skip3d = p5 && p5[1] && p5[1] != '|' ? (int)strtol(p5 + 1, 0, 0) : -1;
 		e.gxOld = p6 ? (u32)strtoul(p6 + 1, 0, 0) : 0;
+		char *p7 = p6 ? strchr(p6 + 1, '|') : 0;
+		e.memOpt = p7 && p7[1] ? (int)strtol(p7 + 1, 0, 0) : -1;
 	}
 	fclose(f);
 	autoLogStatus("LOADED %d entries", s_autoCount);
@@ -474,6 +479,7 @@ int main(int argc, char **argv){
 	//log_console_enable_log(true);
 
 	VIDEO_WaitVSync();
+	if (DIIS_MEMOPT) moRequest(DIIS_MEMOPT);   // (test builds; an autotest entry / harness command sets its own)
 
 #ifdef DIIS_USE_LIBRARY
 	// DiiS/ lives on whichever device boot.dol was started from (argv[0] from
@@ -1438,6 +1444,7 @@ void Execute() {
 				autoLogStatus("STATE %s ok=%d path=%s", e.tag, ok ? 1 : 0, e.state);
 			}
 		}
+		if (g_memOpt) autoLogStatus("MEMOPT %s %u", e.tag, (unsigned)g_memOpt);
 		if (gxOldDraws()) autoLogStatus("DONE %s frames=%u gxold=%u", e.tag, (unsigned)romFrame, (unsigned)gxOldDraws());
 		else autoLogStatus("DONE %s frames=%u", e.tag, (unsigned)romFrame);
 		s_autoIdx++;
@@ -2062,6 +2069,12 @@ static void harness_poll_host()
 				gxSetOldDraws((u32)strtoul(_rx + 5, 0, 0));
 				char _l[48];
 				snprintf(_l, sizeof(_l), "gxold %u", (unsigned)gxOldDraws());
+				harness_send(HARNESS_PKT_LOG, _l, strlen(_l));
+			} else if (!strncmp(_rx, "memopt", 6)) {
+				// "memopt <MO_* mask>" (mem_opt.h): the CPU memory-stall switches, as the playlist's 8th field.
+				moRequest((u32)strtoul(_rx + 6, 0, 0));
+				char _l[48];
+				snprintf(_l, sizeof(_l), "memopt %u", (unsigned)g_memOpt);
 				harness_send(HARNESS_PKT_LOG, _l, strlen(_l));
 			} else if (!strncmp(_rx, "relaxed", 7)) {
 				// Relaxed timing (relaxed_timing.h): "relaxed <RT_* mask>|on|off [arm9 quota]",

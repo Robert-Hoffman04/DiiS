@@ -50,6 +50,7 @@
 #include "gx/gx_fence.h"   // Task lane-frag
 #include "gx/gx_ds_enginea_render.h"   // gxDsEngineA3dHoldOk
 #include "skip3d.h"
+#include "mem_opt.h"
 #ifdef DSA_RASTERSKIP_STATS
 #include "harness/harness_profile.h"
 #endif
@@ -847,6 +848,8 @@ struct GeLane {
 	GeLaneVtx *vtx;
 	GeLaneRun *run;
 	GeLaneKey *key;           // Task polyrec: run[k]'s gate copy (gfx3d.h GeLaneKey)
+	GeLaneVtx *heapVtx;       // vtx / run's memory without MO_LANEMEM1 (mem_opt.h), chosen per list
+	GeLaneRun *heapRun;
 	int nv, nr, polys;
 	bool armed;               // this list records lane runs (GxFast when it was started)
 #ifdef GE_LANEFRAG
@@ -876,10 +879,17 @@ static void ge_laneMaterialize(int which, bool building);
 static u32 s_lsMat[4];                    // materialized: VBlank end, CPU raster, built list, savestate
 #endif
 static bool ge_laneAllocOne(GeLane &L){
-	L.vtx = (GeLaneVtx *)memalign(32, GE_LANE_VCAP * sizeof(GeLaneVtx));
-	L.run = (GeLaneRun *)memalign(32, GE_LANE_RCAP * sizeof(GeLaneRun));
+	L.vtx = L.heapVtx = (GeLaneVtx *)memalign(32, GE_LANE_VCAP * sizeof(GeLaneVtx));
+	L.run = L.heapRun = (GeLaneRun *)memalign(32, GE_LANE_RCAP * sizeof(GeLaneRun));
 	L.key = (GeLaneKey *)memalign(32, GE_LANE_RCAP * sizeof(GeLaneKey));
 	return L.vtx && L.run && L.key;
+}
+// Where list i, about to be recorded anew, keeps its vertices and runs (MO_LANEMEM1).
+static inline void ge_lanePlace(GeLane &L, int i){
+	const u32 vb = GE_LANE_VCAP * sizeof(GeLaneVtx);
+	u8 *const m = (g_memOpt & MO_LANEMEM1) ? moMem1(i, vb + GE_LANE_RCAP * sizeof(GeLaneRun)) : NULL;
+	L.vtx = m ? (GeLaneVtx *)m : L.heapVtx;
+	L.run = m ? (GeLaneRun *)(m + vb) : L.heapRun;
 }
 static void ge_laneAlloc(){
 	static bool s_tried = false;   // (once: a failed allocation leaves the lane off)
@@ -943,6 +953,7 @@ static void twiddleLists() {
 	s_laneProj[listTwiddle].valid = false; s_laneProj[listTwiddle].next = 0;
 	const bool fast = gxRenderModeIsFast();
 	if (fast && !s_laneOk) ge_laneAlloc();
+	if (s_laneOk) ge_lanePlace(*s_lane, listTwiddle);
 	s_lane->armed = fast && s_laneOk && s_laneBackoff == 0;
 	if (s_laneBackoff > 0) --s_laneBackoff;
 #ifdef GE_LANEFRAG

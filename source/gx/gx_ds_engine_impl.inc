@@ -28,6 +28,7 @@
 #include "../MMU.h"
 #if GXDS_CORE == 0
 #include "../skip3d.h"
+#include "../mem_opt.h"
 #include "../gfx3d.h"    // gfx3d_convertedScreen / g_gfx3dRenderSeq (Engine A's 3D layer input)
 #include "gx_ds_3d_render.h"   // task 13e: GX geometry pass
 #endif
@@ -543,6 +544,7 @@ static u16 s_3dTexFence;
 // under vidmutex before the bands); set by gxDsA3dEnsureTex, cleared when issued or by the next frame.
 static struct { bool pending; u8 mode, lvl; } s_3dFxGpu;
 static u16 *s_3dScratch;
+static const void *s_3dPadBuf;      // the s_3d.texData whose padding rows are zero in memory (MO_PADSKIP; compared only)
 static u8  s_3dLineTrans[192];     // line has a texel with alpha 1..30
 static u8  s_3dLineHole[192];      // line has a texel with alpha 0 (the 3D layer does not cover the whole line)
 static u32 s_3dScanSeq;             // (g_gfx3dRenderSeq << 1), or (clear generation << 1) | 1 for a clear-only scan (gxDsA3dScan): the key every 3D texture is baked against
@@ -1064,7 +1066,7 @@ void GXDS_API(RenderShutdown)()
 #if GXDS_CORE == 0
 	gxDsCapResolveAll(kGxDsCapWhyOther);   // task ph-capgpu
 	for (int i = 0; i < kGxDsCapSlots; ++i) { free(g_gxDsCapSlot[i].buf); g_gxDsCapSlot[i].buf = NULL; }
-	free(s_3d.texData); s_3d.texData = NULL; s_3d.texDataCap = 0; s_3d.valid = false;
+	free(s_3d.texData); s_3d.texData = NULL; s_3d.texDataCap = 0; s_3d.valid = false; s_3dPadBuf = NULL;
 	free(s_3dFx.texData); s_3dFx.texData = NULL; s_3dFx.texDataCap = 0; s_3dFx.valid = false;
 	free(s_3dLinear); s_3dLinear = NULL; free(s_3dScratch); s_3dScratch = NULL; s_3dScanValid = false; s_3dLinearLazy = false;
 	free(s_3dGx.texData); s_3dGx.texData = NULL; s_3dGx.valid = false; s_3dGxKey.valid = false;
@@ -6368,9 +6370,12 @@ static void gxDsA3dFeedEnd(bool gpuTex)
 	const u32 needed = (u32)k3dW * k3dTexH * sizeof(u16);
 	u16 *const pad = (u16 *)s_3d.texData + (size_t)k3dW * k3dH;
 	const u32 padBytes = (u32)k3dW * (k3dTexH - k3dH) * sizeof(u16);
-	memset(pad, 0, padBytes);   // padding rows: transparent
-	if (gpuTex) DCFlushRange(pad, padBytes);   // rows 0..191: the GPU copy (gxDsA3dGpuTexCopy)
-	else DCFlushRange(s_3d.texData, needed);
+	// MO_PADSKIP (mem_opt.h): every writer of s_3d leaves these rows zero, so one clear per buffer does
+	const bool padDone = (g_memOpt & MO_PADSKIP) && s_3dPadBuf == s_3d.texData;
+	if (!padDone) memset(pad, 0, padBytes);   // padding rows: transparent
+	s_3dPadBuf = s_3d.texData;
+	if (!gpuTex) DCFlushRange(s_3d.texData, padDone ? needed - padBytes : needed);
+	else if (!padDone) DCFlushRange(pad, padBytes);   // rows 0..191: the GPU copy (gxDsA3dGpuTexCopy)
 	gxDsA3dStampPad(s_3d.texData, sizeof(u16));
 	GX_InitTexObj(&s_3d.texObj, s_3d.texData, k3dW, k3dTexH, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObjFilterMode(&s_3d.texObj, GX_NEAR, GX_NEAR);

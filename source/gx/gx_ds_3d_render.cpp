@@ -6,6 +6,7 @@
 #include "../MMU.h"
 #include "../texcache.h"
 #include "../skip3d.h"
+#include "../mem_opt.h"
 #include "../NDSSystem.h"   // CommonSettings (gxDs3dClipFast)
 #include <stdio.h>
 #include <gccore.h>
@@ -4819,6 +4820,7 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 	const int mode = (kind == kLaneId || kind == kLaneFogMask) ? 1 : 0;
 	const bool clr = mode == 0;
 	const bool sendClr = clr || frag;   // (Task lane-frag)
+	const u32 pfDist = g_moLanePf;      // (mem_opt.h)
 	if (!clr) {
 		GX_SetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_REG, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);
 		GX_SetChanMatColor(GX_COLOR0A0, (GXColor){ 255, 255, 255, 255 });
@@ -4908,6 +4910,7 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 			GX_Begin(prim, GX_VTXFMT2, (u16)nv);
 			for (int j = 0; j < nv; ++j) {
 				const GeLaneVtx &e = v[qs ? (j >> 2) * 2 + kQsOff[j & 3] : whole ? j : vi[j]];
+				__builtin_prefetch((const u8 *)&e + pfDist);   // MO_LANEPF (off: e itself, a hit)
 				GX_MatrixIndex1x8((u8)(3 * (2 + (e.slot & 7))));
 				GX_Position3s16((s16)e.x, (s16)e.y, (s16)e.z);
 				if (sendClr) GX_Color1u32(((u32)k8[e.rgb[0]] << 24) | ((u32)k8[e.rgb[1]] << 16) | ((u32)k8[e.rgb[2]] << 8) | 0xFF);

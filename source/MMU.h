@@ -25,6 +25,7 @@
 
 #include <malloc.h>
 #include "FIFO.h"
+#include "mem_opt.h"
 #include "mem.h"
 #include "registers.h"
 #include "mc.h"
@@ -445,6 +446,7 @@ struct MMU_struct
 			MMU_Free();
 			return -3;
 		}
+		moReserveMem1();   // (mem_opt.h: the MEM1 left, before the cold blocks below take it)
 		// 400k
 		ARM9_REG = new u8[0x40000];
 
