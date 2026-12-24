@@ -17,13 +17,15 @@ DiiS is a homebrew DS emulator based on the original port of [DeSmuMEWii](https:
 ## Features
 - Nintendo DS emulation with ARM7 and ARM9 JIT recompilers
 - Hardware-accelerated 3D rendering on the Wii GPU
-- Save states, battery saves, and cheat code support
+- GBA games, tested in depth with The Minish Cap and Pokémon Ruby
+- Save states and battery saves
 - Wiimote, Nunchuk, Classic Controller, and GameCube controller input
 
 ## Planned Features
 - ~~Per-Game settings~~
 - ~~Better UI~~
-- GBA Compatability
+- ~~GBA Compatability~~
+- Cheat codes
 - Better overall preformance
 - Enhanced 3D resolution options
 - Prebuilt Channel WAD
@@ -66,7 +68,12 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
   troubleshooting a game the JIT gets wrong) and render mode (**GxFast**,
   **GxAccurate** or **Software**). It also manages the ROM folders (Add folder,
   Remove, include subfolders, Rescan) and has the About screen.
-- **Game settings** on a game's page overrides the CPU and render mode for
+- **DS timing** (Settings and per game): **Exact** is the default. **Relaxed** is
+  faster, but a timing-sensitive game could misbehave with it.
+- **3D at 30 fps** (Settings and per game): **Off** by default. **When slow** draws
+  every other 3D frame while the game runs below full speed. Game logic, sound and
+  2D stay at full rate. It helps games with 60 fps 3D, such as Mario Kart DS.
+- **Game settings** on a game's page overrides these settings for
   just that game; "Default" follows Settings.
 
 | Action | Control |
@@ -112,6 +119,8 @@ slot 0.
 - There is currently no in-game settings menu - control remapping, BIOS
   paths, and similar options are set at compile time; CPU and render mode are
   set from the menu before a game starts.
+- After saving in a game, wait a few seconds before you quit. Quitting while the
+  game is still writing can damage the save in this version.
 - Save states and battery saves are written to the game's folder,
   `DiiS/games/<id> <title>/`.
 
