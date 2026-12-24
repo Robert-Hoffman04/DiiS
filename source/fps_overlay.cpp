@@ -18,6 +18,7 @@
 #endif
 
 #include "fps_overlay.h"
+#include "gx/gx_race_check.h"   // (no-op without -DGX_RACE_CHECK)
 
 // Loaded by draw_thread(); the un-scaled, un-rotated 2D model-view matrix.
 extern Mtx GXmodelView2D;

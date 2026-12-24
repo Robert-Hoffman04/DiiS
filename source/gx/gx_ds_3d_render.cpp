@@ -1,5 +1,6 @@
 #include "gx_ds_3d_render.h"
 #include "gx_fence.h"   // Task gpu-overlap
+#include "gx_tlut.h"
 #include "gx_rendermode.h"
 #include "gx_swizzle.h"
 #include "../gfx3d.h"
@@ -3058,7 +3059,7 @@ bool gxDs3dGeomFramePrepare()
 	// the last GX 3D pass read (s_tex, the clear image), which no GX_DrawDone drains any more:
 	// each such write waits for g_gxFence3d first (gxDs3dGpuReuseWait). The display list and
 	// the pass's own buffers (tag, shadow, fog, toon LUT) are only rewritten by the next
-	// recording, behind Engine A's wait on its last fence.
+	// recording, which waits for it too (gxDs3dRenderFast).
 	gxDs3dReplayDrop();   // a new seq: the recorded pass is dead
 	s_suppCache.valid = false;
 	s_atRef = gfx3d.enableAlphaTest ? gfx3d.alphaTestRef : 0;
@@ -3374,7 +3375,7 @@ static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, boo
 	const u8 wt = (p.texParam & (1 << 17)) ? ((p.texParam & (1 << 19)) ? GX_MIRROR : GX_REPEAT) : GX_CLAMP;
 	GX_InitTexObjWrapMode(&t.obj, ws, wt);
 	if (t.tlutData && t.tlutData != st.tlutData) {
-		GX_LoadTlut(&t.tlutObj, GX_TLUT0);
+		gxLoadTlut(&t.tlutObj, GX_TLUT0);
 		st.tlutData = t.tlutData;
 	}
 	GX_LoadTexObj(&t.obj, GX_TEXMAP0);
@@ -5925,8 +5926,8 @@ bool gxDs3dFastReplayGen(u32 *gen)
 }
 
 // No GX calls: runs at VBlank end outside vidmutex. The GPU may still be reading the list;
-// it is only re-recorded (gxDs3dRenderFast) behind Engine A's wait on its last fence (the
-// compositor's entry wait, gxDsEngineA3dReadback's), and whatever reuses freed memory as a
+// it is only re-recorded behind a wait for the last pass (gxDs3dRenderFast, g_gxFence3d), and
+// whatever reuses freed memory as a
 // texture invalidates TMEM itself (s_texDirty for ours, and the compositor's
 // GX_InvalidateTexAll after every copy).
 static void gxDs3dReplayDrop()
@@ -5964,6 +5965,9 @@ void gxDs3dRenderFast()
 		return;
 	}
 	s_dlSize = 0;
+#ifndef DSA_A3DWAITPASS_MUTATE
+	gxDs3dGpuReuseWait();   // the list, the LUTs and the tag buffers of a pass drawn since the caller's wait
+#endif
 	// (skip3d.h: what drawing a 3D frame costs, next to gfx3d_renderFlushed)
 	Skip3dTimer timer;
 #ifndef DSA_GXGEOM_NOREPLAY
@@ -6198,6 +6202,7 @@ static void gxDs3dFogCopyZ(u16 w, u16 h)
 	if (!s_fogZTexData) {
 		u32 size = GX_GetTexBufferSize(w, h, GX_TF_I8, GX_FALSE, 0);
 		s_fogZTexData = memalign(32, size);
+		if (s_fogZTexData) DCInvalidateRange(s_fogZTexData, size);   // (an EFB copy target, as gxDs3dTagBuffers')
 	}
 	if (!s_fogZTexData) return;
 
@@ -6220,8 +6225,12 @@ static void *s_fogAMaskData = nullptr;
 
 static bool gxDs3dFogCopyAlpha()
 {
-	if (!s_fogAMaskData) s_fogAMaskData = memalign(32, GX_GetTexBufferSize(kScreenW, kScreenH, GX_TF_I8, GX_FALSE, 0));
-	if (!s_fogAMaskData) return false;
+	if (!s_fogAMaskData) {
+		const u32 size = GX_GetTexBufferSize(kScreenW, kScreenH, GX_TF_I8, GX_FALSE, 0);
+		s_fogAMaskData = memalign(32, size);
+		if (!s_fogAMaskData) return false;
+		DCInvalidateRange(s_fogAMaskData, size);
+	}
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
 	GX_SetTexCopySrc(0, 0, kScreenW, kScreenH);
 	GX_SetTexCopyDst(kScreenW, kScreenH, GX_CTF_A8, GX_FALSE);

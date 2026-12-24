@@ -5,6 +5,7 @@
 #include "gx_texformat.h"
 #include "gx_rendermode.h"
 #include "gx_fence.h"
+#include "gx_tlut.h"
 #include "../gba_ppu.h"
 #include "../MMU.h"
 #include "../readwrite.h"
@@ -396,7 +397,7 @@ static void gxWinStageOn()
 	GX_SetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_POS, GX_TEXMTX9);
 	// a TLUT before the texture: GX_LoadTexObj takes the CI texture's TLUT format/offset from the
 	// slot's last GX_LoadTlut (without one, the first window frame drew nothing)
-	GX_LoadTlut(&s_winTlutObj[kWinAll], kWinTlutSlot);
+	gxLoadTlut(&s_winTlutObj[kWinAll], kWinTlutSlot);
 	s_winTlutLoaded = kWinAll;
 	GX_LoadTexObj(&s_winTexObj, GX_TEXMAP1);
 	GX_SetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD1, GX_TEXMAP1, GX_COLORNULL);
@@ -411,7 +412,7 @@ static void gxWinStageOn()
 static inline void gxWinTlut(int k)
 {
 	if (s_winOn && s_winTlutLoaded != k) {
-		GX_LoadTlut(&s_winTlutObj[k], kWinTlutSlot);
+		gxLoadTlut(&s_winTlutObj[k], kWinTlutSlot);
 		s_winTlutLoaded = k;
 	}
 }
@@ -991,7 +992,7 @@ static void gxFxTlutLoad(u64 key, Build build, u8 slot = kFxTlutSlot, int entrie
 			return;
 		s_fxSlotHeld = i;
 	}
-	GX_LoadTlut(&s_fxTlutObj[i], slot);
+	gxLoadTlut(&s_fxTlutObj[i], slot);
 }
 
 // s_fxCiTexObj over a CI8 plane, sampled through kFxTlutSlot.
@@ -1154,6 +1155,7 @@ bool gxGbaRenderInit()
 	s_copyBackSz = GX_GetTexBufferSize(GBA_SCREEN_W, GBA_SCREEN_H, GX_TF_RGB5A3, GX_FALSE, 0);
 	s_copyBackBuf = memalign(32, s_copyBackSz);
 	if (!s_copyBackBuf) return false;
+	DCInvalidateRange(s_copyBackBuf, s_copyBackSz);   // (an EFB copy target)
 	s_copyBackLinear = (u16 *)malloc(GBA_SCREEN_W * GBA_SCREEN_H * sizeof(u16));
 	if (!s_copyBackLinear) return false;
 
@@ -1406,7 +1408,7 @@ static void gxBakeBgPlane(int pi, u16 cnt)
 	DCFlushRange(pc.tlutData, 256 * sizeof(u16));
 	u8 tlutSlot = gxBgTlutSlot(pi);
 	GX_InitTlutObj(&pc.tlutObj, pc.tlutData, GX_TL_RGB5A3, 256);
-	GX_LoadTlut(&pc.tlutObj, tlutSlot);
+	gxLoadTlut(&pc.tlutObj, tlutSlot);
 	GX_InitTexObjCI(&pc.texObj, pc.texData, mapWpx, mapHpx, GX_TF_CI8, GX_REPEAT, GX_REPEAT, GX_FALSE, tlutSlot);
 	GX_InitTexObjFilterMode(&pc.texObj, GX_NEAR, GX_NEAR); // task 19: GX_LINEAR bleeds (see kGbaGxSamplePoint)
 	pc.mapWpx = (u16)mapWpx;
@@ -1494,7 +1496,7 @@ static void gxBakeAffineBgPlane(int pi, u16 cnt)
 	DCFlushRange(pc.tlutData, 256 * sizeof(u16));
 	u8 tlutSlot = gxAffineBgTlutSlot(pi);
 	GX_InitTlutObj(&pc.tlutObj, pc.tlutData, GX_TL_RGB5A3, 256);
-	GX_LoadTlut(&pc.tlutObj, tlutSlot);
+	gxLoadTlut(&pc.tlutObj, tlutSlot);
 	u8 wm = wrap ? GX_REPEAT : GX_CLAMP;
 	GX_InitTexObjCI(&pc.texObj, pc.texData, bufPx, bufPx, GX_TF_CI8, wm, wm, GX_FALSE, tlutSlot);
 	GX_InitTexObjFilterMode(&pc.texObj, GX_NEAR, GX_NEAR); // task 19: GX_LINEAR bleeds (see kGbaGxSamplePoint)
@@ -1840,7 +1842,7 @@ static void gxRebuildBgPlaneTlut(GxBgPlaneCache &pc, u8 tlutSlot)
 	}
 	DCFlushRange(pc.tlutData, 256 * sizeof(u16));
 	GX_InitTlutObj(&pc.tlutObj, pc.tlutData, GX_TL_RGB5A3, 256);
-	GX_LoadTlut(&pc.tlutObj, tlutSlot);
+	gxLoadTlut(&pc.tlutObj, tlutSlot);
 }
 
 // Re-decodes, straight into the swizzled CI8 texture, only the map entries of a valid plane whose
@@ -1974,7 +1976,7 @@ static void gxRebuildAffineBgTlut(GxAffineBgPlaneCache &pc, u8 tlutSlot)
 		tlut[e] = (e == 0) ? kTransparentTexel : gxOpaqueTexel(gxBgPalColor(e));
 	DCFlushRange(pc.tlutData, 256 * sizeof(u16));
 	GX_InitTlutObj(&pc.tlutObj, pc.tlutData, GX_TL_RGB5A3, 256);
-	GX_LoadTlut(&pc.tlutObj, tlutSlot);
+	gxLoadTlut(&pc.tlutObj, tlutSlot);
 }
 
 // True if s_affBgPlane[pi] is stale and gxBakeAffineBgPlane(pi, cnt)
@@ -2313,7 +2315,7 @@ static void gxBakeBitmapMode(int mode, u16 dispcnt, const GxTexelEffectParams &f
 			tlut[e] = gxTexel(gxBgPalColor(e), GX_BMP4_OPAQUE(e), kTexelEffectNone);
 		DCFlushRange(s_bmpTlutData, 256 * sizeof(u16));
 		GX_InitTlutObj(&s_bmpTlutObj, s_bmpTlutData, GX_TL_RGB5A3, 256);
-		GX_LoadTlut(&s_bmpTlutObj, kBmpTlutSlot);
+		gxLoadTlut(&s_bmpTlutObj, kBmpTlutSlot);
 		GX_InitTexObjCI(&s_bmpTexObjCI, s_bmpTexDataCI, GBA_SCREEN_W, GBA_SCREEN_H, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, kBmpTlutSlot);
 		GX_InitTexObjFilterMode(&s_bmpTexObjCI, GX_NEAR, GX_NEAR); // task 19: GX_LINEAR bleeds (see kGbaGxSamplePoint)
 		s_bmpValidCI = true;
@@ -3296,7 +3298,7 @@ static void gxDrawObjLayerWindowed(int prio, int y0, int y1, const GxBandBlendPl
 			if (fade && on)
 				gxObjFxTlutLoad(slot, fx);
 			else
-				GX_LoadTlut(&slot.tlutObj, kObjTlutSlot);
+				gxLoadTlut(&slot.tlutObj, kObjTlutSlot);
 			if (s_objMosOn[d.oamIndex]) {   // the mosaic sprite as drawn on screen, 1:1 (gxBuildObjMosaicTex)
 				const GxObjMosTex &m = s_objMos[d.oamIndex];
 				gxDrawQuad(const_cast<GXTexObj *>(&m.texObj), m.x0, m.y0, m.x0 + m.w, m.y0 + m.h, 0, 0, (f32)m.w / m.tw, (f32)m.h / m.th);

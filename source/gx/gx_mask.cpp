@@ -1,4 +1,5 @@
 #include "gx_mask.h"
+#include "gx_race_check.h"
 #include <malloc.h>
 #include <string.h>
 

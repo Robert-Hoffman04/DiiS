@@ -34,6 +34,7 @@
 #endif
 #include "gx_ds_present.h"     // Task directpresent
 #include "gx_fence.h"          // Task gpu-overlap
+#include "gx_tlut.h"
 #include "../NDSSystem.h"
 #include "../perf_zones.h"
 #include <gccore.h>
@@ -908,6 +909,29 @@ static void *s_copyBackBufs[2];
 // Task gpu-overlap (gx_fence.h): fence after this engine's last GX batch (its copy); waited on
 // before the CPU next rewrites anything that batch read.
 static u16 s_fenceTok;
+// The compositor's CPU write to something its own last frame's draws read (a plane, a sprite, a TLUT, a backdrop
+// texel, the OBJ window mask). s_lastTok: s_fenceTok as the frame found it; 0 once waited for. A frame that
+// rewrites none of them does not wait for the GPU at all.
+static u16 s_lastTok;
+static void gxDsBWaitLast()
+{
+#ifndef DSB_MUTATE_NOWAITLAST   // mutation: GX_RACE_CHECK must count it
+	if (!s_lastTok) return;
+	gxFenceWait(s_lastTok);
+#endif
+	s_lastTok = 0;
+}
+#if GXDS_CORE == 0
+// The compositor's CPU write to something the GX 3D pass reads or writes (s_3d, s_3dFx, the alpha texture,
+// s_3dScratch, a new recording). The pass drawn at VBlank end (gxDsEngineA3dEarlyTex) has its own fence,
+// g_gxFence3d; a frame that only shows its picture waits for nothing.
+static inline void gxDsA3dWaitPass()
+{
+#ifndef DSA_A3DWAITPASS_MUTATE   // mutation: no wait (GX_RACE_CHECK must count it)
+	gxFenceWait(g_gxFence3d);
+#endif
+}
+#endif
 static u16 *s_copyBackLinear;
 
 
@@ -946,7 +970,7 @@ static inline void gxDsBBindTlut(GXTlutObj *obj, u8 slot)
 	(void)obj; (void)slot;   // mutation: the TLUT was loaded at bake time only, no per-draw ownership check
 #else
 	if (s_tlutOwner[slot] == obj) return;
-	GX_LoadTlut(obj, slot);
+	gxLoadTlut(obj, slot);
 	s_tlutOwner[slot] = obj;
 #ifdef DSB_STATS
 	++s_dsbTlutLoads;
@@ -966,7 +990,7 @@ static inline u8 gxDsBObjSlotFor() { return kDsBTlutObjSlot; }
 static inline void gxDsBMutantLoad(GXTlutObj *obj, u8 slot)
 {
 #if defined(DSB_MUTATE_TLUTSHARE) || defined(DSB_MUTATE_TLUTNOBIND)
-	GX_LoadTlut(obj, slot);   // careless: TMEM at `slot` now holds THIS texture's TLUT until the next bake overwrites it
+	gxLoadTlut(obj, slot);   // careless: TMEM at `slot` now holds THIS texture's TLUT until the next bake overwrites it
 #else
 	(void)obj; (void)slot;
 #endif
@@ -1035,6 +1059,9 @@ bool GXDS_API(RenderInit)()
 #ifndef DSP_MUTATE_SWAPFLICKER
 	s_copyBackBufs[1] = memalign(32, copySz);
 #endif
+	// EFB copy targets: no dirty line of the heap's previous user may be written back over them.
+	DCInvalidateRange(s_copyBackBufs[0], copySz);
+	if (s_copyBackBufs[1]) DCInvalidateRange(s_copyBackBufs[1], copySz);
 	s_copyBackLinear = (u16 *)malloc((u32)kDsBScreenW * kDsBScreenH * sizeof(u16));
 	if (!s_copyBackLinear) return false;
 
@@ -3324,7 +3351,7 @@ enum { kOwTileRowBytes = (kDsBScreenW / 8) * 32 };   // I4: 8x8-texel tiles of 3
 // Rasterizes s_owSpr[] into s_owMask (GPU.cpp's sprWin for every line) and sets s_owAny;
 // false if the texture cannot be allocated.
 // Clears only the tile rows the previous frame set. CPU-side; the GPU's last read of the
-// texture (this engine's previous frame) is behind the entry gxFenceWait.
+// texture (this engine's previous frame) is behind gxDsBWaitLast.
 static bool gxDsBObjWinBuildMask()
 {
 	s_owAny = false;
@@ -3334,11 +3361,13 @@ static bool gxDsBObjWinBuildMask()
 		s_owMask.texData = memalign(32, sz);
 		if (!s_owMask.texData) return false;
 		memset(s_owMask.texData, 0, sz);
+		DCFlushRange(s_owMask.texData, sz);   // (below only the rows with a sprite are)
 		s_owMask.width = kDsBScreenW; s_owMask.height = kDsBScreenH; s_owMask.texFmt = GX_TF_I4;
 		GX_InitTexObj(&s_owMask.texObj, s_owMask.texData, kDsBScreenW, kDsBScreenH, GX_TF_I4, GX_CLAMP, GX_CLAMP, GX_FALSE);
 		GX_InitTexObjFilterMode(&s_owMask.texObj, GX_NEAR, GX_NEAR);
 		s_owMaskInit = true;
 	}
+	gxDsBWaitLast();
 	u8 *const tex = (u8 *)s_owMask.texData;
 	int fl0 = s_owRow0, fl1 = s_owRow1;
 	if (s_owRow1 > s_owRow0) memset(tex + s_owRow0 * kOwTileRowBytes, 0, (s_owRow1 - s_owRow0) * kOwTileRowBytes);
@@ -3905,7 +3934,10 @@ static void gxDsBBakeBackdrop(int band, int fadeMode, int fadeLvl, bool fxSlot =
 	u16 c = (u16)(T1ReadWord(MMU.ARM9_VMEM, kDsBBgPalOff) & 0x7FFF);
 	if (fadeMode) c = gxDsBFadeColor(c, fadeMode, fadeLvl);
 	u16 *t = (u16 *)((u8 *)s_backdropTexData + 32 * (fxSlot ? GX_DSB_MAX_BAND_REGS + band : band));
-	t[0] = gxPackRGB5A3Opaque(gxExtractBGR555(c));
+	c = gxPackRGB5A3Opaque(gxExtractBGR555(c));
+	if (t[0] == c) return;
+	gxDsBWaitLast();
+	t[0] = c;
 	DCFlushRange(t, 32);
 }
 
@@ -4064,6 +4096,7 @@ static void gxDsA3dStampPad(void *texData, u32 texelBytes)
 		u16 *w = (u16 *)p;
 		w[0] = lo; w[1] = hi; w[2] = lo; w[3] = hi;
 		__asm__ volatile("dcbf 0,%0" : : "r"(p) : "memory");
+		gxRaceCheckStore(p);
 	}
 	__asm__ volatile("sync" : : : "memory");
 #endif
@@ -4113,6 +4146,7 @@ static void gxDsA3dEnsureTex(GxDsA3dTex &t, int fadeMode, int fadeLvl)
 	t.valid = false;
 	const u32 needed = (u32)k3dW * k3dTexH * sizeof(u16);
 	const u32 cap0 = t.texDataCap;
+	if (cap0 && cap0 < needed) gxDsA3dWaitPass();   // (freed)
 	if (!gxDsBEnsureCap(&t.texData, &t.texDataCap, needed))
 		return;
 #ifndef DSA_A3DGPUFX_OFF
@@ -4130,6 +4164,7 @@ static void gxDsA3dEnsureTex(GxDsA3dTex &t, int fadeMode, int fadeLvl)
 #else
 	(void)cap0;
 #endif
+	gxDsA3dWaitPass();
 	if (!s_3dScratch) s_3dScratch = (u16 *)memalign(32, needed);   // 32-aligned: also gxDsA3dRenderGeomTex's copy target
 	if (!s_3dScratch) return;
 	memset(s_3dScratch + (size_t)k3dW * k3dH, 0, (size_t)k3dW * (k3dTexH - k3dH) * sizeof(u16));   // padding rows: transparent
@@ -4188,6 +4223,7 @@ static void gxDsA3dEnsureAlphaTex()
 	} stAtex;
 #endif
 	s_3dAlphaValid = false;
+	gxDsA3dWaitPass();
 	const u32 needed = (u32)k3dW * k3dTexH * sizeof(u8);
 	if (!gxDsBEnsureCap(&s_3dAlphaTexData, &s_3dAlphaTexDataCap, needed))
 		return;
@@ -4831,6 +4867,7 @@ static bool gxDsBCopyBeneath(int y0, int y1)
 	if (!s_blTex) {
 		s_blTex = memalign(32, GX_GetTexBufferSize(kDsBScreenW, kDsBScreenH, GX_TF_RGB565, GX_FALSE, 0));
 		if (!s_blTex) return false;
+		DCInvalidateRange(s_blTex, GX_GetTexBufferSize(kDsBScreenW, kDsBScreenH, GX_TF_RGB565, GX_FALSE, 0));   // no dirty line of the heap's previous user may land on the copy
 	}
 	const int ya = y0 & ~3, yb = std::min((y1 + 3) & ~3, (int)kDsBScreenH), h = yb - ya;
 	GX_SetTexCopySrc(0, ya, kDsBScreenW, h);
@@ -5523,7 +5560,7 @@ static void gxDsA3dDrawBandTwoPass(const GxDsA3dTex &tB, int hofs, int y0, int y
 #endif
 	if (!s_3dAlphaValid || !tB.valid || !s_3d.valid) return;
 	if (s_3dAlphaCi && s_tlutOwner[k3dAlphaTlutSlot] != &s_3dAlphaTlut[s_3dAlphaTlutK]) {   // step 3: the GPU copy's decode
-		GX_LoadTlut(&s_3dAlphaTlut[s_3dAlphaTlutK], k3dAlphaTlutSlot);
+		gxLoadTlut(&s_3dAlphaTlut[s_3dAlphaTlutK], k3dAlphaTlutSlot);
 		s_tlutOwner[k3dAlphaTlutSlot] = &s_3dAlphaTlut[s_3dAlphaTlutK];
 	}
 	gxDsBSetupMaskTexCoord1();
@@ -5651,6 +5688,7 @@ static void gxDsBEnsureBgPlane(int bg, GxDsBBgPlaneCache &pc, int fadeMode, int 
 #ifndef DSB_MUTATE_TLUTFADE
 				s_bakeFadeMode = fadeMode; s_bakeFadeLvl = fadeLvl;
 #endif
+				gxDsBWaitLast();
 				gxDsBRebuildBgTlut(pc, gxDsBBgSlotFor(bg));
 				s_bakeFadeMode = 0; s_bakeFadeLvl = 0;
 #ifdef DSB_STATS
@@ -5682,6 +5720,7 @@ static void gxDsBEnsureBgPlane(int bg, GxDsBBgPlaneCache &pc, int fadeMode, int 
 	}
 #endif
 	if (!needBake) return;
+	gxDsBWaitLast();
 #ifdef DSB_STATS
 	if (fadeMode) ++s_dsbBgFxBake[bg]; else ++s_dsbBgBake[bg];
 #endif
@@ -5732,6 +5771,7 @@ static void gxDsBEnsureObjTex(const GxDsBObjDraw &d, GxDsBObjTexSlot &slot, int 
 #ifndef DSB_MUTATE_TLUTFADE   // Task 2d-bails-1: the fade variant's TLUT is faded, as in gxDsBEnsureBgPlane
 				s_bakeFadeMode = fadeMode; s_bakeFadeLvl = fadeLvl;
 #endif
+				gxDsBWaitLast();
 				gxDsBRebuildObjTlut(slot, gxDsBObjSlotFor());
 				s_bakeFadeMode = 0; s_bakeFadeLvl = 0;
 #ifdef DSB_STATS
@@ -5757,6 +5797,7 @@ static void gxDsBEnsureObjTex(const GxDsBObjDraw &d, GxDsBObjTexSlot &slot, int 
 	}
 #endif
 	if (!needBake) return;
+	gxDsBWaitLast();
 #ifdef DSB_STATS
 	if (fadeMode) ++s_dsbObjFxBake[d.oamIndex]; else ++s_dsbObjBake[d.oamIndex];
 #endif
@@ -5883,7 +5924,7 @@ static void gxDsA3dGeomDraw()
 #ifndef DSA_GXTEX_DIRECTCOPY
 static inline void gxDsA3dDcbi(const void *p) { __asm__ volatile("dcbi 0,%0" : : "r"(p) : "memory"); }
 static inline void gxDsA3dDcbt(const void *p) { __asm__ volatile("dcbt 0,%0" : : "r"(p)); }
-static inline void gxDsA3dDcbf(const void *p) { __asm__ volatile("dcbf 0,%0" : : "r"(p) : "memory"); }
+static inline void gxDsA3dDcbf(const void *p) { __asm__ volatile("dcbf 0,%0" : : "r"(p) : "memory"); gxRaceCheckStore(p); }
 
 // Task a3dgeomtex: the GX copy's move into the texture (gxDsA3dRenderGeomTex), what
 // DCInvalidateRange(src) + memcpy + DCFlushRange(dst) did, one 32-byte line at a time: the
@@ -6019,16 +6060,17 @@ static void gxDsA3dRenderGeomTex()
 	s_3dGxKey.valid = false;
 #ifndef DSA_GXTEX_DIRECTCOPY
 	// Task sm64s-early: the same pass already drawn at VBlank end (gxDsEngineA3dEarlyTex), from
-	// the same recording over the same s_3d and pixel format, so the same texels; its copy is
-	// complete (the compositor's entry wait was on its fence or a later one). Only the move left.
+	// the same recording over the same s_3d and pixel format, so the same texels. Its copy may
+	// still be in flight: on hardware the bands sample it later in the same FIFO, so nothing waits.
 	const bool early = s_3dEarly.valid && gxRenderModeIsFast() && gxDs3dFastReplayGen(&gen) && gen == s_3dEarly.gen
 	                   && s_3dEarly.bake == s_3dBakeGen && s_3d.valid && s_3dEarly.holes == holes;
 	s_3dEarly.valid = false;
 	if (early) {
 		if (s_3dGxDirect) {
 			gxDsA3dFlipGeomTex();   // the early copy went straight into s_3dGxBack
-			s_3dGxPending = false;  // and is complete (the entry wait, above)
+			s_3dGxPending = false;  // (behind g_gxFence3d, not only in the FIFO)
 		} else {
+			gxDsA3dWaitPass();
 			gxDsA3dMoveCopy(s_3dGx.texData, s_3dEarlyBuf, (u32)k3dW * k3dH * sizeof(u16));
 		}
 		gxDsA3dStampPad(s_3dGx.texData, sizeof(u16));
@@ -6114,6 +6156,7 @@ static void gxDsA3dEnsureGeomTexFx(int fadeMode, int fadeLvl)
 	const u16 fx = (u16)((fadeMode << 8) | fadeLvl);
 	if (s_3dGxFx.valid && s_3dGxFx.seq == s_3dGxSerial && s_3dGxFx.cfgFx == fx)
 		return;
+	gxDsBWaitLast();
 	const u32 bytes = (u32)k3dW * k3dTexH * sizeof(u16);
 	if (!s_3dGxFx.texData) {
 		s_3dGxFx.texData = memalign(32, bytes);
@@ -6129,6 +6172,7 @@ static void gxDsA3dEnsureGeomTexFx(int fadeMode, int fadeLvl)
 	const u8 *t = (fadeMode == 2) ? s_fadeUp[fadeLvl] : s_fadeDown[fadeLvl];
 	if (s_3dGxDirect) {
 		if (s_3dGxPending) { PZ_SUB_SCOPE(PZ_GX_WAIT); PR_WAIT(PRW_DRAWDONE); GX_DrawDone(); s_3dGxPending = false; }
+		else gxDsA3dWaitPass();   // the early pass's copy
 		DCInvalidateRange(s_3dGx.texData, (u32)k3dW * k3dH * sizeof(u16));
 	}
 	const u32 *src = (const u32 *)s_3dGx.texData;
@@ -6168,7 +6212,7 @@ static void gxDsA3dEnsureGeomTexFx(int fadeMode, int fadeLvl)
 // bake's opaque texel bit for bit, and a hole stays alpha 0 (colour unused). Buffers: R8 / G8 in
 // s_3dScratch (free in mode gpu: the readback copied straight into s_3d), B8 in s_3dFx's own
 // rows 0..95, which the final copy overwrites only after the draw that read them. The TLUT is
-// rewritten per call; its last load is behind the compositor's entry wait on s_fenceTok.
+// rewritten per call; its last load is behind gxDsBWaitLast.
 // -DDSA_A3DGPUFX_OFF: the old CPU bake (waits); -DDSA_A3DGPUFX_VERIFY: GX_DrawDone and every
 // texel against that bake; -DDSA_A3DGPUFX_MUTATE_LVL: one fade level less (must be caught).
 static u16 s_3dFxTlutData[256] ATTRIBUTE_ALIGN(32);
@@ -6176,6 +6220,7 @@ static GXTlutObj s_3dFxTlut;
 static const u8 k3dFxTlutSlot = GX_TLUT3;   // one of the 3D path's GX_TLUT0..5
 static void gxDsA3dGpuFade()
 {
+	gxDsBWaitLast();
 	s_3dFxGpu.pending = false;
 	GxDsA3dTex &t = s_3dFx;
 	const int mode = s_3dFxGpu.mode;
@@ -6212,7 +6257,7 @@ static void gxDsA3dGpuFade()
 	}
 	GX_PixModeSync();
 	GX_InvalidateTexAll();
-	GX_LoadTlut(&s_3dFxTlut, k3dFxTlutSlot);
+	gxLoadTlut(&s_3dFxTlut, k3dFxTlutSlot);
 	s_tlutOwner[k3dFxTlutSlot] = &s_3dFxTlut;
 
 	GX_SetNumTevStages(3);
@@ -6416,7 +6461,7 @@ static void gxDsA3dGpuTexCopy(bool direct)
 	GX_InitTexObjFilterMode(&s_3dAlphaTexObj, GX_NEAR, GX_NEAR);
 #ifndef DSA_A3DGPU_MUTATE_NOPRES
 	// EFB alpha = (weight > 0) ? 255 : 0, colour untouched.
-	GX_LoadTlut(&s_3dAlphaTlut[s_3dAlphaTlutK], k3dAlphaTlutSlot);
+	gxLoadTlut(&s_3dAlphaTlut[s_3dAlphaTlutK], k3dAlphaTlutSlot);
 	GX_InvalidateTexAll();
 	GX_SetColorUpdate(GX_FALSE);
 	GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
@@ -6532,7 +6577,8 @@ static void gxDsA3dFlagsFromAlpha()
 // itself as before (a wasted GPU pass, nothing else). The pass's preamble is the compositor's
 // (gxDsBSetup2DState, then the same calls), the EFB corner is left cleared in the present's
 // format like gxDsEngineA3dReadback leaves it, and the fence covers the recording, the 3D
-// buffers and s_3d (s_fenceTok: the compositor's entry wait, g_gxFence3d: the next Prepare).
+// buffers and s_3d (g_gxFence3d: gxDsA3dWaitPass, the next Prepare). It is not
+// s_fenceTok, so a frame that only samples its copy, later in the same FIFO, does not wait for it.
 // The live 3D state the recording reads (fog table, enables) is sampled at VBlank end, when
 // rasterize.cpp renders it too, rather than at line 191.
 void gxDsEngineA3dEarlyTex()
@@ -6553,7 +6599,8 @@ void gxDsEngineA3dEarlyTex()
 #ifdef DSA_GXTEX_MUTATE_RGB8
 	holes = false;
 #endif
-	gxFenceWait(s_fenceTok);   // the recording below may rewrite s_dl, which the GPU may still read
+	gxFenceWait(s_fenceTok);
+	gxDsA3dWaitPass();   // (one of the two is the later) the recording below may rewrite s_dl, which the GPU may still read
 	{ PR_WAIT(PRW_VIDLOCK); LWP_MutexLock(vidmutex); }
 	PR_GPU_BEGIN();
 	gxDsBSetup2DState();
@@ -6578,7 +6625,7 @@ void gxDsEngineA3dEarlyTex()
 	GX_PixModeSync();
 	if (holes) {
 		// The RGBA6 pass is cleared by a second copy once the format is back (as the readback's):
-		// an I4 copy into s_3dScratch, whose every user rewrites it after the compositor's entry wait.
+		// an I4 copy into s_3dScratch, whose every user rewrites it after gxDsA3dWaitPass.
 		GX_SetPixelFmt(rmode->aa ? GX_PF_RGB565_Z16 : GX_PF_RGB8_Z24, GX_ZC_LINEAR);   // main.cpp InitVideo's choice
 		const u32 cbClr = (u32)k3dW * k3dH / 2;
 		GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_I4, GX_FALSE);
@@ -6588,7 +6635,7 @@ void gxDsEngineA3dEarlyTex()
 		GX_PixModeSync();
 	}
 	PR_GPU_TAG(PRG_COPY3D);
-	s_fenceTok = g_gxFence3d = gxFenceIssue();
+	g_gxFence3d = gxFenceIssue();
 	GX_InvalidateTexAll();
 	GxRestorePresentState();
 	LWP_MutexUnlock(vidmutex);
@@ -6671,6 +6718,7 @@ bool gxDsEngineA3dReadback(bool *lazy)
 #endif
 
 	gxFenceWait(s_fenceTok);   // Task gpu-overlap: the pass below may re-record s_dl, which the GPU may still read
+	gxDsA3dWaitPass();
 	const bool feed = s_3dFeed && gxDsA3dFeedBegin();   // after the wait: s_3d's texels are rewritten below
 	// docs/3d-alpha-gx.md step 3: s_3d and the alpha texture from the EFB (gxDsA3dGpuTexBegin).
 	const bool gpuTex = feed && alphaRb && !(cover && (ci || cfrag[0])) && gxDsA3dGpuTexBegin(tAlpha);
@@ -6873,7 +6921,7 @@ bool gxDsEngineA3dReadback(bool *lazy)
 		GX_PixModeSync();
 		// Task gpu-overlap: was a GX_DrawDone "before the CPU reuses s_3dScratch"; the only CPU
 		// writers of s_3dScratch (gxDsA3dEnsureTex / EnsureAlphaTex) run in the compositor after
-		// its entry wait on s_fenceTok, so a fence is enough.
+		// a wait for g_gxFence3d, so a fence is enough.
 	}
 	PR_GPU_TAG(PRG_COPY3D);
 	s_fenceTok = g_gxFence3d = gxFenceIssue();
@@ -7051,8 +7099,10 @@ static bool gxDsBRenderFrameImpl()
 	if (g_gxDsCapAge < 255) ++g_gxDsCapAge;
 #endif
 	// Task gpu-overlap: last frame's draws of this engine may still be reading the textures the
-	// bakes below rewrite. Normally long done (a whole emulated frame ago), so this is free.
-	gxFenceWait(s_fenceTok);
+	// bakes below rewrite: each of those waits first (gxDsBWaitLast, gxDsA3dWaitPass). Waiting here
+	// cost Spirit Tracks' in-between frames 1.2 ms: they come up while the GPU is still busy with the
+	// 3D picture of the frame before, and mostly rewrite nothing.
+	s_lastTok = s_fenceTok;
 	// Whatever happens below, this frame's band trace is finished with here;
 	// the next frame re-arms it from its own scanline 0.
 	//
@@ -7283,8 +7333,7 @@ static bool gxDsBRenderFrameImpl()
 	if (any3dBand && gfx3d_skipHeld() &&
 	    (capArmed || !gxRenderModeIsFast() || !shown.valid || shown.seq != seqReused || shown.sig != sig3d ||
 	     shown.slot != (GXDS_SCREEN.offset ? 1 : 0))) {
-		gfx3d_skipRelease(SKIP3D_R_LAYOUT);
-		gxFenceWait(s_fenceTok);   // its early texture pass, which this frame takes as already done (gxDsA3dRenderGeomTex)
+		gfx3d_skipRelease(SKIP3D_R_LAYOUT);   // (with its early texture pass)
 	}
 #endif
 	// Task gxfast-engb-ph: OAM is only scanned when some band shows OBJ. GPU.cpp renders no
@@ -8168,6 +8217,9 @@ bool GXDS_API(RenderFrame)()
 void GXDS_API(RenderShutdown)()
 {
 	gxFenceWait(s_fenceTok);   // Task gpu-overlap: the GPU may still read what is freed below
+#if GXDS_CORE == 0
+	gxDsA3dWaitPass();
+#endif
 	for (int i = 0; i < 4; ++i) {
 		free(s_bgPlane[i].texData); s_bgPlane[i].texData = NULL; s_bgPlane[i].texDataCap = 0; s_bgPlane[i].valid = false;
 		free(s_bgPlaneFx[i].texData); s_bgPlaneFx[i].texData = NULL; s_bgPlaneFx[i].texDataCap = 0; s_bgPlaneFx[i].valid = false;

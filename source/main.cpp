@@ -992,6 +992,10 @@ void init(){
 
 	memset(TopScreen, 0, 256*192*sizeof(*TopScreen));
 	memset(BottomScreen, 0, 256*192*sizeof(*BottomScreen));
+	DCFlushRange(TopScreen, sizeof(TopScreen));   // (draw_thread may present them before the first Draw())
+	DCFlushRange(BottomScreen, sizeof(BottomScreen));
+	DCFlushRange(CursorData, sizeof(CursorData));
+	DCFlushRange(CursorShadowData, sizeof(CursorShadowData));
 	// cleared once, here, and never touched
 	// again outside the top-left [0,240)x[0,160) region gxGbaBlitNativeTop()
 	// overwrites each frame -- see GbaTopScreen's own comment above.

@@ -976,8 +976,9 @@ static GeRingPart s_ringQ[GE_LANE_REGIONS];
 static int s_ringN;
 static int s_ringW, s_ringLim, s_ringClaim;   // the list being built: next vertex, the first it may not write, lines claimed up to
 static inline void ge_dcbst(char *a){
-#if defined(__PPC__)
+#if defined(__PPC__) && !defined(GE_MUTATE_NODCBST)   // mutation: GX_RACE_CHECK must count it (lag)
 	__asm__ volatile("dcbst 0,%0" : : "r"(a) : "memory");
+	gxRaceCheckStore(a);
 #endif
 }
 static inline void ge_ringClaim(){
@@ -1074,6 +1075,9 @@ static void ge_ringFlush(){
 	if (s_ringW & 7) ge_ringStore(s_ringW);
 #if defined(__PPC__)
 	__asm__ volatile("sync" : : : "memory");
+#endif
+#ifdef GX_RACE_CHECK
+	for (int k = 0; k < s_lane->nr; ++k) gxRaceCheckStored(s_ring + s_lane->run[k].v0, s_lane->run[k].nv * sizeof(GeLaneVtx), 'v');
 #endif
 }
 static bool ge_laneAllocOne(GeLane &L, int i){

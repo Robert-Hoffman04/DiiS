@@ -2,6 +2,7 @@
 #ifdef GX_RACE_CHECK
 #include <gccore.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <ogc/machine/processor.h>   // _CPU_ISR_Disable/Restore
 #include "gx_race_check.h"
@@ -148,13 +149,63 @@ static void copied(const u8 *a, u32 len)
 	_CPU_ISR_Restore(level);
 }
 
+// What memory holds, for a cache that never writes a line back by itself (the Wii's 256 KB second level
+// comes close, Dolphin's emulated 32 KB one does not): the hash of each 32-byte line when it was last
+// flushed or stored. The GPU reading a line that has changed since, or was never pushed out, counts.
+// Lines an EFB copy wrote are the GPU's until the CPU's next flush.
+static const u32 kLines = 1u << 19;
+static struct Line { u32 addr, hash; } *s_line;
+static u32 s_lineN, s_lag, s_lagHits, s_lagLines, s_lagNever;
+static const u32 kGpuLine = 0;
+static Line *lineAt(u32 a, bool add)
+{
+	if (!s_line) {
+		if (!add || !(s_line = (Line *)calloc(kLines, sizeof(Line)))) return NULL;
+	}
+	u32 k = (a >> 5) * 0x9E3779B1u >> 13;
+	while (s_line[k].addr && s_line[k].addr != a) k = (k + 1) & (kLines - 1);
+	if (s_line[k].addr) return &s_line[k];
+	if (!add) return NULL;
+	if (s_lineN > kLines * 7 / 8) { ++s_full; return NULL; }
+	++s_lineN;
+	s_line[k].addr = a;
+	return &s_line[k];
+}
+static inline u32 lineHash(u32 a) { const u32 h = hashOf((const u8 *)a, 32); return h == kGpuLine ? 1 : h; }
+static void linesOut(const void *p, u32 len, bool gpu)
+{
+	if (!len) return;
+	for (u32 a = (u32)p & ~31u; a < (u32)p + len; a += 32) {
+		u32 level;
+		_CPU_ISR_Disable(level);
+		if (Line *l = lineAt(a, true)) l->hash = gpu ? kGpuLine : lineHash(a);
+		_CPU_ISR_Restore(level);
+	}
+}
+void gxRaceCheckStore(const void *line) { linesOut(line, 32, false); }
+static void stored(const void *p, u32 len, char kind, const void *site)
+{
+	u32 bad = 0, never = 0, first = 0;
+	for (u32 a = (u32)p & ~31u; a < (u32)p + len; a += 32) {
+		const Line *const l = lineAt(a, false);
+		++s_lagLines;
+		if (l && (l->hash == kGpuLine || l->hash == lineHash(a))) continue;
+		if (!l) ++never;
+		if (!bad++) first = a;
+	}
+	if (!bad) return;
+	++s_lag; s_lagNever += never == bad;
+	if (s_lagHits++ < 48) HIT("gxracehit lag %c %p len=%u lines=%u never=%u first=%08x site=%p", kind, p, (unsigned)len, (unsigned)bad, (unsigned)never, (unsigned)first, site);
+}
+void gxRaceCheckStored(const void *p, u32 len, char kind) { stored(p, len, kind, __builtin_return_address(0)); }
+
 static void load(const u8 *p, u32 len, char kind, const void *site)
 {
 	if (s_rec && s_dlN < kDlCap) { s_dl[s_dlN].p = p; s_dl[s_dlN].len = len; s_dl[s_dlN].kind = kind; s_dl[s_dlN].site = site; ++s_dlN; }
 	add(p, len, kind, site);
 }
 
-void gxRaceCheckRead(const void *p, u32 len) { load((const u8 *)p, len & ~3u, 'd', __builtin_return_address(0)); }
+void gxRaceCheckRead(const void *p, u32 len) { stored(p, len, 'v', __builtin_return_address(0)); load((const u8 *)p, len & ~3u, 'd', __builtin_return_address(0)); }
 
 void gxRaceCheckFence(u16 t)
 {
@@ -193,14 +244,19 @@ void gxRaceCheckWaited(u16 t)
 void __wrap_GX_LoadTexObj(GXTexObj *obj, u8 mapid)
 {
 	__real_GX_LoadTexObj(obj, mapid);
-	load((const u8 *)MEM_PHYSICAL_TO_K0(GX_GetTexObjData(obj)), texBytes(GX_GetTexObjWidth(obj), GX_GetTexObjHeight(obj), GX_GetTexObjFmt(obj)), 't', __builtin_return_address(0));
+	const u8 *const p = (const u8 *)MEM_PHYSICAL_TO_K0(GX_GetTexObjData(obj));
+	const u32 len = texBytes(GX_GetTexObjWidth(obj), GX_GetTexObjHeight(obj), GX_GetTexObjFmt(obj));
+	stored(p, len, 't', __builtin_return_address(0));
+	load(p, len, 't', __builtin_return_address(0));
 }
 
 void __wrap_GX_LoadTlut(GXTlutObj *obj, u32 name)
 {
 	__real_GX_LoadTlut(obj, name);
 	const u32 *v = (const u32 *)obj;   // GX_InitTlutObj: fmt, 0x64000000 | addr >> 5, entries (u16)
-	load((const u8 *)MEM_PHYSICAL_TO_K0((v[1] & 0x00FFFFFF) << 5), (v[2] >> 16) * 2, 'p', __builtin_return_address(0));
+	const u8 *const p = (const u8 *)MEM_PHYSICAL_TO_K0((v[1] & 0x00FFFFFF) << 5);
+	stored(p, (v[2] >> 16) * 2, 'p', __builtin_return_address(0));
+	load(p, (v[2] >> 16) * 2, 'p', __builtin_return_address(0));
 }
 
 void __wrap_GX_BeginDispList(void *list, u32 size)
@@ -232,7 +288,7 @@ void __wrap_GX_CallDispList(void *list, u32 n)
 void __wrap_GX_SetTexCopyDst(u16 w, u16 h, u32 fmt, u8 mipmap)
 {
 	__real_GX_SetTexCopyDst(w, h, fmt, mipmap);
-	s_copyBytes = texBytes(w, h, fmt);
+	s_copyBytes = texBytes(w, h, fmt >= (u32)GX_CTF_R8 && fmt <= (u32)GX_CTF_B8 ? (u32)GX_TF_I8 : fmt);   // (their low nibbles are other formats')
 }
 
 void __wrap_GX_CopyTex(void *dest, u8 clear)
@@ -241,6 +297,7 @@ void __wrap_GX_CopyTex(void *dest, u8 clear)
 	const u8 *a = (const u8 *)dest;
 	if (s_rec && s_dlN < kDlCap) { s_dl[s_dlN].p = a; s_dl[s_dlN].len = s_copyBytes; s_dl[s_dlN].kind = 'c'; ++s_dlN; }
 	copied(a, s_copyBytes);
+	linesOut(a, s_copyBytes, true);
 }
 
 // The write itself, named: a flush of a range still in use whose contents changed.
@@ -255,7 +312,9 @@ static void flushed(const u8 *p, u32 len, const char *file, int line, const void
 	}
 }
 #undef DCFlushRange
-void gxRaceCheckFlush(void *p, u32 len, const char *file, int line) { flushed((const u8 *)p, len, file, line, __builtin_return_address(0)); DCFlushRange(p, len); }
+#undef DCInvalidateRange
+void gxRaceCheckInval(void *p, u32 len) { DCInvalidateRange(p, len); linesOut(p, len, true); }
+void gxRaceCheckFlush(void *p, u32 len, const char *file, int line) { flushed((const u8 *)p, len, file, line, __builtin_return_address(0)); DCFlushRange(p, len); linesOut(p, len, false); }
 
 void __wrap_GX_InvalidateTexAll(void)
 {
@@ -269,9 +328,12 @@ void gxRaceCheckTick(void)
 {
 	for (int i = 0; i < s_msgN; ++i) harness_profile_emitf("%s", s_msg[i]);
 	s_msgN = 0;
+	// A game that rewrites nothing never waits (gxDsBWaitLast): before the tables fill up, what the GPU
+	// really is through with is checked and dropped.
+	if (s_n > kCap / 2 || s_cn > 128) { s_emu = LWP_GetSelf(); waited(GX_GetDrawSync(), false); }
 	static u32 s_tick;
 	if (++s_tick % 60) return;
-	harness_profile_emitf("gxrace loads=%u checked=%u open=%d full=%u race=%u write=%u stale=%u tmem=%u present=%u", (unsigned)s_loads, (unsigned)s_checked, s_n,
-	                      (unsigned)s_full, (unsigned)s_race, (unsigned)s_flush, (unsigned)s_stale, (unsigned)s_tmem, (unsigned)s_presentLoads);
+	harness_profile_emitf("gxrace loads=%u checked=%u open=%d full=%u race=%u write=%u stale=%u tmem=%u present=%u lag=%u never=%u lines=%u", (unsigned)s_loads, (unsigned)s_checked, s_n,
+	                      (unsigned)s_full, (unsigned)s_race, (unsigned)s_flush, (unsigned)s_stale, (unsigned)s_tmem, (unsigned)s_presentLoads, (unsigned)s_lag, (unsigned)s_lagNever, (unsigned)s_lagLines);
 }
 #endif

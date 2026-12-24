@@ -5,6 +5,7 @@
 #include <malloc.h>
 #include "../perf_zones.h"   // Task pzones: mbright / readback zones (no-op otherwise)
 #include "gx_fence.h"
+#include "gx_tlut.h"
 #include <ogc/lwp.h>
 #include <ogc/machine/processor.h>   // _CPU_ISR_Disable/Restore
 
@@ -159,6 +160,7 @@ static bool gxDsPresentMbInit()
 	for (int c = 0; c < 3; ++c) {
 		if (!s_mbChan[c]) s_mbChan[c] = (u8 *)memalign(32, kMbTexBytes);
 		if (!s_mbChan[c]) return false;
+		DCInvalidateRange(s_mbChan[c], kMbTexBytes);   // (an EFB copy target)
 		GX_InitTexObjCI(&s_mbTex[c], s_mbChan[c], kW, kH, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, kMbTlutName);
 		GX_InitTexObjFilterMode(&s_mbTex[c], GX_NEAR, GX_NEAR);
 	}
@@ -210,7 +212,7 @@ bool gxDsPresentMasterBright(const u8 *mode, const u8 *fac)
 	for (int y = 0; y < kH && tlutKey < 0; ++y)
 		if (mode[y] != 0 && fac[y] != 0) tlutKey = (mode[y] - 1) * 16 + fac[y] - 1;
 	if (tlutKey < 0) tlutKey = 0;
-	GX_LoadTlut(&s_mbTlut[tlutKey], kMbTlutName);
+	gxLoadTlut(&s_mbTlut[tlutKey], kMbTlutName);
 	for (int c = 0; c < 3; ++c) {
 		const u8 st = (u8)(GX_TEVSTAGE0 + c);
 		GX_SetTevOrder(st, GX_TEXCOORD0, (u32)(GX_TEXMAP0 + c), GX_COLORNULL);
@@ -230,7 +232,7 @@ bool gxDsPresentMasterBright(const u8 *mode, const u8 *fac)
 		int y1 = y0 + 1;
 		while (y1 < kH && ((mode[y1] != 0 && fac[y1] != 0) ? (mode[y1] - 1) * 16 + fac[y1] - 1 : -1) == key) ++y1;
 		if (key >= 0) {
-			if (key != tlutKey) { GX_LoadTlut(&s_mbTlut[key], kMbTlutName); tlutKey = key; }
+			if (key != tlutKey) { gxLoadTlut(&s_mbTlut[key], kMbTlutName); tlutKey = key; }
 			const f32 t0 = (f32)y0 / kH, t1 = (f32)y1 / kH;
 			GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 				GX_Position2f32(0, (f32)y0);         GX_TexCoord2f32(0, t0);
