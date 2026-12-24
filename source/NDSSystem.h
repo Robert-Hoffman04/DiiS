@@ -272,8 +272,7 @@ struct GameInfo
 	}
 
 	void resize(int size) {
-		if(romdata != NULL) delete[] romdata;
-		romdata = new char[SMALL_READ];
+		if(romdata == NULL) romdata = new char[SMALL_READ];	// once: a new one per ROM landed high in the last game's heap
 		romsize = size;
 	}
 	u32 crc;

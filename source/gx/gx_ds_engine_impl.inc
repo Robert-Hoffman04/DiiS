@@ -578,6 +578,7 @@ static void *s_3dAlphaTexData;
 static u32 s_3dAlphaTexDataCap;
 static GXTexObj s_3dAlphaTexObj;
 static bool s_3dAlphaValid;
+static u8 *s_3dRbAlpha;   // allocated only while gxDsEngineA3dReadback's RGBA8 readback (`rgba` there) is in use
 static u32 s_3dAlphaSeq;
 // docs/3d-alpha-gx.md step 3: on an alpha frame textured by the readback (gxDsA3dGpuTexCopy), the
 // alpha texture is the pass's own A8 EFB copy, sampled as CI8 through an IA8 TLUT that maps the
@@ -1039,45 +1040,6 @@ bool GXDS_API(RenderInit)()
 
 	s_initDone = true;
 	return true;
-}
-
-void GXDS_API(RenderShutdown)()
-{
-	if (!s_initDone)
-		return;
-	gxFenceWait(s_fenceTok);   // Task gpu-overlap: the GPU may still read what is freed below
-	for (int i = 0; i < 4; ++i) {
-		free(s_bgPlane[i].texData); s_bgPlane[i].texData = NULL; s_bgPlane[i].texDataCap = 0; s_bgPlane[i].valid = false;
-		free(s_bgPlaneFx[i].texData); s_bgPlaneFx[i].texData = NULL; s_bgPlaneFx[i].texDataCap = 0; s_bgPlaneFx[i].valid = false;
-		free(s_bgPlane[i].tlutData); s_bgPlane[i].tlutData = NULL;
-		free(s_bgPlaneFx[i].tlutData); s_bgPlaneFx[i].tlutData = NULL;
-	}
-	for (int i = 0; i < 128; ++i) {
-		free(s_objTex[i].texData); s_objTex[i].texData = NULL; s_objTex[i].texDataCap = 0; s_objTex[i].valid = false;
-		free(s_objTexFx[i].texData); s_objTexFx[i].texData = NULL; s_objTexFx[i].texDataCap = 0; s_objTexFx[i].valid = false;
-		free(s_objTex[i].tlutData); s_objTex[i].tlutData = NULL;
-		free(s_objTexFx[i].tlutData); s_objTexFx[i].tlutData = NULL;
-	}
-	free(s_bgBakeScratch); s_bgBakeScratch = NULL; s_bgBakeScratchCap = 0;
-	free(s_objBakeScratch); s_objBakeScratch = NULL;
-	free(s_backdropTexData); s_backdropTexData = NULL;
-	free(s_copyBackBufs[0]); free(s_copyBackBufs[1]); s_copyBackBufs[0] = s_copyBackBufs[1] = s_copyBackBuf = NULL;
-	free(s_copyBackLinear); s_copyBackLinear = NULL;
-#if GXDS_CORE == 0
-	gxDsCapResolveAll(kGxDsCapWhyOther);   // task ph-capgpu
-	for (int i = 0; i < kGxDsCapSlots; ++i) { free(g_gxDsCapSlot[i].buf); g_gxDsCapSlot[i].buf = NULL; }
-	free(s_3d.texData); s_3d.texData = NULL; s_3d.texDataCap = 0; s_3d.valid = false; s_3dPadBuf = NULL;
-	free(s_3dFx.texData); s_3dFx.texData = NULL; s_3dFx.texDataCap = 0; s_3dFx.valid = false;
-	free(s_3dLinear); s_3dLinear = NULL; free(s_3dScratch); s_3dScratch = NULL; s_3dScanValid = false; s_3dLinearLazy = false;
-	free(s_3dGx.texData); s_3dGx.texData = NULL; s_3dGx.valid = false; s_3dGxKey.valid = false;
-#ifndef DSA_GXTEX_DIRECTCOPY
-	free(s_3dGxBack.texData); s_3dGxBack.texData = NULL; s_3dGxBack.valid = false; s_3dGxPending = false;
-	free(s_3dEarlyBuf); s_3dEarlyBuf = NULL; s_3dEarly.valid = false; s_3dEarlyWant = false;
-#endif
-	free(s_3dGxFx.texData); s_3dGxFx.texData = NULL; s_3dGxFx.texDataCap = 0; s_3dGxFx.valid = false;
-#endif
-	s_bankMapCopyValid = false;
-	s_initDone = false;
 }
 
 // ---------------------------------------------------------------------
@@ -6691,7 +6653,6 @@ bool gxDsEngineA3dReadback(bool *lazy)
 	// (the pass writes 2 a' + 1, opaque polygons 63); in cover mode a6 == 0 is uncovered.
 	// tAlpha frames: a6 = 2 (a + 1) for 0 < a < 31 (see gxDs3dGeomFrameTransAlpha).
 	const bool alphaRb = gxDs3dGeomFrameNeedsAlpha();
-	static u8 *s_3dRbAlpha;   // allocated only while the RGBA8 readback (`rgba` below) is in use
 	const u32 cb32 = (u32)k3dW * k3dH * 4;
 	u8 cfrag[4];   // the uncovered pixels' fragment (fogged on the CPU when the CPU fogs it)
 	gxDs3dClearFrag(cfrag);
@@ -7005,7 +6966,9 @@ static bool gxDsBConstFrame(const u8 *lineV, u16 off)
 	gxDsZClearOnCopy();
 	GX_CopyTex(s_copyBackBuf, GX_TRUE);
 	GX_PixModeSync();
-	GX_InvalidateTexAll();
+#ifndef DSP_MUTATE_NOINV
+	GX_InvalidateTexAll();   // draw_thread presents this buffer next: no texel of its last content may be left in TMEM
+#endif
 	PR_GPU_TAG(GXDS_CORE == 0 ? PRG_2DA : PRG_2DB);
 	s_fenceTok = gxFenceIssue();
 	GxRestorePresentState();
@@ -7678,7 +7641,9 @@ static bool gxDsBRenderFrameImpl()
 	gxDsZClearOnCopy();
 	GX_CopyTex(s_copyBackBuf, GX_TRUE);
 	GX_PixModeSync();
-	GX_InvalidateTexAll();
+#ifndef DSP_MUTATE_NOINV
+	GX_InvalidateTexAll();   // draw_thread presents this buffer next: no texel of its last content may be left in TMEM
+#endif
 	PR_GPU_TAG(GXDS_CORE == 0 ? PRG_2DA : PRG_2DB);
 	s_fenceTok = gxFenceIssue();
 #if GXDS_CORE == 0
@@ -8196,4 +8161,51 @@ bool GXDS_API(RenderFrame)()
 #else
 	return gxDsBRenderFrameImpl();
 #endif
+}
+
+// ROM change: frees everything the frames above allocated (RenderInit() and the lazy allocations
+// make it again) and forgets what the textures held. The caller has drained the GPU (NDS_ReleaseGame).
+void GXDS_API(RenderShutdown)()
+{
+	gxFenceWait(s_fenceTok);   // Task gpu-overlap: the GPU may still read what is freed below
+	for (int i = 0; i < 4; ++i) {
+		free(s_bgPlane[i].texData); s_bgPlane[i].texData = NULL; s_bgPlane[i].texDataCap = 0; s_bgPlane[i].valid = false;
+		free(s_bgPlaneFx[i].texData); s_bgPlaneFx[i].texData = NULL; s_bgPlaneFx[i].texDataCap = 0; s_bgPlaneFx[i].valid = false;
+		free(s_bgPlane[i].tlutData); s_bgPlane[i].tlutData = NULL;
+		free(s_bgPlaneFx[i].tlutData); s_bgPlaneFx[i].tlutData = NULL;
+	}
+	for (int i = 0; i < 128; ++i) {
+		free(s_objTex[i].texData); s_objTex[i].texData = NULL; s_objTex[i].texDataCap = 0; s_objTex[i].valid = false;
+		free(s_objTexFx[i].texData); s_objTexFx[i].texData = NULL; s_objTexFx[i].texDataCap = 0; s_objTexFx[i].valid = false;
+		free(s_objTex[i].tlutData); s_objTex[i].tlutData = NULL;
+		free(s_objTexFx[i].tlutData); s_objTexFx[i].tlutData = NULL;
+	}
+	free(s_bgBakeScratch); s_bgBakeScratch = NULL; s_bgBakeScratchCap = 0;
+	free(s_objBakeScratch); s_objBakeScratch = NULL;
+	free(s_backdropTexData); s_backdropTexData = NULL;
+	free(s_copyBackBufs[0]); free(s_copyBackBufs[1]); s_copyBackBufs[0] = s_copyBackBufs[1] = s_copyBackBuf = NULL;
+	free(s_copyBackLinear); s_copyBackLinear = NULL;
+	free(s_blTex); s_blTex = NULL;
+	gxMaskTarget_Free(&s_owMask); s_owMaskInit = false; s_owRow0 = s_owRow1 = 0;
+	gxMaskTarget_Free(&s_buMask); s_buMaskInit = false;
+#if GXDS_CORE == 0
+	gxDsCapDropAll();   // (the VRAM they stand for belongs to the game that is gone)
+	for (int i = 0; i < kGxDsCapSlots; ++i) { free(g_gxDsCapSlot[i].buf); g_gxDsCapSlot[i].buf = NULL; }
+	free(s_3d.texData); s_3d.texData = NULL; s_3d.texDataCap = 0; s_3d.valid = false; s_3dPadBuf = NULL;
+	free(s_3dFx.texData); s_3dFx.texData = NULL; s_3dFx.texDataCap = 0; s_3dFx.valid = false;
+	free(s_3dLinear); s_3dLinear = NULL; free(s_3dScratch); s_3dScratch = NULL; s_3dScanValid = false; s_3dLinearLazy = false;
+	free(s_3dGx.texData); s_3dGx.texData = NULL; s_3dGx.valid = false; s_3dGxKey.valid = false;
+#ifndef DSA_GXTEX_DIRECTCOPY
+	free(s_3dGxBack.texData); s_3dGxBack.texData = NULL; s_3dGxBack.valid = false; s_3dGxPending = false;
+	free(s_3dEarlyBuf); s_3dEarlyBuf = NULL; s_3dEarly.valid = false; s_3dEarlyWant = false;
+#endif
+	free(s_3dGxFx.texData); s_3dGxFx.texData = NULL; s_3dGxFx.texDataCap = 0; s_3dGxFx.valid = false;
+	free(s_3dAlphaTexData); s_3dAlphaTexData = NULL; s_3dAlphaTexDataCap = 0; s_3dAlphaValid = false;
+	free(s_3dRbAlpha); s_3dRbAlpha = NULL;
+	gxMaskTarget_Free(&s_3dMask); s_3dMaskInit = false;
+	s_3dClearCi = NULL;   // gx_ds_3d_render.cpp's, freed with it
+	s_3dFxGpu.pending = false;
+#endif
+	s_bankMapCopyValid = false;
+	s_initDone = false;
 }

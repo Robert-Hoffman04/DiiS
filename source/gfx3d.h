@@ -129,6 +129,7 @@ inline u32 gfx3d_extendDepth_15_to_24(u32 depth)
 
 void gfx3d_init();
 void gfx3d_reset();
+void gfx3d_releaseGame();   // ROM change, before NDS_Reset()
 
 #define OSWRITE(x) os->fwrite((char*)&(x),sizeof((x)));
 #define OSREAD(x) is->fread((char*)&(x),sizeof((x)));

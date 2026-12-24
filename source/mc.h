@@ -78,6 +78,7 @@ public:
 
 	void reset();
 	void close_rom();
+	void release();		// ROM change: frees the save's memory (load_rom() follows)
 
 	bool save_state(EMUFILE* os);
 	bool load_state(EMUFILE* is);

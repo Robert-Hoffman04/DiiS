@@ -50,9 +50,13 @@
 #include "Disassembler.h"
 #include "readwrite.h"
 #include "GPU.h"
+#include "mem_track.h"
 #include "gx/gx_ds_engineb_render.h"
 #include "gx/gx_ds_enginea_render.h"
 #include "gx/gx_ds_present.h"
+#include "gx/gx_ds_3d_render.h"
+#include "gx/gx_fence.h"
+#include "texcache.h"
 #include "gx/gx_gba_render.h"
 #include "firmware.h"
 #include "path.h"
@@ -128,7 +132,7 @@ TSCalInfo TSCal;
 // test MMU_CART_ROM_window()).
 #define TEMP_ROM_SIZE	(0x800)		// first read after a jump
 #define TEMP_ROM_MAX	(0x10000)	// read-ahead cap for a sequential stream
-#define VMEM_SLOTS	16		// cached windows, TEMP_ROM_MAX each (allocated once)
+#define VMEM_SLOTS	16		// cached windows, TEMP_ROM_MAX each (a GBA ROM has none)
 #define VMEM_FILES	8		// ROM file handles (opened on demand)
 u8* vmem_buf = 0; // the current window: ROM bytes vmem_base..vmem_base+vmem_read
 u32 vmem_base = 0;
@@ -221,9 +225,8 @@ void Init_VMem()
 {
 	Free_VMem();
 
-	if (!vmem_slot[0].buf)
-		for (int i = 0; i < VMEM_SLOTS; i++)
-			vmem_slot[i].buf = (u8*)memalign(32, TEMP_ROM_MAX);
+	for (int i = 0; i < VMEM_SLOTS; i++)
+		vmem_slot[i].buf = (u8*)memalign(32, TEMP_ROM_MAX);
 	for (int i = 0; i < VMEM_SLOTS; i++)
 	{
 		vmem_slot[i].base = 0;
@@ -251,7 +254,11 @@ void Free_VMem()
 		vmem_file[i].used = 0;
 	}
 	for (int i = 0; i < VMEM_SLOTS; i++)
+	{
 		vmem_slot[i].read = 0;
+		free(vmem_slot[i].buf);
+		vmem_slot[i].buf = 0;
+	}
 	vmem_read = 0;	// MMU_CART_ROM_window() misses from here on
 };
 
@@ -589,21 +596,38 @@ static const u8 GBA_LOGO[156] = {
 	0xD6,0x25,0xE4,0x8B,0x38,0x0A,0xAC,0x72,0x21,0xD4,0xF8,0x07,
 };
 
-// Switching between a DS and a GBA ROM: free the other mode's GX renderer
-// buffers (each renderer rebuilds them lazily on its first frame). Nothing
-// released them before, so after nine DS games the Engine A/B planes, OBJ and
-// 3D-layer textures (~8 MB) still held the heap that the flat GBA ROM (16 MB
-// for Minish Cap) plus the GBA renderer (~6.4 MB, gxGbaRenderInit) need: the
-// load left ~0.5 MB and the GBA game hung on its next allocation. GBA -> DS
-// releases the GBA renderer the same way.
-static void NDS_ReleaseRenderers(bool toGBA)
+// ROM change: frees everything the last game made, so that the heap is back to what it was before the
+// first ROM and every game (a GBA ROM: up to 32 MB in one piece) finds the same memory. Each owner
+// makes its buffers again on demand. Kept: what exists from boot on (main RAM, the two regular 3D
+// lists, the CPU rasterizer, sound, XFBs) and the JIT's static arenas.
+static void NDS_ReleaseGame()
 {
-	if (toGBA) {
-		gxDsEngineARenderShutdown();
-		gxDsEngineBRenderShutdown();
-	} else {
-		gxGbaRenderShutdown();
+	extern mutex_t vidmutex;
+	const bool lock = vidmutex != LWP_MUTEX_NULL;
+	if (lock) {
+		LWP_MutexLock(vidmutex);
+		gxFenceWait(gxFenceIssue());   // the GPU is done with every buffer freed below
+		gxDsPresentRelease();
 	}
+	gxDsEngineARenderShutdown();
+	gxDsEngineBRenderShutdown();
+	gxDs3dRenderShutdown();
+	gxGbaRenderShutdown();
+	if (lock) LWP_MutexUnlock(vidmutex);
+	TexCache_Reset();
+	gfx3d_releaseGame();
+#ifdef DIIS_JIT
+	jitShutdown();
+	jitInit();
+#endif
+	MMU_new.backupDevice.release();
+	delete firmware;	// (NDS_Reset() makes the next one)
+	firmware = NULL;
+	// The new ROM's name was taken while the last game still filled the heap: copies further down.
+	path.path = std::string(path.path.c_str());
+	path.RomName = std::string(path.RomName.c_str());
+	MMU_new.backupDevice.filename = std::string(MMU_new.backupDevice.filename.c_str());
+	if (g_memReleasedHook) g_memReleasedHook();
 }
 
 // The flat GBA ROM buffer (up to 32 MB), as high in the heap as it can go. A DS game played later
@@ -707,7 +731,7 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 			// scheme exists for DS carts up to 512 MB+, not needed here.
 			if (MMU.CART_ROM != MMU.UNUSED_RAM)
 				NDS_FreeROM();
-			NDS_ReleaseRenderers(true);
+			NDS_ReleaseGame();
 
 			u32 gbaMask = size - 1;
 			gbaMask |= gbaMask >> 1;
@@ -748,11 +772,6 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 			// keeps NDS_getROMHeader() (called from NDS_Reset()/
 			// GameInfo::populate()) from returning NULL and aborting reset.
 			NDS_SetROM(gbaData, gbaMask);
-
-			// Unused for GBA (MMU_CART_ROM()'s file-paging is unreachable,
-			// per the comment above) but keeps NDS_FreeROM()'s unconditional
-			// Free_VMem() call safe without special-casing that function.
-			Init_VMem();
 
 			// gameInfo.isGBA/MMU.isGBA/the JIT profile swap -- see that
 			// function's own comments. This is the real-load call site its
@@ -810,20 +829,23 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 
 	gameInfo.resize(size);
 
-	// Make sure old ROM is freed first(at least this way we won't be eating
-	// up a ton of ram before the old ROM is freed)
+	// The old ROM and all the last game made are freed first. The file is closed over it: its buffers
+	// were taken from what the last game left and would sit in the middle of the memory it gives back.
+	reader->DeInit(file);
+	free(noext);
 	if(MMU.CART_ROM != MMU.UNUSED_RAM)
 		NDS_FreeROM();
-	NDS_ReleaseRenderers(false);
+	NDS_ReleaseGame();
 
 	//data = new u8[mask + 1];
 	data = new u8[SMALL_READ];
-	if (!data)
+	file = data ? reader->Init(filename) : NULL;
+	if (!file)
 	{
-		reader->DeInit(file);
-		free(noext);
+		delete[] data;
 		return -1;
 	}
+	if (type == ROM_DSGBA) reader->Seek(file, DSGBA_LOADER_SIZE, SEEK_SET);
 
 	ret = reader->Read(file, data, SMALL_READ);
 	reader->DeInit(file);
@@ -852,8 +874,6 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 	Init_VMem(); // Virtual ROM Memory
 
 	NDS_Reset();
-
-	free(noext);
 
 	memset(buf, 0, MAX_PATH);
 

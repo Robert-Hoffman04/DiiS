@@ -32,15 +32,6 @@
 #include "perf_run.h"
 #include <unistd.h>
 
-#define NEW_SOUND_SYSTEM
-
-
-#ifdef NEW_SOUND_SYSTEM
-#include <asndlib.h>
-#endif
-
-
-
 int SNDOGCInit(int buffersize);
 void SNDOGCDeInit();
 void SNDOGCUpdateAudio(s16 *buffer, u32 num_samples);
@@ -113,16 +104,8 @@ static void *audio_thread(void*)
 
 static void MixAudio()
 {
-
-#ifdef NEW_SOUND_SYSTEM
 	DCFlushRange(stereodata16[whichab], soundbufsize);
 	AUDIO_InitDMA((u32) stereodata16[whichab], soundbufsize);
-#else
-	AUDIO_StopDMA();
-	DCFlushRange(stereodata16[whichab], soundbufsize);
-	AUDIO_InitDMA((u32) stereodata16[whichab], soundbufsize);
-	AUDIO_StartDMA();
-#endif
 
 	LWP_ThreadSignal(audioqueue);
 }
@@ -133,16 +116,12 @@ int SNDOGCInit(int buffersize)
 {
 	whichab = 0;
 
-#ifdef NEW_SOUND_SYSTEM
-	ASND_Init();
-#else
+	// The mixed samples go straight to the audio interface's DMA; the DSP is not used (ASND, which
+	// used to be initialised here, only did these three calls for us and left its mixer task running
+	// on the DSP after the program had quit).
 	AUDIO_Init(NULL);
+	AUDIO_StopDMA();
 	AUDIO_SetDSPSampleRate(AI_SAMPLERATE_48KHZ);
-	AUDIO_SetStreamSampleRate(AI_SAMPLERATE_48KHZ);
-	AUDIO_SetStreamVolLeft(sndogcvolume);
-	AUDIO_SetStreamVolRight(sndogcvolume);
-#endif
-	
 
 	soundoffset = 0;
 	soundbufsize = buffersize;
@@ -162,14 +141,10 @@ int SNDOGCInit(int buffersize)
 	memset(stereodata16[1], 0, soundbufsize);
 	memset(tmpbuffer,       0, soundbufsize);
 
-
-#ifdef NEW_SOUND_SYSTEM
-
 	DCFlushRange(stereodata16[0], soundbufsize);
 	DCFlushRange(stereodata16[1], soundbufsize);
 	AUDIO_InitDMA((u32)stereodata16[whichab],soundbufsize);
 	AUDIO_StartDMA();
-#endif
 
 	if (audiomutex == LWP_MUTEX_NULL)
 		LWP_MutexInit(&audiomutex, false);
@@ -311,20 +286,8 @@ void SNDOGCSetVolume(int volume)
 {
 	volume < 0 ? volume = 0 : volume > 255 ? volume = 255 : 0;
 	
+	// (stored only: the audio interface has a volume for the disc stream, none for DMA samples)
 	sndogcvolume = volume;
-	
-#ifdef NEW_SOUND_SYSTEM
-
-	// TODO: The closest I found was: 
-	// ASND_ChangeVolumeVoice(s32 voice, s32 volume_l, s32 volume_r)
-
-	ASND_ChangeVolumeVoice(0, sndogcvolume, sndogcvolume);
-#else
-
-	AUDIO_SetStreamVolLeft(sndogcvolume);
-	AUDIO_SetStreamVolRight(sndogcvolume);
-
-#endif
 }
 
 //////////////////////////////////////////////////////////////////////////////

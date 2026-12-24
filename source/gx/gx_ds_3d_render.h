@@ -230,4 +230,7 @@ bool gxDsEngineA3dReadback(bool *lazy);
 // Does nothing otherwise (and outside GxFast, under vidmutex, or when the gate refuses).
 void gxDsEngineA3dEarlyTex();
 
+// ROM change: frees every buffer the pass made on demand (GPU drained by the caller).
+void gxDs3dRenderShutdown();
+
 #endif // GX_DS_3D_RENDER_H

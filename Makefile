@@ -83,11 +83,15 @@ ifneq (,$(findstring -DGX_RACE_CHECK,$(TESTDEFS)))
 LDFLAGS	    +=	-Wl,--wrap=GX_LoadTlut,--wrap=GX_LoadTexObj,--wrap=GX_CallDispList,--wrap=GX_BeginDispList,--wrap=GX_EndDispList
 LDFLAGS	    +=	-Wl,--wrap=GX_CopyTex,--wrap=GX_SetTexCopyDst,--wrap=GX_InvalidateTexAll,--wrap=GX_DrawDone
 endif
+# -DDIIS_MEMTRACK in TESTDEFS: source/mem_track.cpp records every live heap block and its callers.
+ifneq (,$(findstring -DDIIS_MEMTRACK,$(TESTDEFS)))
+LDFLAGS	    +=	-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=memalign,--wrap=free
+endif
 
 #---------------------------------------------------------------------------------
 # any extra libraries we wish to link with the project
 #---------------------------------------------------------------------------------
-LIBS        := -lz -lfat -lwiiuse -lbte -lasnd -logc -lm -lwiikeyboard
+LIBS        := -lz -lfat -lwiiuse -lbte -logc -lm -lwiikeyboard
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing

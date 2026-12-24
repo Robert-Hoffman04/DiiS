@@ -13,13 +13,18 @@
  * on timing. A changed hash is a write with no wait in front of it ("race").
  * "stale" counts a texture or TLUT loaded again with other contents and no
  * GX_InvalidateTexAll since its last load (TMEM keeps texels by address).
+ * "tmem" is the same for every load of the session, waited for or not, and for
+ * textures an EFB copy rewrote: it covers what draw_thread presents (the bound
+ * copy buffers, TopScreen / BottomScreen / GbaTopScreen; "present" counts those
+ * loads). -DDSP_MUTATE_NOINV (main.cpp Draw(), the engines' present copies)
+ * leaves the invalidates out and must make it count.
  * "write" names the DCFlushRange (in files that include gx_fence.h) that
  * pushed such a change out while the range was still in use.
  * Ranges an EFB copy writes are left out (the FIFO orders those), so a CPU
  * write into a copy's destination is not caught.
  * gxRaceCheckTick() emits a cumulative "gxrace" line every 60 frames; the
  * first hits give the range, its age in tokens and the LoadTexObj caller
- * (powerpc-eabi-addr2line -f -e diis.elf). Must read race=0 write=0 stale=0.
+ * (powerpc-eabi-addr2line -f -e diis.elf). Must read race=0 write=0 stale=0 tmem=0.
  * Build without -DDSLZ_FRAMECRC, whose readback waits for the GPU every frame.
  ***************************************************************************/
 #ifndef GX_RACE_CHECK_H
@@ -34,7 +39,9 @@ void gxRaceCheckFlush(void *p, u32 len, const char *file, int line);
 void gxRaceCheckTick(void);
 void gxRaceCheckFence(u16 t);    // gxFenceIssue: everything issued since the last token is covered by t
 void gxRaceCheckWaited(u16 t);   // gxFenceWait: everything up to t is done
+void gxRaceCheckPresent(const void *top, const void *bottom);   // Draw(): the textures draw_thread binds now
 #else
+static inline void gxRaceCheckPresent(const void *, const void *) {}
 static inline void gxRaceCheckTick(void) {}
 static inline void gxRaceCheckFence(u16) {}
 static inline void gxRaceCheckWaited(u16) {}

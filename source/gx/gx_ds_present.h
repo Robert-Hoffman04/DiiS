@@ -83,6 +83,9 @@ static inline void gxDsPresentResolveOffset(int offset) { gxDsPresentResolveSlot
 static inline void gxDsPresentResolveAll() { gxDsPresentResolveSlot(0); gxDsPresentResolveSlot(1); }
 // GPU_screen is being overwritten wholesale: forget the pending state (GBA's too).
 void gxDsPresentDropAll();
+// ROM change, under vidmutex with the GPU drained: the engines are about to free the bound copy buffers,
+// so draw_thread keeps its last XFB until the next Draw(). Frees the fade buffers.
+void gxDsPresentRelease();
 
 // Task mbright: apply MASTER_BRIGHT (per line: mode 0 none / 1 up / 2 down, factor 0..16)
 // to the 256x192 EFB corner in place, before the engine's RGB5A3 copy. Under vidmutex, copy

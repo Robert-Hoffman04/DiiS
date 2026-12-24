@@ -6108,3 +6108,24 @@ void gxDs3dApplyFogFast()
 	GX_SetNumIndStages(0);
 	GX_SetNumTexGens(1);
 }
+
+// ROM change (NDS_ReleaseGame, GPU drained): frees every buffer made on demand above and forgets
+// what they held.
+void gxDs3dRenderShutdown()
+{
+	const auto drop = [](auto &p) { free(p); p = nullptr; };
+	while (s_texCount) gxDs3dTexFree(s_texCount - 1);
+	s_texLastHit = 0; s_texPrepSeq = s_prepSeq = 0xFFFFFFFF; s_prepOk = false;
+	s_texUseList = NULL; s_texUseCount = -1; s_visKey.valid = false;
+	drop(s_toonLutBuf); s_toonLutValid = false;
+	drop(s_planVerts); s_planVertCap = s_planVertCount = 0; s_planPolyCount = 0;
+	drop(s_ciColor); drop(s_ciDep); drop(s_ciFog); drop(s_ciZData); drop(s_ciTexData);
+	s_ciKey.valid = s_ciFogKey.valid = s_ciFogOn = false; s_ciSeq = 0xFFFFFFFF;
+	drop(s_shBoxState); drop(s_shPolyBox); s_shBoxCap = 0;
+	drop(s_tagSaveBuf); drop(s_tagLoBuf); drop(s_tagHiBuf); drop(s_tagCarryBuf);
+	gxDs3dShadowKeepFree();
+	drop(s_shSBuf); drop(s_shCntBuf); drop(s_shIdBuf); drop(s_fogRBuf);
+	drop(s_dl); s_dlCap = s_dlSize = s_dlMiss = 0; s_dlWant = kDlMin; s_dlDirect = s_dlDirectKey = false;
+	drop(s_fogLutTexData); drop(s_fogALutTexData); s_fogLutValid = false;
+	drop(s_fogZTexData); drop(s_fogAMaskData);
+}

@@ -71,9 +71,42 @@ static u32 hashOf(const u8 *p, u32 len)
 	return h;
 }
 
+// What TMEM may hold: the last load of each texture / TLUT, whoever issued it (the present quads too).
+// ver: EFB copies made into the range so far (its content while it is the GPU's); else the CPU's hash.
+static struct Tmem { const u8 *p; u32 len, inv, ver, hash; const void *site; } s_t[512];
+static u32 s_tmem, s_tmemHits, s_presentLoads;
+static const u8 *s_present[2];
+static struct { const u8 *p; u32 len, ver; } s_cv[512];   // copy targets
+static u32 copyVer(const u8 *p, u32 len)
+{
+	u32 v = 0;
+	for (int i = 0; i < 512 && s_cv[i].p; ++i) if (s_cv[i].p < p + len && p < s_cv[i].p + s_cv[i].len) v += s_cv[i].ver;
+	return v;
+}
+static void tmemLoad(const u8 *p, u32 len, char kind, const void *site)
+{
+	u32 level;
+	const u32 ver = copyVer(p, len), h = ver ? 0 : hashOf(p, len);
+	_CPU_ISR_Disable(level);
+	Tmem *e = &s_t[0];
+	for (int i = 0; i < 512; ++i) {
+		if (s_t[i].p == p && s_t[i].len == len) { e = &s_t[i]; break; }
+		if (s_t[i].inv < e->inv) e = &s_t[i];   // the one loaded longest ago
+	}
+	if (e->p == p && e->len == len && e->inv == s_inv && (e->ver != ver || e->hash != h)) {
+		++s_tmem;
+		if (s_tmemHits++ < 16) HIT("gxracehit tmem %c %p len=%u %s site=%p,%p", kind, p, (unsigned)len, ver ? "copy" : "cpu", e->site, site);
+	}
+	e->p = p; e->len = len; e->inv = s_inv; e->ver = ver; e->hash = h; e->site = site;
+	if (p == s_present[0] || p == s_present[1]) ++s_presentLoads;
+	_CPU_ISR_Restore(level);
+}
+void gxRaceCheckPresent(const void *top, const void *bottom) { s_present[0] = (const u8 *)top; s_present[1] = (const u8 *)bottom; }
+
 static void add(const u8 *p, u32 len, char kind, const void *site)
 {
 	u32 level;
+	if (kind != 'd') tmemLoad(p, len, kind, site);
 	_CPU_ISR_Disable(level);
 	++s_loads;
 	bool have = false;
@@ -107,6 +140,9 @@ static void copied(const u8 *a, u32 len)
 	for (int i = 0; i < s_n; ++i)
 		if (s_r[i].p >= b || s_r[i].p + s_r[i].len <= a) s_r[w++] = s_r[i];
 	s_n = w;
+	w = 0;
+	while (w < 512 && s_cv[w].p && !(s_cv[w].p == a && s_cv[w].len == len)) ++w;
+	if (w < 512) { s_cv[w].p = a; s_cv[w].len = len; ++s_cv[w].ver; } else ++s_full;
 	if (s_cn < 256) { s_c[s_cn].p = a; s_c[s_cn].len = len; s_c[s_cn].tok = 0; ++s_cn; }
 	else ++s_full;
 	_CPU_ISR_Restore(level);
@@ -183,6 +219,7 @@ void __wrap_GX_CallDispList(void *list, u32 n)
 	if (list == s_dlBuf) {
 		for (int i = 0; i < s_dlN; ++i) {
 			if (s_dl[i].kind == 'c') copied(s_dl[i].p, s_dl[i].len);
+			else if (s_dl[i].kind == 'i') ++s_inv;
 			else add(s_dl[i].p, s_dl[i].len, s_dl[i].kind, s_dl[i].site);
 		}
 		DCInvalidateRange(list, n);   // the write-gather pipe wrote it, not the cache
@@ -218,7 +255,12 @@ static void flushed(const u8 *p, u32 len, const char *file, int line, const void
 #undef DCFlushRange
 void gxRaceCheckFlush(void *p, u32 len, const char *file, int line) { flushed((const u8 *)p, len, file, line, __builtin_return_address(0)); DCFlushRange(p, len); }
 
-void __wrap_GX_InvalidateTexAll(void) { __real_GX_InvalidateTexAll(); ++s_inv; }
+void __wrap_GX_InvalidateTexAll(void)
+{
+	__real_GX_InvalidateTexAll();
+	if (s_rec && s_dlN < kDlCap) s_dl[s_dlN++].kind = 'i';   // (and again when the list is called)
+	++s_inv;
+}
 void __wrap_GX_DrawDone(void) { __real_GX_DrawDone(); waited(0, true); }
 
 void gxRaceCheckTick(void)
@@ -227,7 +269,7 @@ void gxRaceCheckTick(void)
 	s_msgN = 0;
 	static u32 s_tick;
 	if (++s_tick % 60) return;
-	harness_profile_emitf("gxrace loads=%u checked=%u open=%d full=%u race=%u write=%u stale=%u", (unsigned)s_loads, (unsigned)s_checked, s_n,
-	                      (unsigned)s_full, (unsigned)s_race, (unsigned)s_flush, (unsigned)s_stale);
+	harness_profile_emitf("gxrace loads=%u checked=%u open=%d full=%u race=%u write=%u stale=%u tmem=%u present=%u", (unsigned)s_loads, (unsigned)s_checked, s_n,
+	                      (unsigned)s_full, (unsigned)s_race, (unsigned)s_flush, (unsigned)s_stale, (unsigned)s_tmem, (unsigned)s_presentLoads);
 }
 #endif

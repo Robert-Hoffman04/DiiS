@@ -28,7 +28,8 @@
 armcp15_t *armcp15_new(armcpu_t * c)
 {
 	int i;
-	armcp15_t *armcp15 = (armcp15_t*)malloc(sizeof(armcp15_t));
+	armcp15_t *armcp15 = (armcp15_t*)c->coproc[15];
+	if(!armcp15) armcp15 = (armcp15_t*)malloc(sizeof(armcp15_t));
 	if(!armcp15) return NULL;
 	
 	armcp15->cpu = c;

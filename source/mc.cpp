@@ -383,6 +383,13 @@ void BackupDevice::close_rom()
 	flush();
 }
 
+void BackupDevice::release()
+{
+	flushPending = lazyFlushPending = false;
+	std::vector<u8>().swap(data);
+	std::vector<u8>().swap(data_autodetect);
+}
+
 void BackupDevice::reset_command()
 {
 	//for a performance hack, save files are only flushed after each reset command

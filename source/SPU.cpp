@@ -189,6 +189,7 @@ int SPU_Init(int coreid, int buffersize)
 	//for(int i=0;i<256;i++)
 	//	cos_lut[i] = cos(i/256.0*M_PI);
 
+	delete SPU_core;	// (called twice at boot: NDS_Init() with the dummy core, then with the real one)
 	SPU_core = new SPU_struct((int)ceil(samples_per_hline));
 	SPU_Reset();
 

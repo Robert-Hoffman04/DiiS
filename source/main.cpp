@@ -87,6 +87,7 @@
 #ifdef DIIS_AUTO_PLAYLIST
 #include <sys/stat.h>
 #include <stdarg.h>
+#include "mem_track.h"
 #ifndef DIIS_AUTO_OUTDIR
 #define DIIS_AUTO_OUTDIR "sd:/autotest/out/"
 #endif
@@ -120,6 +121,24 @@ static void autoLogStatus(const char *fmt, ...) {
 	fputc('\n', f);
 	fclose(f);
 }
+
+// Heap after the entry (when 0) and once NDS_LoadROM() has released it (when 1): mem_track.h.
+static void autoLogMem(int when) {
+	u32 fr, big;
+	memFreeInfo(&fr, &big);
+	const char *tag = s_autoIdx < s_autoCount ? s_autoList[s_autoIdx].tag : "?";
+	autoLogStatus("MEM %s %s free=%u largest=%u", when ? "carried-into" : "end-of", tag, (unsigned)fr, (unsigned)big);
+#ifdef DIIS_MEMTRACK
+	char path[256];
+	snprintf(path, sizeof(path), "%smem.log", DIIS_AUTO_OUTDIR);
+	FILE *f = fopen(path, "a");
+	if (!f) return;
+	fprintf(f, "== %s %s free=%u largest=%u\n", when ? "carried-into" : "end-of", tag, (unsigned)fr, (unsigned)big);
+	memTrackDump(f, 1024);
+	fclose(f);
+#endif
+}
+static void autoReleasedHook() { autoLogMem(1); }
 
 static void autoMkdir(const char *p) {
 	char tmp[256];
@@ -767,6 +786,12 @@ int main(int argc, char **argv){
 	sdLogSetRom(rom_filename);   // per-game SD perf logs (sd_log_path.h)
 #ifdef DIIS_AUTO_PLAYLIST
 	autoPlaylistLoad();
+	g_memReleasedHook = autoReleasedHook;
+	{
+		char buf[128];
+		memMem1Info(buf, sizeof(buf));
+		autoLogStatus("MEM1 %s", buf);
+	}
 	if (s_autoCount == 0) {
 		printf("Auto-playlist empty.\n");
 		exit(0);
@@ -1123,8 +1148,14 @@ static void Draw(void) {
 	// Invalidate TMEM after CPU rewrites a present texture (GBA, or DS CPU-rendered/bailed screen):
 	// TMEM may still cache lines from a present that ran before the rewrite above. Skipped on
 	// GX-handled DS frames (both DsUseDirectTex[0] and [1] true), keeping 3D TMEM warm.
+	// (There, too, nothing stale can be sampled: the engine invalidates TMEM right behind the EFB
+	// copy that refills a present buffer, in the same vidmutex section.)
+#ifndef DSP_MUTATE_NOINV
 	if (gameInfo.isGBA || !DsUseDirectTex[0] || !DsUseDirectTex[1])
 		GX_InvalidateTexAll();
+#endif
+	gxRaceCheckPresent(GbaUseDirectTopTex ? GbaTopScreen : DsUseDirectTex[0] ? g_gxDsPresentBound[0] : TopScreen,
+	                   DsUseDirectTex[1] ? g_gxDsPresentBound[1] : BottomScreen);
 	} // PZ_DRAW_CONVERT
 
 	s_presentSeq = s_presentSeq + 1;   // a new frame for draw_thread (handshake above)
@@ -1544,6 +1575,7 @@ void Execute() {
 			autoLogStatus("QUIT %s frames=%u", e.tag, (unsigned)romFrame);
 			break;
 		}
+		autoLogMem(0);
 		if (g_memOpt) autoLogStatus("MEMOPT %s %u", e.tag, (unsigned)g_memOpt);
 		if (gxOldDraws()) autoLogStatus("DONE %s frames=%u gxold=%u", e.tag, (unsigned)romFrame, (unsigned)gxOldDraws());
 		else autoLogStatus("DONE %s frames=%u", e.tag, (unsigned)romFrame);

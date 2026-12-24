@@ -891,10 +891,10 @@ static inline void ge_lanePlace(GeLane &L, int i){
 	L.vtx = m ? (GeLaneVtx *)m : L.heapVtx;
 	L.run = m ? (GeLaneRun *)(m + vb) : L.heapRun;
 }
+static bool s_laneTried = false;   // (once per ROM: a failed allocation leaves the lane off)
 static void ge_laneAlloc(){
-	static bool s_tried = false;   // (once: a failed allocation leaves the lane off)
-	if (s_tried) return;
-	s_tried = true;
+	if (s_laneTried || gameInfo.isGBA) return;
+	s_laneTried = true;
 	for (int i = 0; i < 2; ++i)
 		if (!ge_laneAllocOne(s_lanes[i])) return;
 	s_laneOk = true;
@@ -3501,6 +3501,7 @@ struct Shown {
 static Shown s_skPrev, s_skHeld;
 static bool s_skPrevOk;       // s_skPrev is the list the last flush replaced, intact
 static bool s_skHold;         // a list is held
+static bool s_skTried, s_skOk;   // the third list: asked for / there (skipListsAlloc)
 static u32 s_skTick, s_skShownTick;   // VBlank ends seen; the one that published the shown list
 static int s_skBackoff;       // VBlank ends before holding is tried again
 static struct SkipLatch { u32 clearColor, clearDepth, fogColor, fogOffset; u16 toon[32]; u16 clrImageOfs; u8 alphaTestRef; u8 fogTable[32]; } s_skLatch;
@@ -3543,19 +3544,19 @@ static void skipLoad(const Shown &s){
 // The third list with its lane arenas and the two saved draw orders (~4 MB), the first time
 // skipping is on. Without the memory there is no skipping.
 static bool skipListsAlloc(){
-	static bool s_tried = false, s_ok = false;
-	if (s_tried) return s_ok;
-	s_tried = true;
+	if (s_skTried) return s_skOk;
+	s_skTried = true;
 	POLYLIST *pl = (POLYLIST *)memalign(32, sizeof(POLYLIST));
 	VERTLIST *vl = (VERTLIST *)memalign(32, sizeof(VERTLIST));
 	int *ix = (int *)malloc(2 * POLYLIST_SIZE * sizeof(int));
 	void *spare = malloc(SKIP3D_SPARE);   // (what the rest of the emulator must still find free)
-	s_ok = pl && vl && ix && spare;
+	bool s_ok = pl && vl && ix && spare;
 #ifdef GE_LANE
 	if (!s_laneOk) ge_laneAlloc();
 	if (s_ok && s_laneOk && !ge_laneAllocOne(s_lanes[2])) {
 		s_ok = false;
 		free(s_lanes[2].vtx); free(s_lanes[2].run); free(s_lanes[2].key);
+		s_lanes[2].heapVtx = NULL; s_lanes[2].heapRun = NULL; s_lanes[2].key = NULL;
 	}
 #endif
 	free(spare);
@@ -3563,7 +3564,35 @@ static bool skipListsAlloc(){
 	memset(pl, 0, sizeof(POLYLIST)); memset(vl, 0, sizeof(VERTLIST));
 	polylists[2] = pl; vertlists[2] = vl;
 	s_skPrev.idx = ix; s_skHeld.idx = ix + POLYLIST_SIZE;
-	return true;
+	return s_skOk = true;
+}
+
+// ROM change: frees the lane arenas, the third list and the sort keys (made again on demand), and
+// puts the two regular lists back in place. NDS_Reset() follows.
+void gfx3d_releaseGame(){
+#ifdef GE_LANE
+	for (int i = 0; i < GE_LISTS; ++i) {
+		GeLane &L = s_lanes[i];
+		ge_laneReset(L);
+		free(L.heapVtx); free(L.heapRun); free(L.key);
+		L.vtx = L.heapVtx = NULL; L.run = L.heapRun = NULL; L.key = NULL;
+		L.armed = false;
+	}
+	s_laneOk = s_laneTried = s_laneRun = false;
+#ifdef GE_LANEFRAG
+	for (int b = 0; b < GE_LANE_FBUFS; ++b) { free(s_laneFragBuf[b].buf); s_laneFragBuf[b].buf = NULL; s_laneFragBuf[b].tok = 0; }
+#endif
+#endif
+	skipReset();
+	listTwiddle = 0;
+	polylist = polylists[0]; vertlist = vertlists[0];
+	gfx3d.polylist = polylists[1]; gfx3d.vertlist = vertlists[1];
+	polylist->count = gfx3d.polylist->count = 0;
+	vertlist->count = gfx3d.vertlist->count = 0;
+	free(polylists[2]); free(vertlists[2]); free(s_skPrev.idx);
+	polylists[2] = NULL; vertlists[2] = NULL; s_skPrev.idx = s_skHeld.idx = NULL;
+	s_skTried = s_skOk = false;
+	free(s_ysortKeys); s_ysortKeys = NULL; s_ysortKeyCap = 0;
 }
 
 // Start of a flush: a list still held is dropped (and the new one will be drawn), else the shown one is saved.

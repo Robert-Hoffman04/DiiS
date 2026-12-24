@@ -250,6 +250,15 @@ bool gxDsPresentMasterBright(const u8 *mode, const u8 *fac)
 	return true;
 }
 
+void gxDsPresentRelease()
+{
+	gxDsPresentDropAll();
+	if (g_gxDsPresentBound[0] || g_gxDsPresentBound[1]) g_gxDsPresentHold = true;
+	g_gxDsPresentBound[0] = g_gxDsPresentBound[1] = NULL;
+	for (int c = 0; c < 3; ++c) { free(s_mbChan[c]); s_mbChan[c] = NULL; }
+	s_mbInit = false;
+}
+
 // The old engine readback (gxUnswizzle16bpp + gxDsBRgb5a3ToNds, MASTER_BRIGHT off) fused
 // into one pass over the 4x4 RGB5A3 tiles; same per-pixel result.
 void gxDsPresentResolveSlotImpl(int slot)

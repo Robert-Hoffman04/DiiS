@@ -134,6 +134,7 @@ void armcpu_init(armcpu_t *armcpu, u32 adr)
 	for(int i = 0; i < 16; ++i)
 	{
 		armcpu->R[i] = 0;
+		if(i == 15) continue;	// armcp15_new() below keeps the ARM9's memory (a reset mid-game would move it up the heap)
 		if(armcpu->coproc[i]) free(armcpu->coproc[i]);
 		armcpu->coproc[i] = NULL;
 	}
