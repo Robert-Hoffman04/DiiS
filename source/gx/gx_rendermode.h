@@ -81,6 +81,9 @@ enum {
 	kGxOldDepthEqual = 1,   // depth-equal polygons without their lane base (gxDs3dDeqMatch)
 	kGxOldFogQuad = 2,      // fog quads exactly on the far plane (gxDs3dFogQuadZ)
 	kGxOldFogMask = 4,      // translucent polygons without POLYGON_ATTR bit 15 fogged (gxDs3dFogRedrawMask)
+	kGxOldLane = 8,         // lane vertices sent by the CPU instead of fetched by GX (gxDs3dLaneDraw)
+	kGxOldShadowFull = 16,  // the shadows' integer passes over the whole screen (gxDs3dShadowRects)
+	kGxOldFogPolys = 32,    // the fog mask from the polygons even when all are unfogged (gxDs3dFogRedrawMask)
 };
 u32 gxOldDraws();
 void gxSetOldDraws(u32 mask);

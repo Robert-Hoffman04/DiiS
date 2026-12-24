@@ -58,7 +58,8 @@ extern u32 g_moLanePf;    // bytes gxDs3dLaneDraw touches ahead of a vertex; 0: 
 void moBoot();
 enum { MO_DS_MAIN = 0, MO_DS_ITCM = 0x400000, MO_DS_BIOS = 0x408000, MO_DS_DTCM = 0x410000, MO_DS_BYTES = 0x414000 };
 u8 *moDsMem();                    // 64 KB aligned (as MO_DS_ITCM and MO_DS_DTCM in it), NULL: none, MMU_Alloc() uses the heap
-u8 *moMem1(int slot, u32 bytes);  // the lane's memory for list 0 / 1, NULL without it
+enum { MO_LANE_BYTES = 688 * 1024 };
+u8 *moLaneMem();                  // the lane's MO_LANE_BYTES (gfx3d.cpp: the vertex ring and the runs of lists 0 / 1), NULL without them
 u8 *moMem2(u32 bytes);            // MEM2 that is kept for good, whether or not malloc still has MEM1
 // Where it all ended up. False: something that must be in MEM1 is not (or the lane's memory did not fit).
 bool moBootInfo(char *buf, int len);

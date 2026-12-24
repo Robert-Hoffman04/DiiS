@@ -1262,6 +1262,7 @@ static void writechunks(EMUFILE* os) {
 #endif
 	gfx3d_skipRelease(SKIP3D_R_STATE);   // the state is the one a run without skipping saves
 	gfx3d_ensureRendered();   // SF_GFX3D carries gfx3d_convertedScreen (G3CX); resolve a deferred raster
+	gfx3d_presavestate();
 	WC(savestate_WriteChunk(os,90,SF_GFX3D));
 	WC(savestate_WriteChunk(os,91,gfx3d_savestate));
 	WC(savestate_WriteChunk(os,110,SF_WIFI));

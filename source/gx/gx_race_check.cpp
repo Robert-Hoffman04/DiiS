@@ -154,6 +154,8 @@ static void load(const u8 *p, u32 len, char kind, const void *site)
 	add(p, len, kind, site);
 }
 
+void gxRaceCheckRead(const void *p, u32 len) { load((const u8 *)p, len & ~3u, 'd', __builtin_return_address(0)); }
+
 void gxRaceCheckFence(u16 t)
 {
 	for (int i = 0; i < s_n; ++i) if (!s_r[i].tok) s_r[i].tok = t;

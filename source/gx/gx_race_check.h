@@ -39,8 +39,10 @@ void gxRaceCheckFlush(void *p, u32 len, const char *file, int line);
 void gxRaceCheckTick(void);
 void gxRaceCheckFence(u16 t);    // gxFenceIssue: everything issued since the last token is covered by t
 void gxRaceCheckWaited(u16 t);   // gxFenceWait: everything up to t is done
+void gxRaceCheckRead(const void *p, u32 len);   // GX reads p[0 .. len) as vertex arrays (gxDs3dLaneDraw)
 void gxRaceCheckPresent(const void *top, const void *bottom);   // Draw(): the textures draw_thread binds now
 #else
+static inline void gxRaceCheckRead(const void *, u32) {}
 static inline void gxRaceCheckPresent(const void *, const void *) {}
 static inline void gxRaceCheckTick(void) {}
 static inline void gxRaceCheckFence(u16) {}

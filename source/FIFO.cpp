@@ -241,6 +241,14 @@ void GFX_FIFOhandleEvents()
 	GXF_FIFO_handleEvents();
 }
 
+void GFX_FIFOpushedOne()
+{
+	RTD(rtdGxPushed(1); rtdGxLevel();)
+	// (GXF_FIFO_handleEvents() after a push: the FIFO isn't empty)
+	if (gxFIFO.size <= 127 && (MMU_new.gxfifoDmaMask || MMU_new.gxstat.gxfifo_irq == 1)) GXF_FIFO_handleEvents();
+	NDS_GXFIFOPushed(1);
+}
+
 void GFX_FIFOsend(u8 cmd, u32 param)
 {
 	//INFO("gxFIFO: send 0x%02X = 0x%08X (size %03i/0x%02X) gxstat 0x%08X\n", cmd, param, gxFIFO.size, gxFIFO.size, gxstat);

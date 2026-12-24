@@ -16,7 +16,6 @@ u32 g_memOpt = 0;
 u32 g_moLanePf = 0;
 
 static const u32 kMem1End = 0x81800000u;
-static const u32 kSlotBytes = 344 * 1024;   // 12288 lane vertices (20 B) + 2048 runs (52 B)
 static const u32 kXfbBytes = 2 * XFB_W * 480 * 2;
 static u8 *s_ds, *s_lane;
 static s32 s_spare;   // MEM1 left behind the block and the XFBs at boot
@@ -32,7 +31,7 @@ void moBoot()
 	const u32 base = ((u32)sbrk(0) + 8 + 0xFFFF) & ~0xFFFFu;
 	u32 lane = 0;
 #ifdef MO_MEM1_RESERVE
-	if (base + MO_DS_BYTES + 2 * kSlotBytes + kXfbBytes + kSlack <= kMem1End) lane = 2 * kSlotBytes;
+	if (base + MO_DS_BYTES + MO_LANE_BYTES + kXfbBytes + kSlack <= kMem1End) lane = MO_LANE_BYTES;
 #endif
 	s_spare = (s32)(kMem1End - kSlack - kXfbBytes - lane - MO_DS_BYTES - base);
 	u8 *const p = (u8 *)memalign(0x10000, MO_DS_BYTES + lane);
@@ -50,10 +49,7 @@ void moBoot()
 
 u8 *moDsMem() { return s_ds; }
 
-u8 *moMem1(int slot, u32 bytes)
-{
-	return s_lane && slot < 2 && bytes <= kSlotBytes ? s_lane + slot * kSlotBytes : NULL;
-}
+u8 *moLaneMem() { return s_lane; }
 
 u8 *moMem2(u32 bytes)
 {

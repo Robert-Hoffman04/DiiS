@@ -48,6 +48,37 @@ extern u32 g_gePs[8];   // gfx3d.cpp: cmds, vertices, normals, normal computes, 
 #define GXDS3D_PSN(k, n) do {} while (0)
 #endif
 
+// Per pass of the frame (measurement only, "g3pass" lines every 50 recorded passes): GX primitives
+// begun, triangles, vertices, FIFO bytes and CPU time. GXDS3D_PASS(k) covers the enclosing block.
+#ifdef DSA_GXGEOM_PASSSTATS
+#include <ogc/lwp_watchdog.h>
+enum { kPpOther, kPpLane, kPpOpaque, kPpIdPoly, kPpIdLane, kPpFogPoly, kPpFogLane, kPpPrefill, kPpTag, kPpShCount, kPpShDraw,
+       kPpTrans, kPpQuads, kPpFogPost, kPpCount };
+static const char *const kPpNames[kPpCount] = { "other", "lane", "opaque", "idpoly", "idlane", "fogpoly", "foglane", "prefill",
+       "tag", "shcount", "shdraw", "trans", "quads", "fogpost" };
+struct GxPpStat { u32 prim, tri, vtx; u64 bytes, ticks; };
+static GxPpStat s_pp[kPpCount];
+static int s_ppCur = kPpOther;
+static u32 s_ppW, s_ppRec;
+static u32 s_ppSh[3];   // shadow groups, pixels of their rectangle, of the opaque-ID texture's (gxDs3dShadowRects)
+static u64 s_ppT;
+static void gxPpSwitch(int k)
+{
+	const u32 w = *(vu32 *)0xCC003014 & 0x1FFFFFFF, d = w - s_ppW;   // (the FIFO's or the display list's write pointer)
+	const u64 t = gettime();
+	s_pp[s_ppCur].bytes += d < 0x100000 ? d : 0;
+	s_pp[s_ppCur].ticks += t - s_ppT;
+	s_ppW = w; s_ppT = t; s_ppCur = k;
+}
+static void gxPpPrim(u32 tris, u32 v) { GxPpStat &q = s_pp[s_ppCur]; ++q.prim; q.tri += tris; q.vtx += v; }
+struct GxPpScope { int prev; GxPpScope(int k) : prev(s_ppCur) { gxPpSwitch(k); } ~GxPpScope() { gxPpSwitch(prev); } };
+#define GXDS3D_PASS(k) GxPpScope ppScope(k)
+#define GXDS3D_PRIM(t, v) gxPpPrim((u32)(t), (u32)(v))
+#else
+#define GXDS3D_PASS(k) do {} while (0)
+#define GXDS3D_PRIM(t, v) do {} while (0)
+#endif
+
 extern MMU_struct MMU;
 extern GXRModeObj *rmode;   // main.cpp (EFB pixel format choice: the polygon-ID tag pass needs RGB8)
 
@@ -1105,6 +1136,7 @@ static int s_transMode = kTransPlain;
 static bool s_transPrefill = false;
 // Task gxfast-fog: the frame is fogged (GxFast pass) / has opaque polygons with fog off.
 static bool s_gateFog = false, s_gateFogRedraw = false;
+static bool s_gateFogOpq = false;   // some opaque polygon has fog on
 // Task fog-edge (gxDs3dFrameGate's fog block): the fog pass runs / blends colour (not
 // alpha-only) / writes per-pixel alpha (fog alpha != 31), and which pixels it fogs:
 // kFogMaskGeom those the geometry wrote (GX_GREATER against the clear depth), kFogMaskAll
@@ -2359,6 +2391,9 @@ static int gxDs3dLaneGate(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, boo
 	const POLYMTX *const mtx = gfx3d.polylist->mtx;
 	const u16 *const mkey = gfx3d.polylist->mtxKey;
 	const GeLaneKey *const lk = gfx3d_laneKeys(gfx3d.polylist);
+#ifndef DSA_GXGEOM_MUTATE_LANEKEY
+	const GeLaneKey *prev = NULL;
+#endif
 	int lastSlot = -1;
 	u32 lastEpoch = 0xFFFFFFFF;   // the projection epoch lastKey was built from
 #ifdef DSA_GXGEOM_VISCHECK
@@ -2383,12 +2418,24 @@ static int gxDs3dLaneGate(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, boo
 		}
 #endif
 		if (!((r.polyAttr >> 6) & 3)) continue;   // draws nothing (no polygon yet: bits clear)
+		// (an object's strips: the texture and the matrices were checked with the last run)
+		if (prev && r.texParam == prev->texParam && r.texPalette == prev->texPalette && r.slotLo == prev->slotHi && r.slotHi == r.slotLo) {
+			if (r.polyAttr != prev->polyAttr) {
+				ids |= 1ull << ((r.polyAttr >> 24) & 0x3F);
+				if (r.polyAttr & 0x8000) s_gateFogOpq = true;
+				else if (s_gateFogPass) s_gateFogRedraw = true;
+			}
+			prev = &r;
+			continue;
+		}
+		prev = &r;
 #else
 		const GeLaneRun &r = lr[k];
 		if (!r.npolys || !((r.polyAttr >> 6) & 3)) continue;   // draws nothing
 #endif
 		ids |= 1ull << ((r.polyAttr >> 24) & 0x3F);
-		if (s_gateFogPass && !(r.polyAttr & 0x8000)) s_gateFogRedraw = true;
+		if (r.polyAttr & 0x8000) s_gateFogOpq = true;
+		else if (s_gateFogPass) s_gateFogRedraw = true;
 		POLY p;
 		memset(&p, 0, sizeof(p));
 		p.polyAttr = r.polyAttr; p.texParam = r.texParam; p.texPalette = r.texPalette;   // (lane runs: viewport 0xBFFF0000, not read here)
@@ -2587,6 +2634,7 @@ static int gxDs3dFrameGate(bool requireTex)
 	s_transMode = kTransPlain;
 	s_transPrefill = false;
 	s_gateFogRedraw = false;
+	s_gateFogOpq = false;
 	s_gateToon = false;
 	s_shGroupCount = 0;
 	s_shIdAt = -1;
@@ -2615,6 +2663,7 @@ static int gxDs3dFrameGate(bool requireTex)
 			++nOpq;
 			if (id < 32) opIds0 |= 1u << id; else opIds1 |= 1u << (id - 32);
 			opShadow |= gxDs3dPolyMode(p) == 3;
+			if (p.polyAttr & 0x8000) s_gateFogOpq = true;
 		}
 		// Shadow volumes (see the shadow section): GxFast, RGB8 EFB. Task shadow-cases: opaque-list
 		// ones too, except a drawing one without POLYGON_ATTR bit 15 in a frame whose fog
@@ -3243,14 +3292,29 @@ struct GxDs3dTexState {
 	bool textured;
 	bool toonLut;   // GxFast toon LUT coordinate (GX_VA_TEX1) in the vertex format
 	bool decal;     // stage 0 is the decal lerp (gxDs3dDecalTex), not GX_MODULATE
-	bool lane;      // Task ge-lane: the lane format (GX_VTXFMT2, per-vertex matrix index; gxDs3dLaneDraw)
+	u8 lane;        // Task ge-lane: the lane format (GX_VTXFMT2, per-vertex matrix index; gxDs3dLaneDraw), its attributes GX_DIRECT or GX_INDEX16; 0: not
+	bool whiteTex;  // bind the all-opaque stand-in texture, once (gxDs3dLaneDraw)
 	bool noClr;     // Task mkds-shcull: no GX_VA_CLR0 (the lane's tag passes, gxDs3dLaneDraw)
 	u32 texParam, texPal, amode;
 	const void *tlutData;
 	u16 mtxW, mtxH;   // Task rec-prep-opt: the texture size GX_TEXMTX0's scale was loaded for (0: none)
 };
 
-static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, bool first, bool toonLut = false, bool lane = false,
+// A 4x4 texture of opaque white, whatever the coordinate.
+static GXTexObj *gxDs3dWhiteTex()
+{
+	static u8 px[32] __attribute__((aligned(32)));
+	static GXTexObj obj;
+	if (!px[0]) {
+		memset(px, 0xFF, sizeof(px));   // (IA4)
+		DCFlushRange(px, sizeof(px));
+		GX_InitTexObj(&obj, px, 4, 4, GX_TF_IA4, GX_CLAMP, GX_CLAMP, GX_FALSE);
+		GX_InitTexObjFilterMode(&obj, GX_NEAR, GX_NEAR);
+	}
+	return &obj;
+}
+
+static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, bool first, bool toonLut = false, u8 lane = 0,
                            bool noClr = false)
 {
 	const bool textured = gxDs3dTexFormat(p) != 0;
@@ -3260,10 +3324,11 @@ static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, boo
 		GXDS3D_PS(kPsDesc);
 		GX_ClearVtxDesc();
 		if (lane) GX_SetVtxDesc(GX_VA_PTNMTXIDX, GX_DIRECT);
-		GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
+		const u8 how = lane ? lane : GX_DIRECT;
+		GX_SetVtxDesc(GX_VA_POS, how);
 		if (textured && accurate) GX_SetVtxDesc(GX_VA_NRM, GX_DIRECT);
-		if (!noClr) GX_SetVtxDesc(GX_VA_CLR0, GX_DIRECT);
-		if (textured && !accurate) GX_SetVtxDesc(GX_VA_TEX0, GX_DIRECT);
+		if (!noClr) GX_SetVtxDesc(GX_VA_CLR0, how);
+		if (textured && !accurate) GX_SetVtxDesc(GX_VA_TEX0, how);
 		if (toonLut) GX_SetVtxDesc(GX_VA_TEX1, GX_DIRECT);
 		if (textured) {
 			GX_SetNumTexGens(1);
@@ -3290,6 +3355,12 @@ static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, boo
 		st.lane = lane;
 		st.noClr = noClr;
 		st.texParam = 0xFFFFFFFF;
+	}
+	if (st.whiteTex) {
+		st.whiteTex = false;
+		GX_LoadTexObj(gxDs3dWhiteTex(), GX_TEXMAP0);
+		st.texParam = 0xFFFFFFFF;
+		return;
 	}
 	const u32 amode = gxDs3dTexAMode(p);
 	if (!textured || (p.texParam == st.texParam && p.texPalette == st.texPal && amode == st.amode)) return;
@@ -3420,9 +3491,14 @@ static void gxDs3dWSetup()
 		if (gfx3d_laneRuns(gfx3d.polylist, &lr, &lv)) {
 			// (hi: infinite without a far plane; no perspective lane run: the stored polygons' range)
 			float lo = s_lnNear > 0.0f ? s_lnNear : INFINITY, hi = s_lnNear > 0.0f ? s_lnFar : 0.0f;
-			const int polycount = gfx3d.polylist->count;
-			for (int i = 0; i < polycount; ++i) {
-				POLY &p = gfx3d.polylist->list[i];
+			// Polygons the near / far planes leave whole can't widen a range that already holds all
+			// their vertices (a side plane's cut only makes new ones between two of them), so when
+			// it does, only the others are looked at (ge_storedW).
+			const POLYLIST &pl = *gfx3d.polylist;
+			const bool few = pl.wCutN <= WCUT_MAX && (pl.wMax == 0.0f || (pl.wMin > lo * (1.0f + 1e-5f) && pl.wMax < hi * (1.0f - 1e-5f)));
+			const int polycount = few ? pl.wCutN : pl.count;
+			for (int k = 0; k < polycount; ++k) {
+				POLY &p = gfx3d.polylist->list[few ? pl.wCut[k] : k];
 				const float *P = p.projMatrix;   // (an orthographic one's depth is clamped: gxDs3dFastXformBuild)
 				if (P[3] == 0.0f && P[7] == 0.0f && P[11] == 0.0f) continue;
 				// (its drawn vertices: the clipper's when one is outside, as the outcodes tell)
@@ -4006,7 +4082,22 @@ struct GxDs3dFastCtx {
 	const u8 *vis;         // Task 3d-percost: s_polyVis when valid for this list, else NULL
 	const float *lastMvP, *lastProjP;   // Task 3d-percost: the POLYMTX entries lastMv/lastProj hold
 	u32 projKey[7];        // Task rec-prep-opt: the projection last loaded here (valid while haveLast)
+	u32 kVal[4];           // GX_KCOLOR0-3 as last set here (kOk: bit set = still that)
+	u8 kOk;
+	int bFrom, bTo, bStep; // gxDs3dFastPoly may go on with the polygons at these indexlist positions (gxDs3dBatch); bFrom == bTo: none
+	int bTook;             // how many of them it took
+	s8 tagMtx;             // GX_TEXMTX1 is gxDs3dTagTexMtx's for the loaded matrices, 0 / 1 = clipped; -1: not
 };
+
+static inline void gxDs3dKColor(GxDs3dFastCtx &c, int k, u8 r, u8 g, u8 b, u8 a)
+{
+	const u32 v = ((u32)r << 24) | ((u32)g << 16) | ((u32)b << 8) | a;
+	if (((c.kOk >> k) & 1) && c.kVal[k] == v) return;
+	c.kOk |= 1 << k;
+	c.kVal[k] = v;
+	const GXColor col = { r, g, b, a };
+	GX_SetTevKColor((u8)(GX_KCOLOR0 + k), col);
+}
 
 static void *s_tagSaveBuf = nullptr, *s_tagLoBuf = nullptr, *s_tagHiBuf = nullptr;
 static GXTexObj s_tagSaveTex, s_tagLoTex, s_tagHiTex;
@@ -4227,8 +4318,10 @@ static void gxDs3dTagTev(int mode, bool textured, bool two, bool carry = false)
 // TEXMTX1: the position a polygon submits -> (s*q, t*q, q) with s, t its screen pixel centre
 // in the 256x192 tag texture (gxDs3dScreenXY's mapping, which GX's viewport, offset by
 // kGxDs3dFastSampleOffset, puts within 1/16 px of the pixel centre).
-static void gxDs3dTagTexMtx(const GxDs3dFastCtx &c, bool clipped)
+static void gxDs3dTagTexMtx(GxDs3dFastCtx &c, bool clipped)
 {
+	if (c.tagMtx == (s8)clipped) return;   // (gxDs3dFastPoly: neither the viewport nor the matrices changed since)
+	c.tagMtx = clipped;
 	float C[3][4];
 	memset(C, 0, sizeof(C));
 	if (clipped) {
@@ -4333,7 +4426,7 @@ static void gxDs3dDeqMatch()
 				const int e = q >> 2;
 				if (s_deq[e].how || s_deq[e].n != nv) continue;
 				const POLY &p = *s_deq[e].p;
-				if (((p.polyAttr & ~r.polyAttr) >> 6 & 3) || p.viewport != r.viewport) continue;
+				if (((p.polyAttr & ~r.polyAttr) >> 6 & 3) || p.viewport != 0xBFFF0000u) continue;
 				bool same = true;
 				for (int j = 0; j < nv && same; ++j) {
 					const GeLaneVtx &b = v[vi[j]];
@@ -4389,6 +4482,50 @@ static float gxDs3dDeqBias(const POLY &p, bool wbuf)
 // Phantom Hourglass draws 1-4 A5I3 depth-equal quads per frame in its ship scenes; on the
 // CPU none of their fragments passes (all lie behind the buffer).
 // tag: 0 plain draw; > 0 test this tag (the run's real draw); < 0 write tag -tag (pass 2).
+//
+// Polygons behind p in the caller's walk (GxDs3dFastCtx::bFrom ..) that p's whole GX state is right for:
+// same attributes, texture, viewport and matrices, unclipped and with the gate's or the plan's
+// verdict known. They go into p's primitive, in their order; ones that draw nothing are passed over.
+// Returns how many to draw (out[], at most cap) and sets c.bTook to the positions done with. Only for a
+// polygon drawn in one pass from its own vertices.
+static int gxDs3dBatch(GxDs3dFastCtx &c, const POLY &p, bool trans, const POLY **out, int cap)
+{
+	if (!c.vis || (s_shRec && !c.shIdPass)) return 0;   // (s_shRec: every polygon records its box)
+	const POLY *const list = gfx3d.polylist->list;
+	int cnt = 0, n = c.bFrom;
+	for (; n != c.bTo && cnt < cap; n += c.bStep) {
+		const int i = gfx3d.indexlist[n];
+		const POLY &q = list[i];
+		if (q.polyAttr != p.polyAttr || q.mvMatrix != p.mvMatrix || q.projMatrix != p.projMatrix || q.texParam != p.texParam ||
+		    q.texPalette != p.texPalette || q.type != p.type || q.viewport != p.viewport) break;
+		if (c.shIdPass) {
+			const int st = s_shRec ? s_shBoxState[i] : kShBoxUnknown;
+			if (st == kShBoxNone) continue;
+			if (st != kShBoxNear) break;
+		}
+#ifndef DSA_GXGEOM_NOPLANCACHE
+		const int slot = trans ? s_planSlot[i] : 0;
+#else
+		const int slot = 0;
+#endif
+		if (trans && s_tagRun[i]) break;
+		if (slot) {
+			const u8 state = s_planPoly[slot - 1].state;
+			if (state == kPlanCulled) continue;
+			if (state == kPlanPooled) break;
+		} else {
+			if (c.vis[i] & kVisCull) continue;
+			if (!(c.vis[i] & kVisDraw)) break;
+		}
+		const VERT *const v = gfx3d.vertlist->list;
+		const u8 ep = v[q.vertIndexes[0]].mtxEpoch;
+		if (v[q.vertIndexes[1]].mtxEpoch != ep || v[q.vertIndexes[2]].mtxEpoch != ep || (q.type == 4 && v[q.vertIndexes[3]].mtxEpoch != ep)) break;   // (gxDs3dMixedObj)
+		out[cnt++] = &q;
+	}
+	c.bTook = (n - c.bFrom) * c.bStep;
+	return cnt;
+}
+
 static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 {
 	GXDS3D_PS(kPsCalls);
@@ -4523,6 +4660,7 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 	if (!c.haveLast || p.viewport != c.lastVp) {
 		GXDS3D_PS(kPsVp);
 		c.vp.decode(p.viewport);
+		c.tagMtx = -1;
 #ifdef DSA_GXGEOM_MUTATE_VPOFFSET
 		GX_SetViewport((f32)c.vp.x + kGxDs3dSampleOffset,
 		               (f32)(kScreenH - c.vp.y - c.vp.height) + kGxDs3dSampleOffset,
@@ -4582,6 +4720,7 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 #endif
 		c.ortho = x.projType == GX_ORTHOGRAPHIC;
 		memcpy(c.pos, x.pos, sizeof(c.pos));
+		c.tagMtx = -1;
 
 		memcpy(c.lastMv, p.mvMatrix, sizeof(c.lastMv));
 		memcpy(c.lastProj, p.projMatrix, sizeof(c.lastProj));
@@ -4639,24 +4778,18 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 	if (toonKey && toonKey != c.toonKey) {
 		GXDS3D_PS(kPsToonTev);
 		gxDs3dPostTev(toonStage, toonGens, toonKey);
+		c.kOk &= ~4;
 		c.toonKey = toonKey;
 	}
 	if (mode >= 3) {
-		const GXColor k2 = { 0, 0, 0, 0 };
-		const GXColor k3 = { 0, 0, 0, (u8)(gxDs3dPolyId(p) + 1) };
-		GX_SetTevKColor(GX_KCOLOR2, k2);
-		GX_SetTevKColor(GX_KCOLOR3, k3);
-		if (mode == 4) {
-			const GXColor k0 = { (u8)(-tag & 255), 0, (u8)(-tag >> 8), 0 };
-			GX_SetTevKColor(GX_KCOLOR0, k0);
-		}
+		gxDs3dKColor(c, 2, 0, 0, 0, 0);
+		gxDs3dKColor(c, 3, 0, 0, 0, (u8)(gxDs3dPolyId(p) + 1));
+		if (mode == 4) gxDs3dKColor(c, 0, (u8)(-tag & 255), 0, (u8)(-tag >> 8), 0);
 		gxDs3dTagTexMtx(c, clipped);
 	} else if (mode) {
 		const int t = tagWrite ? -tag : tag;
-		const GXColor k0 = { (u8)(t & 255), 0, (u8)(t >> 8), (u8)(t & 255) };
-		const GXColor k1 = { 0, 0, 0, (u8)(t >> 8) };
-		GX_SetTevKColor(GX_KCOLOR0, k0);
-		GX_SetTevKColor(GX_KCOLOR1, k1);
+		gxDs3dKColor(c, 0, (u8)(t & 255), 0, (u8)(t >> 8), (u8)(t & 255));
+		gxDs3dKColor(c, 1, 0, 0, 0, (u8)(t >> 8));
 		if (mode == 2) gxDs3dTagTexMtx(c, clipped);
 	}
 	GXDS3D_TP_END(kTpSetup, tpsu);
@@ -4670,6 +4803,10 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 	if (toonLut) GXDS3D_PS(kPsToonLut);
 	if (tag) GXDS3D_PS(kPsTagged);
 	if (deq && !trans) GX_SetZMode(GX_TRUE, deqZ, GX_FALSE);   // (translucent: per pass below)
+	enum { kBatch = 64 };
+	const POLY *more[kBatch];
+	const int nMore = c.bFrom != c.bTo && !clipped && !mixedObj && !twoPass && !deq && (tag == 0 || c.shCount || c.shIdPass) && gxDs3dPolyMode(p) != 2 &&
+	                  !(trans && s_transMode == kTransDstAlpha) ? gxDs3dBatch(c, p, trans, more, kBatch) : 0;
 	for (int pass = twoPass ? 0 : 1; pass < (c.shIdPass && twoPass ? 1 : 2); ++pass) {   // ID pass: pass 0 only when there is one
 		// A tagged run's a == 31 fragments neither stamp (no tag written) nor test the ID
 		// (pass 0 without the tag stages; see gxDs3dTransIdPlan).
@@ -4679,6 +4816,7 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 			// stage), and pass 1 puts the tag stages back.
 			if (pass == 1) gxDs3dTagTev(mode, textured, c.tagTwo, c.tagCarry);
 			gxDs3dPostTev(pass == 0 ? 1 : toonStage, toonGens, toonKey);
+			c.kOk &= ~4;
 		} else if (mode == 2 && twoPass) {
 			// Task tidwhy-a31: pass 1 sets the tag stages again, not just the stage count.
 			// libogc sizes the texcoords (SU_SSIZE/TSIZE) only for the stages active when it
@@ -4716,6 +4854,7 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 			if (amax) gxDs3dTransAlphaSub(sub, zf, zwr);
 			GXDS3D_PS(kPsBegins);
 			GXDS3D_PSN(kPsVerts, clipped ? nv : p.type);
+			GXDS3D_PRIM((clipped ? nv : p.type) - 2, clipped ? nv : p.type);
 			if (clipped) {
 				GX_Begin(GX_TRIANGLEFAN, GX_VTXFMT0, nv);
 				for (int j = 0; j < nv; ++j) {
@@ -4747,9 +4886,11 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 				GX_End();
 				continue;
 			}
-			GX_Begin(p.type == 4 ? GX_QUADS : GX_TRIANGLES, GX_VTXFMT0, p.type);
+			if (nMore) GXDS3D_PRIM(nMore * (p.type - 2), nMore * p.type);
+			GX_Begin(p.type == 4 ? GX_QUADS : GX_TRIANGLES, GX_VTXFMT0, (u16)(p.type * (1 + nMore)));
+			for (int b = 0; b <= nMore; ++b)
 			for (int j = 0; j < p.type; ++j) {
-				const VERT &v = gfx3d.vertlist->list[p.vertIndexes[j]];
+				const VERT &v = gfx3d.vertlist->list[(b ? *more[b - 1] : p).vertIndexes[j]];
 				if (mixedObj) GX_Position3f32(mixedObj[j][0], mixedObj[j][1], mixedObj[j][2]);
 				else GX_Position3f32(v.objcoord[0], v.objcoord[1], v.objcoord[2]);
 #ifndef DSA_GXGEOM_PROBE
@@ -4768,41 +4909,79 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 	GXDS3D_TP_END(kTpEmit, tpe);
 }
 
+// gxDs3dFastPoly of the polygon at indexlist position n, letting it go on with the ones behind it (step
+// +-1) before position end. The caller goes on c.bTook positions further.
+static inline void gxDs3dFastPolyRun(GxDs3dFastCtx &c, int n, int end, int step, int tag)
+{
+	c.bFrom = n + step; c.bTo = end; c.bStep = step; c.bTook = 0;
+	gxDs3dFastPoly(c, gfx3d.polylist->list[gfx3d.indexlist[n]], tag);
+	c.bFrom = c.bTo;
+}
+
 // Task ge-lane: the lane runs (see its section, gxDs3dLaneGate) in one pass of the frame:
 // kLaneMain the main pass (before the stored polygons), kLaneId the shadow opaque-ID pass (tag
 // = ID + 1, reverse order: the earliest drawn wins a depth tie there, as gxDs3dShadowIdPass's
 // reverse walk), kLaneFogMask the fog pass's unfogged mask (tag 1) and kLaneFogRedraw its
 // redraw fallback (both: POLYGON_ATTR bit 15 clear only). The caller has set the pass's Z mode
 // and alpha compare. Leaves c forcing a full rebind (descriptor, matrices, projection, viewport).
-// Task lane-frag: a run that has a GE-written fragment (gfx3d.cpp's stream lane section) is
-// called (GX_CallDispList) after its state and slot matrices, when the pass goes straight into
-// the FIFO (s_laneFragOk: Flipper has no nested display lists); the vertices are the same bytes.
-// Then every lane vertex carries its colour: the tag passes keep GX_VA_CLR0 in the descriptor and
-// the channel on the material register (the same rasterized values).
+// GX fetches position, colour and texcoord from the GE's records (gfx3d.cpp's vertex ring) as vertex
+// arrays: a vertex is its matrix index and one 16-bit index per attribute, and the CPU reads none of
+// it unless the run has several matrices. The tag passes take their colour from KONST and their alpha
+// from stage 0, texel alpha times the raster alpha, which is 255 for every lane vertex: the channel
+// gives that from its material register instead, and the vertices go without colour. In the opaque-ID
+// pass a texture without transparent texels (gxDs3dLaneOpaqueTex) only contributes an alpha of 255, so
+// one white texture stands in for all of them. gxOldDraws() & kGxOldLane: vertices sent inline, every
+// texture bound, as before.
 enum { kLaneMain = 0, kLaneId, kLaneFogMask, kLaneFogRedraw };
-static bool s_laneFragOk;     // the pass is not being recorded
-static bool s_laneFragUsed;   // a fragment was called (gxDs3dRenderFastDirect fences it)
-#ifdef DSA_GXGEOM_REPLAYSTATS
-static u32 s_rpFrag, s_rpFragBytes, s_rpInline;   // lane runs called as fragments (their bytes) / sent inline
-#endif
-const u8 *gxDs3dLaneColorTable()
+// Texture formats of lane runs (2-5, 7): 2-4 are transparent only through colour 0 (bit 29).
+static inline bool gxDs3dLaneOpaqueTex(u32 texParam)
 {
-	static u8 k8[256];   // a COLOR byte as SetVertex stores it (VERT::color), then as gxDs3dSendColor sends it
-	if (!k8[31]) for (int i = 0; i < 256; ++i) k8[i] = gxDs3d6To8((u8)(((i & 0x7F) << 1) | (i != 0)));
-	return k8;
+	const u32 f = (texParam >> 26) & 7;
+	return f >= 2 && f <= 4 && !(texParam & (1u << 29));
 }
+// The position matrices one pass of the lane built, for the others of the same frame (cleared by
+// gxDs3dRenderFastDraw): the first kLanePos slots.
+enum { kLanePos = 512 };
+static Mtx s_lanePos[kLanePos];
+static u32 s_lanePosOk[kLanePos / 32];
+
+// n consecutive vertices from index i, all with matrix index m: (m, i[, i][, i]) each, attrs = the
+// number of indexed attributes (1-3). `two` holds i in both halves.
+static inline void gxDs3dLaneIdx(u32 i, int n, u8 m, int attrs)
+{
+	u32 two = i * 0x00010001u;
+	if (attrs == 3)      do { wgPipe->U8 = m; wgPipe->U32 = two; wgPipe->U16 = (u16)two; two += 0x00010001u; } while (--n);
+	else if (attrs == 2) do { wgPipe->U8 = m; wgPipe->U32 = two; two += 0x00010001u; } while (--n);
+	else                 do { wgPipe->U8 = m; wgPipe->U16 = (u16)two; two += 0x00010001u; } while (--n);
+}
+
 static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 {
 	const GeLaneRun *lr;
 	const GeLaneVtx *lv;
 	const int nlr = gfx3d_laneRuns(gfx3d.polylist, &lr, &lv);
 	if (!nlr) return;
-	const u8 *const k8 = gxDs3dLaneColorTable();
-	const u8 *const frag = s_laneFragOk ? gfx3d_laneFrag(gfx3d.polylist) : NULL;
+	GXDS3D_PASS(kind == kLaneMain ? kPpLane : kind == kLaneId ? kPpIdLane : kPpFogLane);
 	const POLYMTX *const mtx = gfx3d.polylist->mtx;
+	const bool inl = (gxOldDraws() & kGxOldLane) != 0;
 	GX_SetVtxAttrFmt(GX_VTXFMT2, GX_VA_POS, GX_POS_XYZ, GX_S16, 12);   // (VTX_* 4.12: exact)
 	GX_SetVtxAttrFmt(GX_VTXFMT2, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
 	GX_SetVtxAttrFmt(GX_VTXFMT2, GX_VA_TEX0, GX_TEX_ST, GX_F32, 0);
+	if (!inl) {
+		GX_SetArray(GX_VA_POS, (void *)&lv->x, sizeof(GeLaneVtx));
+		GX_SetArray(GX_VA_CLR0, (void *)lv->rgba, sizeof(GeLaneVtx));
+		GX_SetArray(GX_VA_TEX0, (void *)&lv->s, sizeof(GeLaneVtx));
+		GX_InvVtxCache();
+#ifdef GX_RACE_CHECK
+		for (int k = 0; k < nlr;) {   // (runs lie one behind the other)
+			const u32 a = lr[k].v0;
+			u32 e = a;
+			for (; k < nlr && lr[k].v0 == e; ++k) e += lr[k].nv;
+			if (e != a) gxRaceCheckRead(lv + a, (e - a) * sizeof(GeLaneVtx));
+		}
+#endif
+	}
+	const u8 attr = inl ? GX_DIRECT : GX_INDEX16;
 	GX_SetViewport(0, 0, (f32)kScreenW, (f32)kScreenH, 0, 1);   // (lane runs: full-screen viewport only)
 	const float dx = 2.0f * kGxDs3dFastSampleOffset / (float)kScreenW, dy = 2.0f * kGxDs3dFastSampleOffset / (float)kScreenH;
 	int pn[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };   // the slot in PNMTX2 + i
@@ -4813,47 +4992,66 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 	memset(&p, 0, sizeof(p));
 	p.type = 3;
 	p.viewport = 0xBFFF0000u;
-	// Task mkds-shcull: the tag passes (kLaneId, kLaneFogMask: tag TEV mode 1) take their colour
-	// from KONST and their alpha from stage 0, texel alpha times the raster alpha, which is 255 for
-	// every lane vertex: the channel gives that from its material register instead, and the
-	// vertices go without colour (MKDS: the ID pass redraws every lane run, ~6k vertices a frame).
 	const int mode = (kind == kLaneId || kind == kLaneFogMask) ? 1 : 0;
 	const bool clr = mode == 0;
-	const bool sendClr = clr || frag;   // (Task lane-frag)
 	const u32 pfDist = g_moLanePf;      // (mem_opt.h)
 	if (!clr) {
 		GX_SetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_REG, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);
 		GX_SetChanMatColor(GX_COLOR0A0, (GXColor){ 255, 255, 255, 255 });
 	}
+	const GeLaneRun *last = NULL;       // the run the GX state is set for
+	bool white = false;                 // the stand-in texture is bound
+	int attrs = 0;                      // indexed attributes a vertex sends
+	const u32 attrBits = 0xC0u | (kind == kLaneId ? 0x3Fu << 24 : 0);   // POLYGON_ATTR bits the pass's state depends on
 	for (int kk = 0; kk < nlr; ++kk) {
 		const GeLaneRun &r = lr[kind == kLaneId ? nlr - 1 - kk : kk];
 		const u32 cm = (r.polyAttr >> 6) & 3;
 		if (!r.npolys || !cm) continue;   // (render neither side: nothing)
 		if ((kind == kLaneFogMask || kind == kLaneFogRedraw) && (r.polyAttr & 0x8000)) continue;
-		p.polyAttr = r.polyAttr; p.texParam = r.texParam; p.texPalette = r.texPalette;
-		const bool textured = gxDs3dTexFormat(p) != 0;
-		const bool rebound = c.first || textured != c.st.textured || c.st.toonLut || c.st.decal || !c.st.lane || c.st.noClr == sendClr;
-		gxDs3dBindPoly(p, false, c.st, c.first, false, true, !sendClr);
-		c.first = false;
-		if (rebound || mode != c.tagMode || (mode && textured != c.tagTextured) || c.toonKey) {
-			gxDs3dTagTev(mode, textured, false);
-			c.tagMode = mode;
-			c.tagTextured = textured;
-			c.toonKey = 0;
+		// Most runs only go on with the last one's state (an object's strips: the same material and
+		// matrix): the primitive's header and the vertices are all there is to send.
+		if (last && !inl && r.texParam == last->texParam && r.texPalette == last->texPalette &&
+		    !((r.polyAttr ^ last->polyAttr) & attrBits) && r.slotLo == r.slotHi && last->slotLo == r.slotLo &&
+		    last->slotHi == r.slotLo && r.fmt != 3) {
+			const int nv = r.fmt == 2 ? r.npolys + 2 : r.fmt == 0 ? 3 * r.npolys : 4 * r.npolys;
+			const u8 prim = r.fmt == 2 ? GX_TRIANGLESTRIP : r.fmt == 0 ? GX_TRIANGLES : GX_QUADS;
+			GXDS3D_PRIM(prim == GX_TRIANGLES ? nv / 3 : prim == GX_QUADS ? nv / 2 : nv - 2, nv);
+			wgPipe->U8 = (u8)(prim | GX_VTXFMT2);
+			wgPipe->U16 = (u16)nv;
+			gxDs3dLaneIdx(r.v0, nv, (u8)(3 * (2 + (r.slotLo & 7))), attrs);
+			continue;
 		}
-		if (mode) {
+		if (!last || r.texParam != last->texParam || r.texPalette != last->texPalette) {
+			const bool textured = ((r.texParam >> 26) & 7) != 0;   // (gxDs3dTexFormat: lane runs are mode 0)
+			const bool wh = textured && kind == kLaneId && !inl && gxDs3dLaneOpaqueTex(r.texParam);
+			if (!wh || !white) {
+				p.polyAttr = r.polyAttr; p.texParam = r.texParam; p.texPalette = r.texPalette;
+				const bool rebound = c.first || textured != c.st.textured || c.st.toonLut || c.st.decal || c.st.lane != attr || c.st.noClr == clr;
+				if (wh) c.st.whiteTex = true;
+				gxDs3dBindPoly(p, false, c.st, c.first, false, attr, !clr);
+				white = wh;
+				c.first = false;
+				if (rebound || mode != c.tagMode || (mode && textured != c.tagTextured) || c.toonKey) {
+					gxDs3dTagTev(mode, textured, false);
+					c.tagMode = mode;
+					c.tagTextured = textured;
+					c.toonKey = 0;
+				}
+			}
+		}
+		const u32 attrDiff = last ? r.polyAttr ^ last->polyAttr : ~0u;
+		if (mode && (attrDiff & (0x3Fu << 24)) && (kind == kLaneId || !last)) {
 			const int t = kind == kLaneId ? (int)((r.polyAttr >> 24) & 0x3F) + 1 : 1;   // (as gxDs3dFastPoly's tag write)
-			const GXColor k0 = { (u8)(t & 255), 0, (u8)(t >> 8), (u8)(t & 255) };
-			const GXColor k1 = { 0, 0, 0, (u8)(t >> 8) };
-			GX_SetTevKColor(GX_KCOLOR0, k0);
-			GX_SetTevKColor(GX_KCOLOR1, k1);
+			gxDs3dKColor(c, 0, (u8)t, 0, 0, (u8)t);
+			gxDs3dKColor(c, 1, 0, 0, 0, 0);
 		}
-		GX_SetCullMode(cm == 3 ? GX_CULL_NONE : cm == 1 ? GX_CULL_BACK : GX_CULL_FRONT);
+		if (attrDiff & 0xC0) GX_SetCullMode(cm == 3 ? GX_CULL_NONE : cm == 1 ? GX_CULL_BACK : GX_CULL_FRONT);
+		last = &r;
 		// The run's projection (its slots share it, gxDs3dLaneGate), with the +0.5 px sample
 		// offset in clip space as gxDs3dFastPoly's. Task mkds-laneproj: x.proj depends on P alone
 		// (wbuf, s_wK and s_wC are fixed for the pass), so a run whose P is bitwise the last
 		// one's keeps it without the build (MKDS: ~1300 builds a frame, a third of the lane draw).
-		if (!haveProj || !gxDs3dMtxEq(mtx[r.slotLo].proj, lastP)) {
+		if (!haveProj || (mtx[r.slotLo].proj != lastP && !gxDs3dMtxEq(mtx[r.slotLo].proj, lastP))) {
 			lastP = mtx[r.slotLo].proj;
 			p.projMatrix = mtx[r.slotLo].proj; p.mvMatrix = mtx[r.slotLo].mv;
 			GxDs3dFastXform x;
@@ -4871,11 +5069,12 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 				haveProj = true;
 			}
 		}
+		lastP = mtx[r.slotLo].proj;
 		const GeLaneVtx *const v = lv + r.v0;
-		const bool whole = r.slotHi - r.slotLo < 8;
+		const bool whole = r.slotHi - r.slotLo < 8, tex = c.st.textured;
+		attrs = 1 + clr + tex;
 		static const u8 kQsOff[4] = { 0, 1, 3, 2 };   // (quad strip quad k: 2k + these, gxDs3dLanePolyVerts)
 		const int np = whole ? 1 : r.npolys;   // (more than 8 slots: a polygon at a time)
-		const bool useFrag = frag && whole && r.frag != GE_LANE_NOFRAG;
 		for (int i = 0; i < np; ++i) {
 			int vi[4];
 			// (a whole quad strip goes as GX_QUADS, 4 vertices per quad in gxDs3dLanePolyVerts' order:
@@ -4889,32 +5088,44 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 			}
 			for (int sl = lo; sl <= hi; ++sl) {
 				if (pn[sl & 7] == sl) continue;
+				pn[sl & 7] = sl;
+				if (sl < kLanePos && ((s_lanePosOk[sl >> 5] >> (sl & 31)) & 1)) {
+					GX_LoadPosMtxImm(s_lanePos[sl], (u32)(3 * (2 + (sl & 7))));
+					continue;
+				}
 				p.projMatrix = mtx[sl].proj; p.mvMatrix = mtx[sl].mv;
 				GxDs3dFastXform x;
 				gxDs3dFastXformBuild(p, x, c.wbuf, s_wK);
 				GX_LoadPosMtxImm(x.pos, (u32)(3 * (2 + (sl & 7))));
-				pn[sl & 7] = sl;
+				if (sl < kLanePos) { memcpy(s_lanePos[sl], x.pos, sizeof(Mtx)); s_lanePosOk[sl >> 5] |= 1u << (sl & 31); }
 			}
-			if (useFrag) {
-				GX_CallDispList((void *)(frag + r.frag), r.fragLen);
-				s_laneFragUsed = true;
-#ifdef DSA_GXGEOM_REPLAYSTATS
-				++s_rpFrag; s_rpFragBytes += r.fragLen;
-#endif
-				continue;
-			}
-#ifdef DSA_GXGEOM_REPLAYSTATS
-			++s_rpInline;
-#endif
 			const u8 prim = whole ? (r.fmt == 0 ? GX_TRIANGLES : r.fmt == 2 ? GX_TRIANGLESTRIP : GX_QUADS) : (nv == 4 ? GX_QUADS : GX_TRIANGLES);
+			GXDS3D_PRIM(prim == GX_TRIANGLES ? nv / 3 : prim == GX_QUADS ? nv / 2 : nv - 2, nv);
 			GX_Begin(prim, GX_VTXFMT2, (u16)nv);
-			for (int j = 0; j < nv; ++j) {
-				const GeLaneVtx &e = v[qs ? (j >> 2) * 2 + kQsOff[j & 3] : whole ? j : vi[j]];
-				__builtin_prefetch((const u8 *)&e + pfDist);   // MO_LANEPF (off: e itself, a hit)
-				GX_MatrixIndex1x8((u8)(3 * (2 + (e.slot & 7))));
-				GX_Position3s16((s16)e.x, (s16)e.y, (s16)e.z);
-				if (sendClr) GX_Color1u32(((u32)k8[e.rgb[0]] << 24) | ((u32)k8[e.rgb[1]] << 16) | ((u32)k8[e.rgb[2]] << 8) | 0xFF);
-				if (textured) GX_TexCoord2f32(e.s, e.t);
+			if (inl) {
+				for (int j = 0; j < nv; ++j) {
+					const GeLaneVtx &e = v[qs ? (j >> 2) * 2 + kQsOff[j & 3] : whole ? j : vi[j]];
+					__builtin_prefetch((const u8 *)&e + pfDist);   // MO_LANEPF (off: e itself, a hit)
+					GX_MatrixIndex1x8((u8)(3 * (2 + (e.slot & 7))));
+					GX_Position3s16((s16)e.x, (s16)e.y, (s16)e.z);
+					if (clr) { u32 col; memcpy(&col, e.rgba, 4); GX_Color1u32(col); }
+					if (tex) GX_TexCoord2f32(e.s, e.t);
+				}
+			} else if (whole && !qs) {
+				if (lo == hi) gxDs3dLaneIdx(r.v0, nv, (u8)(3 * (2 + (lo & 7))), attrs);
+				else for (int j = 0; j < nv; ++j) gxDs3dLaneIdx((u32)r.v0 + j, 1, (u8)(3 * (2 + (v[j].slot & 7))), attrs);
+			} else if (qs && lo == hi) {
+				const u8 m = (u8)(3 * (2 + (lo & 7)));
+				for (int k = 0, i0 = r.v0; k < r.npolys; ++k, i0 += 2) {
+					gxDs3dLaneIdx(i0, 2, m, attrs);
+					gxDs3dLaneIdx(i0 + 3, 1, m, attrs);
+					gxDs3dLaneIdx(i0 + 2, 1, m, attrs);
+				}
+			} else {
+				for (int j = 0; j < nv; ++j) {
+					const int k = qs ? (j >> 2) * 2 + kQsOff[j & 3] : vi[j];
+					gxDs3dLaneIdx((u32)r.v0 + k, 1, (u8)(3 * (2 + (v[k].slot & 7))), attrs);
+				}
 			}
 			GX_End();
 		}
@@ -4937,6 +5148,7 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 // such a draw's pixel is blended over the EFB colour instead of written).
 static void gxDs3dTransPrefill(GxDs3dFastCtx &c, int n0)
 {
+	GXDS3D_PASS(kPpPrefill);
 	GX_SetBlendMode(GX_BM_BLEND, GX_BL_INVDSTALPHA, GX_BL_DSTALPHA, GX_LO_CLEAR);
 	GX_SetAlphaUpdate(GX_FALSE);
 	c.blendOn = true;   // blend state owned here
@@ -4950,12 +5162,26 @@ static void gxDs3dTransPrefill(GxDs3dFastCtx &c, int n0)
 	GX_SetAlphaUpdate(GX_TRUE);
 }
 
-// A full-screen quad at the pass's EFB origin: colour (r, 0, 0) (tex NULL) or tex, no Z, no blend.
-static void gxDs3dTagScreenQuad(GXTexObj *tex, u8 r = 0)
+// The fog quads' depth for a clear depth at z: not nearer the far plane than 16 steps of the 24-bit
+// depth. A quad exactly on the plane is inside GX's clip volume by its rule (-w <= z <= 0), and Dolphin
+// draws it, but the last test on the real Wii suggests that one drawn there does nothing (open-items 1c),
+// which would be no fog at all there. Only geometry within those 16 steps of the far plane loses its fog.
+static inline float gxDs3dFogQuadZ(float z)
 {
+	const float in = -(1.0f - 1.0f / 1048576.0f);
+	return (z < in && !(gxOldDraws() & kGxOldFogQuad)) ? in : z;
+}
+
+// A full-screen quad at the pass's EFB origin: colour (r, 0, 0) (tex NULL) or tex, no Z, no blend.
+// nearer (a depth as GX_Position takes it, < 0): only where the depth buffer holds something nearer.
+static void gxDs3dTagScreenQuad(GXTexObj *tex, u8 r = 0, float nearer = 0.0f)
+{
+	GXDS3D_PASS(kPpQuads);
+	GXDS3D_PRIM(2, 4);
 	gxDs3dLoadScreenOrtho();
 	GX_SetViewport(0, 0, (f32)kScreenW, (f32)kScreenH, 0, 1);
-	GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
+	if (nearer < 0.0f) GX_SetZMode(GX_TRUE, GX_GREATER, GX_FALSE);
+	else               GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
 	GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
 	GX_SetAlphaCompare(GX_ALWAYS, 0, GX_AOP_AND, GX_ALWAYS, 0);
 	GX_SetNumTevStages(1);
@@ -4977,7 +5203,7 @@ static void gxDs3dTagScreenQuad(GXTexObj *tex, u8 r = 0)
 	static const float xy[4][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
 	GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 	for (int j = 0; j < 4; ++j) {
-		GX_Position3f32(xy[j][0] * kScreenW, xy[j][1] * kScreenH, 0);
+		GX_Position3f32(xy[j][0] * kScreenW, xy[j][1] * kScreenH, nearer);
 		if (tex) GX_TexCoord2f32(xy[j][0], xy[j][1]);
 		else     GX_Color4u8(r, 0, 0, 255);
 	}
@@ -4989,6 +5215,69 @@ static void gxDs3dTagCopy(void *dst, u32 fmt)
 	GX_SetTexCopySrc(0, 0, kScreenW, kScreenH);
 	GX_SetTexCopyDst(kScreenW, kScreenH, fmt, GX_FALSE);
 	GX_CopyTex(dst, GX_FALSE);
+}
+
+// A part of the pass's 256x192, on 8x4 px borders (the tiles of the 8-bit copies; two RGBA8 tiles).
+struct GxDs3dRect { u16 x, y, w, h; };
+static const GxDs3dRect kRectAll = { 0, 0, kScreenW, kScreenH };
+
+// The rectangle over the box b (1/16 px, m px around it).
+static GxDs3dRect gxDs3dRectOf(const float *b, float m)
+{
+	const int x0 = (int)gxDs3dClampF(b[0] * (1.0f / 16.0f) - m, kScreenW - 1) & ~7, y0 = (int)gxDs3dClampF(b[1] * (1.0f / 16.0f) - m, kScreenH - 1) & ~3;
+	const int x1 = ((int)gxDs3dClampF(b[2] * (1.0f / 16.0f) + m, kScreenW) + 8) & ~7, y1 = ((int)gxDs3dClampF(b[3] * (1.0f / 16.0f) + m, kScreenH) + 4) & ~3;
+	GxDs3dRect q;
+	q.x = (u16)x0; q.y = (u16)y0;
+	q.w = (u16)((x1 < kScreenW ? x1 : kScreenW) - x0); q.h = (u16)((y1 < kScreenH ? y1 : kScreenH) - y0);
+	return q;
+}
+
+// gxDs3dTagCopy of q alone: the same texels at the same places of the 256x192 texture (the copy's
+// stride is the whole texture's); the rest of it keeps what it held.
+static void gxDs3dTagCopyRect(void *dst, u32 fmt, const GxDs3dRect &q)
+{
+	const u32 off = fmt == GX_TF_RGBA8 ? (q.y >> 2) * (kScreenW >> 2) * 64 + (q.x >> 2) * 64 : (q.y >> 2) * (kScreenW >> 3) * 32 + (q.x >> 3) * 32;
+	GX_SetTexCopySrc(q.x, q.y, q.w, q.h);
+	GX_SetTexCopyDst(kScreenW, kScreenH, fmt, GX_FALSE);
+	GX_CopyTex((u8 *)dst + off, GX_FALSE);
+}
+static inline void gxDs3dScissor(const GxDs3dRect &q) { GX_SetScissor(q.x, q.y, q.w, q.h); }
+
+// The shadow groups' integer passes only touch the pixels their polygons can: s_shRect, around every
+// mask and draw of the frame (one rectangle for all groups: they carry a counter), and s_shIdRect,
+// around the draws, for the opaque-ID texture only they read. The EFB is saved, cleared, counted in,
+// copied and restored there alone. A frame of Mario Kart DS's start has 14 groups, and nearly all of
+// its rasterized pixels were these passes'. gxOldDraws() & kGxOldShadowFull: the whole screen.
+static GxDs3dRect s_shRect, s_shIdRect;
+static void gxDs3dShadowRects()
+{
+	s_shRect = s_shIdRect = kRectAll;
+	if (gxOldDraws() & kGxOldShadowFull) return;
+	float u[4] = { s_shBox[0], s_shBox[1], s_shBox[2], s_shBox[3] };
+	if (u[0] <= u[2] && u[1] <= u[3]) s_shIdRect = gxDs3dRectOf(u, 2.0f);
+	// The masks: most lie inside the draws' box (a volume's other faces), which takes no divide to see
+	// (as gxDs3dShadowPolyMayHit, x = (cx + w) / 2w * W + vx).
+	for (int k = 0; k < s_shGroupCount; ++k)
+		for (int n = s_shGroups[k].m0; n < s_shGroups[k].m1; ++n) {
+			const POLY &p = gfx3d.polylist->list[gfx3d.indexlist[n]];
+			if (p.viewport == 0xBFFF0000u) {
+				bool in = true;
+				for (int j = 0; j < p.type; ++j) {
+					const VERT &v = gfx3d.vertlist->list[p.vertIndexes[j]];
+					const float w = v.coord[3], x = (v.coord[0] + w) * (8.0f * kScreenW), y = (w - v.coord[1]) * (8.0f * kScreenH);
+					in &= w > 0.0f && x >= u[0] * w && x <= u[2] * w && y >= u[1] * w && y <= u[3] * w;
+				}
+				if (in) continue;
+			}
+			float b[4];
+			gxDs3dShadowPolyBox(p, b);
+			u[0] = b[0] < u[0] ? b[0] : u[0]; u[1] = b[1] < u[1] ? b[1] : u[1];
+			u[2] = b[2] > u[2] ? b[2] : u[2]; u[3] = b[3] > u[3] ? b[3] : u[3];
+		}
+	if (u[0] <= u[2] && u[1] <= u[3]) s_shRect = gxDs3dRectOf(u, 2.0f);
+#ifdef DSA_GXGEOM_PASSSTATS
+	s_ppSh[0] += s_shGroupCount; s_ppSh[1] += s_shRect.w * s_shRect.h; s_ppSh[2] += s_shIdRect.w * s_shIdRect.h;
+#endif
 }
 
 // Task transclear-fogsh: the tag, opaque-ID, shadow-counter and fog-mask passes write integers
@@ -5064,6 +5353,7 @@ static void gxDs3dTagChainMask(bool prevTwo, bool prevMask)
 static void gxDs3dTagRunPrepass(GxDs3dFastCtx &c, int r)
 {
 	const GxDs3dTagRun &run = s_tagRuns[r];
+	GXDS3D_PASS(kPpTag);
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
 	gxDs3dTagCopy(s_tagSaveBuf, GX_TF_RGBA8);
 	gxDs3dIntPassBegin();
@@ -5165,8 +5455,11 @@ static bool gxDs3dShadowPolyMayHit(const POLY &p)
 
 static void gxDs3dShadowIdPass(GxDs3dFastCtx &c)
 {
+	GXDS3D_PASS(kPpIdPoly);
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
-	gxDs3dTagCopy(s_tagSaveBuf, GX_TF_RGBA8);
+	const GxDs3dRect &q = s_shIdRect;
+	gxDs3dTagCopyRect(s_tagSaveBuf, GX_TF_RGBA8, q);
+	gxDs3dScissor(q);
 	gxDs3dIntPassBegin();
 	gxDs3dTagScreenQuad(NULL, (u8)(((gfx3d_rasterClearColor() >> 24) & 0x3F) + 1));
 	c.first = true; c.haveLast = false; c.curMtx = -1; c.tagMode = -1;
@@ -5188,7 +5481,8 @@ static void gxDs3dShadowIdPass(GxDs3dFastCtx &c)
 			if (b[2] + 32.0f < s_shBox[0] || b[0] - 32.0f > s_shBox[2] || b[3] + 32.0f < s_shBox[1] || b[1] - 32.0f > s_shBox[3]) continue;
 		} else if (!gxDs3dShadowPolyMayHit(p)) continue;
 		if (!trans) GX_SetAlphaCompare(GX_GREATER, 0, GX_AOP_AND, GX_ALWAYS, 0);   // after a translucent one's
-		gxDs3dFastPoly(c, p, -(gxDs3dPolyId(p) + 1));
+		gxDs3dFastPolyRun(c, n, -1, -1, -(gxDs3dPolyId(p) + 1));
+		n -= c.bTook;
 	}
 	GX_SetAlphaCompare(GX_GREATER, 0, GX_AOP_AND, GX_ALWAYS, 0);
 	gxDs3dLaneDraw(c, kLaneId);   // Task ge-lane: drawn first in the main pass, so last here
@@ -5196,11 +5490,12 @@ static void gxDs3dShadowIdPass(GxDs3dFastCtx &c)
 #ifndef DSA_GXGEOM_MUTATE_SHBOX
 	s_shRec = false;   // (Task rec-prep-opt: nothing reads a later polygon's entry)
 #endif
-	gxDs3dTagCopy(s_shIdBuf, GX_CTF_R8);
+	gxDs3dTagCopyRect(s_shIdBuf, GX_CTF_R8, q);
 	GX_PixModeSync();
 	GX_InvalidateTexAll();
 	gxDs3dIntPassEnd();
 	gxDs3dTagScreenQuad(&s_tagSaveTex);
+	gxDs3dScissor(kRectAll);
 	GX_LoadTexObj(&s_shIdTex, GX_TEXMAP5);
 	GX_SetZMode(GX_TRUE, GX_LESS, GX_TRUE);
 	GX_SetAlphaCompare(GX_GREATER, 0, GX_AOP_AND, GX_ALWAYS, 0);   // (an opaque-list polygon next, Task shadow-cases)
@@ -5229,6 +5524,7 @@ static bool s_fogRMask = false;   // this recording built the mask (gxDs3dApplyF
 
 static void gxDs3dFogRedrawMask(GxDs3dFastCtx &c, int n0)
 {
+	GXDS3D_PASS(kPpFogPoly);
 	if (!s_fogRBuf) {
 		const u32 ib = GX_GetTexBufferSize(kScreenW, kScreenH, GX_TF_I8, GX_FALSE, 0);
 		s_fogRBuf = memalign(32, ib);
@@ -5242,12 +5538,17 @@ static void gxDs3dFogRedrawMask(GxDs3dFastCtx &c, int n0)
 	gxDs3dTagCopy(s_tagSaveBuf, GX_TF_RGBA8);
 	gxDs3dIntPassBegin();
 	gxDs3dTagScreenQuad(NULL);
+	// No opaque polygon with fog on (NSMB): the mask is every pixel they drew, one quad behind the Z
+	// test instead of all of them again (the fog pass itself leaves out what is within gxDs3dFogQuadZ's
+	// 16 steps of the clear depth). gxOldDraws() & kGxOldFogPolys: the polygons.
+	const bool all = !s_gateFogOpq && s_fogMask == kFogMaskGeom && !(gxOldDraws() & kGxOldFogPolys);
+	if (all) gxDs3dTagScreenQuad(NULL, 1, gxDs3dFogQuadZ(gxDs3dClearZ()));
 	c.first = true; c.haveLast = false; c.curMtx = -1; c.tagMode = -1;
 	c.blendOn = true;   // blend off (the screen quad's), owned here
 	c.zEqBase = true;
 	GX_SetZMode(GX_TRUE, GX_EQUAL, GX_FALSE);
 	GX_SetAlphaCompare(GX_GREATER, 0, GX_AOP_AND, GX_ALWAYS, 0);
-	for (int n = 0; n < gfx3d.polylist->count; ++n) {
+	for (int n = all ? gfx3d.polylist->count : 0; n < gfx3d.polylist->count; ++n) {
 		gxDs3dPfIdx(n, gfx3d.polylist->count, kPfVerts | kPfMtx, c.vis, kVisFogRedraw);
 		const int i = gfx3d.indexlist[n];
 		if (c.vis) {
@@ -5260,7 +5561,7 @@ static void gxDs3dFogRedrawMask(GxDs3dFastCtx &c, int n0)
 		if ((p.polyAttr & 0x8000) || p.isTranslucent() || gxDs3dPolyMode(p) == 3) continue;
 		gxDs3dFastPoly(c, p, -1);
 	}
-	gxDs3dLaneDraw(c, kLaneFogMask);   // Task ge-lane
+	if (!all) gxDs3dLaneDraw(c, kLaneFogMask);   // Task ge-lane
 	c.zEqBase = false;
 	// The translucent ones (from n0), depth test as they draw, no write. gxDs3dFastPoly sets their Z
 	// mode and alpha compare.
@@ -5287,8 +5588,11 @@ static void gxDs3dFogRedrawMask(GxDs3dFastCtx &c, int n0)
 static void gxDs3dShadowPrepass(GxDs3dFastCtx &c, int gi, bool &cntValid)
 {
 	const GxDs3dShGroup &g = s_shGroups[gi];
+	GXDS3D_PASS(kPpShCount);
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
-	gxDs3dTagCopy(s_tagSaveBuf, GX_TF_RGBA8);
+	const GxDs3dRect &q = s_shRect;
+	gxDs3dTagCopyRect(s_tagSaveBuf, GX_TF_RGBA8, q);
+	gxDs3dScissor(q);
 	gxDs3dIntPassBegin();
 	if (cntValid) {
 		GX_InvalidateTexAll();
@@ -5305,14 +5609,14 @@ static void gxDs3dShadowPrepass(GxDs3dFastCtx &c, int gi, bool &cntValid)
 #ifdef DSA_GXGEOM_MUTATE_SHNOMASK
 	if (0)   // mutation: masks never count, must fail a3_c51
 #endif
-	for (int n = g.m0; n < g.m1; ++n) gxDs3dFastPoly(c, gfx3d.polylist->list[gfx3d.indexlist[n]], -1);
+	for (int n = g.m0; n < g.m1; n += 1 + c.bTook) gxDs3dFastPolyRun(c, n, g.m1, 1, -1);
 	// s: the run's tag buffer, unless a tagged run goes on past this group (ownS)
 	GXTexObj *const sTex = g.ownS ? &s_shSTex : &s_tagLoTex;
 	if (g.d1 > g.d0) {
-		gxDs3dTagCopy(g.ownS ? s_shSBuf : s_tagLoBuf, GX_CTF_R8);
-		if (s_shKeepCount && s_shKeep[gi] >= 0) gxDs3dTagCopy(s_shKeepBuf[(int)s_shKeep[gi]], GX_CTF_R8);   // a carried range reads it
+		gxDs3dTagCopyRect(g.ownS ? s_shSBuf : s_tagLoBuf, GX_CTF_R8, q);
+		if (s_shKeepCount && s_shKeep[gi] >= 0) gxDs3dTagCopyRect(s_shKeepBuf[(int)s_shKeep[gi]], GX_CTF_R8, q);   // a carried range reads it
 		GX_SetBlendMode(GX_BM_SUBTRACT, GX_BL_ONE, GX_BL_ONE, GX_LO_CLEAR);
-		for (int n = g.d0; n < g.d1; ++n) gxDs3dFastPoly(c, gfx3d.polylist->list[gfx3d.indexlist[n]], -1);
+		for (int n = g.d0; n < g.d1; n += 1 + c.bTook) gxDs3dFastPolyRun(c, n, g.d1, 1, -1);
 	}
 	if (g.mark && g.d1 > g.d0) {
 		// Task shadow-gate: +128 in the counter where a draw of this group shades (its
@@ -5326,13 +5630,13 @@ static void gxDs3dShadowPrepass(GxDs3dFastCtx &c, int gi, bool &cntValid)
 		// only the marked run's draws (Task shadow-cases; the span's others shade nothing)
 		const int r0 = s_shMarkN0[g.markRun], r1 = s_shMarkN1[g.markRun];
 		for (int n = g.d0 > r0 ? g.d0 : r0; n < g.d1 && n <= r1; ++n) {
-			POLY &q = gfx3d.polylist->list[gfx3d.indexlist[n]];
-			if (gxDs3dTransDraws(q)) gxDs3dFastPoly(c, q, -128);
+			POLY &sp = gfx3d.polylist->list[gfx3d.indexlist[n]];
+			if (gxDs3dTransDraws(sp)) gxDs3dFastPoly(c, sp, -128);
 		}
 		c.shTest = false;
 	}
 	if (g.keep) {
-		gxDs3dTagCopy(s_shCntBuf, GX_CTF_R8);
+		gxDs3dTagCopyRect(s_shCntBuf, GX_CTF_R8, q);
 		cntValid = true;
 	}
 	c.shCount = false;
@@ -5340,6 +5644,7 @@ static void gxDs3dShadowPrepass(GxDs3dFastCtx &c, int gi, bool &cntValid)
 	GX_InvalidateTexAll();
 	gxDs3dIntPassEnd();
 	gxDs3dTagScreenQuad(&s_tagSaveTex);
+	gxDs3dScissor(kRectAll);
 	GX_LoadTexObj(sTex, GX_TEXMAP4);
 	// an opaque-list draw sets neither (Task shadow-cases; translucent ones set their own)
 	GX_SetZMode(GX_TRUE, GX_LESS, GX_TRUE);
@@ -5347,8 +5652,94 @@ static void gxDs3dShadowPrepass(GxDs3dFastCtx &c, int gi, bool &cntValid)
 	c.first = true; c.haveLast = false; c.curMtx = -1; c.blendOn = false; c.tagMode = -1;
 }
 
+#ifdef DSA_GXGEOM_PASSSTATS
+// Lane runs by what could be left out ("g3scan", per recorded pass): wholly outside one clip plane, all
+// polygons facing away, ID one of the shadow draws', screen box meeting the draws' box; slots; formats.
+static void gxPpLaneScan()
+{
+	static u32 n, runs, vtx, offR, offV, backR, backV, triAll, triBack, triOff, s1R, s1V, s8R, sXR, sXV, tex, fmt[4], shF, idR, idV, bxR, bxV, bothR, bothV, npR, slots, ibR, ibV;
+	const GeLaneRun *lr; const GeLaneVtx *lv;
+	const int nlr = gfx3d_laneRuns(gfx3d.polylist, &lr, &lv);
+	const POLYMTX *const mtx = gfx3d.polylist->mtx;
+	u64 dIds = 0;
+	const bool sh = s_shGroupCount > 0 && s_shIdAt >= 0;
+	if (sh) for (int k = 0; k < s_shGroupCount; ++k) for (int q = s_shGroups[k].d0; q < s_shGroups[k].d1; ++q) dIds |= 1ull << gxDs3dPolyId(gfx3d.polylist->list[gfx3d.indexlist[q]]);
+	shF += sh;
+	int prev = -1;
+	for (int k = 0; k < nlr; ++k) {
+		const GeLaneRun &r = lr[k];
+		const u32 cm = (r.polyAttr >> 6) & 3;
+		if (!r.npolys || !cm) { ++npR; continue; }
+		const int nv = gxDs3dLaneVertCount(r);
+		++runs; vtx += nv; ++fmt[r.fmt & 3]; tex += ((r.texParam >> 26) & 7) != 0;
+		const int ns = r.slotHi - r.slotLo + 1;
+		if (ns == 1) { ++s1R; s1V += nv; } else if (ns <= 8) ++s8R; else { ++sXR; sXV += nv; }
+		slots += ns - (r.slotLo == prev); prev = r.slotHi;
+		static float (*sc)[4]; if (!sc) sc = (float (*)[4])memalign(32, 4096 * 16);
+		u32 a = 63; float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f; bool eye = false;
+		for (int j = 0; j < nv && j < 4096; ++j) {
+			const GeLaneVtx &e = lv[r.v0 + j];
+			float o[4] = { (s16)e.x / 4096.0f, (s16)e.y / 4096.0f, (s16)e.z / 4096.0f, 1.0f }, m[4], *c = sc[j];
+			const float *M = mtx[e.slot].mv, *P = mtx[e.slot].proj;
+			for (int i = 0; i < 4; ++i) m[i] = M[i] * o[0] + M[4 + i] * o[1] + M[8 + i] * o[2] + M[12 + i];
+			for (int i = 0; i < 4; ++i) c[i] = P[i] * m[0] + P[4 + i] * m[1] + P[8 + i] * m[2] + P[12 + i] * m[3];
+			a &= (c[0] < -c[3]) | (c[0] > c[3]) << 1 | (c[1] < -c[3]) << 2 | (c[1] > c[3]) << 3 | (c[2] < -c[3]) << 4 | (c[2] > c[3]) << 5;
+			if (c[3] <= 0) { eye = true; continue; }
+			const float x = (c[0] / c[3] + 1) * 128, y = 192 - (c[1] / c[3] + 1) * 96;
+			x0 = fminf(x0, x); x1 = fmaxf(x1, x); y0 = fminf(y0, y); y1 = fmaxf(y1, y);
+		}
+		int nb = 0, nt = 0;
+		for (int i = 0; i < r.npolys; ++i) {
+			int v[4]; const int n = gxDs3dLanePolyVerts(r.fmt, i, v);
+			const float *A = sc[v[0]], *B = sc[v[1]], *C = sc[v[2]];
+			const float det = A[0] * (B[1] * C[3] - C[1] * B[3]) - A[1] * (B[0] * C[3] - C[0] * B[3]) + A[3] * (B[0] * C[1] - C[0] * B[1]);
+			nt += n - 2;
+			if ((cm == 1 && det > 0) || (cm == 2 && det < 0) || det == 0) nb += n - 2;
+		}
+		triAll += nt; triBack += nb;
+		if (a) { ++offR; offV += nv; triOff += nt; }
+		else if (nb == nt) { ++backR; backV += nv; }
+		if (sh) {
+			const bool id = (dIds >> ((r.polyAttr >> 24) & 63)) & 1;
+			const bool bx = !a && (eye || (x0 * 16 - 32 <= s_shBox[2] && x1 * 16 + 32 >= s_shBox[0] && y0 * 16 - 32 <= s_shBox[3] && y1 * 16 + 32 >= s_shBox[1]));
+			if (id) { ++idR; idV += nv; }
+			if (bx) { ++bxR; bxV += nv; }
+			if (id && bx) { ++bothR; bothV += nv; }
+		}
+	}
+	(void)ibR; (void)ibV;
+	if (++n % 50 == 0) {
+		const float d = 0.02f;
+		harness_profile_emitf("g3scan rec=%u runs=%.1f vtx=%.0f empty=%.1f off=%.1f/%.0f back=%.1f/%.0f tri=%.0f triback=%.0f trioff=%.0f slot1=%.1f/%.0f slot8=%.1f slotX=%.1f/%.0f newslots=%.1f tex=%.1f fmt=%.1f,%.1f,%.1f,%.1f sh=%.2f id=%.1f/%.0f box=%.1f/%.0f idbox=%.1f/%.0f shbox=%.0f,%.0f,%.0f,%.0f",
+		                      (unsigned)n, d * runs, d * vtx, d * npR, d * offR, d * offV, d * backR, d * backV, d * triAll, d * triBack, d * triOff, d * s1R, d * s1V, d * s8R, d * sXR, d * sXV, d * slots, d * tex,
+		                      d * fmt[0], d * fmt[1], d * fmt[2], d * fmt[3], d * shF, d * idR, d * idV, d * bxR, d * bxV, d * bothR, d * bothV, s_shBox[0] / 16, s_shBox[1] / 16, s_shBox[2] / 16, s_shBox[3] / 16);
+		runs = vtx = offR = offV = backR = backV = triAll = triBack = triOff = s1R = s1V = s8R = sXR = sXV = tex = shF = idR = idV = bxR = bxV = bothR = bothV = npR = slots = 0;
+		memset(fmt, 0, sizeof(fmt));
+	}
+}
+static void gxPpFrame()
+{
+	if (s_ppRec && s_ppRec % 50 == 0) {
+		const float d = 1.0f / 50.0f;
+		for (int k = 0; k < kPpCount; ++k)
+			if (s_pp[k].ticks || s_pp[k].prim)
+				harness_profile_emitf("g3pass rec=%u %s prim=%.1f tri=%.0f vtx=%.0f bytes=%.0f us=%.1f", (unsigned)s_ppRec, kPpNames[k], d * s_pp[k].prim, d * s_pp[k].tri,
+				                      d * s_pp[k].vtx, d * (float)s_pp[k].bytes, d * (float)ticks_to_nanosecs(s_pp[k].ticks) * 1e-3f);
+		harness_profile_emitf("g3rect rec=%u groups=%.1f px=%.0f idpx=%.0f", (unsigned)s_ppRec, d * s_ppSh[0], d * s_ppSh[1], d * s_ppSh[2]);
+		memset(s_pp, 0, sizeof(s_pp)); memset(s_ppSh, 0, sizeof(s_ppSh));
+	}
+	++s_ppRec;
+	s_ppW = *(vu32 *)0xCC003014 & 0x1FFFFFFF; s_ppT = gettime(); s_ppCur = kPpOther;
+	gxPpLaneScan();
+}
+#endif
+
 static void gxDs3dRenderFastDraw()
 {
+#ifdef DSA_GXGEOM_PASSSTATS
+	gxPpFrame();
+#endif
+	GXDS3D_PASS(kPpOther);
 	s_mixInvKey = NULL;   // POLYMTX pointers are reused by later lists
 	gxDs3dWSetup();
 	// Before the common state: a rewritten LUT sets s_texDirty (heap failure: flat toon).
@@ -5364,6 +5755,7 @@ static void gxDs3dRenderFastDraw()
 	c.first = true;
 	c.curMtx = -1;
 	c.tagMode = -1;
+	c.tagMtx = -1;
 	c.wbuf = gfx3d.wbuffer != 0;
 	{
 		Mtx id;
@@ -5381,6 +5773,7 @@ static void gxDs3dRenderFastDraw()
 #endif
 	// Shadow volumes (see the shadow section). Without the buffers (heap) the draws are left out.
 	const bool sh = s_shGroupCount > 0 && gxDs3dShadowBuffers() && (!s_shKeepCount || gxDs3dShadowKeepBuffers(s_shKeepCount));
+	if (sh) gxDs3dShadowRects();
 	s_shRec = sh && s_shIdAt >= 0 && gxDs3dShBoxAlloc(gfx3d.polylist->count);
 	bool shCnt = false;
 	int sg = 0;
@@ -5391,6 +5784,7 @@ static void gxDs3dRenderFastDraw()
 #else
 	bool fogMask = s_gateFogPass && s_gateFogRedraw && CommonSettings.GFX3D_Fog;
 #endif
+	memset(s_lanePosOk, 0, sizeof(s_lanePosOk));
 	gxDs3dLaneDraw(c, kLaneMain);   // Task ge-lane: before the stored polygons (see its section)
 	gxDs3dDeqMatch();   // (the lane's vertices are still in the cache)
 	const int polycount = gfx3d.polylist->count;
@@ -5415,7 +5809,10 @@ static void gxDs3dRenderFastDraw()
 			if (sh && sg < s_shGroupCount && n == s_shGroups[sg].m0) gxDs3dShadowPrepass(c, sg++, shCnt);
 			if (!sh || gxDs3dShadowMask(p)) continue;
 			c.shTest = true;
-			gxDs3dFastPoly(c, p, 0);   // never in a tagged run (gxDs3dShadowPlan)
+			GXDS3D_PASS(kPpShDraw);
+			// never in a tagged run (gxDs3dShadowPlan); up to the end of its group
+			gxDs3dFastPolyRun(c, n, sg > 0 && s_shGroups[sg - 1].d1 > n ? s_shGroups[sg - 1].d1 : n + 1, 1, 0);
+			n += c.bTook;
 			c.shTest = false;
 			continue;
 		}
@@ -5428,7 +5825,12 @@ static void gxDs3dRenderFastDraw()
 			curRun = r;
 		}
 		GXDS3D_TP_BEGIN(tp1);
-		gxDs3dFastPoly(c, p, r ? (int)s_tagIdx[i] : 0);
+		GXDS3D_PASS(p.isTranslucent() ? kPpTrans : kPpOpaque);
+		if (r) gxDs3dFastPoly(c, p, (int)s_tagIdx[i]);
+		else {   // (up to the opaque-ID pass, which comes before that polygon)
+			gxDs3dFastPolyRun(c, n, s_shIdAt > n ? s_shIdAt : polycount, 1, 0);
+			n += c.bTook;
+		}
 		if (r) GXDS3D_TP_END(kTpTagDraw, tp1);
 	}
 	if (c.blendOn) {
@@ -5449,7 +5851,8 @@ static void gxDs3dRenderFastDraw()
 		// such polygons are drawn again over the fogged result with GX_EQUAL depth, which
 		// puts their unfogged colour back but loses what blended over them.
 		// (Translucent ones without it are in the mask only.)
-		gxDs3dApplyFogFast();
+		{ GXDS3D_PASS(kPpFogPost); gxDs3dApplyFogFast(); }
+		c.kOk = 0;
 		if (s_gateFogRedraw && !s_fogRMask) {
 			gxDs3dSetupCommonState();
 			GX_SetZMode(GX_TRUE, GX_EQUAL, GX_FALSE);
@@ -5494,13 +5897,6 @@ static void gxDs3dRenderFastDraw()
 // call drew the list's tail only (MKDS's shadow frames, ~410 KB: an empty 3D layer). The last
 // 32 bytes hold a sentinel before recording; a list that reached them overflowed too.
 // -DDSA_GXGEOM_MUTATE_DLSENTINEL: GX_EndDispList's verdict only.
-// Task mkds-direct / lane-frag: a game with 60 Hz 3D (MKDS: 32 3D frames per 30 display frames,
-// 1 replay in ~700 recordings) shows each seq once, so its recording is written and called once.
-// After kDlDirectAfter recordings in a row were dropped unreplayed, passes are drawn straight into
-// the FIFO (s_dlDirect), which lets the lane passes call the GE-written lane fragments (no nested
-// display lists, see gxDs3dLaneDraw); the first repeat of a directly drawn seq draws it again,
-// recorded, and leaves direct mode. A repeat the a3dgeomtex skip absorbs never calls the pass, so
-// it counts as unreplayed too: gxDs3dFastReplayGen covers direct passes.
 // ---------------------------------------------------------------------------------
 static const u32 kDlMin = 256 * 1024, kDlMax = 1024 * 1024;
 static void *s_dl = nullptr;
@@ -5510,47 +5906,22 @@ static struct {
 	const void *list;
 	int count;
 	bool rgba6;   // the integer passes' pixel-format switches are in the list (gxDs3dIntPassBegin)
-} s_dlKey;            // the last recorded (s_dlSize) or direct (s_dlDirectKey) pass
-static u32 s_dlGen;   // bumped per successful recording or direct pass (gxDs3dFastReplayGen)
-static const u32 kDlDirectAfter = 8;
-static u32 s_dlMiss;          // recordings dropped unreplayed in a row
-static bool s_dlDirect;       // draw passes directly
-static bool s_dlDirectKey;    // s_dlKey names a direct pass of this seq
-static bool s_dlReplayed;     // the current recording was replayed
+} s_dlKey;            // the last recorded pass (s_dlSize)
+static u32 s_dlGen;   // bumped per successful recording (gxDs3dFastReplayGen)
 
 static inline bool gxDs3dDlKeyNow(int count)
 {
 	return s_dlKey.seq == g_gfx3dRenderSeq && s_dlKey.list == gfx3d.polylist && s_dlKey.count == count && s_dlKey.rgba6 == s_passRgba6;
 }
 
-// Task a3dgeomtex: would gxDs3dRenderFast() replay its recorded list (or, in direct mode, draw
-// this seq's pass again) now? If so, *gen names that pass: two passes with the same gen issue
-// the same GX stream (see above).
+// Task a3dgeomtex: would gxDs3dRenderFast() replay its recorded list now? If so, *gen names that
+// pass: two passes with the same gen issue the same GX stream (see above).
 bool gxDs3dFastReplayGen(u32 *gen)
 {
-	if (!((s_dlSize || s_dlDirectKey) && gxDs3dDlKeyNow(gfx3d.polylist->count)))
+	if (!(s_dlSize && gxDs3dDlKeyNow(gfx3d.polylist->count)))
 		return false;
 	*gen = s_dlGen;
 	return true;
-}
-
-bool gxDs3dLaneFragWanted()
-{
-#ifdef DSA_GXGEOM_NOREPLAY
-	return true;
-#else
-	return s_dlDirect;
-#endif
-}
-
-// A pass drawn straight into the FIFO; fences the lane fragments it called (Task lane-frag).
-static void gxDs3dRenderFastDirect()
-{
-	s_laneFragOk = true;
-	s_laneFragUsed = false;
-	gxDs3dRenderFastDraw();
-	s_laneFragOk = false;
-	if (s_laneFragUsed) gfx3d_laneFragFence(gfx3d.polylist, gxFenceIssue());
 }
 
 // No GX calls: runs at VBlank end outside vidmutex. The GPU may still be reading the list;
@@ -5560,21 +5931,15 @@ static void gxDs3dRenderFastDirect()
 // GX_InvalidateTexAll after every copy).
 static void gxDs3dReplayDrop()
 {
-#ifdef DSA_GXGEOM_LANEFRAG   // opt-in until a real-Wii A/B shows a gain (lane-frag task, 2026-12-21)
-	if (s_dlSize && !s_dlReplayed && s_dlMiss < kDlDirectAfter && ++s_dlMiss == kDlDirectAfter)
-		s_dlDirect = true;
-#endif
 	s_dlSize = 0;   // the tag buffers stay (see gxDs3dTagBuffers' Task g3-dcache note)
-	s_dlDirectKey = false;
 }
 
 #ifdef DSA_GXGEOM_REPLAYSTATS
-// Every 64 calls: recorded / replayed / overflowed / direct passes, the last list size and the buffer.
-static u32 s_rpRec, s_rpHit, s_rpOver, s_rpDirect, s_rpCalls;
+// Every 64 calls: recorded / replayed / overflowed passes, the last list size and the buffer.
+static u32 s_rpRec, s_rpHit, s_rpOver, s_rpCalls;
 #define GXDS3D_RPSTAT(x) do { ++(x); if ((++s_rpCalls & 63) == 0) \
-	harness_profile_emitf("gxds3dreplay rec=%u hit=%u over=%u direct=%u size=%u cap=%u frag=%u fragkb=%u inline=%u", (unsigned)s_rpRec, \
-	                      (unsigned)s_rpHit, (unsigned)s_rpOver, (unsigned)s_rpDirect, (unsigned)s_dlSize, (unsigned)s_dlCap, \
-	                      (unsigned)s_rpFrag, (unsigned)(s_rpFragBytes >> 10), (unsigned)s_rpInline); } while (0)
+	harness_profile_emitf("gxds3dreplay rec=%u hit=%u over=%u size=%u cap=%u", (unsigned)s_rpRec, \
+	                      (unsigned)s_rpHit, (unsigned)s_rpOver, (unsigned)s_dlSize, (unsigned)s_dlCap); } while (0)
 #else
 #define GXDS3D_RPSTAT(x) do {} while (0)
 #endif
@@ -5588,8 +5953,6 @@ void gxDs3dRenderFast()
 	PZ_SUB_CLS(pzHit ? 2 : 1);
 #endif
 	if (s_dlSize && gxDs3dDlKeyNow(count)) {
-		s_dlReplayed = true;
-		s_dlMiss = 0;
 		GXDS3D_TP_BEGIN(tp0);
 		GX_CallDispList(s_dl, s_dlSize);
 #ifdef DSA_GXGEOM_TAGPROF
@@ -5601,22 +5964,9 @@ void gxDs3dRenderFast()
 		return;
 	}
 	s_dlSize = 0;
-	s_dlReplayed = false;
 	// (skip3d.h: what drawing a 3D frame costs, next to gfx3d_renderFlushed)
 	Skip3dTimer timer;
 #ifndef DSA_GXGEOM_NOREPLAY
-	if (s_dlDirectKey && gxDs3dDlKeyNow(count)) {   // a repeat after all: record from here on
-		s_dlDirect = false;
-		s_dlMiss = 0;
-	}
-	s_dlDirectKey = false;
-	if (s_dlDirect) {
-		gxDs3dRenderFastDirect();
-		s_dlDirectKey = true;
-		s_dlKey.seq = g_gfx3dRenderSeq; s_dlKey.list = gfx3d.polylist; s_dlKey.count = count; s_dlKey.rgba6 = s_passRgba6; ++s_dlGen;
-		GXDS3D_RPSTAT(s_rpDirect);
-		return;
-	}
 	if (s_dlCap < s_dlWant) {
 		free(s_dl);
 		s_dl = memalign(32, s_dlWant);
@@ -5683,7 +6033,7 @@ void gxDs3dRenderFast()
 		GXDS3D_RPSTAT(s_rpOver);
 	}
 #endif
-	gxDs3dRenderFastDirect();
+	gxDs3dRenderFastDraw();
 }
 
 // ---------------------------------------------------------------------------------
@@ -5898,16 +6248,6 @@ static void gxDs3dFogQuad(float z)
 		GX_Position3f32(0, (f32)kScreenH, z);
 		GX_TexCoord2f32(0.0f, 1.0f); GX_TexCoord2f32(lu, lv);
 	GX_End();
-}
-
-// The fog quads' depth for a clear depth at z: not nearer the far plane than 16 steps of the 24-bit
-// depth. A quad exactly on the plane is inside GX's clip volume by its rule (-w <= z <= 0), and Dolphin
-// draws it, but the last test on the real Wii suggests that one drawn there does nothing (open-items 1c),
-// which would be no fog at all there. Only geometry within those 16 steps of the far plane loses its fog.
-static inline float gxDs3dFogQuadZ(float z)
-{
-	const float in = -(1.0f - 1.0f / 1048576.0f);
-	return (z < in && !(gxOldDraws() & kGxOldFogQuad)) ? in : z;
 }
 
 // The fog pass's Z mask (s_fogMask, see gxDs3dFrameGate's fog block).
@@ -6125,7 +6465,7 @@ void gxDs3dRenderShutdown()
 	drop(s_tagSaveBuf); drop(s_tagLoBuf); drop(s_tagHiBuf); drop(s_tagCarryBuf);
 	gxDs3dShadowKeepFree();
 	drop(s_shSBuf); drop(s_shCntBuf); drop(s_shIdBuf); drop(s_fogRBuf);
-	drop(s_dl); s_dlCap = s_dlSize = s_dlMiss = 0; s_dlWant = kDlMin; s_dlDirect = s_dlDirectKey = false;
+	drop(s_dl); s_dlCap = s_dlSize = 0; s_dlWant = kDlMin;
 	drop(s_fogLutTexData); drop(s_fogALutTexData); s_fogLutValid = false;
 	drop(s_fogZTexData); drop(s_fogAMaskData);
 }

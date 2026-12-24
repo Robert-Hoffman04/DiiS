@@ -232,6 +232,12 @@ struct POLYLIST {
 	POLY list[POLYLIST_SIZE];
 	int count;
 	int dropped;   // Task ge-reject: polygons SetVertex() completed but did not store (GxFast, see there)
+	// w of the stored perspective polygons (gfx3d.cpp ge_storedW, for gx_ds_3d_render.cpp's gxDs3dWSetup):
+	// range over the ones the near / far planes leave whole, and the indices of the others
+	float wMin, wMax;
+#define WCUT_MAX 126
+	int wCutN;        // > WCUT_MAX: not known (a loaded or materialized list)
+	u16 wCut[WCUT_MAX];
 	float dropMinW;   // the smallest vertex w the W-buffer setup would have taken from them, 0 = none
 	POLYMTX mtx[POLYMTX_SIZE];
 	// Task polyrec: per lane slot (an entry gfx3d.cpp's ge_laneSlotNew made; other entries leave it
@@ -248,28 +254,27 @@ struct POLYLIST {
 // whose polygons GX transforms, clips and culls itself. SetVertex records each vertex's inputs
 // here instead of transforming and assembling it; the polygons are counted (POLYLIST::dropped)
 // and their vertex slots reserved (VERTLIST::count), but not stored. GeLaneVtx: the raw object
-// position (VTX_* s16, 1/4096), the POLYMTX entry of the list its matrices are in, the 5-bit
-// vertex colour (COLOR / lighting result) and the final texcoord.
+// position (VTX_* s16, 1/4096), the POLYMTX entry of the list its matrices are in, the vertex colour
+// (COLOR / lighting result, 8 bits a channel as GX gets it, alpha 255) and the final texcoord. GX
+// reads position, colour and texcoord as vertex arrays from here.
 struct GeLaneVtx {
 	u16 x, y, z, slot;
-	u8 rgb[3], pad;
+	u8 rgba[4];
 	float s, t;
 };
-struct GeLaneRun {
-	u32 polyAttr, texParam, texPalette, viewport;
-	u32 v0, nv;            // its vertices: the lane's vtx[v0 .. v0 + nv)
-	int ins;               // POLYLIST::count at its BEGIN (its place among the stored polygons)
+struct GeLaneRun {         // (32 bytes; the viewport is 0xBFFF0000)
+	u32 polyAttr, texParam, texPalette;
 	int vstart;            // VERTLIST::count at its BEGIN (the first reserved vertex slot)
-	int npolys;            // polygons completed
+	u16 v0, nv;            // its vertices: gfx3d_laneRuns' vtx[v0 .. v0 + nv)
+	u16 ins;               // POLYLIST::count at its BEGIN (its place among the stored polygons)
+	u16 npolys;            // polygons completed
 	u16 slotLo, slotHi;    // the POLYMTX entries its vertices use, contiguous (lo > hi: none)
 	u8 fmt;                // BEGIN_VTXS primitive type (0 tris, 1 quads, 2 tri strip, 3 quad strip)
 	bool ended;            // END_VTXS seen
-	u8 fragVsz;            // Task lane-frag: bytes per vertex in its fragment (11, 19 textured)
-	u32 frag, fragLen;     // its GX fragment (gfx3d_laneFrag + frag, fragLen bytes); GE_LANE_NOFRAG: none
 };
-#define GE_LANE_NOFRAG 0xFFFFFFFFu
+static_assert(sizeof(GeLaneVtx) == 20 && sizeof(GeLaneRun) == 32, "lane record sizes (mem_opt.h MO_LANE_BYTES)");
 // Task polyrec: what the GxFast lane gate reads of a run (gx_ds_3d_render.cpp gxDs3dLaneGate),
-// 16 bytes per run beside GeLaneRun's 52 (gfx3d_laneKeys, same index). The GE keeps it equal to
+// 16 bytes per run beside GeLaneRun's 32 (gfx3d_laneKeys, same index). The GE keeps it equal to
 // the run's fields: polyAttr with bits 6-7 (render back / front) clear until the run's first
 // polygon completes (so a run with none draws nothing to the gate either), and slotLo / slotHi
 // valid from that polygon on.
@@ -539,12 +544,6 @@ u32 gfx3d_texVramGen();
 int gfx3d_laneRuns(const POLYLIST *pl, const GeLaneRun **runs, const GeLaneVtx **vtx);
 // Task polyrec: their GeLaneKeys (index k: runs[k]'s), valid while gfx3d_laneRuns returns them.
 const GeLaneKey *gfx3d_laneKeys(const POLYLIST *pl);
-// Task lane-frag: the lane fragments recorded with `pl` (GeLaneRun::frag; gfx3d.cpp's stream lane
-// section), stored to memory for the GPU on the first call; NULL when the list has none.
-// gfx3d_laneFragFence: tok follows the last GX work that called them (waited for before the GE
-// writes into their buffer again).
-const u8 *gfx3d_laneFrag(const POLYLIST *pl);
-void gfx3d_laneFragFence(const POLYLIST *pl, u16 tok);
 void gfx3d_Control(u32 v);
 void gfx3d_execute3D();
 void gfx3d_sendCommandToFIFO(u32 val);
@@ -563,6 +562,7 @@ void gfx3d_GetLineData15bpp(int line, u16** dst);
 
 struct SFORMAT;
 extern SFORMAT SF_GFX3D[];
+void gfx3d_presavestate();   // before SF_GFX3D is written
 void gfx3d_savestate(EMUFILE* os);
 bool gfx3d_loadstate(EMUFILE* is, int size);
 #define GFX3D_FLUSH_UNSAVED 0xFFFFFFFFu

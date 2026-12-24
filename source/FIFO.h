@@ -85,6 +85,8 @@ extern void GFX_FIFObatchBegin();
 extern void GFX_FIFObatchEnd();
 extern bool GFX_PIPErecvNoEvents(u8 *cmd, u32 *param);
 extern void GFX_FIFOhandleEvents();
+// What GFX_FIFOsend() does after its push, for a caller that has pushed one entry itself.
+extern void GFX_FIFOpushedOne();
 extern void GFX_FIFOcnt(u32 val);
 
 // Task gespeed: GFX_FIFOsend() inside a GFX_FIFObatchBegin/End section, inline (the
