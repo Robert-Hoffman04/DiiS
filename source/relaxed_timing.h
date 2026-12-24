@@ -90,7 +90,7 @@ void rtdRebase();                            // reset / savestate load
 void rtdFrame();                             // end of NDS_exec()
 void rtdInput(u16* keypad);                  // scripted input
 void rtdCmd(const char* arg);                // harness "rtdiag ..."
-void rtdAudio(u32 wanted, u32 got);          // SPU_Emulate_user() output
+void rtdAudio(u32 wanted, u32 got);          // samples played / of them real sound (sndogc.cpp)
 #define RTD(x) x
 #else
 #define RTD(x)

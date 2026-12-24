@@ -18,7 +18,7 @@ include $(DEVKITPPC)/wii_rules
 # Output name is fixed (the repo folder keeps its historical name desmumewii)
 TARGET		:=	diis
 BUILD		:=	build
-SOURCES		:=	source source/metaspu \
+SOURCES		:=	source \
 				source/addons source/utils source/gekko_utils \
 				source/jit source/harness source/gx source/library \
 				source/gui

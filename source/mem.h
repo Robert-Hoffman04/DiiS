@@ -214,4 +214,10 @@ static INLINE void HostWriteTwoWords(u8* const mem, const u32 addr, const u32 va
 #endif
 }
 
+template<int NUM>
+static FORCEINLINE void memset_u16_le(void* dst, u16 val){
+	for(int i=0;i<NUM;i++)
+		T1WriteWord((u8*)dst,i<<1,val);
+}
+
 #endif

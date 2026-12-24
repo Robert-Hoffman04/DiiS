@@ -23,4 +23,5 @@
 #define SNDCORE_OGC 3
 
 extern SoundInterface_struct SNDOGC;
+extern volatile u32 g_audLate;   // blocks that were not ready in time
 #endif

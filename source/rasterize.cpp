@@ -49,6 +49,21 @@
 #include "NDSSystem.h"
 #include "utils/task.h"
 
+//these functions are an unreliable, inaccurate floor.
+//it should only be used for positive numbers
+FORCEINLINE u32 u32floor(float f){
+	return (u32)f;
+}
+FORCEINLINE u32 u32floor(double d){
+	return (u32)d;
+}
+
+//same as above but works for negative values too.
+//be sure that the results are the same thing as floorf!
+FORCEINLINE s32 s32floor(float f){
+	return (s32)floorf(f);
+}
+
 //#undef FORCEINLINE
 //#define FORCEINLINE
 //#undef INLINE

@@ -36,7 +36,10 @@
 #include "NDSSystem.h"
 #include "skip3d.h"
 #include "cflash.h"
+#include <math.h>
 #include "sndogc.h"
+#include "spu_out.h"
+#include "aud_rec.h"
 #include "lwp_entry.h"
 #include "ctrlssdl.h"
 #include "GPU.h"
@@ -103,6 +106,8 @@ struct AutoPlaylistEntry {
 	int  memOpt;      // optional 8th field: MO_* mask (mem_opt.h), -1 (or empty) = the build's default
 	char pass[16];    // optional 9th field: the measuring pass (perf_run.h; needs -DDIIS_PERFRUN)
 	char label[160];  // optional 10th field: text shown left of the DS screens, empty = none
+	u32  sound;       // optional 11th field: 1 = the old sound (needs -DDIIS_SPU_OLD), 2 = record what the
+	                  // audio DMA plays (aud_rec.h, the last 20 s), 4 = at most real speed, for listening
 	bool skip;        // done, or crashed, in an earlier start of the same run (autoResume)
 };
 #define AUTO_MAX 64
@@ -139,6 +144,7 @@ static void autoLogMem(int when) {
 	fclose(f);
 #endif
 }
+static void frameLimiterTick();
 static void autoReleasedHook() { autoLogMem(1); }
 
 static void autoMkdir(const char *p) {
@@ -161,6 +167,11 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	autoMkdir(dir);
 	sdLogSetDir(dir);
 	FPSOverlay_Label(e.label);
+#ifdef DIIS_SPU_OLD
+	SPU_SetOld(e.sound & 1);
+#else
+	if (e.sound & 1) autoLogStatus("ERROR %s: built without the old sound", e.tag);
+#endif
 #ifdef DIIS_PERFRUN
 	int mode, arg;
 	if (!prParseMode(e.pass, &mode, &arg)) autoLogStatus("ERROR %s: unknown pass %s", e.tag, e.pass);
@@ -262,7 +273,10 @@ static void autoPlaylistLoad() {
 		e.memOpt = p7 && p7[1] && p7[1] != '|' ? (int)strtol(p7 + 1, 0, 0) : -1;
 		char *p8 = p7 ? strchr(p7 + 1, '|') : 0;
 		char *p9 = p8 ? strchr(p8 + 1, '|') : 0;
+		char *p10 = p9 ? strchr(p9 + 1, '|') : 0;
 		if (p9) *p9 = 0;
+		if (p10) *p10 = 0;
+		e.sound = p10 ? (u32)strtoul(p10 + 1, 0, 0) : 0;
 		snprintf(e.pass, sizeof(e.pass), "%s", p8 ? p8 + 1 : "");
 		snprintf(e.label, sizeof(e.label), "%s", p9 ? p9 + 1 : "");
 		e.skip = false;
@@ -781,7 +795,7 @@ int main(int argc, char **argv){
 
 	if ( enable_sound) {
 		printf("Setting up for sound...\n");
-		SPU_Init(SNDCORE_OGC, 768);	// audio samples count is 512 or 1024. Buffer is arg*2. 768*2 = 512*3.
+		SPU_Init(SNDCORE_OGC);
 	}
   
 	sdLogSetRom(rom_filename);   // per-game SD perf logs (sd_log_path.h)
@@ -1561,12 +1575,21 @@ void Execute() {
 			DSExec();
 			SkipFrameTracker++;
 			if (SkipFrameTracker > SkipFrame) SkipFrameTracker = 0;
+			if (e.sound & 4) frameLimiterTick();
+			if ((e.sound & 2) && romFrame == (e.frames > 1200 ? e.frames - 1200 : 120)) audRecBegin(20);
 			++romFrame;
 			if (!stateLoaded && e.state[0] && romFrame >= 90) {
 				stateLoaded = true;
 				bool ok = savestate_load(e.state);
 				autoLogStatus("STATE %s ok=%d path=%s", e.tag, ok ? 1 : 0, e.state);
 			}
+		}
+		if (e.sound & 2)
+		{
+			char dir[256];
+			snprintf(dir, sizeof(dir), "%s%s/", DIIS_AUTO_OUTDIR, e.tag);
+			audRecEnd(dir);
+			autoLogStatus("AUDIO %s repeated=%u skipped=%u dry=%u late=%u", e.tag, (unsigned)g_spuOut.repeated, (unsigned)g_spuOut.skipped, (unsigned)g_spuOut.dry, (unsigned)g_audLate);
 		}
 #ifdef DIIS_PERFRUN
 		prEntryEnd();
@@ -2567,8 +2590,7 @@ void DSExec(){
 	// (32768 Hz cadence) + DMA1 Special-timing FIFO-A refill with a known,
 	// deterministic +-100 (0x64/0x9C) 8-bit PCM square wave and enables
 	// DirectSound FIFO A at full volume, both channels. Calls the same
-	// public gbaApuMixAudio() SPU.cpp's isGBA branch uses, so this reads
-	// exactly the mixed L/R sample a real audio callback would get right
+	// mixer gbaApuStep() uses, so this reads the mixed L/R sample of right
 	// now (zero-order hold of the last DMA'd byte -- see gba_apu.h) --
 	// emitted every frame for the first 32 frames only (one soak run's
 	// worth of setup + a handful of Timer0 periods per frame at ~549

@@ -67,7 +67,7 @@ void prWhere(char *buf, u32 n);                       // where the emulation thr
 // ---- hooks -----------------------------------------------------------------
 extern u32 g_prInsn[2];             // guest instructions run by JIT code since the last frame, ARM9 / ARM7
 extern u32 g_prSwaps;               // SWAP_BUFFERS flushes since the last frame
-extern u32 g_prAudReq, g_prAudGot;  // samples the audio thread asked the emulated mix for / got
+extern u32 g_prAudReq, g_prAudGot;  // samples played / of them neither silence nor played twice
 #define PR_INSN(core, n) do { if (__builtin_expect(prKey<PRK_INSN>(), 0)) g_prInsn[core] += (n); } while (0)
 
 struct PrWaitScope {

@@ -1,293 +1,135 @@
-/*  Copyright 2005-2006 Theo Berkau
-    Copyright (C) 2012 DeSmuMEWii team
+/*  Copyright (C) 2026 DiiS team
 
-    This file is part of DeSmuMEWii
+    This file is part of DiiS
 
-    DeSmuMEWii is free software; you can redistribute it and/or modify
+    DiiS is free software; you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation; either version 2 of the License, or
     (at your option) any later version.
 
-    DeSmuMEWii is distributed in the hope that it will be useful,
+    DiiS is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
 
     You should have received a copy of the GNU General Public License
-    along with DeSmuMEWii; if not, write to the Free Software
+    along with DiiS; if not, write to the Free Software
     Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 */
 
 #include <gccore.h>
-#include <gctypes.h>
-#include <stdlib.h>
 #include <string.h>
-#include <malloc.h>
 
 #include "types.h"
 #include "SPU.h"
+#include "spu_out.h"
 #include "sndogc.h"
-#include "debug.h"
 #include "lwp_entry.h"
 #include "perf_run.h"
-#include <unistd.h>
+#include "aud_rec.h"
+#include "relaxed_timing.h"
 
-int SNDOGCInit(int buffersize);
-void SNDOGCDeInit();
-void SNDOGCUpdateAudio(s16 *buffer, u32 num_samples);
-u32 SNDOGCGetAudioSpace();
-void SNDOGCMuteAudio();
-void SNDOGCUnMuteAudio();
-void SNDOGCSetVolume(int volume);
-void SNDOGCClearBuffer();
+// The audio interface plays one block after the other. Its interrupt comes when a block starts, and
+// the address set then is that of the block after it. So of the three buffers one is playing, one
+// is armed and one is free to be filled: nothing the DMA reads is ever written.
+// (With two, the next sound went into the buffer that was playing and most of every block was heard
+// 8 ms early: all of it after the first 1.2 ms in Dolphin, on a Wii whatever the CPU cache let out.)
+// The interface wants the right sample first.
+enum { FRAMES = 256, BLOCK = FRAMES * 4, BUFS = 3 };
+static s16 s_buf[BUFS][FRAMES * 2] ATTRIBUTE_ALIGN(32);
+static s16 s_silence[FRAMES * 2] ATTRIBUTE_ALIGN(32);
 
-SoundInterface_struct SNDOGC = {
-	SNDCORE_OGC,
-	"OGC Sound Interface",
-	SNDOGCInit,
-	SNDOGCDeInit,
-	SNDOGCUpdateAudio,
-	SNDOGCGetAudioSpace,
-	SNDOGCMuteAudio,
-	SNDOGCUnMuteAudio,
-	SNDOGCSetVolume,
-	SNDOGCClearBuffer
-};
+// Blocks are numbered; block k lies in s_buf[k % BUFS].
+static volatile u32 s_armed;        // the block that plays next
+static volatile u32 s_filled;       // the last block that is ready
+static const s16 *s_next;           // what is armed
+static volatile bool s_stop, s_muted;
+static sem_t s_sem = LWP_SEM_NULL;
+static lwp_t s_thread = LWP_THREAD_NULL;
 
-static u8 *stereodata16[2] = {NULL, NULL};
-static u8 *tmpbuffer = NULL;
-static u8 whichab;
-static u32 soundpos;
-static u32 soundoffset;
-static u32 soundbufsize;
-static lwpq_t audioqueue = LWP_TQUEUE_NULL;
-static lwp_t audiothread = LWP_THREAD_NULL;
-static mutex_t audiomutex = LWP_MUTEX_NULL;
-static int sndogcvolume = 100;
-static volatile bool audiostop = false;	// DeInit -> audio_thread: leave the loop
-static volatile bool audiodone = false;	// audio_thread -> DeInit: loop left
+volatile u32 g_audLate;             // blocks that were not ready in time (silence instead)
 
-static void *audio_thread(void*)
+static void blockStarted()
 {
-	u8 *sdata, *soundbuf;
+	audRecBlock(s_next, BLOCK);
+	const u32 k = s_armed + 1;
+	const bool ready = (s32)(s_filled - k) >= 0;
+	s_next = ready ? s_buf[k % BUFS] : s_silence;
+	if (!ready) g_audLate++;
+	AUDIO_InitDMA((u32)s_next, BLOCK);
+	s_armed = k;
+	LWP_SemPost(s_sem);
+}
+
+static void *audioThread(void *)
+{
 	prThreadIs("audio");
-	while(!audiostop)
+	for (;;)
 	{
-		SPU_Emulate_user();
-		usleep(10);
-		LWP_MutexLock(audiomutex);
-
-		whichab ^= 1;
-		sdata = (u8*)stereodata16[whichab];
-		soundbuf = (u8*)tmpbuffer;
-
-		for (u32 i = 0; i < soundbufsize; i++)
+		LWP_SemWait(s_sem);
+		if (s_stop) return NULL;
+		const u32 k = s_armed + 1;
+		if ((s32)(s_filled - k) >= 0) continue;
+		s16 *b = s_buf[k % BUFS];
+		const u32 bad = g_spuOut.dry + g_spuOut.repeated;
+		if (s_muted) memset(b, 0, BLOCK);
+		else
 		{
-			if (soundpos >= soundbufsize)
-				soundpos = 0;
-
-			sdata[i] = soundbuf[soundpos];
-			soundpos++;
+			spuOutPull(b, FRAMES);
+			u32 *p = (u32 *)b;
+			for (u32 i = 0; i < FRAMES; i++) p[i] = p[i] << 16 | p[i] >> 16;
 		}
-
-		LWP_MutexUnlock(audiomutex);
-
-		if (!audiostop)
-			LWP_ThreadSleep(audioqueue);
+		RTD(rtdAudio(FRAMES, bad == g_spuOut.dry + g_spuOut.repeated ? FRAMES : 0);)
+#ifdef DIIS_PERFRUN
+		g_prAudReq += FRAMES;
+		if (bad == g_spuOut.dry + g_spuOut.repeated) g_prAudGot += FRAMES;
+#else
+		(void)bad;
+#endif
+		DCFlushRange(b, BLOCK);
+		s_filled = k;
 	}
-
-	audiodone = true;
-	return NULL;
 }
 
-//////////////////////////////////////////////////////////////////////////////
-
-static void MixAudio()
+static int ogcInit()
 {
-	DCFlushRange(stereodata16[whichab], soundbufsize);
-	AUDIO_InitDMA((u32) stereodata16[whichab], soundbufsize);
-
-	LWP_ThreadSignal(audioqueue);
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-int SNDOGCInit(int buffersize)
-{
-	whichab = 0;
-
-	// The mixed samples go straight to the audio interface's DMA; the DSP is not used (ASND, which
-	// used to be initialised here, only did these three calls for us and left its mixer task running
-	// on the DSP after the program had quit).
+	// The samples go straight to the audio interface's DMA; the DSP is not used.
 	AUDIO_Init(NULL);
 	AUDIO_StopDMA();
 	AUDIO_SetDSPSampleRate(AI_SAMPLERATE_48KHZ);
 
-	soundoffset = 0;
-	soundbufsize = buffersize;
-	soundpos = 0;
-
-	if ((stereodata16[0] = (u8 *)memalign(32, soundbufsize)) == NULL ||
-	    (stereodata16[1] = (u8 *)memalign(32, soundbufsize)) == NULL ||
-		(tmpbuffer       = (u8 *)malloc(soundbufsize)) == NULL)
+	memset(s_buf, 0, sizeof(s_buf));
+	DCFlushRange(s_buf, sizeof(s_buf));
+	DCFlushRange(s_silence, sizeof(s_silence));
+	s_armed = 0; s_filled = 1;
+	s_next = s_buf[0];
+	s_stop = s_muted = false;
+	if (LWP_SemInit(&s_sem, 0, 16) < 0) return -1;
+	if (LWP_CreateThread(&s_thread, lwpEntry<audioThread>, NULL, NULL, 0, 67) < 0)
 	{
-		free(stereodata16[0]);
-		free(stereodata16[1]);
-		stereodata16[0] = stereodata16[1] = NULL;
+		LWP_SemDestroy(s_sem); s_sem = LWP_SEM_NULL; s_thread = LWP_THREAD_NULL;
 		return -1;
 	}
-
-	memset(stereodata16[0], 0, soundbufsize);
-	memset(stereodata16[1], 0, soundbufsize);
-	memset(tmpbuffer,       0, soundbufsize);
-
-	DCFlushRange(stereodata16[0], soundbufsize);
-	DCFlushRange(stereodata16[1], soundbufsize);
-	AUDIO_InitDMA((u32)stereodata16[whichab],soundbufsize);
+	AUDIO_RegisterDMACallback(blockStarted);
+	AUDIO_InitDMA((u32)s_next, BLOCK);
 	AUDIO_StartDMA();
-
-	if (audiomutex == LWP_MUTEX_NULL)
-		LWP_MutexInit(&audiomutex, false);
-
-	if (audioqueue == LWP_TQUEUE_NULL)
-		LWP_InitQueue(&audioqueue);
-	
-	if (audiothread == LWP_THREAD_NULL) {
-		audiostop = false;
-		audiodone = false;
-		LWP_CreateThread(&audiothread, lwpEntry<audio_thread>, NULL, NULL, 0, 67);
-	}
-
-	SNDOGCUnMuteAudio();
-
 	return 0;
 }
 
-//////////////////////////////////////////////////////////////////////////////
-
-void SNDOGCDeInit()
-{
-	SNDOGCMuteAudio();
-	AUDIO_StopDMA();
-
-	// audio_thread runs SPU_Emulate_user() and reads the buffers below; stop and
-	// join it before they (and SPU_user, freed by SPU_DeInit right after) go away.
-	// A signal sent while it is not yet asleep is lost, so keep waking it until it
-	// reports out of the loop; it sleeps on audioqueue between DMA callbacks, and
-	// the callback is already unregistered.
-	if (audiothread != LWP_THREAD_NULL) {
-		audiostop = true;
-		while (!audiodone) {
-			LWP_ThreadSignal(audioqueue);
-			usleep(100);
-		}
-		LWP_JoinThread(audiothread, NULL);
-		audiothread = LWP_THREAD_NULL;
-	}
-	if (audioqueue != LWP_TQUEUE_NULL) {
-		LWP_CloseQueue(audioqueue);
-		audioqueue = LWP_TQUEUE_NULL;
-	}
-
-	if (stereodata16[0])
-		free(stereodata16[0]);
-	if (stereodata16[1])
-		free(stereodata16[1]);
-	if (tmpbuffer)
-		free(tmpbuffer);
-	stereodata16[0] = stereodata16[1] = NULL;
-	tmpbuffer = NULL;
-
-	LWP_MutexDestroy(audiomutex);
-	audiomutex = LWP_MUTEX_NULL;
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-void SNDOGCUpdateAudio(s16 *buffer, u32 num_samples)
-{
-	u32 copy1size = 0, copy2size = 0;
-	LWP_MutexLock(audiomutex);
-
-	if ((soundbufsize - soundoffset) < (num_samples * sizeof(s16) * 2))
-	{
-		copy1size = (soundbufsize - soundoffset);
-		copy2size = (num_samples * sizeof(s16) * 2) - copy1size;
-	}
-	else
-	{
-		copy1size = (num_samples * sizeof(s16) * 2);
-		copy2size = 0;
-	}
-
-	memcpy((((u8 *)tmpbuffer)+soundoffset), buffer, copy1size);
-
-	if (copy2size)
-		memcpy(tmpbuffer, ((u8 *) buffer) + copy1size, copy2size);
-
-	soundoffset += copy1size + copy2size;
-	soundoffset %= soundbufsize;
-
-	LWP_MutexUnlock(audiomutex);
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-// Reset / savestate load: nothing mixed before this is played any more (but for the few
-// samples the DMA has already fetched). The thread, the DMA and the positions go on.
-void SNDOGCClearBuffer()
-{
-	if (audiomutex == LWP_MUTEX_NULL)
-		return;
-
-	LWP_MutexLock(audiomutex);
-
-	memset(tmpbuffer, 0, soundbufsize);
-	for (int i = 0; i < 2; i++) {
-		memset(stereodata16[i], 0, soundbufsize);
-		DCFlushRange(stereodata16[i], soundbufsize);
-	}
-
-	LWP_MutexUnlock(audiomutex);
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-u32 SNDOGCGetAudioSpace()
-{
-	u32 freespace=0;
-
-	if (soundoffset > soundpos)
-		freespace = soundbufsize - soundoffset + soundpos;
-	else
-		freespace = soundpos - soundoffset;
-
-	return (freespace / sizeof(s16) / 2);
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-void SNDOGCMuteAudio()
+static void ogcDeInit()
 {
 	AUDIO_RegisterDMACallback(NULL);
+	AUDIO_StopDMA();
+	if (s_thread == LWP_THREAD_NULL) return;
+	s_stop = true;
+	LWP_SemPost(s_sem);
+	LWP_JoinThread(s_thread, NULL);
+	s_thread = LWP_THREAD_NULL;
+	LWP_SemDestroy(s_sem);
+	s_sem = LWP_SEM_NULL;
 }
 
-//////////////////////////////////////////////////////////////////////////////
+static void ogcMute() { s_muted = true; }
+static void ogcUnMute() { spuOutReset(); s_muted = false; }
 
-void SNDOGCUnMuteAudio()
-{
-	AUDIO_RegisterDMACallback(MixAudio);
-	MixAudio();
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-void SNDOGCSetVolume(int volume)
-{
-	volume < 0 ? volume = 0 : volume > 255 ? volume = 255 : 0;
-	
-	// (stored only: the audio interface has a volume for the disc stream, none for DMA samples)
-	sndogcvolume = volume;
-}
-
-//////////////////////////////////////////////////////////////////////////////
+SoundInterface_struct SNDOGC = { SNDCORE_OGC, "OGC Sound Interface", ogcInit, ogcDeInit, ogcMute, ogcUnMute };

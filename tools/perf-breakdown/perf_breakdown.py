@@ -24,7 +24,7 @@ SUBSYSTEMS = [
     (r"^gx_ds_3d_render|^gx_texconv|^texcache", "3D: drawing on GX (CPU side)"),
     (r"^gfx3d|^matrix|^render3D|^rasterize|^FIFO", "3D: geometry engine"),
     (r"^gx_ds_engine|^gx_ds_present|^gx_frameplan|^gx_mask|^gx_swizzle|^gx_rendermode|^GPU|^gx_", "2D: compositor and scanlines"),
-    (r"^SPU|^sndogc|^metaspu|^SndOut|^Timestretcher|^gba_apu|^asnd", "Sound"),
+    (r"^SPU|^spu_|^sndogc|^aud_rec|^gba_apu|^asnd", "Sound"),
     (r":draw_thread|:Draw$|^fps_overlay|:lwpEntry.*draw|:presentRetraceCb", "Present to the TV"),
     (r"^main|^ctrlssdl|^harness|^geckoinput|:WPAD|:PAD_|:_?wiiuse|^wiiuse|:bte|:l2cap|:hci", "Main loop and controllers"),
     (r"^(arm|thumb)_instructions|^armcpu|^bios|^cp15", "Interpreter and BIOS calls"),

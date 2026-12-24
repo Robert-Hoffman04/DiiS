@@ -9,4 +9,5 @@
 #ifdef DSA_FORCE_CPU
 #define GXDS_FORCE_CPU 1
 #endif
+#include <math.h>
 #include "gx_ds_engine_impl.inc"

@@ -31,8 +31,7 @@ class EMUFILE;
 // Output timing: each DirectSound channel's current sample only changes
 // when its selected timer overflows (gbaApuOnTimerOverflow, called from
 // gba_timers.cpp). gbaApuStep() renders that on the emulated timeline at
-// the SPU's sample rate into a ring, which SPU.cpp's isGBA branch in
-// SPU_Emulate_user() plays through gbaApuOutput().
+// 48 kHz into spu_out.h's ring, like the DS sound.
 
 void gbaApuReset();
 
@@ -56,10 +55,6 @@ void gbaApuStep(u32 cycles);
 // to append exactly one word (4 bytes, one per fifoPush call from that loop)
 // to FIFO A (which=0) or FIFO B (which=1).
 void gbaApuFifoPushByte(int which, u8 val);
-
-// Called from SPU.cpp's SPU_Emulate_user() (audio thread) instead of the DS
-// SPU_MixAudio path when gameInfo.isGBA. Fills numSamples interleaved stereo s16 frames.
-void gbaApuOutput(s16* buf, u32 numSamples);
 
 // The current mixed output value, numSamples times (the apusoak probe).
 void gbaApuMixAudio(s16* buf, u32 numSamples);

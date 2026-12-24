@@ -417,7 +417,6 @@ extern struct TCommonSettings {
 		, rigorous_timing(false)
 		, advanced_timing(true)
 		, micMode(InternalNoise)
-		, spuInterpolationMode(SPUInterpolation_Linear)
 		, manualBackupType(0)
 		, spu_captureMuted(false)
 		, spu_advanced(false)
@@ -477,7 +476,6 @@ extern struct TCommonSettings {
 	} micMode;
 
 
-	SPUInterpolationMode spuInterpolationMode;
 
 	//this is a temporary hack until we straighten out the flushing logic and/or gxfifo
 	//int gfx3d_flushMode;

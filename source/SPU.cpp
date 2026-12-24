@@ -1,83 +1,38 @@
-/*  Copyright (C) 2006 yopyop
-    Copyright (C) 2006 Theo Berkau
-    Copyright (C) 2008-2009 DeSmuME team
-    Copyright (C) 2012 DeSmuMEWii team
+/*  Copyright (C) 2026 DiiS team
 
-    Ideas borrowed from Stephane Dallongeville's SCSP core
-	
-    This file is part of DeSmuMEWii
+    This file is part of DiiS
 
-    DeSmuMEWii is free software; you can redistribute it and/or modify
+    DiiS is free software; you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation; either version 2 of the License, or
     (at your option) any later version.
 
-    DeSmuMEWii is distributed in the hope that it will be useful,
+    DiiS is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
 
     You should have received a copy of the GNU General Public License
-    along with DeSmuMEWii; if not, write to the Free Software
+    along with DiiS; if not, write to the Free Software
     Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 */
 
-#define _USE_MATH_DEFINES
-#include <math.h>
-#ifndef M_PI
-#define M_PI 3.1415926535897932386
-#endif
-
-#include <stdlib.h>
 #include <string.h>
-#include <queue>
-#include <vector>
 #include <gccore.h>
-#include <ogc/machine/processor.h>	// _CPU_ISR_Disable/Restore
 
-#include "debug.h"
+#include "types.h"
 #include "MMU.h"
 #include "SPU.h"
+#include "spu_out.h"
 #include "mem.h"
 #include "readwrite.h"
 #include "armcpu.h"
 #include "NDSSystem.h"
-#include "gba_apu.h"
-#include "perf_run.h"
+#ifdef DIIS_SPU_OLD
+#include "spu_old.h"
+#endif
 
-#include "metaspu/metaspu.h"
-
-#define K_ADPCM_LOOPING_RECOVERY_INDEX 99999
-
-//#undef FORCEINLINE
-//#define FORCEINLINE
-
-
-
-//static ISynchronizingAudioBuffer* synchronizer = metaspu_construct(ESynchMethod_Z);
-static ISynchronizingAudioBuffer* synchronizer = metaspu_construct(ESynchMethod_N);
-
-SPU_struct *SPU_core = 0;
-SPU_struct *SPU_user = 0;
-int SPU_currentCoreNum = SNDCORE_DUMMY;
-static int volume = 100;
-
-
-static ESynchMode synchmode = ESynchMode_DualSynchAsynch;
-static ESynchMethod synchmethod = ESynchMethod_N;
-
-static SoundInterface_struct *SNDCore=NULL;
-extern SoundInterface_struct *SNDCoreList[];
-
-//const int shift = (FORMAT == 0 ? 2 : 1);
-static const int format_shift[] = { 2, 1, 3, 0 };
-
-static const s8 indextbl[8] =
-{
-	-1, -1, -1, -1, 2, 4, 6, 8
-};
-
-static const u16 adpcmtbl[89] =
+static const u16 kStep[89] =
 {
 	0x0007, 0x0008, 0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x000E, 0x0010,
 	0x0011, 0x0013, 0x0015, 0x0017, 0x0019, 0x001C, 0x001F, 0x0022, 0x0025,
@@ -91,1141 +46,772 @@ static const u16 adpcmtbl[89] =
 	0x41B2, 0x4844, 0x4F7E, 0x5771, 0x602F, 0x69CE, 0x7462, 0x7FFF
 };
 
-static const s16 wavedutytbl[8][8] = {
-	{ -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, 0x7FFF },
-	{ -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, 0x7FFF, 0x7FFF },
-	{ -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF },
-	{ -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF },
-	{ -0x7FFF, -0x7FFF, -0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF },
-	{ -0x7FFF, -0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF },
-	{ -0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF },
-	{ -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF, -0x7FFF }
+enum { PCM8 = 0, PCM16 = 1, ADPCM = 2, PSG = 3 };
+enum { BATCH = 64 };        // samples rendered at a time, at most
+enum { AHEAD = 8 };         // samples a channel has read ahead of what it plays (its FIFO: see capSave())
+enum { CAPSTEP = 16 };      // samples a capture and the channels that may play its buffer take turns at
+
+struct Chan
+{
+	// decoded registers (chanDecode)
+	u32 addr;
+	s32 period;             // timer ticks (16.76 MHz) per sample of the channel
+	u32 end, loop;          // in samples of the channel; end = PNT + LEN
+	u8  format, repeat, hold, vol, pan, duty, shift, silent;   // vol, pan: 0..128; silent: PNT + LEN below 4 words
+	// state
+	u8  on, keyOn;
+	s8  loopIdx, idx;       // IMA-ADPCM; loopIdx -1: not known, decode again (an older savestate)
+	s32 phase;              // ticks since the last step; may be negative after a timer change
+	s32 pos;                // the sample played; -3 .. -1 before the first one
+	s32 val, loopVal;
+	s16 out;
+	u16 lfsr;
 };
-
-static s32 precalcdifftbl[89][16];
-static u8 precalcindextbl[89][8];
-
-static const double ARM7_CLOCK = 33513982;
-
-static const double samples_per_hline = (DESMUME_SAMPLE_RATE / 59.8261f) / 263.0f;
-
-static double samples = 0;
-
-template<typename T>
-static FORCEINLINE T MinMax(T val, T min, T max)
+struct Capture
 {
-	if (val < min)
-		return min;
-	else if (val > max)
-		return max;
+	u8  on, oneShot, pcm8, src;    // src: 0 = mixer, 2 = channel, 3 = channel + the next one
+	u32 addr, bytes, pos;          // bytes; pos: where the next sample goes
+	s32 phase;
+};
+// What the channel that plays a capture buffer read before the capture wrote over it: n samples from `at` on.
+struct ReadAhead { u32 at, n; s16 s[AHEAD]; };
 
-	return val;
+static Chan s_ch[16];
+static Capture s_cap[2];
+static ReadAhead s_ahead[2];       // of channels 1 and 3
+static u8  s_master, s_on, s_selL, s_selR, s_mute1, s_mute3;
+static bool s_speakers;
+static u32 s_done;                 // time of the next sample to render, in samples (nds_timer >> 11)
+static u32 s_due;                  // SPU_Emulate_core() has work from this time on
+static bool s_running;             // s_done is valid
+
+// one entry per step index and nibble: the signed difference << 7 | the next index
+static s32 s_adpcm[89][16];
+
+extern u64 nds_timer;
+static inline u32 spuNow() { return (u32)(nds_timer >> 11); }
+
+//--------------------------------------------------------------- sample memory
+
+// The channel's data as one host pointer and how many bytes from addr on it covers.
+static inline const u8 *chanMem(const Chan &c, u32 *avail)
+{
+	const u32 mask = MMU.MMU_MASK[1][(c.addr >> 20) & 0xFF], off = c.addr & mask;
+	*avail = mask + 1 - off;
+	return &MMU.MMU_MEM[1][(c.addr >> 20) & 0xFF][off];
+}
+static inline u8 mem8(u32 a)
+{
+	return MMU.MMU_MEM[1][(a >> 20) & 0xFF][a & MMU.MMU_MASK[1][(a >> 20) & 0xFF]];
 }
 
-//--------------external spu interface---------------
+//--------------------------------------------------------------- channels, one sample at a time
 
-int SPU_ChangeSoundCore(int coreid, int buffersize)
+static inline ReadAhead *aheadOf(const Chan &c) { return &c == &s_ch[1] ? &s_ahead[0] : &c == &s_ch[3] ? &s_ahead[1] : NULL; }
+
+// PCM sample `pos` of the channel.
+static s16 pcmAt(const Chan &c, u32 pos)
 {
-	int i;
-
-	// Make sure the old core is freed; its audio thread uses SPU_user until then
-	if (SNDCore)
-		SNDCore->DeInit();
-	SNDCore = NULL;
-
-	delete SPU_user; SPU_user = NULL;
-
-	// So which core do we want?
-	if (coreid == SNDCORE_DEFAULT)
-		coreid = 0; // Assume we want the first one
-
-	SPU_currentCoreNum = coreid;
-
-	// Go through core list and find the id
-	for (i = 0; SNDCoreList[i] != NULL; i++)
+	const ReadAhead *r = aheadOf(c);
+	if (r && r->n)
 	{
-		if (SNDCoreList[i]->id == coreid)
+		const u32 k = pos >= r->at ? pos - r->at : pos + c.end - r->at;     // (the window may span the loop)
+		if (k < r->n) return r->s[k];
+	}
+	if (c.format == PCM8) return (s8)mem8(c.addr + pos) * 256;
+	return (s16)(mem8(c.addr + pos * 2) | mem8(c.addr + pos * 2 + 1) << 8);
+}
+
+static void chanStop(Chan &c)
+{
+	c.on = 0;
+	T1WriteByte(MMU.ARM7_REG, 0x403 + (u32)(&c - s_ch) * 0x10, T1ReadByte(MMU.ARM7_REG, 0x403 + (u32)(&c - s_ch) * 0x10) & 0x7F);
+	if (!c.hold) c.out = 0;
+}
+
+static void adpcmHeader(Chan &c)
+{
+	c.val = c.loopVal = (s16)(mem8(c.addr) | mem8(c.addr + 1) << 8);
+	const int i = mem8(c.addr + 2) & 0x7F;
+	c.idx = c.loopIdx = i > 88 ? 88 : i;
+}
+
+static inline void adpcmNibble(s32 &val, u32 &idx, u32 n)
+{
+	const s32 e = s_adpcm[idx][n];
+	val += e >> 7;
+	if (val > 0x7FFF) val = 0x7FFF; else if (val < -0x7FFF) val = -0x7FFF;
+	idx = e & 127;
+}
+
+// The decoder's state at sample `pos`, from the header on.
+static void adpcmSeek(Chan &c, s32 pos)
+{
+	adpcmHeader(c);
+	u32 idx = c.idx;
+	for (s32 i = 8; i <= pos; i++)
+	{
+		adpcmNibble(c.val, idx, mem8(c.addr + (i >> 1)) >> ((i & 1) << 2) & 15);
+		if (i == (s32)c.loop) { c.loopVal = c.val; c.loopIdx = idx; }
+	}
+	c.idx = idx;
+}
+
+// The channel's timer has overflowed.
+static void chanStep(Chan &c)
+{
+	c.pos++;
+	if (c.format == PSG)
+	{
+		const int n = &c - s_ch;
+		if (n >= 14)
 		{
-			// Set to current core
-			SNDCore = SNDCoreList[i];
-			break;
+			if (c.lfsr & 1) { c.lfsr = c.lfsr >> 1 ^ 0x6000; c.out = -0x7FFF; }
+			else { c.lfsr >>= 1; c.out = 0x7FFF; }
 		}
+		else c.out = c.duty != 7 && (c.pos & 7) >= 7 - c.duty ? 0x7FFF : -0x7FFF;
+		return;
 	}
-
-	//If the user picked the dummy core, disable the user spu
-	if(SNDCore == &SNDDummy)
-		return 0;
-
-	//If the core wasnt found in the list for some reason, disable the user spu
-	if (SNDCore == NULL)
-		return -1;
-
-	// Since it failed, instead of it being fatal, disable the user spu
-	if (SNDCore->Init(buffersize * 2) == -1)
+	if (c.pos < 0) return;
+	bool wrapped = false;
+	if ((u32)c.pos >= c.end)
 	{
-		SNDCore = 0;
-		return -1;
+		if (c.repeat & 1) { c.pos = c.loop; wrapped = true; }
+		else if (c.repeat) { chanStop(c); return; }
 	}
-
-	//enable the user spu
-	SPU_user = new SPU_struct(buffersize);
-
-	SNDCore->SetVolume(volume);
-
-	return 0;
-}
-
-SoundInterface_struct *SPU_SoundCore()
-{
-	return SNDCore;
-}
-
-//static double cos_lut[256];
-int SPU_Init(int coreid, int buffersize)
-{
-	int i, j;
-
-	//for some reason we dont use the cos lut anymore... did someone decide it was slow?
-	//for(int i=0;i<256;i++)
-	//	cos_lut[i] = cos(i/256.0*M_PI);
-
-	delete SPU_core;	// (called twice at boot: NDS_Init() with the dummy core, then with the real one)
-	SPU_core = new SPU_struct((int)ceil(samples_per_hline));
-	SPU_Reset();
-
-	//create adpcm decode accelerator lookups
-	
-	for(j = 0; j < 89; j++){
-		for(i = 0; i < 16; i++){
-			precalcdifftbl[j][i] = (((i & 0x7) * 2 + 1) * adpcmtbl[j] / 8);
-			if(i & 0x8) precalcdifftbl[j][i] = -precalcdifftbl[j][i];
-		}
+	if (c.format != ADPCM) { c.out = pcmAt(c, c.pos); return; }
+	if (c.pos < 8)      // the header (also a loop from word 0: LEGO Indiana Jones)
+	{
+		if (c.pos == 0) adpcmHeader(c);
+		return;
 	}
-	
-	for(j = 0; j < 89; j++){
-		for(i = 0; i < 8; i++){
-			precalcindextbl[j][i] = MinMax((j + indextbl[i]), 0, 88);
-		}
+	if (wrapped)
+	{
+		if (c.loopIdx < 0) adpcmSeek(c, c.pos);
+		c.val = c.loopVal; c.idx = c.loopIdx;
 	}
-
-	return SPU_ChangeSoundCore(coreid, buffersize);
-}
-
-void SPU_Pause(int pause)
-{
-	if (SNDCore == NULL) return;
-
-	if(pause)
-		SNDCore->MuteAudio();
 	else
-		SNDCore->UnMuteAudio();
-}
-
-void SPU_SetSynchMode(int mode, int method)
-{
-	synchmode = (ESynchMode)mode;
-	if(synchmethod != (ESynchMethod)method)
 	{
-		synchmethod = (ESynchMethod)method;
-		delete synchronizer;
-		//grr does this need to be locked? spu might need a lock method
-		  // or maybe not, maybe the platform-specific code that calls this function can deal with it.
-		synchronizer = metaspu_construct(synchmethod);
+		u32 idx = c.idx;
+		adpcmNibble(c.val, idx, mem8(c.addr + (c.pos >> 1)) >> ((c.pos & 1) << 2) & 15);
+		c.idx = idx;
+		if (c.pos == (s32)c.loop) { c.loopVal = c.val; c.loopIdx = c.idx; }
 	}
+	c.out = c.val;
 }
 
-void SPU_ClearOutputBuffer()
+static void chanStart(Chan &c)
 {
-	if(SNDCore && SNDCore->ClearBuffer)
-		SNDCore->ClearBuffer();
+	c.keyOn = 0; c.on = 1;
+	c.phase = 0; c.out = 0; c.lfsr = 0x7FFF;
+	c.pos = c.format == PSG ? -1 : -3;
+	if (ReadAhead *r = aheadOf(c)) r->n = 0;
 }
 
-void SPU_SetVolume(int volume)
+//--------------------------------------------------------------- channels, a run of samples
+
+// The next n output samples of a playing channel.
+static void chanRender(Chan &c, s16 *dst, int n)
 {
-	::volume = volume;
-	if (SNDCore)
-		SNDCore->SetVolume(volume);
-}
-
-
-void SPU_Reset(void)
-{
-	SPU_core->reset();
-
-	// The sound core and its thread keep running: silence the channels first, then drop
-	// what they had already mixed.
-	if(SPU_user)
-		SPU_user->reset();
-	SPU_ClearOutputBuffer();
-
-	// Reset Registers
-	for (int i = 0x400; i < 0x51D; i++)
-		T1WriteByte(MMU.ARM7_REG, i, 0);
-
-	samples = 0;
-}
-
-//------------------------------------------
-
-void SPU_struct::reset()
-{
-	memset(sndbuf,0,bufsize*2*4);
-	memset(outbuf,0,bufsize*2*2);
-
-	memset((void *)channels, 0, sizeof(channel_struct) * 16);
-
-	for(int i = 0; i < 16; i++)
+	const s32 P = c.period, q = 512 / P, r = 512 % P;
+	u32 avail;
+	const u8 *mem = chanMem(c, &avail);
+	int i = 0;
+	const ReadAhead *const ra = aheadOf(c);
+	while (i < n)
 	{
-		channels[i].num = i;
-	}
-}
-
-SPU_struct::SPU_struct(int buffersize)
-	: bufpos(0)
-	, buflength(0)
-	, sndbuf(0)
-	, outbuf(0)
-	, bufsize(buffersize)
-{
-	sndbuf = new s32[buffersize*2];
-	outbuf = new s16[buffersize*2];
-	reset();
-}
-
-SPU_struct::~SPU_struct()
-{
-	delete[] sndbuf;
-	delete[] outbuf;
-}
-
-void SPU_DeInit(void)
-{
-	if(SNDCore)
-		SNDCore->DeInit();
-	SNDCore = 0;
-
-	delete SPU_core; SPU_core=0;
-	delete SPU_user; SPU_user=0;
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-void SPU_struct::ShutUp()
-{
-	for(int i=0;i<16;i++)
-		 channels[i].status = CHANSTAT_STOPPED;
-}
-
-static FORCEINLINE void adjust_channel_timer(channel_struct *chan)
-{
-	chan->sampinc = (((double)ARM7_CLOCK) / ((DESMUME_SAMPLE_RATE * 2) * (double)(0x10000 - chan->timer)));
-}
-
-void SPU_struct::KeyOn(int channel)
-{
-	channel_struct &thischan = channels[channel];
-
-	adjust_channel_timer(&thischan);
-
-	//LOG("Channel %d key on: vol = %d, datashift = %d, hold = %d, pan = %d, waveduty = %d, repeat = %d, format = %d, source address = %07X,"
-	//		"timer = %04X, loop start = %04X, length = %06X, MMU.ARM7_REG[0x501] = %02X\n", channel, chan->vol, chan->datashift, chan->hold, 
-	//		chan->pan, chan->waveduty, chan->repeat, chan->format, chan->addr, chan->timer, chan->loopstart, chan->length, T1ReadByte(MMU.ARM7_REG, 0x501));
-
-	switch(thischan.format)
-	{
-	case 0: // 8-bit
-		thischan.buf8 = (s8*)&MMU.MMU_MEM[1][(thischan.addr>>20)&0xFF][(thischan.addr & MMU.MMU_MASK[1][(thischan.addr >> 20) & 0xFF])];
-	//	thischan.loopstart = thischan.loopstart << 2;
-	//	thischan.length = (thischan.length << 2) + thischan.loopstart;
-		thischan.sampcnt = -3;
-		break;
-	case 1: // 16-bit
-		thischan.buf16 = (s16 *)&MMU.MMU_MEM[1][(thischan.addr>>20)&0xFF][(thischan.addr & MMU.MMU_MASK[1][(thischan.addr >> 20) & 0xFF])];
-	//	thischan.loopstart = thischan.loopstart << 1;
-	//	thischan.length = (thischan.length << 1) + thischan.loopstart;
-		thischan.sampcnt = -3;
-		break;
-	case 2: // ADPCM
+		// How many output samples need no more than `left` steps: the plain stretch up to the loop
+		// point or the end. Everything else goes one sample at a time below.
+		int m = 0;
+		if (P >= 64 && c.pos >= (c.format == ADPCM ? 8 : 0) && !(ra && ra->n && (c.pos + 1 >= (s32)ra->at ? c.pos + 1 - ra->at : c.pos + 1 + c.end - ra->at) < ra->n))
 		{
-			thischan.buf8 = (s8*)&MMU.MMU_MEM[1][(thischan.addr>>20)&0xFF][(thischan.addr & MMU.MMU_MASK[1][(thischan.addr >> 20) & 0xFF])];
-			thischan.pcm16b = (s16)((thischan.buf8[1] << 8) | thischan.buf8[0]);
-			thischan.pcm16b_last = thischan.pcm16b;
-			thischan.index = thischan.buf8[2] & 0x7F;
-			thischan.lastsampcnt = 7;
-			thischan.sampcnt = -3;
-			thischan.loop_index = K_ADPCM_LOOPING_RECOVERY_INDEX;
-		//	thischan.loopstart = thischan.loopstart << 3;
-		//	thischan.length = (thischan.length << 3) + thischan.loopstart;
-			break;
+			s32 left = 1023;                 // (more than a batch can take)
+			if (c.format != PSG)
+			{
+				u32 stop = avail >> c.format;
+				if (c.format == ADPCM)
+				{
+					stop = avail * 2;
+					if ((u32)c.pos < c.loop && c.loop < stop) stop = c.loop;   // (its value is kept there)
+				}
+				if (c.repeat && c.end < stop) stop = c.end;
+				const s32 k = (s32)stop - 1 - c.pos;
+				left = k < 0 ? 0 : k < 1023 ? k : 1023;
+			}
+			else if (&c >= &s_ch[14]) left = 0;          // (noise: only its held samples)
+			m = n - i;
+			// steps in m samples = (phase + 512 * m) / P
+			if (c.phase + 512 * m >= (left + 1) * P)
+			{
+				m = ((left + 1) * P - c.phase - 1) / 512;
+				if (m < 0) m = 0;
+			}
 		}
-	case 3: // PSG
+		if (!m)
 		{
-			thischan.sampcnt = -1;
-			thischan.x = 0x7FFF;
+			c.phase += 512;
+			while (c.phase >= P && c.on) { c.phase -= P; chanStep(c); }
+			dst[i++] = c.out;
+			if (!c.on) { for (; i < n; i++) dst[i] = c.out; return; }
+			continue;
+		}
+
+		s32 a = c.phase, p = c.pos;
+		s16 *d = dst + i, *const e = d + m;
+		switch (c.format)
+		{
+		case PCM8:
+		{
+			const s8 *s = (const s8 *)mem;
+			for (; d < e; d++) { a += r; p += q; if (a >= P) { a -= P; p++; } *d = (s16)(s[p] * 256); }
 			break;
 		}
-	default: break;
+		case PCM16:
+			for (; d < e; d++) { a += r; p += q; if (a >= P) { a -= P; p++; } *d = (s16)T1ReadWord((void *)mem, p << 1); }
+			break;
+		case PSG:
+		{
+			const int low = c.duty == 7 ? 8 : 7 - c.duty;
+			if (&c >= &s_ch[14]) for (a += 512 * m; d < e; d++) *d = c.out;
+			else for (; d < e; d++) { a += r; p += q; if (a >= P) { a -= P; p++; } *d = (p & 7) >= low ? 0x7FFF : -0x7FFF; }
+			break;
+		}
+		case ADPCM:
+		{
+			s32 val = c.val; u32 idx = c.idx;
+			if (q == 0)
+				for (; d < e; d++)
+				{
+					a += r;
+					if (a >= P) { a -= P; p++; adpcmNibble(val, idx, mem[p >> 1] >> ((p & 1) << 2) & 15); }
+					*d = val;
+				}
+			else
+				for (; d < e; d++)
+				{
+					s32 k = q; a += r;
+					if (a >= P) { a -= P; k++; }
+					for (; k > 0; k--) { p++; adpcmNibble(val, idx, mem[p >> 1] >> ((p & 1) << 2) & 15); }
+					*d = val;
+				}
+			c.val = val; c.idx = idx;
+			break;
+		}
+		}
+		c.phase = a; c.pos = p; c.out = e[-1];
+		i += m;
 	}
+}
 
-	thischan.double_totlength_shifted = (double)(thischan.totlength << format_shift[thischan.format]);
+//--------------------------------------------------------------- mixer
 
-	if(thischan.format != 3)
+// acc += sample * divider * volume * pan, rounded down to 8 fraction bits like the hardware.
+// k: volume (0..128) * pan side (0..128); s: 10 - the divider's shift.
+static void mixSide(s32 *__restrict acc, const s16 *__restrict src, int n, s32 k, int s)
+{
+	if (!k) return;
+	for (int i = 0; i < n; i++) acc[i] += (src[i] * k) >> s;
+}
+static void mixBoth(s32 *__restrict l, s32 *__restrict r, const s16 *__restrict src, int n, s32 k, int s)
+{
+	if (!k) return;
+	for (int i = 0; i < n; i++) { const s32 v = (src[i] * k) >> s; l[i] += v; r[i] += v; }
+}
+static inline void mixChan(const Chan &c, const s16 *__restrict src, s32 *__restrict l, s32 *__restrict r, int n)
+{
+	const s32 kl = c.vol * (128 - c.pan), kr = c.vol * c.pan;
+	if (kl == kr) mixBoth(l, r, src, n, kl, c.shift);
+	else if (!kr) mixSide(l, src, n, kl, c.shift);
+	else if (!kl) mixSide(r, src, n, kr, c.shift);
+	else
 	{
-		if(thischan.double_totlength_shifted == 0)
+		const int s = c.shift;
+		for (int i = 0; i < n; i++) { const s32 v = src[i]; l[i] += (v * kl) >> s; r[i] += (v * kr) >> s; }
+	}
+}
+static inline s16 clip16(s32 v) { return v > 0x7FFF ? 0x7FFF : v < -0x8000 ? -0x8000 : (s16)v; }
+
+// A channel's FIFO holds the next 16 to 32 bytes, so one that plays the capture buffer just behind
+// the capture (the usual set-up: both start together) hears the pass before, not what was written a
+// moment ago. Keeps that before capture unit u writes.
+static void capSave(int u)
+{
+	const Chan &p = s_ch[u * 2 + 1];
+	ReadAhead &r = s_ahead[u];
+	if (!p.on || p.addr != s_cap[u].addr || p.format > PCM16 || p.pos < -1 || !p.end) { r.n = 0; return; }
+	s16 s[AHEAD];
+	const u32 first = p.pos + 1;
+	for (u32 k = 0; k < AHEAD; k++) s[k] = pcmAt(p, (first + k) % p.end);
+	memcpy(r.s, s, sizeof(s));
+	r.at = first % p.end;
+	r.n = AHEAD;
+}
+
+// n samples of capture unit u: from the mixer (mix) or from its channels' samples a, b.
+static void capRender(int u, const s32 *mix, const s16 *a, const s16 *b, int n)
+{
+	Capture &c = s_cap[u];
+	const Chan &ca = s_ch[u * 2], &cb = s_ch[u * 2 + 1];
+	const s32 P = cb.period;
+	capSave(u);
+	for (int i = 0; i < n; i++)
+	{
+		c.phase += 512;
+		while (c.phase >= P)
 		{
-			printf("INFO: Stopping channel %d due to zero length\n",channel);
-			thischan.status = CHANSTAT_STOPPED;
+			c.phase -= P;
+			s32 v;
+			if (!c.src) v = mix[i] >> 8;
+			else
+			{
+				v = (a[i] * ca.vol << (10 - ca.shift));
+				if (c.src & 1) v += (b[i] * cb.vol << (10 - cb.shift));
+				v >>= 11;
+			}
+			const u32 at = c.addr + c.pos;
+			u8 *p = &MMU.MMU_MEM[1][(at >> 20) & 0xFF][at & MMU.MMU_MASK[1][(at >> 20) & 0xFF]];
+			if (at >> 25 == 1)                           // main RAM or the ARM7's WRAM
+			{
+				if (c.pcm8) *p = clip16(v) >> 8; else T1WriteWord(p, 0, clip16(v));
+			}
+			c.pos += c.pcm8 ? 1 : 2;
+			if (c.pos < c.bytes) continue;
+			c.pos = 0;
+			if (!c.oneShot) continue;
+			c.on = 0; s_ahead[u].n = 0;
+			T1WriteByte(MMU.ARM7_REG, 0x508 + u, T1ReadByte(MMU.ARM7_REG, 0x508 + u) & 0x7F);
+			return;
 		}
 	}
 }
 
-//////////////////////////////////////////////////////////////////////////////
-
-void SPU_struct::WriteByte(u32 addr, u8 val)
+// n samples of channel i, silence included.
+static inline bool chanSrc(int i, s16 *d, int n)
 {
-	channel_struct &thischan=channels[(addr >> 4) & 0xF];
-	switch(addr & 0xF) {
-		case 0x0:
-			thischan.vol = val & 0x7F;
-			break;
-		case 0x1: {
-			thischan.datashift = val & 0x3;
-			if (thischan.datashift == 3)
-				thischan.datashift = 4;
-			thischan.hold = (val >> 7) & 0x1;
-			break;
+	Chan &c = s_ch[i];
+	if (c.keyOn) chanStart(c);
+	if (c.on && !c.silent) chanRender(c, d, n);
+	else if (c.out && !c.on)
+		for (int k = 0; k < n; k++) d[k] = c.out;        // held after a one-shot
+	else
+	{
+		if (i < 4) memset(d, 0, n * 2);
+		return false;
+	}
+	if (!CommonSettings.spu_muteChannels[i]) return true;
+	memset(d, 0, n * 2);
+	return false;
+}
+
+static void spuRender(int n)
+{
+	static s32 mixL[BATCH], mixR[BATCH];
+	static s16 src[5][BATCH], out[BATCH * 2];     // src: channels 0 .. 3 (captures, output selection), the others
+
+	if (!s_on)        // master enable off: nothing advances
+	{
+		memset(out, 0, n * 4);
+		spuOutPush(out, n);
+		return;
+	}
+	memset(mixL, 0, n * 4); memset(mixR, 0, n * 4);
+	const bool cap = s_cap[0].on | s_cap[1].on;
+	for (int i = 0; i < 16; i++)
+	{
+		const bool apart = (i == 1 && s_mute1) || (i == 3 && s_mute3);   // not in the mixer
+		if (apart && cap) continue;
+		s16 *const d = src[i < 4 ? i : 4];
+		if (chanSrc(i, d, n) && !apart) mixChan(s_ch[i], d, mixL, mixR, n);
+	}
+	if (cap)
+		for (int i = 0; i < n; i += CAPSTEP)
+		{
+			const int m = n - i < CAPSTEP ? n - i : (int)CAPSTEP;
+			if (s_mute1) chanSrc(1, src[1] + i, m);
+			if (s_mute3) chanSrc(3, src[3] + i, m);
+			if (s_cap[0].on) capRender(0, mixL + i, src[0] + i, src[1] + i, m);
+			if (s_cap[1].on) capRender(1, mixR + i, src[2] + i, src[3] + i, m);
 		}
-		case 0x2:
-			thischan.pan = val & 0x7F;
-			break;
-		case 0x3: {
-			thischan.waveduty = val & 0x7;
-			thischan.repeat = (val >> 3) & 0x3;
-			thischan.format = (val >> 5) & 0x3;
-			if((!thischan.status) && BIT7(val))
-				KeyOn((addr >> 4) & 0xF);
-			thischan.status = BIT7(val);
-			break;
+
+	s32 *l = mixL, *r = mixR;
+	static s32 selL[BATCH], selR[BATCH];
+	if (s_selL | s_selR)          // channel 1 and / or 3 instead of the mixer
+	{
+		const Chan &c1 = s_ch[1], &c3 = s_ch[3];
+		if (s_selL)
+		{
+			memset(l = selL, 0, n * 4);
+			if (s_selL & 1) mixSide(l, src[1], n, c1.vol * (128 - c1.pan), c1.shift);
+			if (s_selL & 2) mixSide(l, src[3], n, c3.vol * (128 - c3.pan), c3.shift);
+		}
+		if (s_selR)
+		{
+			memset(r = selR, 0, n * 4);
+			if (s_selR & 1) mixSide(r, src[1], n, c1.vol * c1.pan, c1.shift);
+			if (s_selR & 2) mixSide(r, src[3], n, c3.vol * c3.pan, c3.shift);
 		}
 	}
+	if (!s_speakers) memset(out, 0, n * 4);
+	else if (s_master == 128)
+		for (int i = 0; i < n; i++) { out[i * 2] = clip16(l[i] >> 8); out[i * 2 + 1] = clip16(r[i] >> 8); }
+	else
+	{
+		const s32 k = s_master << 17;                    // (v * master) >> 15
+		for (int i = 0; i < n; i++)
+		{
+			out[i * 2]     = clip16((s32)((s64)l[i] * k >> 32));
+			out[i * 2 + 1] = clip16((s32)((s64)r[i] * k >> 32));
+		}
+	}
+	spuOutPush(out, n);
+}
 
+// The next scanline with work: a full batch, or a one-shot sound at its end.
+static void spuPlan()
+{
+	u32 wait = BATCH;
+	for (int i = 0; i < 16; i++)
+	{
+		const Chan &c = s_ch[i];
+		if (!c.on || c.repeat != 2 || c.format == PSG || c.silent) continue;
+		const s32 left = (s32)c.end - c.pos;             // steps to the end
+		if (left > BATCH * 512 / c.period + 1) continue;
+		const s32 t = (left * c.period - c.phase + 511) / 512;
+		if (t < (s32)wait) wait = t < 1 ? 1 : t;
+	}
+	s_due = s_done + wait;
+}
+
+// Renders every sample up to `now`.
+static void spuCatchUp(u32 now)
+{
+	if (s_running && now == s_done) return;
+	if (!s_running) { s_running = true; s_done = now; }
+	s32 n = (s32)(now - s_done);
+	if (n < 0 || n > 8192) { s_done = now; n = 0; }      // (the clock was set)
+	s_speakers = T1ReadByte(MMU.ARM7_REG, 0x304) & 1;    // POWCNT2
+	spuOutSetRate(32728498);                             // 33513982 / 1024 Hz
+	// (a capture whose channel is in the mixer it captures: short turns for everything)
+	const int most = (s_cap[0].on && !s_mute1) || (s_cap[1].on && !s_mute3) ? (int)CAPSTEP : (int)BATCH;
+	for (; n > 0; n -= most) spuRender(n < most ? n : most);
+	s_done = now;
+	spuPlan();
+}
+
+void SPU_Emulate_core()
+{
+#ifdef DIIS_SPU_OLD
+	if (SPU_IsOld()) { spuOldLine(); return; }
+#endif
+	const u32 now = spuNow();
+	if ((s32)(now - s_due) >= 0 || !s_running || now < s_done) spuCatchUp(now);
+}
+
+void SPU_Sync()
+{
+#ifdef DIIS_SPU_OLD
+	if (SPU_IsOld()) return;
+#endif
+	const u32 now = spuNow();
+	if ((s_cap[0].on | s_cap[1].on) || now - s_done >= 16) spuCatchUp(now);   // (some games have 100 of them a frame)
+}
+
+//--------------------------------------------------------------- registers
+
+static inline u32 reg32(u32 a) { return T1ReadLong(MMU.ARM7_REG, a); }
+
+// Channel n's registers, after a write or a load.
+static void chanDecode(int n)
+{
+	Chan &c = s_ch[n];
+	const u32 a = 0x400 + n * 0x10, cnt = reg32(a), tl = reg32(a + 8), len = reg32(a + 12) & 0x3FFFFF;
+	static const u8 shift[4] = { 6, 7, 8, 10 }, perWord[4] = { 2, 1, 3, 0 };
+	const s32 period = 0x10000 - (tl & 0xFFFF);
+	c.phase += period - c.period;                        // the timer's count itself stays
+	if (n == 1 || n == 3) s_cap[n >> 1].phase += period - c.period;   // (the capture unit counts on this timer)
+	c.period = period;
+	c.vol = cnt & 0x7F; if (c.vol == 127) c.vol = 128;
+	c.pan = cnt >> 16 & 0x7F; if (c.pan == 127) c.pan = 128;
+	c.shift = shift[cnt >> 8 & 3];
+	c.hold = cnt >> 15 & 1;
+	c.duty = cnt >> 24 & 7;
+	c.repeat = cnt >> 27 & 3;
+	c.format = cnt >> 29 & 3;
+	c.addr = reg32(a + 4) & 0x07FFFFFC;
+	c.loop = (tl >> 16) << perWord[c.format];
+	c.end = ((tl >> 16) + len) << perWord[c.format];
+	c.silent = c.format == PSG ? n < 8 : (tl >> 16) + len < 4;
+}
+
+static void capDecode(int u)
+{
+	Capture &c = s_cap[u];
+	const u8 cnt = T1ReadByte(MMU.ARM7_REG, 0x508 + u);
+	const bool on = cnt >> 7;
+	if (on && !c.on) { c.phase = 0; c.pos = 0; }
+	c.on = on;
+	if (!on) s_ahead[u].n = 0;
+	c.pcm8 = cnt >> 3 & 1; c.oneShot = cnt >> 2 & 1;
+	c.src = cnt & 2 ? cnt & 3 : 0;
+	c.addr = reg32(0x510 + u * 8) & 0x07FFFFFC;
+	const u32 len = T1ReadWord(MMU.ARM7_REG, 0x514 + u * 8);
+	c.bytes = (len ? len : 1) * 4;
+}
+
+static void mainDecode()
+{
+	const u16 cnt = T1ReadWord(MMU.ARM7_REG, 0x500);
+	s_master = cnt & 0x7F; if (s_master == 127) s_master = 128;
+	s_on = cnt >> 15;
+	s_selL = cnt >> 8 & 3; s_selR = cnt >> 10 & 3;
+	s_mute1 = cnt >> 12 & 1; s_mute3 = cnt >> 13 & 1;
+}
+
+// After the write of `size` bytes at addr (0x400..0x51F) has landed in the register file.
+static void spuWritten(u32 addr, u32 size)
+{
+	if (addr >= 0x500)
+	{
+		mainDecode();
+		capDecode(0); capDecode(1);
+	}
+	else
+	{
+		const int n = addr >> 4 & 15;
+		Chan &c = s_ch[n];
+		chanDecode(n);
+		if ((addr & 15) + size == 4)                     // SOUNDxCNT's top byte
+		{
+			const bool start = T1ReadByte(MMU.ARM7_REG, (addr & 0xFF0) + 3) >> 7;
+			if (!start) c.on = c.keyOn = 0;
+			else if (!c.on) c.keyOn = 1;                 // starts with the next sample
+		}
+		if (!c.on && !c.hold) c.out = 0;
+	}
+	spuPlan();
 }
 
 void SPU_WriteByte(u32 addr, u8 val)
 {
 	addr &= 0xFFF;
-
-	if (addr < 0x500)
-	{
-		SPU_core->WriteByte(addr,val);
-		if(SPU_user) SPU_user->WriteByte(addr,val);
-	}
-
+#ifdef DIIS_SPU_OLD
+	if (SPU_IsOld()) { spuOldWrite(addr, 1, val); return; }
+#endif
+	spuCatchUp(spuNow());
 	T1WriteByte(MMU.ARM7_REG, addr, val);
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-void SPU_struct::WriteWord(u32 addr, u16 val)
-{
-	channel_struct &thischan=channels[(addr >> 4) & 0xF];
-	switch(addr & 0xF)
-	{
-	case 0x0:
-		thischan.vol = val & 0x7F;
-		thischan.datashift = (val >> 8) & 0x3;
-		if (thischan.datashift == 3)
-			thischan.datashift = 4;
-		thischan.hold = (val >> 15) & 0x1;
-		break;
-	case 0x2:
-		thischan.pan = val & 0x7F;
-		thischan.waveduty = (val >> 8) & 0x7;
-		thischan.repeat = (val >> 11) & 0x3;
-		thischan.format = (val >> 13) & 0x3;
-		if((!thischan.status) && BIT15(val))
-			KeyOn((addr >> 4) & 0xF);
-		thischan.status = BIT15(val);
-		break;
-	case 0x8:
-		thischan.timer = val & 0xFFFF;
-		adjust_channel_timer(&thischan);
-		break;
-	case 0xA:
-		thischan.loopstart = val;
-		thischan.totlength = thischan.length + thischan.loopstart;
-		thischan.double_totlength_shifted = (double)(thischan.totlength << format_shift[thischan.format]);
-		break;
-	case 0xC:
-		WriteLong(addr,((u32)T1ReadWord(MMU.ARM7_REG, addr+2) << 16) | val);
-		break;
-	case 0xE:
-		WriteLong(addr,((u32)T1ReadWord(MMU.ARM7_REG, addr-2)) | ((u32)val<<16));
-		break;
-	}
+	spuWritten(addr, 1);
 }
 
 void SPU_WriteWord(u32 addr, u16 val)
 {
-	addr &= 0xFFF;
-
-	if (addr < 0x500)
-	{
-		SPU_core->WriteWord(addr,val);
-		if(SPU_user) SPU_user->WriteWord(addr,val);
-	}
-
+	addr &= 0xFFE;
+#ifdef DIIS_SPU_OLD
+	if (SPU_IsOld()) { spuOldWrite(addr, 2, val); return; }
+#endif
+	spuCatchUp(spuNow());
 	T1WriteWord(MMU.ARM7_REG, addr, val);
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-void SPU_struct::WriteLong(u32 addr, u32 val)
-{
-	channel_struct &thischan=channels[(addr >> 4) & 0xF];
-	switch(addr & 0xF)
-	{
-	case 0x0:
-		thischan.vol = val & 0x7F;
-		thischan.datashift = (val >> 8) & 0x3;
-		if (thischan.datashift == 3)
-			thischan.datashift = 4;
-		thischan.hold = (val >> 15) & 0x1;
-		thischan.pan = (val >> 16) & 0x7F;
-		thischan.waveduty = (val >> 24) & 0x7;
-		thischan.repeat = (val >> 27) & 0x3;
-		thischan.format = (val >> 29) & 0x3;
-		if((!thischan.status) && BIT31(val))
-			KeyOn((addr >> 4) & 0xF);
-		thischan.status = BIT31(val);
-		break;
-	case 0x4:
-		thischan.addr = val & 0x7FFFFFF;
-		break;
-	case 0x8:
-		thischan.timer = val & 0xFFFF;
-		thischan.loopstart = val >> 16;
-		adjust_channel_timer(&thischan);
-		break;
-	case 0xC:
-		thischan.length = val & 0x3FFFFF;
-		thischan.totlength = thischan.length + thischan.loopstart;
-		thischan.double_totlength_shifted = (double)(thischan.totlength << format_shift[thischan.format]);
-		break;
-	}
+	spuWritten(addr, 2);
 }
 
 void SPU_WriteLong(u32 addr, u32 val)
 {
-	addr &= 0xFFF;
-
-	if (addr < 0x500)
-	{
-		SPU_core->WriteLong(addr,val);
-		if(SPU_user) SPU_user->WriteLong(addr,val);
-	}
-
-	T1WriteLong(MMU.ARM7_REG, addr, val);
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-template<SPUInterpolationMode INTERPOLATE_MODE> static FORCEINLINE s32 Interpolate(s32 a, s32 b, double _ratio)
-{
-	float ratio = (float)_ratio;
-	if(INTERPOLATE_MODE == SPUInterpolation_Cosine)
-	{
-		//why did we change it away from the lookup table? somebody should research that
-		ratio = ratio - (int)ratio;
-		double ratio2 = ((1.0 - cos(ratio * M_PI)) * 0.5);
-		//double ratio2 = (1.0f - cos_lut[((int)(ratio*256.0))&0xFF]) / 2.0f;
-		return (s32)(((1-ratio2)*a) + (ratio2*b));
-	}
-	else
-	{
-		//linear interpolation
-		ratio = ratio - sputrunc(ratio);
-		return s32floor((1-ratio)*a + ratio*b);
-	}
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-template<SPUInterpolationMode INTERPOLATE_MODE> static FORCEINLINE void Fetch8BitData(channel_struct *chan, s32 *data)
-{
-	if (chan->sampcnt < 0)
-	{
-		*data = 0;
-		return;
-	}
-
-	u32 loc = sputrunc(chan->sampcnt);
-	if(INTERPOLATE_MODE != SPUInterpolation_None)
-	{
-		s32 a = (s32)(chan->buf8[loc] << 8);
-		if(loc < (chan->totlength << 2) - 1) {
-			s32 b = (s32)(chan->buf8[loc + 1] << 8);
-			a = Interpolate<INTERPOLATE_MODE>(a, b, chan->sampcnt);
-		}
-		*data = a;
-	}
-	else
-		*data = (s32)chan->buf8[loc] << 8;
-}
-
-// PCM16 sample data sits in emulated (little-endian) memory: a host s16 load
-// byte-swaps every sample on the big-endian Wii.
-static FORCEINLINE s32 ReadPCM16(const channel_struct * const chan, u32 loc)
-{
-	return (s32)(s16)T1ReadWord(chan->buf16, loc << 1);
-}
-
-template<SPUInterpolationMode INTERPOLATE_MODE> static FORCEINLINE void Fetch16BitData(const channel_struct * const chan, s32 *data)
-{
-	if (chan->sampcnt < 0)
-	{
-		*data = 0;
-		return;
-	}
-
-	if(INTERPOLATE_MODE != SPUInterpolation_None)
-	{
-		u32 loc = sputrunc(chan->sampcnt);
-		s32 a = ReadPCM16(chan, loc), b;
-		if(loc < (chan->totlength << 1) - 1)
-		{
-			b = ReadPCM16(chan, loc + 1);
-			a = Interpolate<INTERPOLATE_MODE>(a, b, chan->sampcnt);
-		}
-		*data = a;
-	}
-	else
-		*data = ReadPCM16(chan, sputrunc(chan->sampcnt));
-}
-
-template<SPUInterpolationMode INTERPOLATE_MODE> static FORCEINLINE void FetchADPCMData(channel_struct * const chan, s32 * const data)
-{
-	if (chan->sampcnt < 8)
-	{
-		*data = 0;
-		return;
-	}
-
-	// No sense decoding, just return the last sample
-	if (chan->lastsampcnt != sputrunc(chan->sampcnt)){
-
-	    const u32 endExclusive = sputrunc(chan->sampcnt+1);
-	    for (u32 i = chan->lastsampcnt+1; i < endExclusive; i++)
-	    {
-	    	const u32 shift = (i&1)<<2;
-	    	const u32 data4bit = (((u32)chan->buf8[i >> 1]) >> shift);
-
-	    	const s32 diff = precalcdifftbl[chan->index][data4bit & 0xF];
-	    	chan->index = precalcindextbl[chan->index][data4bit & 0x7];
-
-	    	chan->pcm16b_last = chan->pcm16b;
-	    	chan->pcm16b = MinMax(chan->pcm16b+diff, -0x8000, 0x7FFF);
-
-			if(i == ((u32)(chan->loopstart)<<3)) {
-				if(chan->loop_index != K_ADPCM_LOOPING_RECOVERY_INDEX) printf("over-snagging\n");
-				chan->loop_pcm16b = chan->pcm16b;
-				chan->loop_index = chan->index;
-			}
-	    }
-
-	    chan->lastsampcnt = sputrunc(chan->sampcnt);
-    }
-
-	if(INTERPOLATE_MODE != SPUInterpolation_None)
-		*data = Interpolate<INTERPOLATE_MODE>((s32)chan->pcm16b_last,(s32)chan->pcm16b,chan->sampcnt);
-	else
-		*data = (s32)chan->pcm16b;
-}
-
-static FORCEINLINE void FetchPSGData(channel_struct *chan, s32 *data)
-{
-	if (chan->sampcnt < 0)
-	{
-		*data = 0;
-		return;
-	}
-
-	if(chan->num < 8)
-	{
-		*data = 0;
-	}
-	else if(chan->num < 14)
-	{
-		*data = (s32)wavedutytbl[chan->waveduty][(sputrunc(chan->sampcnt)) & 0x7];
-	}
-	else
-	{
-		if(chan->lastsampcnt == sputrunc(chan->sampcnt))
-		{
-			*data = (s32)chan->psgnoise_last;
-			return;
-		}
-
-		u32 max = sputrunc(chan->sampcnt);
-		for(u32 i = chan->lastsampcnt; i < max; i++)
-		{
-			if(chan->x & 0x1)
-			{
-				chan->x = (chan->x >> 1) ^ 0x6000;
-				chan->psgnoise_last = -0x7FFF;
-			}
-			else
-			{
-				chan->x >>= 1;
-				chan->psgnoise_last = 0x7FFF;
-			}
-		}
-
-		chan->lastsampcnt = sputrunc(chan->sampcnt);
-
-		*data = (s32)chan->psgnoise_last;
-	}
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-static FORCEINLINE void MixL(SPU_struct* SPU, channel_struct *chan, s32 data)
-{
-	data = spumuldiv7(data, chan->vol) >> chan->datashift;
-	SPU->sndbuf[SPU->bufpos<<1] += data;
-}
-
-static FORCEINLINE void MixR(SPU_struct* SPU, channel_struct *chan, s32 data)
-{
-	data = spumuldiv7(data, chan->vol) >> chan->datashift;
-	SPU->sndbuf[(SPU->bufpos<<1)+1] += data;
-}
-
-static FORCEINLINE void MixLR(SPU_struct* SPU, channel_struct *chan, s32 data)
-{
-	data = spumuldiv7(data, chan->vol) >> chan->datashift;
-	SPU->sndbuf[SPU->bufpos<<1] += spumuldiv7(data, 127 - chan->pan);
-	SPU->sndbuf[(SPU->bufpos<<1)+1] += spumuldiv7(data, chan->pan);
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-// Back into the loop after running past its end. A loop of no samples (SOUNDxLEN = 0, possible
-// at any time while the channel plays) stays on its start: subtracting 0 would never end.
-static FORCEINLINE void WrapLoop(channel_struct *chan, const double loopstart)
-{
-	const double looplen = chan->double_totlength_shifted - loopstart;
-	if (looplen <= 0) { chan->sampcnt = loopstart; return; }
-	while (chan->sampcnt > chan->double_totlength_shifted)
-		chan->sampcnt -= looplen;
-}
-
-template<int FORMAT> static FORCEINLINE void TestForLoop(SPU_struct *SPU, channel_struct *chan)
-{
-	const int shift = (FORMAT == 0 ? 2 : 1);
-
-	chan->sampcnt += chan->sampinc;
-
-	if (chan->sampcnt > chan->double_totlength_shifted)
-	{
-		// Do we loop? Or are we done?
-		if (chan->repeat == 1)
-		{
-			WrapLoop(chan, (double)(chan->loopstart << shift));
-			//chan->sampcnt = (double)(chan->loopstart << shift);
-		}
-		else
-		{
-			chan->status = CHANSTAT_STOPPED;
-
-			if(SPU == SPU_core)
-				MMU.ARM7_REG[0x403 + (((chan-SPU->channels) ) * 0x10)] &= 0x7F;
-			SPU->bufpos = SPU->buflength;
-		}
-	}
-}
-
-static FORCEINLINE void TestForLoop2(SPU_struct *SPU, channel_struct *chan)
-{
-	chan->sampcnt += chan->sampinc;
-
-	if (chan->sampcnt > chan->double_totlength_shifted)
-	{
-		// Do we loop? Or are we done?
-		if (chan->repeat == 1)
-		{
-			WrapLoop(chan, (double)(chan->loopstart << 3));
-
-			if(chan->loop_index == K_ADPCM_LOOPING_RECOVERY_INDEX)
-			{
-				chan->pcm16b = (s16)((chan->buf8[1] << 8) | chan->buf8[0]);
-				chan->index = chan->buf8[2] & 0x7F;
-				chan->lastsampcnt = 7;
-			}
-			else
-			{
-				chan->pcm16b = chan->loop_pcm16b;
-				chan->index = chan->loop_index;
-				chan->lastsampcnt = (chan->loopstart << 3);
-			}
-		}
-		else
-		{
-			chan->status = CHANSTAT_STOPPED;
-			if(SPU == SPU_core)
-				MMU.ARM7_REG[0x403 + (((chan-SPU->channels) ) * 0x10)] &= 0x7F;
-			SPU->bufpos = SPU->buflength;
-		}
-	}
-}
-
-template<int CHANNELS> FORCEINLINE static void SPU_Mix(SPU_struct* SPU, channel_struct *chan, s32 data)
-{
-	switch(CHANNELS)
-	{
-		case 0: MixL(SPU, chan, data); break;
-		case 1: MixLR(SPU, chan, data); break;
-		case 2: MixR(SPU, chan, data); break;
-	}
-}
-
-template<int FORMAT, SPUInterpolationMode INTERPOLATE_MODE, int CHANNELS> 
-	FORCEINLINE static void ____SPU_ChanUpdate(SPU_struct* const SPU, channel_struct* const chan)
-{
-	for (; SPU->bufpos < SPU->buflength; SPU->bufpos++)
-	{
-		if(CHANNELS != -1)
-		{
-			s32 data;
-			switch(FORMAT)
-			{
-				case 0: Fetch8BitData<INTERPOLATE_MODE>(chan, &data); break;
-				case 1: Fetch16BitData<INTERPOLATE_MODE>(chan, &data); break;
-				case 2: FetchADPCMData<INTERPOLATE_MODE>(chan, &data); break;
-				case 3: FetchPSGData(chan, &data); break;
-			}
-			SPU_Mix<CHANNELS>(SPU, chan, data);
-		}
-
-		switch(FORMAT) {
-			case 0: case 1: TestForLoop<FORMAT>(SPU, chan); break;
-			case 2: TestForLoop2(SPU, chan); break;
-			case 3: chan->sampcnt += chan->sampinc; break;
-		}
-	}
-}
-
-template<int FORMAT, SPUInterpolationMode INTERPOLATE_MODE> 
-	FORCEINLINE static void ___SPU_ChanUpdate(const bool actuallyMix, SPU_struct* const SPU, channel_struct* const chan)
-{
-	if(!actuallyMix)
-		____SPU_ChanUpdate<FORMAT,INTERPOLATE_MODE,-1>(SPU,chan);
-	else if (chan->pan == 0)
-		____SPU_ChanUpdate<FORMAT,INTERPOLATE_MODE,0>(SPU,chan);
-	else if (chan->pan == 127)
-		____SPU_ChanUpdate<FORMAT,INTERPOLATE_MODE,2>(SPU,chan);
-	else
-		____SPU_ChanUpdate<FORMAT,INTERPOLATE_MODE,1>(SPU,chan);
-}
-
-template<SPUInterpolationMode INTERPOLATE_MODE> 
-	FORCEINLINE static void __SPU_ChanUpdate(const bool actuallyMix, SPU_struct* const SPU, channel_struct* const chan)
-{
-	switch(chan->format)
-	{
-		case 0: ___SPU_ChanUpdate<0,INTERPOLATE_MODE>(actuallyMix, SPU, chan); break;
-		case 1: ___SPU_ChanUpdate<1,INTERPOLATE_MODE>(actuallyMix, SPU, chan); break;
-		case 2: ___SPU_ChanUpdate<2,INTERPOLATE_MODE>(actuallyMix, SPU, chan); break;
-		case 3: ___SPU_ChanUpdate<3,INTERPOLATE_MODE>(actuallyMix, SPU, chan); break;
-		default: assert(false);
-	}
-}
-
-FORCEINLINE static void _SPU_ChanUpdate(const bool actuallyMix, SPU_struct* const SPU, channel_struct* const chan)
-{
-	switch(CommonSettings.spuInterpolationMode)
-	{
-	case SPUInterpolation_None: __SPU_ChanUpdate<SPUInterpolation_None>(actuallyMix, SPU, chan); break;
-	case SPUInterpolation_Linear: __SPU_ChanUpdate<SPUInterpolation_Linear>(actuallyMix, SPU, chan); break;
-	case SPUInterpolation_Cosine: __SPU_ChanUpdate<SPUInterpolation_Cosine>(actuallyMix, SPU, chan); break;
-	default: assert(false);
-	}
-}
-
-static void SPU_MixAudio(bool actuallyMix, SPU_struct *SPU, int length)
-{
-	u8 vol;
-
-	if(actuallyMix)
-	{
-		memset(SPU->sndbuf, 0, length*4*2);
-		memset(SPU->outbuf, 0, length*2*2);
-	}
-	
-	// If the sound speakers are disabled, don't output audio
-	if(!(T1ReadWord(MMU.ARM7_REG, 0x304) & 0x01))
-		return;
-
-	// If Master Enable isn't set, don't output audio
-	if (!(T1ReadByte(MMU.ARM7_REG, 0x501) & 0x80))
-		return;
-
-	vol = T1ReadByte(MMU.ARM7_REG, 0x500) & 0x7F;
-
-	for(int i=0;i<16;i++)
-	{
-		channel_struct *chan = &SPU->channels[i];
-	
-		if (chan->status != CHANSTAT_PLAY)
-			continue;
-
-		// GBATEK: a loop with SOUNDxPNT + SOUNDxLEN too small stays busy without sound
-		if (chan->repeat == 1 && chan->format != 3 && chan->totlength == 0)
-			continue;
-
-		SPU->bufpos = 0;
-		SPU->buflength = length;
-
-		// Mix audio
-		_SPU_ChanUpdate(!CommonSettings.spu_muteChannels[i] && actuallyMix, SPU, chan);
-	}
-
-	// convert from 32-bit->16-bit
-	if(actuallyMix)
-		for (int i = 0; i < length*2; i++)
-		{
-			// Apply Master Volume
-			SPU->sndbuf[i] = spumuldiv7(SPU->sndbuf[i], vol);
-
-			if (SPU->sndbuf[i] > 0x7FFF)
-				SPU->outbuf[i] = 0x7FFF;
-			else if (SPU->sndbuf[i] < -0x8000)
-				SPU->outbuf[i] = -0x8000;
-			else
-				SPU->outbuf[i] = (s16)SPU->sndbuf[i];
-		}
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-
-//emulates one hline of the cpu core.
-//this will produce a variable number of samples, calculated to keep a 44100hz output
-//in sync with the emulator framerate
-int spu_core_samples = 0;
-void SPU_Emulate_core()
-{
-	samples += samples_per_hline;
-	spu_core_samples = (int)(samples);
-	samples -= spu_core_samples;
-
-	bool synchronize = (synchmode == ESynchMode_Synchronous);
-	bool mix = /*driver->AVI_IsRecording() || driver->WAV_IsRecording() ||*/ synchronize;
-
-	SPU_MixAudio(mix,SPU_core,spu_core_samples);
-	if(synchronize)
-		synchronizer->enqueue_samples(SPU_core->outbuf, spu_core_samples);
-}
-
-void SPU_Emulate_user(bool mix)
-{
-	if(!SPU_user)
-		return;
-
-	u32 audiosize;
-
-	// Check to see how much free space there is
-	// If there is some, fill up the buffer
-	audiosize = SNDCore->GetAudioSpace();
-
-	if (audiosize > 0)
-	{
-		//printf("mix %i samples\n", audiosize);
-		if (audiosize > SPU_user->bufsize)
-			audiosize = SPU_user->bufsize;
-
-		int samplesOutput;
-		if (gameInfo.isGBA)
-			// GBA mode has no DS-style SPU channels to synthesize from -- play
-			// what gba_apu.cpp rendered on the emulated timeline.
-			samplesOutput = (gbaApuOutput(SPU_user->outbuf, audiosize), audiosize);
-		else if(synchmode == ESynchMode_Synchronous)
-			samplesOutput = synchronizer->output_samples(SPU_user->outbuf, audiosize);
-		else
-			samplesOutput = (SPU_MixAudio(mix,SPU_user,audiosize), audiosize);
-
-		RTD(rtdAudio(audiosize, (u32)samplesOutput);)
-#ifdef DIIS_PERFRUN
-		g_prAudReq += audiosize; g_prAudGot += (u32)samplesOutput;
+	addr &= 0xFFC;
+#ifdef DIIS_SPU_OLD
+	if (SPU_IsOld()) { spuOldWrite(addr, 4, val); return; }
 #endif
-		SNDCore->UpdateAudio(SPU_user->outbuf, samplesOutput);
-//		WAV_WavSoundUpdate(SPU_user->outbuf, samplesOutput, WAVMODE_USER);
-	}
+	spuCatchUp(spuNow());
+	T1WriteLong(MMU.ARM7_REG, addr, val);
+	spuWritten(addr, 4);
 }
 
-//////////////////////////////////////////////////////////////////////////////
-// Dummy Sound Interface
-//////////////////////////////////////////////////////////////////////////////
+//--------------------------------------------------------------- start, reset, sound cores
 
-int SNDDummyInit(int buffersize);
-void SNDDummyDeInit();
-void SNDDummyUpdateAudio(s16 *buffer, u32 num_samples);
-u32 SNDDummyGetAudioSpace();
-void SNDDummyMuteAudio();
-void SNDDummyUnMuteAudio();
-void SNDDummySetVolume(int volume);
+static SoundInterface_struct *SNDCore = NULL;
+extern SoundInterface_struct *SNDCoreList[];
 
-SoundInterface_struct SNDDummy = {
-	SNDCORE_DUMMY,
-	"Dummy Sound Interface",
-	SNDDummyInit,
-	SNDDummyDeInit,
-	SNDDummyUpdateAudio,
-	SNDDummyGetAudioSpace,
-	SNDDummyMuteAudio,
-	SNDDummyUnMuteAudio,
-	SNDDummySetVolume
-};
-
-int SNDDummyInit(int buffersize) { return 0; }
-void SNDDummyDeInit() {}
-void SNDDummyUpdateAudio(s16 *buffer, u32 num_samples) { }
-u32 SNDDummyGetAudioSpace() { return DESMUME_SAMPLE_RATE/60 + 5; }
-void SNDDummyMuteAudio() {}
-void SNDDummyUnMuteAudio() {}
-void SNDDummySetVolume(int volume) {}
-
-//---------wav writer------------
-/* We are not going to do this ???? scanff
-
-typedef struct {
-	char id[4];
-	u32 size;
-} chunk_struct;
-
-typedef struct {
-	chunk_struct riff;
-	char rifftype[4];
-} waveheader_struct;
-
-typedef struct {
-	chunk_struct chunk;
-	u16 compress;
-	u16 numchan;
-	u32 rate;
-	u32 bytespersec;
-	u16 blockalign;
-	u16 bitspersample;
-} fmt_struct;
-
-WavWriter::WavWriter() 
-: spufp(NULL)
+int SPU_ChangeSoundCore(int coreid)
 {
+	if (SNDCore) SNDCore->DeInit();
+	SNDCore = NULL;
+	for (int i = 0; SNDCoreList[i]; i++)
+		if (SNDCoreList[i]->id == coreid || coreid == SNDCORE_DEFAULT) { SNDCore = SNDCoreList[i]; break; }
+	if (!SNDCore) return -1;
+	if (SNDCore->Init() == -1) { SNDCore = NULL; return -1; }
+	return 0;
 }
-bool WavWriter::open(const std::string & fname)
+
+int SPU_Init(int coreid)
 {
-	waveheader_struct waveheader;
-	fmt_struct fmt;
-	chunk_struct data;
-	size_t elems_written = 0;
-
-	if ((spufp = fopen(fname.c_str(), "wb")) == NULL)
-		return false;
-
-	// Do wave header
-	memcpy(waveheader.riff.id, "RIFF", 4);
-	waveheader.riff.size = 0; // we'll fix this after the file is closed
-	memcpy(waveheader.rifftype, "WAVE", 4);
-	elems_written += fwrite((void *)&waveheader, 1, sizeof(waveheader_struct), spufp);
-
-	// fmt chunk
-	memcpy(fmt.chunk.id, "fmt ", 4);
-	fmt.chunk.size = 16; // we'll fix this at the end
-	fmt.compress = 1; // PCM
-	fmt.numchan = 2; // Stereo
-	fmt.rate = DESMUME_SAMPLE_RATE;
-	fmt.bitspersample = 16;
-	fmt.blockalign = fmt.bitspersample / 8 * fmt.numchan;
-	fmt.bytespersec = fmt.rate * fmt.blockalign;
-	elems_written += fwrite((void *)&fmt, 1, sizeof(fmt_struct), spufp);
-
-	// data chunk
-	memcpy(data.id, "data", 4);
-	data.size = 0; // we'll fix this at the end
-	elems_written += fwrite((void *)&data, 1, sizeof(chunk_struct), spufp);
-
-	return true;
+	static const s8 adj[8] = { -1, -1, -1, -1, 2, 4, 6, 8 };
+	for (int j = 0; j < 89; j++)
+		for (int i = 0; i < 16; i++)
+		{
+			const int s = kStep[j], n = j + adj[i & 7], d = s / 8 + (i & 1 ? s / 4 : 0) + (i & 2 ? s / 2 : 0) + (i & 4 ? s : 0);
+			s_adpcm[j][i] = (i & 8 ? -d : d) * 128 + (n < 0 ? 0 : n > 88 ? 88 : n);
+		}
+	SPU_Reset();
+	return SPU_ChangeSoundCore(coreid);
 }
 
-void WavWriter::close()
+void SPU_DeInit(void)
 {
-	if(!spufp) return;
-	size_t elems_written = 0;
-	long length = ftell(spufp);
-
-	// Let's fix the riff chunk size and the data chunk size
-	fseek(spufp, sizeof(waveheader_struct)-0x8, SEEK_SET);
-	length -= 0x8;
-	elems_written += fwrite((void *)&length, 1, 4, spufp);
-
-	fseek(spufp, sizeof(waveheader_struct)+sizeof(fmt_struct)+0x4, SEEK_SET);
-	length -= sizeof(waveheader_struct)+sizeof(fmt_struct);
-	elems_written += fwrite((void *)&length, 1, 4, spufp);
-	fclose(spufp);
-	spufp = NULL;
+	if (SNDCore) SNDCore->DeInit();
+	SNDCore = NULL;
 }
 
-void WavWriter::update(void* soundData, int numSamples)
+void SPU_Pause(int pause)
 {
-	if(!spufp) return;
-	//TODO - big endian for the s16 samples??
-	size_t elems_written = fwrite(soundData, numSamples*2, 2, spufp);
+	if (!SNDCore) return;
+	if (pause) SNDCore->MuteAudio(); else SNDCore->UnMuteAudio();
 }
 
-bool WavWriter::isRecording() const
+#ifdef DIIS_SPU_OLD
+static bool s_old;
+bool SPU_IsOld() { return s_old; }
+void SPU_SetOld(bool old)
 {
-	return spufp != NULL;
+	if (old == s_old) return;
+	if (SNDCore) SNDCore->DeInit();
+	static SoundInterface_struct *cur;
+	if (old) cur = SNDCore;
+	s_old = old;
+	SNDCore = old ? &SNDOld : cur;
+	spuOldTables();
+	if (SNDCore) SNDCore->Init();
 }
+#endif
 
-
-static WavWriter wavWriter;
-
-void WAV_End()
+static void spuDecodeAll()
 {
-	wavWriter.close();
+	for (int i = 0; i < 16; i++) chanDecode(i);
+	mainDecode();
+	s_running = false;       // the next call takes nds_timer as it is
+	s_due = 0;
 }
 
-bool WAV_Begin(const char* fname, WAVMode mode)
+void SPU_Reset(void)
 {
-	WAV_End();
-
-	if(!wavWriter.open(fname))
-		return false;
-
-	if(mode == WAVMODE_ANY)
-		mode = WAVMODE_CORE;
-	wavWriter.mode = mode;
-
-//	driver->USR_InfoMessage("WAV recording started.");
-
-	return true;
+	for (int i = 0x400; i < 0x520; i++) T1WriteByte(MMU.ARM7_REG, i, 0);
+	memset(s_ch, 0, sizeof(s_ch));
+	memset(s_cap, 0, sizeof(s_cap));
+	memset(s_ahead, 0, sizeof(s_ahead));
+	spuDecodeAll();
+	spuOutReset();
+#ifdef DIIS_SPU_OLD
+	spuOldReset();
+#endif
 }
 
-bool WAV_IsRecording(WAVMode mode)
-{
-	if(wavWriter.mode == mode || mode == WAVMODE_ANY)
-		return wavWriter.isRecording();
-	return false;
-}
-
-void WAV_WavSoundUpdate(void* soundData, int numSamples, WAVMode mode)
-{
-	if(wavWriter.mode == mode || mode == WAVMODE_ANY)
-		wavWriter.update(soundData, numSamples);
-}
-*/
-
-
-//////////////////////////////////////////////////////////////////////////////
+//--------------------------------------------------------------- savestates
 
 void spu_savestate(EMUFILE* os)
 {
-	//version
-	write32le(3,os);
-
-	SPU_struct *spu = SPU_core;
-
-	for(int j=0;j<16;j++) {
-		channel_struct &chan = spu->channels[j];
-		write32le(chan.num,os);
-		write8le(chan.vol,os);
-		write8le(chan.datashift,os);
-		write8le(chan.hold,os);
-		write8le(chan.pan,os);
-		write8le(chan.waveduty,os);
-		write8le(chan.repeat,os);
-		write8le(chan.format,os);
-		write8le(chan.status,os);
-		write32le(chan.addr,os);
-		write16le(chan.timer,os);
-		write16le(chan.loopstart,os);
-		write32le(chan.length,os);
-		write64le(double_to_u64(chan.sampcnt),os);
-		write64le(double_to_u64(chan.sampinc),os);
-		write32le(chan.lastsampcnt,os);
-		write16le(chan.pcm16b,os);
-		write16le(chan.pcm16b_last,os);
-		write32le(chan.index,os);
-		write16le(chan.x,os);
-		write16le(chan.psgnoise_last,os);
+	write32le(4, os);
+	if (s_running) spuCatchUp(spuNow());
+	for (int i = 0; i < 16; i++)
+	{
+		const Chan &c = s_ch[i];
+		write8le(c.on, os); write8le(c.keyOn, os); write8le(c.idx, os); write8le(c.loopIdx, os);
+		write32le(c.phase, os); write32le(c.pos, os); write32le(c.val, os); write32le(c.loopVal, os);
+		write16le(c.out, os); write16le(c.lfsr, os);
 	}
+	for (int u = 0; u < 2; u++)
+	{
+		const Capture &c = s_cap[u];
+		write8le(c.on, os); write32le(c.phase, os); write32le(c.pos, os);
+	}
+}
 
-	write64le(double_to_u64(samples),os);
+// Up to version 3: doubles, two sound states, no capture units.
+static bool spuLoadOld(EMUFILE* is, u32 version)
+{
+	for (int i = 0; i < 16; i++)
+	{
+		Chan &c = s_ch[i];
+		u8 b[8], status; u16 w; u32 l; u64 pos = 0, inc;
+		read32le(&l, is);
+		for (int k = 0; k < 8; k++) read8le(&b[k], is);
+		status = b[7];
+		read32le(&l, is); read16le(&w, is); read16le(&w, is); read32le(&l, is);
+		if (version >= 2) { read64le(&pos, is); read64le(&inc, is); }
+		else { read32le(&l, is); read32le(&l, is); }
+		read32le(&l, is); read16le(&w, is); read16le(&w, is); read32le(&l, is);
+		read16le(&c.lfsr, is);
+		if (read16le(&w, is) != 1) return false;
+
+		c.on = c.keyOn = 0; c.phase = 0; c.out = 0; c.loopIdx = -1;
+		if (status != 1) continue;
+		c.on = 1;
+		double at = u64_to_double(pos);
+		if (!(at > -3)) at = -3; else if (at > 0x7FFFFFF) at = 0x7FFFFFF;
+		c.pos = (s32)(at + 3) - 3;
+		c.phase = (s32)((at - c.pos) * c.period);
+		if (c.phase >= c.period) c.phase = c.period - 1;
+		if (c.format == PSG) { c.out = i < 14 ? 0 : (s16)w; continue; }
+		if (c.silent || c.pos < 0) continue;
+		if ((c.repeat & 1) && (u32)c.pos >= c.end) c.pos = c.end > c.loop ? c.loop + (c.pos - c.loop) % (c.end - c.loop) : c.loop;
+		if ((u32)c.pos >= c.end) continue;
+		if (c.format == ADPCM) { adpcmSeek(c, c.pos); c.out = c.pos < 8 ? 0 : c.val; }
+		else c.out = pcmAt(c, c.pos);
+	}
+	if (version >= 2) { u64 t; read64le(&t, is); }
+	// The capture units never ran. Put one that is on where it would be had it started together
+	// with the channel that plays its buffer (what Nintendo's sound driver does).
+	for (int u = 0; u < 2; u++)
+	{
+		s_cap[u].on = 0;
+		capDecode(u);
+		const Chan &c = s_ch[u * 2 + 1];
+		if (s_cap[u].on && c.on && c.format != PSG && c.addr == s_cap[u].addr) s_cap[u].pos = ((c.pos + 3) * (s_cap[u].pcm8 ? 1 : 2)) % s_cap[u].bytes;
+	}
+	return true;
 }
 
 bool spu_loadstate(EMUFILE* is, int size)
 {
-	u64 temp64; 
-	
-	//read version
 	u32 version;
-	if(read32le(&version,is) != 1) return false;
-
-	SPU_struct *spu = SPU_core;
-
-	for(int j=0;j<16;j++) {
-		channel_struct &chan = spu->channels[j];
-		read32le(&chan.num,is);
-		read8le(&chan.vol,is);
-		read8le(&chan.datashift,is);
-		read8le(&chan.hold,is);
-		read8le(&chan.pan,is);
-		read8le(&chan.waveduty,is);
-		read8le(&chan.repeat,is);
-		read8le(&chan.format,is);
-		read8le(&chan.status,is);
-		read32le(&chan.addr,is);
-		read16le(&chan.timer,is);
-		read16le(&chan.loopstart,is);
-		read32le(&chan.length,is);
-		chan.totlength = chan.length + chan.loopstart;
-		chan.double_totlength_shifted = (double)(chan.totlength << format_shift[chan.format]);
-		if(version >= 2)
+	if (read32le(&version, is) != 1) return false;
+	spuDecodeAll();                                      // (the registers were loaded before)
+	memset(s_ahead, 0, sizeof(s_ahead));
+	spuOutReset();
+	if (version < 4)
+	{
+		if (!spuLoadOld(is, version)) return false;
+	}
+	else
+	{
+		for (int i = 0; i < 16; i++)
 		{
-			read64le(&temp64,is); chan.sampcnt = u64_to_double(temp64);
-			read64le(&temp64,is); chan.sampinc = u64_to_double(temp64);
+			Chan &c = s_ch[i];
+			read8le(&c.on, is); read8le(&c.keyOn, is); read8le((u8 *)&c.idx, is); read8le((u8 *)&c.loopIdx, is);
+			read32le((u32 *)&c.phase, is); read32le((u32 *)&c.pos, is); read32le((u32 *)&c.val, is); read32le((u32 *)&c.loopVal, is);
+			read16le((u16 *)&c.out, is);
+			if (read16le(&c.lfsr, is) != 1) return false;
+			if ((u8)c.idx > 88) c.idx = 0;
 		}
-		else
+		for (int u = 0; u < 2; u++)
 		{
-			read32le((u32*)&chan.sampcnt,is);
-			read32le((u32*)&chan.sampinc,is);
+			Capture &c = s_cap[u];
+			u8 on; u32 phase, pos;
+			read8le(&on, is); read32le(&phase, is);
+			if (read32le(&pos, is) != 1) return false;
+			c.on = on;
+			capDecode(u);
+			c.phase = phase; c.pos = pos < c.bytes ? pos : 0;
 		}
-		read32le(&chan.lastsampcnt,is);
-		read16le(&chan.pcm16b,is);
-		read16le(&chan.pcm16b_last,is);
-		read32le(&chan.index,is);
-		read16le(&chan.x,is);
-		read16le(&chan.psgnoise_last,is);
-
-		//hopefully trigger a recovery of the adpcm looping system
-		chan.loop_index = K_ADPCM_LOOPING_RECOVERY_INDEX;
-
-		//fixup the pointers which we had are supposed to keep cached
-		chan.buf8 = (s8*)&MMU.MMU_MEM[1][(chan.addr>>20)&0xFF][(chan.addr & MMU.MMU_MASK[1][(chan.addr >> 20) & 0xFF])];
 	}
-
-	if(version>=2) {
-		read64le(&temp64,is); samples = u64_to_double(temp64);
+#ifdef DIIS_SPU_OLD
+	for (int i = 0; i < 16; i++)
+	{
+		const Chan &c = s_ch[i];
+		spuOldSet(i, c.on, c.pos + (double)c.phase / c.period, c.val, c.idx < 0 ? 0 : c.idx, c.lfsr);
 	}
-
-	//copy the core spu (the more accurate) to the user spu
-	if(SPU_user) {
-		// the audio thread must not mix a half-copied channel
-		u32 level;
-		_CPU_ISR_Disable(level);
-		memcpy(SPU_user->channels,SPU_core->channels,sizeof(SPU_core->channels));
-		_CPU_ISR_Restore(level);
-	}
-
+#endif
 	return true;
 }
+
+//--------------------------------------------------------------- dummy sound core
+
+static int  dummyInit() { return 0; }
+static void dummyNop() {}
+SoundInterface_struct SNDDummy = { SNDCORE_DUMMY, "Dummy Sound Interface", dummyInit, dummyNop, dummyNop, dummyNop };

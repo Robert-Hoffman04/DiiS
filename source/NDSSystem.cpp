@@ -370,7 +370,7 @@ int NDS_Init( void) {
 #endif
 #endif
 
-	if (SPU_Init(SNDCORE_DUMMY, 740) != 0)
+	if (SPU_Init(SNDCORE_DUMMY) != 0)
 		return -1;
 
 	WIFI_Init() ;
@@ -1348,6 +1348,7 @@ template<int procnum, int num> struct TSequenceItem_Timer : public TSequenceItem
 				MMU.timer[procnum][i] = MMU.timerReload[procnum][i];
 				if(T1ReadWord(regs, 0x102 + i*4) & 0x40) 
 				{
+					if(procnum==ARMCPU_ARM7) SPU_Sync();
 					NDS_makeIrq(procnum, IRQ_BIT_TIMER_0 + i);
 				}
 			}
@@ -1781,8 +1782,6 @@ static void execHardware_hblank()
 	//emulation housekeeping. for some reason we always do this at hblank,
 	//even though it sounds more reasonable to do it at hstart
 	{ PZ_SCOPE(PZ_SPU); SPU_Emulate_core(); }
-//	driver->AVI_SoundUpdate(SPU_core->outbuf,spu_core_samples);
-//	WAV_WavSoundUpdate(SPU_core->outbuf,spu_core_samples);
 }
 
 static void execHardware_hstart_vblankEnd()
@@ -2383,8 +2382,7 @@ static void gbaRunSegment(bool jit, s32 ticks)
 // (also driven from gbaDmaOnHblank, gated on the current VCOUNT) -- see
 // gba_dma.h for why that's "all at once", not cycle-accurate. APU (gba_apu.cpp) has no per-scanline hook of
 // its own -- it's driven entirely by gbaTimersStep's timer-overflow calls
-// (DirectSound FIFO latching) and pulled independently by SPU.cpp's
-// SPU_Emulate_user() at the host audio callback's own rate.
+// (DirectSound FIFO latching); its samples go to spu_out.h's ring.
 // `jit` is NDS_exec()'s once-per-frame read of the runtime CPU mode (F1) --
 // see armInnerLoop's comment.
 static void gbaExecFrame(bool jit)
