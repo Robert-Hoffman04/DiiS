@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <app version="0.3">
 	<name>DiiS</name>
-	<version>v0.1.2</version>
+	<version>v0.1.3</version>
         <release_date>12/24/2026</release_date>
 	<coder>Many</coder>
 	<short_description>Nintendo DS and GBA emulator for Wii</short_description>
