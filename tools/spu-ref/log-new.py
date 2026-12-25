@@ -58,5 +58,5 @@ rep('	spuOutPush(out, n);\n		return;','	lout(out, n);\n	spuOutPush(out, n);\n		r
 i=s.rindex('	spuOutPush(out, n);'); s=s[:i]+'	lout(out, n);\n'+s[i:]
 rep('			else if (!c.on) c.keyOn = 1;','			else if (!c.on) { c.keyOn = 1; if (!s_ldone) lchan(&c, true); }')
 rep('			if (at >> 25 == 1)','			if (!s_ldone && c.pos < 16384) { s_capN++; s_capSh[u][c.pos / 2] = clip16(v); s_capKnown[u][c.pos / 2] = true; }\n			if (at >> 25 == 1)')
-rep('#ifdef DIIS_SPU_OLD\n	for (int i = 0; i < 16; i++)\n	{\n		const Chan &c = s_ch[i];\n		spuOldSet','	lstate();\n#ifdef DIIS_SPU_OLD\n	for (int i = 0; i < 16; i++)\n	{\n		const Chan &c = s_ch[i];\n		spuOldSet')
+rep('			c.phase = phase; c.pos = pos < c.bytes ? pos : 0;\n		}\n	}\n	return true;','			c.phase = phase; c.pos = pos < c.bytes ? pos : 0;\n		}\n	}\n	lstate();\n	return true;')
 open(p,'w',encoding='latin1').write(s)

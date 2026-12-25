@@ -106,7 +106,7 @@ struct AutoPlaylistEntry {
 	int  memOpt;      // optional 8th field: MO_* mask (mem_opt.h), -1 (or empty) = the build's default
 	char pass[16];    // optional 9th field: the measuring pass (perf_run.h; needs -DDIIS_PERFRUN)
 	char label[160];  // optional 10th field: text shown left of the DS screens, empty = none
-	u32  sound;       // optional 11th field: 1 = the old sound (needs -DDIIS_SPU_OLD), 2 = record what the
+	u32  sound;       // optional 11th field, a sum: 2 = record what the
 	                  // audio DMA plays (aud_rec.h, the last 20 s), 4 = at most real speed, for listening
 	bool skip;        // done, or crashed, in an earlier start of the same run (autoResume)
 };
@@ -167,11 +167,6 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	autoMkdir(dir);
 	sdLogSetDir(dir);
 	FPSOverlay_Label(e.label);
-#ifdef DIIS_SPU_OLD
-	SPU_SetOld(e.sound & 1);
-#else
-	if (e.sound & 1) autoLogStatus("ERROR %s: built without the old sound", e.tag);
-#endif
 #ifdef DIIS_PERFRUN
 	int mode, arg;
 	if (!prParseMode(e.pass, &mode, &arg)) autoLogStatus("ERROR %s: unknown pass %s", e.tag, e.pass);

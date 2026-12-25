@@ -67,10 +67,5 @@ void SPU_Sync(void);
 void spu_savestate(EMUFILE* os);
 bool spu_loadstate(EMUFILE* is, int size);
 
-#ifdef DIIS_SPU_OLD
-// The sound as it was up to run 15, for one comparison on the Wii (the autotest's 11th field).
-void SPU_SetOld(bool old);
-bool SPU_IsOld();
-#endif
 
 #endif

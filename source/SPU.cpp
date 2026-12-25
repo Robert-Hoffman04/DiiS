@@ -28,9 +28,6 @@
 #include "readwrite.h"
 #include "armcpu.h"
 #include "NDSSystem.h"
-#ifdef DIIS_SPU_OLD
-#include "spu_old.h"
-#endif
 
 static const u16 kStep[89] =
 {
@@ -500,18 +497,12 @@ static void spuCatchUp(u32 now)
 
 void SPU_Emulate_core()
 {
-#ifdef DIIS_SPU_OLD
-	if (SPU_IsOld()) { spuOldLine(); return; }
-#endif
 	const u32 now = spuNow();
 	if ((s32)(now - s_due) >= 0 || !s_running || now < s_done) spuCatchUp(now);
 }
 
 void SPU_Sync()
 {
-#ifdef DIIS_SPU_OLD
-	if (SPU_IsOld()) return;
-#endif
 	const u32 now = spuNow();
 	if ((s_cap[0].on | s_cap[1].on) || now - s_done >= 16) spuCatchUp(now);   // (some games have 100 of them a frame)
 }
@@ -594,9 +585,6 @@ static void spuWritten(u32 addr, u32 size)
 void SPU_WriteByte(u32 addr, u8 val)
 {
 	addr &= 0xFFF;
-#ifdef DIIS_SPU_OLD
-	if (SPU_IsOld()) { spuOldWrite(addr, 1, val); return; }
-#endif
 	spuCatchUp(spuNow());
 	T1WriteByte(MMU.ARM7_REG, addr, val);
 	spuWritten(addr, 1);
@@ -605,9 +593,6 @@ void SPU_WriteByte(u32 addr, u8 val)
 void SPU_WriteWord(u32 addr, u16 val)
 {
 	addr &= 0xFFE;
-#ifdef DIIS_SPU_OLD
-	if (SPU_IsOld()) { spuOldWrite(addr, 2, val); return; }
-#endif
 	spuCatchUp(spuNow());
 	T1WriteWord(MMU.ARM7_REG, addr, val);
 	spuWritten(addr, 2);
@@ -616,9 +601,6 @@ void SPU_WriteWord(u32 addr, u16 val)
 void SPU_WriteLong(u32 addr, u32 val)
 {
 	addr &= 0xFFC;
-#ifdef DIIS_SPU_OLD
-	if (SPU_IsOld()) { spuOldWrite(addr, 4, val); return; }
-#endif
 	spuCatchUp(spuNow());
 	T1WriteLong(MMU.ARM7_REG, addr, val);
 	spuWritten(addr, 4);
@@ -665,21 +647,6 @@ void SPU_Pause(int pause)
 	if (pause) SNDCore->MuteAudio(); else SNDCore->UnMuteAudio();
 }
 
-#ifdef DIIS_SPU_OLD
-static bool s_old;
-bool SPU_IsOld() { return s_old; }
-void SPU_SetOld(bool old)
-{
-	if (old == s_old) return;
-	if (SNDCore) SNDCore->DeInit();
-	static SoundInterface_struct *cur;
-	if (old) cur = SNDCore;
-	s_old = old;
-	SNDCore = old ? &SNDOld : cur;
-	spuOldTables();
-	if (SNDCore) SNDCore->Init();
-}
-#endif
 
 static void spuDecodeAll()
 {
@@ -697,9 +664,6 @@ void SPU_Reset(void)
 	memset(s_ahead, 0, sizeof(s_ahead));
 	spuDecodeAll();
 	spuOutReset();
-#ifdef DIIS_SPU_OLD
-	spuOldReset();
-#endif
 }
 
 //--------------------------------------------------------------- savestates
@@ -800,13 +764,6 @@ bool spu_loadstate(EMUFILE* is, int size)
 			c.phase = phase; c.pos = pos < c.bytes ? pos : 0;
 		}
 	}
-#ifdef DIIS_SPU_OLD
-	for (int i = 0; i < 16; i++)
-	{
-		const Chan &c = s_ch[i];
-		spuOldSet(i, c.on, c.pos + (double)c.phase / c.period, c.val, c.idx < 0 ? 0 : c.idx, c.lfsr);
-	}
-#endif
 	return true;
 }
 
