@@ -35,6 +35,7 @@
 void spuOutReset();                              // drop what is queued (reset, savestate load, ROM change)
 void spuOutSetRate(u32 mHz);                     // of the samples pushed from here on, in 1/1000 Hz
 void spuOutPush(const s16 *lr, u32 n);           // n stereo samples
+void spuOutPause(bool on);                       // the emulation is paused: fades out, keeps what is queued, and fades in from there
 
 // Audio thread: the next n stereo samples at 48 kHz.
 void spuOutPull(s16 *lr, u32 n);

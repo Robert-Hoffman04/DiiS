@@ -4308,10 +4308,7 @@ static FORCEINLINE void arm7WriteSPI16(u32 adr, u16 val)
 							partie = 1;
 							break;
 						case 0x60 :
-							if(!(val & 0x80))
-								val = (Mic_ReadSample() & 0xFF);
-							else
-								val = 0;
+							val = Mic_Transfer((u8)val);
 							break;
 						case 0x70 :
 							val = 0;

@@ -10,6 +10,7 @@
  * rescans the library, and the Library screen reloads when it's back on
  * top (libGeneration()).
  ***************************************************************************/
+#pragma GCC optimize ("Os")   // menu code: small, or the static data takes MEM1 from the 3D lane (docs/ARCHITECTURE.md "Memory over a session")
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>

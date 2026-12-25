@@ -1,6 +1,7 @@
 /****************************************************************************
  * DiiS - lib_png.cpp   (see lib_png.h)
  ***************************************************************************/
+#pragma GCC optimize ("Os")   // menu code: small, or the static data takes MEM1 from the 3D lane (docs/ARCHITECTURE.md "Memory over a session")
 #include "lib_png.h"
 
 #include <stdio.h>

@@ -11,6 +11,9 @@ void FPSOverlay_Init();
 // rolling frame-rate measurement.
 void FPSOverlay_Tick();
 
+// The emulation stood still for that many timebase ticks (the in-game menu).
+void FPSOverlay_Paused(unsigned long long ticks);
+
 // Draw the counter. Call from draw_thread() while the video mutex is held,
 // after the DS screen quads and before GX_DrawDone().
 void FPSOverlay_Draw();

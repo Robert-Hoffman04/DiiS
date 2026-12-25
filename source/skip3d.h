@@ -56,6 +56,7 @@ void skip3dApplyPending();               // top of NDS_exec()
 bool skip3dWanted();                     // skipping is on now
 void skip3dFrameEnd(bool turbo);         // end of the frame's work, before the frame limiter
 void skip3dFrameStart();                 // ... after it
+void skip3dPaused(u64 ticks);            // the emulation stood still that long inside a frame
 
 // What the hold / release code reports.
 struct Skip3dTimer {                     // CPU time spent on a new 3D image (nests)

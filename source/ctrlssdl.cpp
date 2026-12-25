@@ -25,6 +25,7 @@
 #include "saves.h"
 #include "SPU.h"
 #include "NDSSystem.h"
+#include "mic.h"
 
 //u16 keyboard_cfg[NB_KEYS];
 //u16 joypad_cfg[NB_KEYS];
@@ -253,6 +254,29 @@ void Check_Nunchuk(WPADData *wpad, u16 *keypad)
 
 }
 
+static bool blockHeld;                    // set: the next poll fills the masks
+static u32 blockW, blockP;                // WPAD / PAD buttons without effect until released
+static bool blockStickW, blockStickP;     // Nunchuk / GameCube stick, until it is back in the middle
+
+void ctrls_block_held() { blockHeld = true; }
+
+// Z is a touch and the first button of the chords. It touches ZDELAY frames late, so that a chord
+// pressed together is no touch; a shorter tap comes after it is released, as long as it was.
+enum { ZDELAY = 3 };
+static int zHeld, zTap;
+static bool zChord;
+
+void ctrls_chord() { if (zHeld <= ZDELAY) zChord = true; }
+
+static bool touchZ(bool z)
+{
+	if (z) { ++zHeld; zTap = 0; return !zChord && zHeld > ZDELAY; }
+	if (zHeld && !zChord && zHeld <= ZDELAY) zTap = zHeld;
+	zHeld = 0;
+	zChord = false;
+	return zTap && zTap--;
+}
+
 void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 {
 	u32 type;
@@ -276,6 +300,19 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 
 	s32 pad_stickx = PAD_StickX(0);
 	s32 pad_sticky = PAD_StickY(0);
+
+	const bool nunchuk = wd_one->exp.type == EXP_NUNCHUK;
+	if (blockHeld) {
+		blockHeld = false;
+		blockW = blockP = ~0u;
+		blockStickW = blockStickP = true;
+		zHeld = zTap = 0;
+	}
+	blockW &= wpad_h; wpad_h &= ~blockW;
+	blockP &= pad_h | gecko_h; pad_h &= ~blockP; gecko_h &= ~blockP;
+	blockStickW = blockStickW && nunchuk && wd_one->exp.nunchuk.js.mag >= 0.5f;
+	blockStickP = blockStickP && (abs(pad_stickx) > 20 || abs(pad_sticky) > 20);
+	if (blockStickP) pad_stickx = pad_sticky = 0;
 	s32 pad_substickx = PAD_SubStickX(0);
 	s32 pad_substicky = PAD_SubStickY(0);
 
@@ -289,17 +326,23 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 	CHECK_KEY(KEY_DOWN,  (pad_sticky < -20) || (gecko_h & PAD_BUTTON_DOWN),  wpad_h & WPAD_CLASSIC_BUTTON_DOWN);
 
 	// Hack ... remove if this seems stupid ? Or remap the buttons for nunchuk.. IDC I use a CC
-	if (wd_one->exp.type == EXP_NUNCHUK)
+	if (nunchuk)
 	{
-		Check_Nunchuk(wd_one, keypad); // Nunchuk
+		if (blockStickW) *keypad &= ~(KEYMASK_(KEY_RIGHT) | KEYMASK_(KEY_LEFT) | KEYMASK_(KEY_UP) | KEYMASK_(KEY_DOWN));
+		else Check_Nunchuk(wd_one, keypad); // Nunchuk
 		CHECK_KEY(KEY_A, wpad_h & WPAD_NUNCHUK_BUTTON_C , 0);
 		CHECK_KEY(KEY_B, wpad_h & WPAD_NUNCHUK_BUTTON_Z , 0);
 	}
 
-	if ((wpad_h & WPAD_BUTTON_A) || (pad_h & PAD_TRIGGER_Z))
+	// The microphone: Wiimote B, Classic ZR, GameCube D-pad Down (not the Gecko's, which is the DS's).
+	Mic_Blow((wpad_h & WPAD_BUTTON_B) || (wd_one->exp.type == EXP_CLASSIC && (wpad_h & WPAD_CLASSIC_BUTTON_ZR)) ||
+	         (PAD_ButtonsHeld(0) & ~blockP & PAD_BUTTON_DOWN));
+
+	const bool z = touchZ((pad_h & PAD_TRIGGER_Z) != 0);
+	if ((wpad_h & WPAD_BUTTON_A) || z)
 		cursor.down = true;
 	  
-	if (!(wpad_h & WPAD_BUTTON_A) && !(pad_h & PAD_TRIGGER_Z)) {
+	if (!(wpad_h & WPAD_BUTTON_A) && !z) {
 		if(cursor.down) {
 			cursor.click = true;
 			cursor.down = false;

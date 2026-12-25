@@ -1,6 +1,7 @@
 /****************************************************************************
  * DiiS - lib_ini.cpp   (see lib_ini.h)
  ***************************************************************************/
+#pragma GCC optimize ("Os")   // menu code: small, or the static data takes MEM1 from the 3D lane (docs/ARCHITECTURE.md "Memory over a session")
 #include "lib_ini.h"
 
 #include <stdio.h>

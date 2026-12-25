@@ -41,6 +41,8 @@ bool skip3dWanted() { return g_skip3dMode == SKIP3D_FORCE || (g_skip3dMode == SK
 
 void skip3dFrameStart() { if (g_skip3dMode) s_t0 = gettime(); }
 
+void skip3dPaused(u64 ticks) { if (s_t0) s_t0 += ticks; }
+
 void skip3dFrameEnd(bool turbo)
 {
 #ifdef DIIS_SKIP3D_STATS

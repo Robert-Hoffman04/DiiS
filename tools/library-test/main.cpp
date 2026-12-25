@@ -344,7 +344,8 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 		CHECK(gi.get("id") == ds->info.id && gi.get("rom") == rom && !gi.find("cpu") && !gi.find("render") && !gi.find("alpha3d"));
 
 		// Per-game override + a conflicting old file: the old one stays.
-		LibGameSettings s = { LIB_CPU_INTERP, LIB_RENDER_DEFAULT };
+		LibGameSettings s;
+		s.cpu = LIB_CPU_INTERP;
 		CHECK(libSaveGameSettings(L.dir, L.info, rom.c_str(), s));
 		write_text(saves + "/" + base + ".ds0", "another state zero");
 		LibLaunch L2;
@@ -397,6 +398,16 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 		CHECK(libPrepareLaunch(rom.c_str(), L7) && L7.game.timing == LIB_TIMING_DEFAULT && L7.timing == LIB_TIMING_RELAXED);
 		libConfig().timing = LIB_TIMING_EXACT;
 		CHECK(libSaveConfig());
+
+		// The in-game menu's own settings: written only when not the default.
+		CHECK(!gi3.find("layout") && !gi3.find("frameskip") && !gi3.find("fps") && !gi3.find("cursor"));
+		s.layout = 3; s.frameskip = 1; s.fps = s.cursor = false;
+		CHECK(libSaveGameSettings(L.dir, L.info, rom.c_str(), s));
+		LibGameSettings sd2;
+		CHECK(libLoadGameSettings(L.dir, sd2) && sd2.layout == 3 && sd2.frameskip == 1 && !sd2.fps && !sd2.cursor);
+		s = LibGameSettings();
+		CHECK(libSaveGameSettings(L.dir, L.info, rom.c_str(), s));
+		CHECK(gi3.load((L.dir + "game.ini").c_str()) && !gi3.find("layout") && !gi3.find("fps"));
 
 		// 3D at 30 fps when slow: likewise; a config.ini from before it reads as Off.
 		CHECK(L7.skip3d == LIB_SKIP3D_OFF && L7.game.skip3d == LIB_SKIP3D_DEFAULT && !gi3.find("skip3d"));

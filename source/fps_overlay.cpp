@@ -104,8 +104,11 @@ void FPSOverlay_Init() {
 //---------------------------------------------------------------------------
 static volatile float s_fps = 0.0f;
 
+static u64 window_start = 0;
+
+void FPSOverlay_Paused(unsigned long long ticks) { if (window_start) window_start += ticks; }
+
 void FPSOverlay_Tick() {
-	static u64 window_start = 0;
 	static u32 frames = 0;
 
 	u64 now = gettime();

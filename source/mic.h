@@ -30,14 +30,12 @@ bool LoadSample(const char *name);
 
 extern int MicDisplay;
 
-#ifdef FAKE_MIC
-void Mic_DoNoise(BOOL);
-#endif
-
 BOOL Mic_Init();
 void Mic_Reset();
 void Mic_DeInit();
-u8 Mic_ReadSample();
+void Mic_Blow(bool on);          // the button that blows into the microphone
+u16 Mic_Sample();                // 12 bits, 0x800 = silence
+u8 Mic_Transfer(u8 val);         // SPI byte to / from the touch screen controller, AUX channel
 
 void mic_savestate(EMUFILE* os);
 bool mic_loadstate(EMUFILE* is, int size);

@@ -157,10 +157,13 @@ void gbaBackupReset()
 	s_flashId = false;
 }
 
+static u32 s_quiet;   // frames until a save counts as over (gbaBackupSaving())
+
 void gbaBackupClose()
 {
 	s_flushDelay = 0;
 	gbaBackupFlushIfDirty();
+	s_quiet = 0;
 	s_type = GBA_BACKUP_NONE;
 	s_haveSavePath = false;
 	delete[] s_flash;
@@ -193,7 +196,13 @@ void gbaBackupLoadFile(const char* path)
 	s_dirty = false;
 }
 
-bool gbaBackupSaving() { return s_type == GBA_BACKUP_FLASH && s_dirty && s_flushDelay > 0; }
+// Called once per frame. SRAM and EEPROM saves are many writes over many frames too, but the file follows them:
+// over once nothing was written for half a second.
+bool gbaBackupSaving()
+{
+	if (s_quiet) --s_quiet;
+	return s_quiet || (s_type == GBA_BACKUP_FLASH && s_dirty && s_flushDelay > 0);
+}
 
 void gbaBackupFlushIfDirty()
 {
@@ -212,6 +221,7 @@ void gbaBackupFlushIfDirty()
 
 	fclose(f);
 	s_dirty = false;
+	if (s_type != GBA_BACKUP_FLASH) s_quiet = 30;
 }
 
 // Flash chip IDs (manufacturer, device), one the game's library knows for each size:

@@ -35,6 +35,7 @@
 #include "MMU.h"
 #include "NDSSystem.h"
 #include "skip3d.h"
+#include "mic.h"
 #include "cflash.h"
 #include <math.h>
 #include "sndogc.h"
@@ -76,10 +77,10 @@
 // the Dolphin SD image depend on.
 #if !defined(DIIS_FORCE_ROM) && !defined(DIIS_AUTOLOADSTATE) && !defined(DIIS_HARNESS) && !defined(DIIS_FORCE_CORE) && !defined(DIIS_AUTO_PLAYLIST)
 #define DIIS_USE_LIBRARY 1
-#include "library/library.h"
-#include "path.h"
-#include "gui/gui.h"   // the menu: gui/gui_library.cpp
 #endif
+#include "path.h"
+#include "library/library.h"
+#include "gui/gui_ingame.h"   // the menus: gui/gui_library.cpp, gui/gui_ingame.cpp
 
 #if defined(DIIS_FORCE_ROM) || defined(DIIS_AUTO_PLAYLIST)
 // Needed for the NDS_ADDON_NONE CFlash-boot-hang sidestep below. Declared here, ahead of the more specific probe blocks
@@ -88,10 +89,10 @@
 #include "addons.h"
 #endif
 
+#include "mem_track.h"
 #ifdef DIIS_AUTO_PLAYLIST
 #include <sys/stat.h>
 #include <stdarg.h>
-#include "mem_track.h"
 #ifndef DIIS_AUTO_OUTDIR
 #define DIIS_AUTO_OUTDIR "sd:/autotest/out/"
 #endif
@@ -425,6 +426,9 @@ static volatile u32 s_presentRetraces; // retrace count (pre-retrace callback)
 static volatile int s_presentDispFb;   // XFB the VI scans out
 static volatile int s_presentReadyFb = -1;   // finished XFB waiting for the next retrace, -1 none
 static volatile bool s_presentReadyNew;      // ...and it holds a frame not scanned out before
+// The GUI draws while a game is loaded (in-game menu, back in the library): draw_thread stays asleep.
+static volatile bool s_presentPark;
+static volatile bool s_presentAsleep;        // draw_thread is in its wait, or just before / after one
 // Re-present with no new frame after this many retraces (emulation stalled or paused: cursor,
 // FPS overlay, layout change keep updating).
 #define PRESENT_IDLE_RETRACES 6
@@ -454,6 +458,7 @@ static void presentRetraceCb(u32)
 
 #include "cursor_tex.h"   // Wii pointer + shadow (res/Wii_homebrew_cursors)
 static int drawcursor = 1;
+static bool drawfps = true;
 static lwp_t vidthread = LWP_THREAD_NULL;
 mutex_t vidmutex = LWP_MUTEX_NULL;
 static bool abort_thread = false;
@@ -481,7 +486,7 @@ static void sys_exit()
 	exit(0);
 }
 volatile bool execute = false;
-static bool show_console = true;
+static bool show_console = false;
 static int SkipFrame = 0;
 static int SkipFrameTracker = 0;
 static u32 pad, wpad;
@@ -515,11 +520,22 @@ bool PickDevice();
 static void Draw(void);
 void ShowFPS();
 void DSExec();
-void Pause();
+static void gameMenu(GamePadKind pad, const char *note) __attribute__((cold, noinline));
+static inline void gameActionTick();
+static bool s_saving;              // the game is writing its save, as of this frame, or may be about to:
+static int s_settle;               // ... frames it still gets after the menu ended it ("Saving..." is up before the first byte)
+static bool s_noGame;              // left the library without a new game: about to quit
 static void *draw_thread(void*);
 void Execute();
 void create_dummy_firmware();
 bool CheckBios(bool);
+#ifdef DIIS_MENU_TEST
+static bool menuTestDue();
+static void menuTestCmd(const char *a);
+static bool s_micTest;
+#else
+static inline bool menuTestDue() { return false; }
+#endif
 static bool FindIOS(u32 ios);
 
 //////////////////////////////////////////////////////////////////
@@ -845,6 +861,7 @@ int main(int argc, char **argv){
 #endif
 
 	execute = true;
+	ctrls_block_held();   // the button that started it is not the game's
 
 	log_console_enable_video(false);
 
@@ -1203,14 +1220,16 @@ static void Draw(void) {
 	return;
 }
 
-static bool change_screen_layout = true;
+static volatile bool change_screen_layout = true;
+enum { LAYOUTS = SCREEN_VERT_SEPARATED_ROT_90 };   // (the 90 degree one never turned anything)
+static volatile u32 want_screen_layout = SCREEN_VERT_NORMAL;
+static volatile int edgeClears = 0;   // XFBs whose edge columns are the game's black (of 2)
 
 static void do_screen_layout()
 {
 	change_screen_layout = false;
 
-	if(++screen_layout >= SCREEN_MAX)
-		screen_layout = SCREEN_VERT_NORMAL;
+	screen_layout = want_screen_layout < LAYOUTS ? want_screen_layout : SCREEN_VERT_NORMAL;
 
 	switch(screen_layout) 
 	{
@@ -1286,6 +1305,139 @@ static void do_screen_layout()
 	}
 };
 
+// The game's picture as its last Draw() bound it, on the 640x480 canvas in the present state. Under vidmutex, or
+// with draw_thread parked. Leaves the Z test off.
+static void drawPicture(bool withCursor)
+{
+	// Transform for scaling and rotate
+
+	Mtx m, m1, m2, mv;
+
+	guMtxIdentity (m1);
+	guMtxScaleApply(m1, m1, scalex, scaley, 1.0f);
+	
+	guVector axis =(guVector){0, 0, 1};
+	guMtxRotAxisDeg (m2, &axis, rotate_angle);
+	guMtxConcat(m2, m1, m);
+
+	guMtxTransApply(m, m, 0, 0, 0);
+	guMtxConcat (GXmodelView2D, m, mv);
+
+	GX_LoadPosMtxImm (mv, GX_PNMTX0);
+
+	// No depth test for the screen/cursor/FPS quads. The compositors draw their 3D into the
+	// EFB corner (0,0)-(256,192), which the top screen overlaps on the TV (its left 64
+	// columns in the default layout), and copy it out with Z update off (gxDsBSetup2DState),
+	// so the copy clear leaves that Z in place: a LEQUAL test then dropped the top screen
+	// wherever the 3D had written a nearer depth (GxFast: a black box at the top screen's
+	// left, every other frame).
+	GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
+
+	GXDBG_MAIN("draw_thread: matrix set up");
+
+	// GBA mode: the 240x160 frame (the top-left of GbaTopTex or TopScreen) as one flat integer
+	// 2x nearest-neighbour image, 480x320 centred on the 640x480 canvas, which the XFB copy keeps
+	// 1:1 in every video mode (efbHeight == xfbHeight == 480, PAL included: init()). No DS screen
+	// layout, scale, rotation, bottom screen or touch cursor. The quad's edges sit on whole pixels
+	// and each output pixel centre samples a texel at 1/4 or 3/4, so every GBA pixel is exactly
+	// 2x2 output pixels; x = 80 (+ XFB_PAD) is even, so each YUYV pair holds one GBA pixel.
+	const bool gbaPresent = gameInfo.isGBA;
+	if (gbaPresent) {
+		const f32 gx0 = (640 - 2 * 240) / 2, gy0 = (480 - 2 * 160) / 2;
+		const f32 gs1 = 240.0f / 256.0f, gt1 = 160.0f / 192.0f;
+		GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
+		GX_LoadTexObj(GbaUseDirectTopTex ? &GbaTopTex : &GbaCpuTopTex, GX_TEXMAP0);
+		GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
+			GX_Position2f32(gx0, gy0);
+			GX_TexCoord2f32(0, 0);
+			GX_Position2f32(gx0, gy0 + 2 * 160);
+			GX_TexCoord2f32(0, gt1);
+			GX_Position2f32(gx0 + 2 * 240, gy0 + 2 * 160);
+			GX_TexCoord2f32(gs1, gt1);
+			GX_Position2f32(gx0 + 2 * 240, gy0);
+			GX_TexCoord2f32(gs1, 0);
+		GX_End();
+	}
+
+	// DS screens: nearest sampling in the unscaled layouts, where the quads sit on whole pixels
+	// and map one texel to one pixel. GX's pixel centre is 7/12 of a pixel, not 1/2 (Dolphin
+	// models the same), so bilinear there mixed 1/12 of the texel to the right and 1/12 of the
+	// one below into every pixel (Dolphin XFB dump: 0.85 own + 0.07 right + 0.07 below): each
+	// 1-pixel edge got a ghost on its right / lower side (NSMB pipe rims, the goal flag looked
+	// ~1 px off). Nearest picks the right texel for any sample point within the texel. The
+	// stretched layouts keep bilinear (non-integer scale).
+	const u8 dsFilter = (scalex == 1.0f && scaley == 1.0f && rotate_angle == 0.0f) ? GX_NEAR : GX_LINEAR;
+
+	// TOP SCREEN
+	if (!gbaPresent && (screen_layout != SCREEN_SUB_NORMAL) && (screen_layout != SCREEN_SUB_STRETCH)){
+		GXDBG_MAIN("draw_thread: top screen quad start");
+		// GbaUseDirectTopTex was set by
+		// Draw() under this same vidmutex critical section, strictly
+		// before draw_thread could observe it (Draw() runs on the
+		// emulation thread and always unlocks vidmutex before
+		// draw_thread's next lock can succeed) -- see Draw()'s comment.
+		GXTexObj tex = *(GbaUseDirectTopTex ? &GbaTopTex : DsUseDirectTex[0] ? &DsDirectTex[0] : &TopTex);
+		GX_InitTexObjFilterMode(&tex, dsFilter, dsFilter);
+		GX_LoadTexObj(&tex, GX_TEXMAP0);
+		GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
+			GX_Position2f32(topX, topY);
+			GX_TexCoord2f32(0, 0);
+			GX_Position2f32(topX, topY+height);
+			GX_TexCoord2f32(0, 1);
+			GX_Position2f32(topX+width, topY+height);
+			GX_TexCoord2f32(1, 1);
+			GX_Position2f32(topX+width, topY);
+			GX_TexCoord2f32(1, 0);
+		GX_End();
+		GXDBG_MAIN("draw_thread: top screen quad end");
+	}
+	// BOTTOM SCREEN
+	if (!gbaPresent && screen_layout != SCREEN_MAIN_NORMAL && (screen_layout != SCREEN_MAIN_STRETCH)){
+		GXDBG_MAIN("draw_thread: bottom screen quad start");
+		GXTexObj tex = *(DsUseDirectTex[1] ? &DsDirectTex[1] : &BottomTex);
+		GX_InitTexObjFilterMode(&tex, dsFilter, dsFilter);
+		GX_LoadTexObj(&tex, GX_TEXMAP0);
+		GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
+			GX_Position2f32(bottomX, bottomY);
+			GX_TexCoord2f32(0, 0);
+			GX_Position2f32(bottomX, bottomY+height);
+			GX_TexCoord2f32(0, 1);
+			GX_Position2f32(bottomX+width, bottomY+height);
+			GX_TexCoord2f32(1, 1);
+			GX_Position2f32(bottomX+width, bottomY);
+			GX_TexCoord2f32(1, 0);
+		GX_End();
+		GXDBG_MAIN("draw_thread: bottom screen quad end");
+
+		// CURSOR: drawn in 640x480 canvas space at native resolution (one texel per
+		// canvas pixel), not through the DS screen scale/rotate. Only the hotspot
+		// position goes through the screen matrix. Shadow first, offset (+1,+2).
+		if (withCursor){
+			GXDBG_MAIN("draw_thread: cursor quad start");
+			guVector hot = { bottomX + cursor.x, bottomY + cursor.y, 0.0f }, hc;
+			guVecMultiply(mv, &hot, &hc);
+			GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
+			for (int pass = 0; pass < 2; pass++) {
+				const f32 x = roundf(hc.x) - CURSOR_HOT_X + (pass ? 0 : 1);
+				const f32 y = roundf(hc.y) - CURSOR_HOT_Y + (pass ? 0 : 2);
+				GX_LoadTexObj(pass ? &CursorTex : &CursorShadowTex, GX_TEXMAP0);
+				GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
+					GX_Position2f32(x, y);
+					GX_TexCoord2f32(0, 0);
+					GX_Position2f32(x, y + CURSOR_TEX_H);
+					GX_TexCoord2f32(0, 1);
+					GX_Position2f32(x + CURSOR_TEX_W, y + CURSOR_TEX_H);
+					GX_TexCoord2f32(1, 1);
+					GX_Position2f32(x + CURSOR_TEX_W, y);
+					GX_TexCoord2f32(1, 0);
+				GX_End();
+			}
+			GX_LoadPosMtxImm(mv, GX_PNMTX0);
+			GXDBG_MAIN("draw_thread: cursor quad end");
+		}
+	}
+}
+
 static void *draw_thread(void*){
 	u32 lastSeq = s_presentSeq, lastRetrace = s_presentRetraces;
 	prThreadIs("present");
@@ -1296,9 +1448,12 @@ static void *draw_thread(void*){
 		{
 			u32 level;
 			_CPU_ISR_Disable(level);   // no lost wakeup (Draw() and the retrace callback signal)
-			while (!abort_thread && !(s_presentReadyFb < 0 && (s_presentSeq != lastSeq || change_screen_layout
-			                                                   || s_presentRetraces - lastRetrace >= PRESENT_IDLE_RETRACES)))
+			while (!abort_thread && (s_presentPark || !(s_presentReadyFb < 0 && (s_presentSeq != lastSeq || change_screen_layout
+			                                                   || s_presentRetraces - lastRetrace >= PRESENT_IDLE_RETRACES)))) {
+				s_presentAsleep = true;
 				LWP_ThreadSleep(s_presentQueue);
+			}
+			s_presentAsleep = false;
 			_CPU_ISR_Restore(level);
 		}
 		if (abort_thread)
@@ -1352,136 +1507,10 @@ static void *draw_thread(void*){
 
 		PR_GPU_BEGIN();
 
-		// Transform for scaling and rotate
-
-		Mtx m, m1, m2, mv;
-
-		guMtxIdentity (m1);
-		guMtxScaleApply(m1, m1, scalex, scaley, 1.0f);
-		
-		guVector axis =(guVector){0, 0, 1};
-		guMtxRotAxisDeg (m2, &axis, rotate_angle);
-		guMtxConcat(m2, m1, m);
-
-		guMtxTransApply(m, m, 0, 0, 0);
-		guMtxConcat (GXmodelView2D, m, mv);
-
-		GX_LoadPosMtxImm (mv, GX_PNMTX0);
-
-		// No depth test for the screen/cursor/FPS quads. The compositors draw their 3D into the
-		// EFB corner (0,0)-(256,192), which the top screen overlaps on the TV (its left 64
-		// columns in the default layout), and copy it out with Z update off (gxDsBSetup2DState),
-		// so the copy clear leaves that Z in place: a LEQUAL test then dropped the top screen
-		// wherever the 3D had written a nearer depth (GxFast: a black box at the top screen's
-		// left, every other frame).
-		GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
-
-		GXDBG_MAIN("draw_thread: matrix set up");
-
-		// GBA mode: the 240x160 frame (the top-left of GbaTopTex or TopScreen) as one flat integer
-		// 2x nearest-neighbour image, 480x320 centred on the 640x480 canvas, which the XFB copy keeps
-		// 1:1 in every video mode (efbHeight == xfbHeight == 480, PAL included: init()). No DS screen
-		// layout, scale, rotation, bottom screen or touch cursor. The quad's edges sit on whole pixels
-		// and each output pixel centre samples a texel at 1/4 or 3/4, so every GBA pixel is exactly
-		// 2x2 output pixels; x = 80 (+ XFB_PAD) is even, so each YUYV pair holds one GBA pixel.
-		const bool gbaPresent = gameInfo.isGBA;
-		if (gbaPresent) {
-			const f32 gx0 = (640 - 2 * 240) / 2, gy0 = (480 - 2 * 160) / 2;
-			const f32 gs1 = 240.0f / 256.0f, gt1 = 160.0f / 192.0f;
-			GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
-			GX_LoadTexObj(GbaUseDirectTopTex ? &GbaTopTex : &GbaCpuTopTex, GX_TEXMAP0);
-			GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
-				GX_Position2f32(gx0, gy0);
-				GX_TexCoord2f32(0, 0);
-				GX_Position2f32(gx0, gy0 + 2 * 160);
-				GX_TexCoord2f32(0, gt1);
-				GX_Position2f32(gx0 + 2 * 240, gy0 + 2 * 160);
-				GX_TexCoord2f32(gs1, gt1);
-				GX_Position2f32(gx0 + 2 * 240, gy0);
-				GX_TexCoord2f32(gs1, 0);
-			GX_End();
-		}
-
-		// DS screens: nearest sampling in the unscaled layouts, where the quads sit on whole pixels
-		// and map one texel to one pixel. GX's pixel centre is 7/12 of a pixel, not 1/2 (Dolphin
-		// models the same), so bilinear there mixed 1/12 of the texel to the right and 1/12 of the
-		// one below into every pixel (Dolphin XFB dump: 0.85 own + 0.07 right + 0.07 below): each
-		// 1-pixel edge got a ghost on its right / lower side (NSMB pipe rims, the goal flag looked
-		// ~1 px off). Nearest picks the right texel for any sample point within the texel. The
-		// stretched layouts keep bilinear (non-integer scale).
-		const u8 dsFilter = (scalex == 1.0f && scaley == 1.0f && rotate_angle == 0.0f) ? GX_NEAR : GX_LINEAR;
-
-		// TOP SCREEN
-		if (!gbaPresent && (screen_layout != SCREEN_SUB_NORMAL) && (screen_layout != SCREEN_SUB_STRETCH)){
-			GXDBG_MAIN("draw_thread: top screen quad start");
-			// GbaUseDirectTopTex was set by
-			// Draw() under this same vidmutex critical section, strictly
-			// before draw_thread could observe it (Draw() runs on the
-			// emulation thread and always unlocks vidmutex before
-			// draw_thread's next lock can succeed) -- see Draw()'s comment.
-			GXTexObj tex = *(GbaUseDirectTopTex ? &GbaTopTex : DsUseDirectTex[0] ? &DsDirectTex[0] : &TopTex);
-			GX_InitTexObjFilterMode(&tex, dsFilter, dsFilter);
-			GX_LoadTexObj(&tex, GX_TEXMAP0);
-			GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
-				GX_Position2f32(topX, topY);
-				GX_TexCoord2f32(0, 0);
-				GX_Position2f32(topX, topY+height);
-				GX_TexCoord2f32(0, 1);
-				GX_Position2f32(topX+width, topY+height);
-				GX_TexCoord2f32(1, 1);
-				GX_Position2f32(topX+width, topY);
-				GX_TexCoord2f32(1, 0);
-			GX_End();
-			GXDBG_MAIN("draw_thread: top screen quad end");
-		}
-		// BOTTOM SCREEN
-		if (!gbaPresent && screen_layout != SCREEN_MAIN_NORMAL && (screen_layout != SCREEN_MAIN_STRETCH)){
-			GXDBG_MAIN("draw_thread: bottom screen quad start");
-			GXTexObj tex = *(DsUseDirectTex[1] ? &DsDirectTex[1] : &BottomTex);
-			GX_InitTexObjFilterMode(&tex, dsFilter, dsFilter);
-			GX_LoadTexObj(&tex, GX_TEXMAP0);
-			GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
-				GX_Position2f32(bottomX, bottomY);
-				GX_TexCoord2f32(0, 0);
-				GX_Position2f32(bottomX, bottomY+height);
-				GX_TexCoord2f32(0, 1);
-				GX_Position2f32(bottomX+width, bottomY+height);
-				GX_TexCoord2f32(1, 1);
-				GX_Position2f32(bottomX+width, bottomY);
-				GX_TexCoord2f32(1, 0);
-			GX_End();
-			GXDBG_MAIN("draw_thread: bottom screen quad end");
-
-			// CURSOR: drawn in 640x480 canvas space at native resolution (one texel per
-			// canvas pixel), not through the DS screen scale/rotate. Only the hotspot
-			// position goes through the screen matrix. Shadow first, offset (+1,+2).
-			if (drawcursor){
-				GXDBG_MAIN("draw_thread: cursor quad start");
-				guVector hot = { bottomX + cursor.x, bottomY + cursor.y, 0.0f }, hc;
-				guVecMultiply(mv, &hot, &hc);
-				GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
-				for (int pass = 0; pass < 2; pass++) {
-					const f32 x = roundf(hc.x) - CURSOR_HOT_X + (pass ? 0 : 1);
-					const f32 y = roundf(hc.y) - CURSOR_HOT_Y + (pass ? 0 : 2);
-					GX_LoadTexObj(pass ? &CursorTex : &CursorShadowTex, GX_TEXMAP0);
-					GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
-						GX_Position2f32(x, y);
-						GX_TexCoord2f32(0, 0);
-						GX_Position2f32(x, y + CURSOR_TEX_H);
-						GX_TexCoord2f32(0, 1);
-						GX_Position2f32(x + CURSOR_TEX_W, y + CURSOR_TEX_H);
-						GX_TexCoord2f32(1, 1);
-						GX_Position2f32(x + CURSOR_TEX_W, y);
-						GX_TexCoord2f32(1, 0);
-					GX_End();
-				}
-				GX_LoadPosMtxImm(mv, GX_PNMTX0);
-				GXDBG_MAIN("draw_thread: cursor quad end");
-			}
-		}
+		drawPicture(drawcursor != 0);
 
 		// On-screen FPS counter, top-left corner (outside the DS screen area).
-		FPSOverlay_Draw();
+		if (drawfps) FPSOverlay_Draw();
 #ifdef DIIS_AUTO_PLAYLIST
 		FPSOverlay_LabelDraw();
 #endif
@@ -1498,10 +1527,9 @@ static void *draw_thread(void*){
 		// The XFBs' edge columns (xfb.h) hold whatever the menu left there
 		// (black after its launch fade, not if it quit another way): the
 		// game's picture is on black.
-		static int edgeClears = 0;
 		if (edgeClears < 2) {
 			xfbFillEdges(currfb, XFB_YUYV_BLACK);
-			edgeClears++;
+			edgeClears = edgeClears + 1;
 		}
 
 		GX_SetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);   // GxRestorePresentState's; Z update on so this clear resets Z too
@@ -1619,8 +1647,7 @@ void Execute() {
 	// the game runs on until it has been quiet for half a second (10 s at most).
 	u32 held = 0;
 	for(;;){
-		const bool saving = MMU_new.backupDevice.saving() || gbaBackupSaving();
-		if(quit_game && (!saving || ++held > 600)) break;
+		if(quit_game && (!s_saving || ++held > 600)) break;
 
 		if(SkipFrameTracker) NDS_SkipNextFrame();
 
@@ -2142,9 +2169,10 @@ static void gba_boot_probe_tick()
 // builds exist specifically to measure that unthrottled speed (tools/
 // benchmark's "eff.fps"/"% realtime" columns), so pacing them to real time
 // would make the measurement meaningless.
+static u64 s_limiterDue = 0;   // when the next frame is due (0: not running)
 static void frameLimiterTick()
 {
-	static u64 nextDue = 0;
+	u64 &nextDue = s_limiterDue;
 
 	// SkipFrame > 0 is the existing turbo-speed feature (+/- on the Wiimote):
 	// the user has explicitly asked to run faster than real time by skipping
@@ -2247,6 +2275,10 @@ static void harness_poll_host()
 				char _l[64];
 				snprintf(_l, sizeof(_l), "relaxed %s (applies next frame)", _m);
 				harness_send(HARNESS_PKT_LOG, _l, strlen(_l));
+#ifdef DIIS_MENU_TEST
+			} else if (!strncmp(_rx, "menutest", 8)) {
+				menuTestCmd(_rx + 8);
+#endif
 			} else if (!strncmp(_rx, "skip3d", 6)) {
 				// 3D-frame skipping (skip3d.h): "skip3d off|auto|force [frame period us]", applied at
 				// the top of the next NDS_exec(). Echoed as a LOG line.
@@ -2312,7 +2344,34 @@ void DSExec(){
 	wpad = WPAD_ButtonsDown(WPAD_CHAN_0);
 	pad = PAD_ButtonsDown(0);
 
+	s_saving = MMU_new.backupDevice.saving() || gbaBackupSaving();
+	if (s_settle > 0) { --s_settle; s_saving = true; }
+	gameActionTick();
+	if (s_noGame) return;
+
 	process_ctrls_event(&keypad, nds_screen_size_ratio);
+	// HOME, or Z held and Start pressed: the menu. The poll above is taken again when it closes, without
+	// what is held then (gameMenu()).
+	{
+		const u32 padDown = pad | GECKO_ButtonsDown(), held = PAD_ButtonsHeld(0) | GECKO_ButtonsHeld();
+		const u32 chords = PAD_BUTTON_START | PAD_TRIGGER_L | PAD_TRIGGER_R;
+		if ((held & PAD_TRIGGER_Z) && (padDown & chords)) ctrls_chord();
+		const bool padMenu = (held & PAD_TRIGGER_Z) && (padDown & PAD_BUTTON_START);
+		if (padMenu || (wpad & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME)) || menuTestDue()) {
+			WPADData *wd = WPAD_Data(0);
+			gameMenu(padMenu ? GP_KIND_GC : wd->exp.type == WPAD_EXP_CLASSIC ? GP_KIND_CLASSIC :
+			         wd->exp.type == WPAD_EXP_NUNCHUK || (wpad & WPAD_BUTTON_HOME) ? GP_KIND_NUNCHUK : GP_KIND_GC, "");
+			gameActionTick();
+			if (s_noGame) return;
+			PAD_ScanPads();
+			WPAD_ScanPads();
+			wpad = pad = 0;
+			process_ctrls_event(&keypad, nds_screen_size_ratio);
+		}
+	}
+#ifdef DIIS_MENU_TEST
+	if (s_micTest) Mic_Blow(true);
+#endif
 
 	// process_ctrls_event() has just polled the USB Gecko debug-serial channel;
 	// fold its edge events into `pad` too so the emulator-level controls below
@@ -2352,10 +2411,11 @@ void DSExec(){
 	}
 	
 	if ((wpad & WPAD_BUTTON_2) || (pad & PAD_BUTTON_UP)){
+		want_screen_layout = (screen_layout + 1) % LAYOUTS;
 		change_screen_layout = true;
 	}
 	
-	if ((wpad & WPAD_BUTTON_B) || (pad & PAD_BUTTON_RIGHT)){
+	if (pad & PAD_BUTTON_RIGHT){
 		drawcursor ^= 1;
 	}
 
@@ -2456,7 +2516,7 @@ void DSExec(){
 			SkipFrame = 0;
 	}
 
-	if ((wpad & WPAD_BUTTON_HOME) || padQuit || (wpad & WPAD_CLASSIC_BUTTON_HOME))
+	if (padQuit)
 		quit_game = true;
 
 #ifdef DIIS_BENCH
@@ -2749,32 +2809,33 @@ void DSExec(){
 	skip3dFrameStart();
 }
 
-void Pause(){
-	for(;;){
-		WPAD_ScanPads();
-		if (sys_exit_requested()) sys_exit();   // console Reset / Power
-		if(WPAD_ButtonsDown(WPAD_CHAN_0)&WPAD_BUTTON_A)
-			break;
-	}
+//---------------------------------------------------------------------------
+// The menu during a game (docs/ARCHITECTURE.md "In-game menu"; its pages: gui/gui_ingame.cpp).
+//---------------------------------------------------------------------------
+static LibLaunch s_launch;         // the running game's folder and settings
+static bool s_launchOk;            // ... it has a folder
+
+// Both on the emulation thread, between two frames.
+static void presentPark()
+{
+	s_presentPark = true;
+	if (vidthread != LWP_THREAD_NULL)
+		while (!s_presentAsleep || s_presentReadyFb >= 0)   // a finished frame is still shown
+			VIDEO_WaitVSync();
+	currfb = s_presentDispFb;
+}
+static void presentUnpark()
+{
+	s_presentDispFb = currfb;       // the GUI's last flip is on screen
+	change_screen_layout = true;    // (also makes draw_thread show the game's picture at once)
+	s_presentPark = false;
+	LWP_ThreadBroadcast(s_presentQueue);
 }
 
-#ifdef DIIS_USE_LIBRARY
-// After a ROM is picked: find/create its game folder, move its old saves in,
-// point saves/states/logs at the folder and apply the CPU, render, 3D alpha,
-// timing and 3D-skip mode (the game's own override, else the global default from config.ini).
-// Pre-boot (NDS_Init() hasn't run), so they apply at once.
-static void ApplyLibrary(const char *rom)
+// The render, 3D transparency, timing and 3D-skip modes of s_launch: the core takes them over at its next frame.
+static void applyLaunchModes()
 {
-	LibLaunch L;
-	const bool ok = libPrepareLaunch(rom, L);   // L.cpu / L.render: global defaults even when !ok
-	bool warn = !ok;
-	for (size_t i = 0; i < L.messages.size(); i++) {
-		printf("%s\n", L.messages[i].c_str());
-		if (L.messages[i].compare(0, 6, "Moved ") != 0) warn = true;
-	}
-#ifdef DIIS_JIT
-	jitSetEnabled(L.cpu != LIB_CPU_INTERP);
-#endif
+	const LibLaunch &L = s_launch;
 	gxSetRenderMode(L.render == LIB_RENDER_SOFTWARE ? RenderMode::Software :
 	                L.render == LIB_RENDER_GXACCURATE ? RenderMode::GxAccurate : RenderMode::GxFast);
 #ifndef DIIS_FORCE_A3DMODE
@@ -2786,6 +2847,271 @@ static void ApplyLibrary(const char *rom)
 #ifdef DIIS_SKIP3D_UNSET
 	skip3dRequest(L.skip3d == LIB_SKIP3D_AUTO ? SKIP3D_AUTO : SKIP3D_OFF);
 #endif
+}
+
+static bool menuApply(GameMenu &m)
+{
+	LibLaunch &L = s_launch;
+	const LibConfig &c = libConfig();
+	const LibCpu cpu = L.cpu;
+	L.cpu = L.game.cpu != LIB_CPU_DEFAULT ? L.game.cpu : c.cpu;
+	L.render = L.game.render != LIB_RENDER_DEFAULT ? L.game.render : c.render;
+	L.alpha3d = L.game.alpha3d != LIB_A3D_DEFAULT ? L.game.alpha3d : c.alpha3d;
+	L.timing = L.game.timing != LIB_TIMING_DEFAULT ? L.game.timing : c.timing;
+	L.skip3d = L.game.skip3d != LIB_SKIP3D_DEFAULT ? L.game.skip3d : c.skip3d;
+#ifdef DIIS_JIT
+	if (L.cpu != cpu) jitRequestMode(L.cpu != LIB_CPU_INTERP);
+#endif
+	applyLaunchModes();
+	if (SkipFrame != m.frameskip) { SkipFrame = m.frameskip; SkipFrameTracker = 0; }
+	drawfps = m.fps;
+	drawcursor = m.cursor;
+	if (screen_layout != (u32)m.layout) { want_screen_layout = m.layout; do_screen_layout(); }
+	return !s_launchOk || libSaveGameSettings(L.dir, L.info, path.path.c_str(), L.game);
+}
+
+static const char *menuLayoutName(int l)
+{
+	static const char *const n[LAYOUTS] = { "Stacked", "Stacked, gap", "Side by side", "Stacked, big", "Side, big",
+		"Top only", "Bottom only", "Top, full", "Bottom, full" };
+	return n[l];
+}
+
+static void menuLayoutRects(int l, GuiRect &top, GuiRect &bottom)
+{
+	const u32 old = want_screen_layout;
+	want_screen_layout = l;
+	do_screen_layout();
+	const int w = (int)(width * scalex), h = (int)(height * scaley);
+	if (l != SCREEN_SUB_NORMAL && l != SCREEN_SUB_STRETCH) top = GuiRect((int)(topX * scalex), (int)(topY * scaley), w, h);
+	if (l != SCREEN_MAIN_NORMAL && l != SCREEN_MAIN_STRETCH) bottom = GuiRect((int)(bottomX * scalex), (int)(bottomY * scaley), w, h);
+	want_screen_layout = old;
+	do_screen_layout();
+}
+
+static void menuPicture() { drawPicture(false); }
+
+static std::string menuStatePath(int slot)
+{
+	char p[MAX_PATH + 1];
+	path.getstatepath(slot, p);
+	return p;
+}
+
+// The state is packed in memory first: see that it fits (a GBA game of 32 MB leaves little), as a
+// failed allocation ends the program.
+static const char *menuSaveState(int slot)
+{
+	u32 fr, big;
+	memFreeInfo(&fr, &big);
+	if (big < 7 * 1024 * 1024 || fr < 9 * 1024 * 1024) return "Not enough free memory.";
+	guiRestoreGx();   // the renderers may still have to draw what the state holds
+	return savestate_save(menuStatePath(slot).c_str()) ? NULL : "Could not write the state.";
+}
+
+static GameMenuAction s_action = GM_RESUME;   // what the menu was left with, done between two frames
+static int s_actionSlot;
+
+static void gameMenu(GamePadKind pad, const char *note)
+{
+	const u64 t0 = gettime();
+	spuOutPause(true);
+	presentPark();
+	log_console_enable_video(false);
+
+	GameMenu m;
+	m.gba = gameInfo.isGBA;
+#ifdef DIIS_USE_LIBRARY
+	m.canLibrary = true;
+#else
+	m.canLibrary = false;
+#endif
+	m.title = s_launchOk ? s_launch.info.lines[0] : path.RomName;
+	m.note = note;
+	m.pad = pad;
+	m.slot = -1;
+	m.game = &s_launch.game;
+	m.layout = screen_layout;
+	m.frameskip = SkipFrame;
+	m.fps = drawfps;
+	m.cursor = drawcursor != 0;
+	m.layouts = LAYOUTS;
+	m.apply = menuApply;
+	m.layoutName = menuLayoutName;
+	m.layoutRects = menuLayoutRects;
+	m.picture = menuPicture;
+	m.statePath = menuStatePath;
+	m.saveState = menuSaveState;
+	const GameMenuAction a = guiGameMenu(m);
+	if (a == GM_RESET || a == GM_LIBRARY || a == GM_QUIT) { s_settle = 60; s_saving = true; }
+	if (a == GM_QUIT) quit_game = true;
+	else { s_action = a; s_actionSlot = m.slot; }
+
+	log_console_enable_video(show_console);
+	presentUnpark();
+	ctrls_block_held();
+	// Whatever measures real time does not see the pause.
+	const u64 dt = gettime() - t0;
+	skip3dPaused(dt);
+	FPSOverlay_Paused(dt);
+#if !defined(DIIS_HARNESS) && !defined(DIIS_BENCH)
+	if (s_limiterDue) s_limiterDue += dt;
+#endif
+	spuOutPause(false);
+}
+
+#ifdef DIIS_USE_LIBRARY
+// Ends the game, runs the library, starts the game picked there. The core stays up, as between the entries of an autotest.
+static void __attribute__((cold, noinline)) changeGame()
+{
+	spuOutPause(true);
+	presentPark();
+	NDS_CloseROM();
+	for (;;) {
+		std::string rom;
+		int slot = -1;
+		if (guiLibraryRun(rom, slot) == GUI_EXIT) { quit_game = true; break; }
+		ApplyLibrary(rom.c_str());
+		sdLogSetRom(rom.c_str());
+		if (NDS_LoadROM(rom.c_str(), NULL) < 0) continue;
+		if (slot >= 0) loadstate_slot(slot);
+		break;
+	}
+	s_noGame = quit_game;
+	edgeClears = 0;
+	presentUnpark();
+	ctrls_block_held();
+	s_limiterDue = 0;
+	spuOutReset();
+	spuOutPause(false);
+}
+#endif
+
+// Every frame, before it runs, and when the menu closes. What throws the running game away waits until it has written its save (as
+// quitting does, Execute(); 10 s at most).
+static void gameActionDo() __attribute__((cold, noinline));
+static inline void gameActionTick() { if (s_action != GM_RESUME) gameActionDo(); }
+static void gameActionDo()
+{
+	static u32 held;
+	if (s_saving && ++held <= 600) return;
+	const GameMenuAction a = s_action;
+	s_action = GM_RESUME;
+	held = 0;
+	switch (a) {
+	case GM_LOAD:
+		if (!savestate_load(menuStatePath(s_actionSlot).c_str())) {
+			char b[64];
+			snprintf(b, sizeof(b), "Slot %d could not be loaded.", s_actionSlot);
+			gameMenu(GP_KIND_GC, b);
+		}
+		break;
+	case GM_RESET:
+		NDS_Reset();
+#ifdef DIIS_JIT
+		jitFlushAllCaches();   // (it clears main RAM without the MMU's hooks)
+#endif
+		break;
+#ifdef DIIS_USE_LIBRARY
+	case GM_LIBRARY:
+		changeGame();
+		break;
+#endif
+	default:
+		break;
+	}
+}
+
+#ifdef DIIS_MENU_TEST
+//---------------------------------------------------------------------------
+// -DDIIS_MENU_TEST: the menu opened and operated by a script. Harness commands:
+//   "menutest at <frame> <keys>"      up to 16 of them, by the count of DSExec() calls
+//   "menutest rand <every n> <seed>"  at random frames, going through the pages, always back to the game
+//   "menutest mic <from> <to>"        the microphone button held in these frames
+// Keys: U D L R move, A, B, H = Home, . = wait 10 frames, S = a long wait (screenshots).
+//---------------------------------------------------------------------------
+static struct { u32 frame; char keys[64]; } s_mtAt[16];
+static int s_mtN;
+static u32 s_mtEvery, s_mtRng, s_mtFrame, s_mtOpened, s_mtMic0, s_mtMic1;
+static const char *s_mtKeys;
+static int s_mtTick;
+
+static u32 menuTestInput()
+{
+	const char k = *s_mtKeys;
+	if (!k) return s_mtTick++ % 4 < 2 ? GUI_BTN_HOME : 0;   // the script is over: leave
+	const int len = k == '.' ? 10 : k == 'S' ? 120 : 4;
+	const int t = s_mtTick++;
+	if (s_mtTick >= len) { s_mtTick = 0; s_mtKeys++; }
+	if (t >= 2) return 0;
+	switch (k) {
+	case 'U': return GUI_BTN_UP;
+	case 'D': return GUI_BTN_DOWN;
+	case 'L': return GUI_BTN_LEFT;
+	case 'R': return GUI_BTN_RIGHT;
+	case 'A': return GUI_BTN_A;
+	case 'B': return GUI_BTN_B;
+	case 'H': return GUI_BTN_HOME;
+	}
+	return 0;
+}
+
+static bool menuTestDue()
+{
+	++s_mtFrame;
+	s_micTest = s_mtFrame >= s_mtMic0 && s_mtFrame < s_mtMic1;
+	g_guiTestInput = menuTestInput;
+	s_mtTick = 0;
+	for (int i = 0; i < s_mtN; i++)
+		if (s_mtAt[i].frame == s_mtFrame) { s_mtKeys = s_mtAt[i].keys; return true; }
+	if (!s_mtEvery) return false;
+	s_mtRng = s_mtRng * 1103515245 + 12345;
+	if ((s_mtRng >> 16) % s_mtEvery) return false;
+	// (DS root page: Resume, Save, Load, Layout, Settings, Controls, Reset, Quit)
+	static const char *const k[] = { "B", "H", "A", ".B", "UUDDB", "DDDDADDUBB", "DDDDDARLBB", "DAB.B", "DDDARDBB", "UUABB", "DDDDDDAB.H", "" };
+	s_mtRng = s_mtRng * 1103515245 + 12345;
+	s_mtKeys = k[(s_mtRng >> 16) % (sizeof(k) / sizeof(k[0]))];
+	if ((++s_mtOpened % 25) == 0) harness_profile_emitf("menutest opened=%u frame=%u", (unsigned)s_mtOpened, (unsigned)s_mtFrame);
+	return true;
+}
+
+static void menuTestCmd(const char *a)
+{
+	unsigned x = 0, y = 0;
+	char keys[64] = "";
+	if (sscanf(a, " rand %u %u", &x, &y) == 2) { s_mtEvery = x; s_mtRng = y; }
+	else if (sscanf(a, " mic %u %u", &x, &y) == 2) { s_mtMic0 = x; s_mtMic1 = y; }
+	else if (sscanf(a, " at %u %63s", &x, keys) >= 1 && s_mtN < 16) {
+		s_mtAt[s_mtN].frame = x;
+		strcpy(s_mtAt[s_mtN++].keys, keys);
+	}
+}
+#endif
+
+#ifdef DIIS_USE_LIBRARY
+// After a ROM is picked: find/create its game folder, move its old saves in,
+// point saves/states/logs at the folder and apply the CPU, render, 3D alpha,
+// timing and 3D-skip mode (the game's own override, else the global default from config.ini).
+// Pre-boot (NDS_Init() hasn't run), so they apply at once.
+static void ApplyLibrary(const char *rom)
+{
+	LibLaunch &L = s_launch;
+	const bool ok = s_launchOk = libPrepareLaunch(rom, L);   // L.cpu / L.render: global defaults even when !ok
+	bool warn = !ok;
+	for (size_t i = 0; i < L.messages.size(); i++) {
+		printf("%s\n", L.messages[i].c_str());
+		if (L.messages[i].compare(0, 6, "Moved ") != 0) warn = true;
+	}
+#ifdef DIIS_JIT
+	jitSetEnabled(L.cpu != LIB_CPU_INTERP);
+#endif
+	applyLaunchModes();
+	want_screen_layout = L.game.layout < LAYOUTS ? L.game.layout : 0;
+	change_screen_layout = true;
+	SkipFrame = L.game.frameskip;
+	SkipFrameTracker = 0;
+	drawfps = L.game.fps;
+	drawcursor = L.game.cursor;
 	if (ok) {
 		path.setGameDir(L.dir.c_str());
 		sdLogSetDir(L.dir.c_str());

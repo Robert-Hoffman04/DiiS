@@ -914,6 +914,14 @@ void NDS_FreeROM(void)
 
 
 
+// Ends the game and gives back its memory. Nothing runs until the next NDS_LoadROM().
+void NDS_CloseROM()
+{
+	if (MMU.CART_ROM != MMU.UNUSED_RAM)
+		NDS_FreeROM();
+	NDS_ReleaseGame();
+}
+
 int NDS_ImportSave(const char *filename)
 {
 	if (strlen(filename) < 4)

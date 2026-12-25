@@ -1,6 +1,7 @@
 /****************************************************************************
  * DiiS - library.cpp   (see library.h)
  ***************************************************************************/
+#pragma GCC optimize ("Os")   // menu code: small, or the static data takes MEM1 from the 3D lane (docs/ARCHITECTURE.md "Memory over a session")
 #include "library.h"
 #include "lib_ini.h"
 #include "lib_png.h"
@@ -264,11 +265,7 @@ std::string libEnsureGameDir(const LibRomInfo &info)
 
 bool libLoadGameSettings(const std::string &dir, LibGameSettings &out)
 {
-	out.cpu = LIB_CPU_DEFAULT;
-	out.render = LIB_RENDER_DEFAULT;
-	out.alpha3d = LIB_A3D_DEFAULT;
-	out.timing = LIB_TIMING_DEFAULT;
-	out.skip3d = LIB_SKIP3D_DEFAULT;
+	out = LibGameSettings();
 	LibIni ini;
 	if (!ini.load(join(dir, "game.ini").c_str())) return false;
 	out.cpu = parse_cpu(ini.get("cpu"));
@@ -276,6 +273,12 @@ bool libLoadGameSettings(const std::string &dir, LibGameSettings &out)
 	out.alpha3d = parse_alpha3d(ini.get("alpha3d"));
 	out.timing = parse_timing(ini.get("timing"));
 	out.skip3d = parse_skip3d(ini.get("skip3d"));
+	out.layout = atoi(ini.get("layout", "0").c_str());
+	out.frameskip = atoi(ini.get("frameskip", "0").c_str());
+	out.fps = strcasecmp(ini.get("fps").c_str(), "Off") != 0;
+	out.cursor = strcasecmp(ini.get("cursor").c_str(), "Off") != 0;
+	if (out.layout < 0) out.layout = 0;
+	if (out.frameskip < 0) out.frameskip = 0;
 	return true;
 }
 
@@ -289,6 +292,11 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 	if (s.alpha3d != LIB_A3D_DEFAULT) ini.set("alpha3d", libAlpha3dName(s.alpha3d));
 	if (s.timing != LIB_TIMING_DEFAULT) ini.set("timing", libTimingName(s.timing));
 	if (s.skip3d != LIB_SKIP3D_DEFAULT) ini.set("skip3d", skip3d_key(s.skip3d));
+	char num[16];
+	if (s.layout) { snprintf(num, sizeof(num), "%d", s.layout); ini.set("layout", num); }
+	if (s.frameskip) { snprintf(num, sizeof(num), "%d", s.frameskip); ini.set("frameskip", num); }
+	if (!s.fps) ini.set("fps", "Off");
+	if (!s.cursor) ini.set("cursor", "Off");
 	return ini.save(join(dir, "game.ini").c_str(), "DiiS per-game settings (cpu/render/alpha3d/timing/skip3d only when not the global default)");
 }
 
@@ -568,11 +576,7 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 {
 	out.dir.clear();
 	out.messages.clear();
-	out.game.cpu = LIB_CPU_DEFAULT;
-	out.game.render = LIB_RENDER_DEFAULT;
-	out.game.alpha3d = LIB_A3D_DEFAULT;
-	out.game.timing = LIB_TIMING_DEFAULT;
-	out.game.skip3d = LIB_SKIP3D_DEFAULT;
+	out.game = LibGameSettings();
 	out.cpu = s_cfg.cpu;
 	out.render = s_cfg.render;
 	out.alpha3d = s_cfg.alpha3d;

@@ -6,8 +6,8 @@
  * screen, so everything sits on one pixel grid as on the DS; bitmap text,
  * controller input, focus navigation and a screen stack.
  * The GUI owns GX and the XFBs while guiRun() runs (draw_thread isn't
- * running yet), and hands GX back in the present state draw_thread expects
- * when it returns.
+ * running yet, or parked), and hands GX back in the present state draw_thread
+ * expects when it returns.
  *
  * A screen (phase 3/4 build on this):
  *
@@ -166,6 +166,8 @@ enum GuiButton {
 	GUI_BTN_L = 1 << 4, GUI_BTN_R = 1 << 5, GUI_BTN_PLUS = 1 << 6, GUI_BTN_MINUS = 1 << 7,
 	GUI_BTN_HOME = 1 << 8,
 	GUI_BTN_UP = 1 << 9, GUI_BTN_DOWN = 1 << 10, GUI_BTN_LEFT = 1 << 11, GUI_BTN_RIGHT = 1 << 12,
+	GUI_BTN_MENU = 1 << 13,   // GC pad: Z held, Start pressed (opens and closes the in-game menu)
+	GUI_BTN_QUIT = 1 << 14,   // GC pad: Z + L + R
 };
 struct GuiInput {
 	u32 down;            // pressed this frame (directions include auto-repeat)
@@ -300,6 +302,16 @@ int guiRun(GuiScreen *root);
 void guiPush(GuiScreen *s);      // takes effect after this frame
 void guiPop();
 void guiQuit(int code);         // fades the screen to black first; it stays black
+
+// The same over a paused game: `picture` draws the game's last picture (the present state is set up; it
+// is called for the 640x480 screen and, for what shows through at the edges of a box, for the canvas).
+// It is dimmed, and of the canvas only the dialog boxes are shown (guiDialogBox()). No fades. Buttons
+// held at the start do nothing until released. Home or Z + Start: returns GUI_CLOSE; Z + L + R: GUI_EXIT.
+#define GUI_CLOSE (-2)
+int guiRunOverlay(GuiScreen *root, void (*picture)());
+#ifdef DIIS_MENU_TEST
+extern u32 (*g_guiTestInput)();  // scripted buttons (GUI_BTN_*), polled once per GUI frame
+#endif
 
 // gui_library.cpp: the menu (Library / Game screens). 0: the user picked
 // `rom` to boot, then load savestate `stateSlot` (-1: none); GUI_EXIT: leave.

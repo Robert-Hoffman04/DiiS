@@ -20,6 +20,8 @@ DiiS is a homebrew DS emulator based on the original port of [DeSmuMEWii](https:
 - GBA games, tested in depth with The Minish Cap and Pokémon Ruby
 - Save states and battery saves
 - Wiimote, Nunchuk, Classic Controller, and GameCube controller input
+- A menu during the game: save states, screen layout, settings, reset, quit
+- A button that blows into the DS microphone
 
 ## Planned Features
 - ~~Per-Game settings~~
@@ -84,41 +86,59 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
 | Quit to loader | HOME, or console Reset / Power |
 
 ### In-game controls
- 
-Default mapping (Classic Controller shown; GameCube controller mirrors A/B/X/Y,
-L/R, Start, and Select):
- 
-| DS button | Wiimote (Classic Controller) | GameCube controller |
+
+| DS | GameCube controller | Classic Controller | Wiimote + Nunchuk |
+|---|---|---|---|
+| A / B | A / B | A / B | C / Z |
+| X / Y | X / Y | X / Y | - |
+| Control Pad | Control Stick | D-pad | Nunchuk stick |
+| L / R | L / R | L / R (fully pressed) | - |
+| Start / Select | Start / D-pad Right | Plus / Minus | - |
+| Touch screen | Z, at the cursor (C-Stick moves it) | Wiimote A, at the pointer | A, at the pointer |
+| Blow into the microphone | Hold D-pad Down | Hold ZR | Hold B |
+
+The Wiimote's D-pad also moves the touch cursor. Games that need X, Y, L, R, Start or
+Select need a Classic or GameCube controller.
+
+There is no voice input: the microphone button only makes the sound of someone blowing.
+
+### The menu during a game
+
+| | GameCube controller | Wiimote / Classic Controller |
 |---|---|---|
-| A / B / X / Y | A / B / X / Y | A / B / X / Y |
-| D-Pad | D-Pad | Control stick / D-pad |
-| L / R | Full L / Full R | L / R trigger |
-| Start / Select | Plus / Minus | Start / D-pad Right |
- 
-Touch screen input is handled with the Wiimote IR pointer (or the GameCube
-controller's equivalent, where mapped).
- 
+| Open or close the menu | Hold Z, press Start | HOME |
+
+The game stops while the menu is open. It is operated like the library: D-pad, stick or
+pointer, A selects, B goes back.
+
+- **Resume**
+- **Save state** / **Load state** - ten slots, with their dates
+- **Screen layout** - DS games; the picture behind the menu changes at once
+- **Settings** - DS timing, 3D at 30 fps, render mode, 3D transparency, CPU, frame skip, FPS
+  display and touch cursor. They work at once, without a restart, and are kept for this game
+- **Controls** - what every button does, for each controller
+- **Reset game**, **Quit to library** and **Quit DiiS** - ask first. If the game is writing its
+  save, DiiS lets it finish (up to 10 seconds)
+
 ### Hotkeys
- 
-| Function | Control |
-|---|---|
-| Quick-save state (slot 0) | Hold Z, tap L (GameCube controller) |
-| Quick-load state (slot 0) | Hold Z, tap R (GameCube controller) |
-| Toggle debug console | Wiimote button 1 / D-pad Left |
-| Toggle screen layout | Wiimote button 2 / D-pad Up |
-| Toggle cursor display | Wiimote B / D-pad Right |
-| Adjust frame skip | Wiimote Plus / Minus |
-| Quit to loader | HOME, or Z + L + R together (GameCube controller) |
+
+| Function | GameCube controller | Wiimote |
+|---|---|---|
+| Quick-save state (slot 0) | Hold Z, tap L | - |
+| Quick-load state (slot 0) | Hold Z, tap R | - |
+| Next screen layout | D-pad Up | 2 |
+| Show / hide the touch cursor | D-pad Right (also Select) | in the menu |
+| More / less frame skip | in the menu | Plus / Minus |
+| Debug console | D-pad Left | 1 |
+| Quit at once | Z + L + R together | in the menu |
 
 Quick-save/load happen when L/R is released, and are skipped if R/L is also
 pressed first (completing the Z + L + R quit chord), so quitting never touches
-slot 0.
- 
+slot 0. What the hotkeys change is not kept; what the menu changes is.
+
 ### Notes
- 
-- There is currently no in-game settings menu - control remapping, BIOS
-  paths, and similar options are set at compile time; CPU and render mode are
-  set from the menu before a game starts.
+
+- Controls cannot be remapped, and the BIOS paths are fixed.
 - If you quit while a game is saving, DiiS lets it finish first (up to 10 seconds).
 - Save states and battery saves are written to the game's folder,
   `DiiS/games/<id> <title>/`.

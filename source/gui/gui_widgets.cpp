@@ -5,7 +5,8 @@
  * (lined grid, top bar, dialog box), buttons, the choice (cycle) row and the
  * on/off switch.
  ***************************************************************************/
-#include "gui.h"
+#pragma GCC optimize ("Os")   // menu code: small, or the static data takes MEM1 from the 3D lane (docs/ARCHITECTURE.md "Memory over a session")
+#include "gui_internal.h"
 
 #define ARROW_W 14   // hit/draw width of each "<" / ">" end of a choice
 
@@ -109,6 +110,7 @@ void guiDialogBox(const GuiRect &r)
 	if (w < 2 * C) w = 2 * C;
 	if (h < 2 * C) h = 2 * C;
 	const int x1 = r.x + (w - C) * s, y1 = r.y + (h - C) * s;
+	guiShowBox(GuiRect(r.x, r.y, w * s, h * s));
 	sliceTile(img, MID, r.x + C * s, r.y + C * s, w - 2 * C, h - 2 * C);
 	sliceTile(img, TOP, r.x + C * s, r.y, w - 2 * C, C);
 	sliceTile(img, BOT, r.x + C * s, y1, w - 2 * C, C);

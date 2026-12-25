@@ -11,7 +11,8 @@
  *   DiiS/config.ini               cpu=, render=, alpha3d=, timing=, skip3d=, folderN= / folderN_subfolders=
  *   DiiS/library.cache            path, size, mtime, id, titles, icon per ROM
  *   DiiS/games/<id> <title>/      one per game, found by its id prefix:
- *       game.ini                  id=, rom= (last seen), cpu= / render= / alpha3d= / timing= / skip3d= overrides only
+ *       game.ini                  id=, rom= (last seen), cpu= / render= / alpha3d= / timing= / skip3d= overrides only,
+ *                                 layout= / frameskip= / fps= / cursor= when not the default
  *       banner.ini, icon.png      GBA only, optional, user-written (line1=..line3=, 32x32)
  *       save.dsv | save.sav       backup memory
  *       state0.ds0 .. state9.ds9  savestates
@@ -57,6 +58,13 @@ struct LibGameSettings {
 	LibAlpha3d alpha3d;
 	LibTiming timing;
 	LibSkip3d skip3d;
+	// Set in the in-game menu only, no global value: 0 / on is the default, and not written.
+	int layout;         // screen layout (main.cpp SCREEN_*)
+	int frameskip;      // frames left out after every drawn one
+	bool fps;           // FPS counter
+	bool cursor;        // touch cursor
+	LibGameSettings() : cpu(LIB_CPU_DEFAULT), render(LIB_RENDER_DEFAULT), alpha3d(LIB_A3D_DEFAULT),
+		timing(LIB_TIMING_DEFAULT), skip3d(LIB_SKIP3D_DEFAULT), layout(0), frameskip(0), fps(true), cursor(true) {}
 };
 
 struct LibGame {

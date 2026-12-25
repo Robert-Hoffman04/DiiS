@@ -44,13 +44,15 @@ static volatile u32 s_rate = 32728498, s_resets;
 static u32 s_frac;                // position between two samples, 0.24
 static s16 s_hist[TAPS][2];       // the last samples taken, oldest first
 static u32 s_seenResets, s_stall, s_lastW, s_blocks, s_lowNow, s_low;
-static enum { SILENT, FADE_IN, PLAY } s_state = SILENT;
+static enum { SILENT, FADE_IN, PLAY, PAUSED } s_state = SILENT;
+static volatile bool s_pause;
 static s16 s_coef[PHASES][TAPS];
 static bool s_coefReady;
 
 //--------------------------------------------------------------- emulation thread
 
 void spuOutReset() { s_resets++; }
+void spuOutPause(bool on) { s_pause = on; }
 void spuOutSetRate(u32 mHz) { s_rate = mHz; }
 
 void spuOutPush(const s16 *lr, u32 n)
@@ -137,6 +139,25 @@ static void takeSource(s16 (*d)[2], u32 n)
 	const u32 w = s_w;
 	const u32 target = s_rate / 1000 * 8 / 1000;               // 8 ms
 
+	if (s_pause || s_state == PAUSED)
+	{
+		if (s_pause)
+		{
+			// The block that fades out stays in the ring and is the one that fades in again.
+			const s32 len = w - r < n ? w - r : n;
+			const bool out = s_state == FADE_IN || s_state == PLAY;
+			for (s32 i = 0; i < (s32)n; i++)
+			{
+				const s32 k = out && i < len ? len - i : 0;
+				d[i][0] = k ? s_ring[(r + i) % RING][0] * k / len : 0;
+				d[i][1] = k ? s_ring[(r + i) % RING][1] * k / len : 0;
+			}
+			if (s_state != SILENT) s_state = PAUSED;
+			return;
+		}
+		s_state = w - r >= n + JOIN ? FADE_IN : SILENT;
+		s_lastW = w; s_stall = 0;
+	}
 	if (s_seenResets != s_resets)
 	{
 		s_seenResets = s_resets;

@@ -119,6 +119,10 @@ u16 get_keypad( void);
 u16 lookup_key (u16 keyval);
 u16 lookup_joy_key (u16 keyval);
 void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio);
+// What is held now does not reach the game until it is let go (the in-game menu closed with it).
+void ctrls_block_held();
+// Z on the GameCube pad began a chord (Z + Start / L / R): it is not a touch, if none has begun yet.
+void ctrls_chord();
 void process_joystick_events( u16 *keypad);
 
 #endif /* CTRLSSDL_H */

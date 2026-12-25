@@ -373,6 +373,7 @@ void NDS_suspendProcessingInput(bool suspend);
 
 int NDS_LoadROM(const char *filename, const char* logicalFilename=0);
 void NDS_FreeROM(void);
+void NDS_CloseROM();
 void NDS_Reset();
 
 // roadmap #20 (GBA compat): sets gameInfo.isGBA (+ MMU.isGBA and the ARM7

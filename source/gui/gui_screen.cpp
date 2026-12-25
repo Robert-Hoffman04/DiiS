@@ -6,6 +6,7 @@
  * Nunchuk / Classic expansions, PAD, and USB Gecko taps -- geckoinput.h),
  * but maps them to menu buttons instead of DS keys.
  ***************************************************************************/
+#pragma GCC optimize ("Os")   // menu code: small, or the static data takes MEM1 from the 3D lane (docs/ARCHITECTURE.md "Memory over a session")
 #include <stdlib.h>
 #include <math.h>
 #include <wiiuse/wpad.h>
@@ -29,6 +30,10 @@ static GuiInput s_in;
 static int s_dirFrames[4];
 static int s_pointerIdle;
 static float s_pfx = GUI_W / 2, s_pfy = GUI_H / 2;
+static u32 s_blocked;        // buttons that do nothing until released
+#ifdef DIIS_MENU_TEST
+u32 (*g_guiTestInput)();
+#endif
 
 const GuiInput &guiInput() { return s_in; }
 
@@ -61,9 +66,11 @@ void guiPollInput()
 	WPAD_ScanPads();
 	GECKO_Update();
 
-	const u32 wh = WPAD_ButtonsHeld(0);
-	const u32 ph = PAD_ButtonsHeld(0) | GECKO_ButtonsHeld();
 	WPADData *wd = WPAD_Data(0);
+	u32 wh = WPAD_ButtonsHeld(0);
+	if (wd->exp.type != WPAD_EXP_CLASSIC)
+		wh &= 0xFFFF;   // the Nunchuk's C and Z have the bits of the Classic's Left and Up
+	const u32 ph = PAD_ButtonsHeld(0) | GECKO_ButtonsHeld();
 
 	u32 held = 0;
 	if ((wh & (WPAD_BUTTON_A | WPAD_CLASSIC_BUTTON_A)) || (ph & PAD_BUTTON_A)) held |= GUI_BTN_A;
@@ -74,10 +81,10 @@ void guiPollInput()
 	if ((wh & (WPAD_CLASSIC_BUTTON_FULL_R | WPAD_CLASSIC_BUTTON_ZR)) || (ph & PAD_TRIGGER_R)) held |= GUI_BTN_R;
 	if ((wh & (WPAD_BUTTON_PLUS | WPAD_CLASSIC_BUTTON_PLUS)) || (ph & PAD_BUTTON_START)) held |= GUI_BTN_PLUS;
 	if ((wh & (WPAD_BUTTON_MINUS | WPAD_CLASSIC_BUTTON_MINUS)) || (ph & PAD_TRIGGER_Z)) held |= GUI_BTN_MINUS;
-	// GC has no Home: Z+L+R together, as in game.
-	if ((wh & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME)) ||
-	    ((ph & (PAD_TRIGGER_Z | PAD_TRIGGER_L | PAD_TRIGGER_R)) == (PAD_TRIGGER_Z | PAD_TRIGGER_L | PAD_TRIGGER_R)))
-		held |= GUI_BTN_HOME;
+	if (wh & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME)) held |= GUI_BTN_HOME;
+	// GC has no Home: Z + L + R quits, as in game.
+	if ((ph & (PAD_TRIGGER_Z | PAD_TRIGGER_L | PAD_TRIGGER_R)) == (PAD_TRIGGER_Z | PAD_TRIGGER_L | PAD_TRIGGER_R)) held |= GUI_BTN_QUIT;
+	if ((ph & (PAD_TRIGGER_Z | PAD_BUTTON_START)) == (PAD_TRIGGER_Z | PAD_BUTTON_START)) held |= GUI_BTN_MENU;
 
 	u32 dirs = 0;
 	if ((wh & (WPAD_BUTTON_UP | WPAD_CLASSIC_BUTTON_UP)) || (ph & PAD_BUTTON_UP)) dirs |= GUI_BTN_UP;
@@ -94,6 +101,15 @@ void guiPollInput()
 	if (wd->exp.type == WPAD_EXP_CLASSIC)
 		dirs |= stickDirs(wd->exp.classic.ljs.ang, wd->exp.classic.ljs.mag);
 	held |= dirs;
+#ifdef DIIS_MENU_TEST
+	if (g_guiTestInput) {
+		held = g_guiTestInput();
+		dirs = held & (GUI_BTN_UP | GUI_BTN_DOWN | GUI_BTN_LEFT | GUI_BTN_RIGHT);
+	}
+#endif
+	s_blocked &= held;
+	held &= ~s_blocked;
+	dirs &= ~s_blocked;
 
 	u32 down = held & ~s_in.held & ~(GUI_BTN_UP | GUI_BTN_DOWN | GUI_BTN_LEFT | GUI_BTN_RIGHT);
 	static const u32 kDir[4] = { GUI_BTN_UP, GUI_BTN_DOWN, GUI_BTN_LEFT, GUI_BTN_RIGHT };
@@ -441,7 +457,7 @@ static void focusMoved(GuiScreen *s, int before)
 		s->focusChanged(now);
 }
 
-int guiRun(GuiScreen *root)
+static int run(GuiScreen *root, bool overlay)
 {
 	log_console_enable_video(false);   // its retrace callback would draw over the XFB
 	s_stack.clear();
@@ -452,14 +468,25 @@ int guiRun(GuiScreen *root)
 	s_stack.push_back(root);
 	root->enter();
 	root->focus.tick();
-	int fade = FADE_FRAMES;
+	int fade = overlay ? 0 : FADE_FRAMES;
 	int result = 0;
+	if (overlay) {
+		s_blocked = 0;
+		guiPollInput();
+		s_blocked = s_in.held;
+		s_in.held = 0;
+		s_pointerIdle = 0;
+	}
 
 	for (;;) {
 		guiPollInput();
 		const GuiInput &in = s_in;
-		if (sys_exit_requested() || (in.down & GUI_BTN_HOME)) {
+		if (sys_exit_requested() || (in.down & (overlay ? GUI_BTN_QUIT : GUI_BTN_HOME | GUI_BTN_QUIT))) {
 			result = GUI_EXIT;
+			break;
+		}
+		if (overlay && (in.down & (GUI_BTN_HOME | GUI_BTN_MENU))) {
+			result = GUI_CLOSE;
 			break;
 		}
 
@@ -511,12 +538,12 @@ int guiRun(GuiScreen *root)
 		}
 		s_pushed.clear();
 		// A short fade between full screens; dialogs (not opaque) just appear.
-		if (changed && !s_stack.empty() && wasOpaque && s_stack.back()->opaque())
+		if (!overlay && changed && !s_stack.empty() && wasOpaque && s_stack.back()->opaque())
 			fade = FADE_FRAMES / 2;
 		if (s_quit) {
 			// Fade out to black, the game's background (it stays black while
 			// the caller loads, until the game's first frame).
-			for (int f = 1; f <= LAUNCH_FADE_FRAMES && !s_stack.empty(); f++)
+			for (int f = 1; f <= LAUNCH_FADE_FRAMES && !s_stack.empty() && !overlay; f++)
 				drawFrame(false, (u8)(255 * f / LAUNCH_FADE_FRAMES), guiRgba(0, 0, 0));
 			result = s_quitCode;
 			break;
@@ -529,8 +556,19 @@ int guiRun(GuiScreen *root)
 		delete s_stack[i];
 	for (size_t i = 0; i < s_pushed.size(); i++)
 		delete s_pushed[i];
-	s_stack.clear();
-	s_pushed.clear();
+	// (freed: an overlay's would stay in the middle of the game's memory)
+	std::vector<GuiScreen *>().swap(s_stack);
+	std::vector<GuiScreen *>().swap(s_pushed);
 	guiRestoreGx();
 	return result;
+}
+
+int guiRun(GuiScreen *root) { return run(root, false); }
+
+int guiRunOverlay(GuiScreen *root, void (*picture)())
+{
+	guiSetPicture(picture);
+	const int r = run(root, true);
+	guiSetPicture(0);
+	return r;
 }

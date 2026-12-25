@@ -36,5 +36,7 @@ static inline void guiQuadVerts(f32 x0, f32 y0, f32 x1, f32 y1, GuiColor c, f32 
 
 void guiTextInit();
 void guiPollInput();
+void guiSetPicture(void (*picture)());   // guiRunOverlay()'s; NULL: the GUI fills the screen
+void guiShowBox(const GuiRect &r);       // overlay: this part of the canvas is on screen
 
 #endif // DIIS_GUI_INTERNAL_H

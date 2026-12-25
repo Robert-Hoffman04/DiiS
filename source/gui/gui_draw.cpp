@@ -8,6 +8,7 @@
  * canvas pixels and textures are sampled 1:1 (or integer-scaled) with a
  * nearest filter, so nothing is resampled.
  ***************************************************************************/
+#pragma GCC optimize ("Os")   // menu code: small, or the static data takes MEM1 from the 3D lane (docs/ARCHITECTURE.md "Memory over a session")
 #include <malloc.h>
 #include <string.h>
 #include <math.h>
@@ -47,6 +48,18 @@ static void fillEdges(int i);
 static int s_ptrX, s_ptrY;
 
 static std::vector<GuiRect> s_clip;
+
+// Over a paused game (guiRunOverlay()): the game's picture, and the boxes to show of the canvas.
+#define DIM 150              // black over the picture, of 255
+static void (*s_picture)();
+static GuiRect s_box[8];
+static int s_boxes;
+void guiSetPicture(void (*picture)()) { s_picture = picture; }
+void guiShowBox(const GuiRect &r)
+{
+	if (s_boxes < 8)
+		s_box[s_boxes++] = r;
+}
 
 GuiRect GuiRect::intersect(const GuiRect &o) const
 {
@@ -134,12 +147,11 @@ static void applyScissor(const GuiRect &r)
 	GX_SetScissor(r.x, r.y, r.w, r.h);
 }
 
-void guiBeginFrame(GuiColor clear)
-{
-	initOnce();
+static void solid(int x, int y, int w, int h, GuiColor c);
 
-	GX_SetViewport(0, 0, GUI_W, GUI_H, 0, 1);
-	GX_LoadProjectionMtx(s_canvasProj, GX_ORTHOGRAPHIC);
+// Everything the GUI draws with but viewport, projection and scissor.
+static void guiState()
+{
 	GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
 	GX_SetCurrentMtx(GX_PNMTX0);
 
@@ -162,15 +174,47 @@ void guiBeginFrame(GuiColor clear)
 	GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
 	GX_SetAlphaUpdate(GX_TRUE);
 	GX_SetColorUpdate(GX_TRUE);
-	GX_InvalidateTexAll();
 	s_boundTex = 0;
 	s_boundMode = -1;
+}
+
+// The dimmed game picture over a w x h corner of the EFB; leaves guiState() set.
+static void drawPicture(int w, int h)
+{
+	GxRestorePresentState();
+	GX_SetViewport(0, 0, w, h, 0, 1);
+	GX_SetScissor(0, 0, w, h);
+	guiState();
+	guiBindMask(&s_whiteTex);
+	solid(0, 0, 640, 480, guiRgba(0, 0, 0));
+	GxRestorePresentState();
+	GX_SetViewport(0, 0, w, h, 0, 1);
+	GX_SetScissor(0, 0, w, h);
+	GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
+	s_picture();
+	guiState();
+	guiBindMask(&s_whiteTex);
+	solid(0, 0, 640, 480, guiRgba(0, 0, 0, DIM));
+}
+
+void guiBeginFrame(GuiColor clear)
+{
+	initOnce();
+	GX_InvalidateTexAll();
+	if (s_picture)
+		drawPicture(GUI_W, GUI_H);
+	GX_SetViewport(0, 0, GUI_W, GUI_H, 0, 1);
+	GX_LoadProjectionMtx(s_canvasProj, GX_ORTHOGRAPHIC);
+	guiState();
+	s_boxes = 0;
 
 	s_ptrShow = false;
 	s_fadeA = 0;
 	s_clip.clear();
 	applyScissor(GuiRect(0, 0, GUI_W, GUI_H));
 
+	if (s_picture)
+		return;
 	const u8 a = s_alpha;
 	s_alpha = 255;
 	guiRect(GuiRect(0, 0, GUI_W, GUI_H), guiRgba(clear.r, clear.g, clear.b));
@@ -195,11 +239,21 @@ void guiEndFrame()
 	GX_SetViewport(0, 0, rmode->fbWidth, rmode->efbHeight, 0, 1);
 	GX_LoadProjectionMtx(perspective, GX_ORTHOGRAPHIC);
 	GX_SetScissor(0, 0, rmode->fbWidth, rmode->efbHeight);
+	if (s_picture)
+		drawPicture(rmode->fbWidth, rmode->efbHeight);
+	else {
+		s_box[0] = GuiRect(0, 0, GUI_W, GUI_H);
+		s_boxes = 1;
+	}
 	GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
 	guiBindRgba(&s_canvasTex);
-	GX_Begin(GX_QUADS, GUI_VTXFMT, 4);
-	guiQuadVerts(0, 0, 640, 480, guiRgba(255, 255, 255), 0, 0, 1, 1);
-	GX_End();
+	for (int i = 0; i < s_boxes; i++) {
+		const GuiRect r = s_box[i].intersect(GuiRect(0, 0, GUI_W, GUI_H));
+		GX_Begin(GX_QUADS, GUI_VTXFMT, 4);
+		guiQuadVerts(r.x * 2, r.y * 2, (r.x + r.w) * 2, (r.y + r.h) * 2, guiRgba(255, 255, 255),
+		             r.x / (f32)GUI_W, r.y / (f32)GUI_H, (r.x + r.w) / (f32)GUI_W, (r.y + r.h) / (f32)GUI_H);
+		GX_End();
+	}
 	GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
 	if (s_ptrShow) {
 		const int x = s_ptrX * 640 / GUI_W, y = s_ptrY * 480 / GUI_H;
@@ -216,11 +270,17 @@ void guiEndFrame()
 	currfb ^= 1;
 	GX_SetDispCopySrc(0, 0, rmode->fbWidth, rmode->efbHeight);
 	GX_SetDispCopyDst(XFB_W, GX_SetDispCopyYScale(GX_GetYScaleFactor(rmode->efbHeight, rmode->xfbHeight)));
+	if (s_picture) {   // as draw_thread's own copy: no filter, and the clear resets Z too
+		GX_SetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
+		GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_FALSE, rmode->vfilter);
+	}
 	GX_CopyDisp(xfbCopyDst(currfb), GX_TRUE);
 	GX_DrawDone();
 	// The XFB's edge columns continue the backdrop, under the same fade:
 	// every frame a fade runs, then once more per XFB.
-	if (s_fadeA) {
+	if (s_picture) {
+		// the game's edges, black, stay
+	} else if (s_fadeA) {
 		fillEdges(currfb);
 		s_edgeFills = 0;
 	} else if (s_edgeFills < 2) {
@@ -274,6 +334,7 @@ static void fillEdges(int i)
 void guiRestoreGx()
 {
 	GX_DrawDone();
+	GX_InvalidateTexAll();
 	s_edgeFills = 0;
 	// The screen stays as the last frame left it (black after guiQuit()'s
 	// fade) until draw_thread presents the game.

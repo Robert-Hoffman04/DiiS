@@ -13,6 +13,7 @@
  * -DDIIS_GUI_TEST (Dolphin screenshot builds) scans sd:/DiiStest when it
  * exists instead of the configured folders.
  ***************************************************************************/
+#pragma GCC optimize ("Os")   // menu code: small, or the static data takes MEM1 from the 3D lane (docs/ARCHITECTURE.md "Memory over a session")
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -129,11 +130,6 @@ public:
 			nslots++;
 		}
 
-		ov.cpu = LIB_CPU_DEFAULT;
-		ov.render = LIB_RENDER_DEFAULT;
-		ov.alpha3d = LIB_A3D_DEFAULT;
-		ov.timing = LIB_TIMING_DEFAULT;
-		ov.skip3d = LIB_SKIP3D_DEFAULT;
 		if (!dir.empty())
 			libLoadGameSettings(dir, ov);
 		const LibConfig &c = libConfig();
