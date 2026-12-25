@@ -59,6 +59,7 @@
 #include "gx/gx_tlut_check.h"   // -DGX_TLUT_CHECK "tlutchk" line (no-op otherwise)
 #include "gx/gx_race_check.h"   // -DGX_RACE_CHECK "gxrace" line (no-op otherwise)
 #include "fps_overlay.h"
+#include "screen_border.h"
 #include "xfb.h"
 #include "harness/harness.h"
 #include "gx/gx_gba_render.h"
@@ -114,6 +115,7 @@ struct AutoPlaylistEntry {
 	                  // audio DMA plays (aud_rec.h, the last 20 s), 4 = at most real speed, for listening
 	int  hires;       // optional 12th field: the 3D picture at 2x (gx_hires.h): 0 (or empty) no, 1 double, 2 without the guard
 	int  layout;      // optional 13th field: SCREEN_* layout, empty = the usual one
+	int  border;      // optional 14th field: the screen border (BORDER_*, screen_border.h): 0 (or empty) none, 1 silver, 2 dark grey, 3 purple
 	bool skip;        // done, or crashed, in an earlier start of the same run (autoResume)
 };
 #define AUTO_MAX 64
@@ -167,6 +169,7 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	skip3dRequest(e.skip3d >= 0 ? e.skip3d : DIIS_SKIP3D);
 	gxHiRequest(e.hires);
 	autoLayout(e.layout);
+	borderRequest(e.border);
 	gxSetOldDraws(e.gxOld);
 	moRequest(e.memOpt >= 0 ? (u32)e.memOpt : DIIS_MEMOPT);
 	autoMkdir("sd:/autotest");
@@ -285,6 +288,8 @@ static void autoPlaylistLoad() {
 		char *p12 = p11 ? strchr(p11 + 1, '|') : 0;
 		e.hires = p11 ? (int)strtol(p11 + 1, 0, 0) : 0;
 		e.layout = p12 && p12[1] ? (int)strtol(p12 + 1, 0, 0) : 0;
+		char *p13 = p12 ? strchr(p12 + 1, '|') : 0;
+		e.border = p13 ? (int)strtol(p13 + 1, 0, 0) : 0;
 		snprintf(e.pass, sizeof(e.pass), "%s", p8 ? p8 + 1 : "");
 		snprintf(e.label, sizeof(e.label), "%s", p9 ? p9 + 1 : "");
 		e.skip = false;
@@ -470,6 +475,7 @@ static void presentRetraceCb(u32)
 
 #include "cursor_tex.h"   // Wii pointer + shadow (res/Wii_homebrew_cursors)
 static int drawcursor = 1;
+static volatile bool s_borderCursor;   // with a screen border: the cursor is shown (borderTick())
 static bool drawfps = true;
 static lwp_t vidthread = LWP_THREAD_NULL;
 mutex_t vidmutex = LWP_MUTEX_NULL;
@@ -533,7 +539,7 @@ bool PickDevice();
 static void Draw(void);
 void ShowFPS();
 void DSExec();
-static void gameMenu(GamePadKind pad, const char *note) __attribute__((cold, noinline));
+static void gameMenu(GamePadKind pad, const char *note, GameMenuPage page = GM_PAGE_MENU) __attribute__((cold, noinline));
 static inline void gameActionTick();
 static bool s_saving;              // the game is writing its save, as of this frame, or may be about to:
 static int s_settle;               // ... frames it still gets after the menu ended it ("Saving..." is up before the first byte)
@@ -606,6 +612,7 @@ int main(int argc, char **argv){
   
 	moBoot();   // before the first other allocation and before any thread, video or SD
 	init();
+	borderBoot();
 
 	log_console_init(&viMode, 0, XFB_PAD + 20, 30, rmode->fbWidth - 40, rmode->xfbHeight - 60);
 	log_console_enable_video(true);
@@ -1240,7 +1247,6 @@ static volatile u32 want_screen_layout = SCREEN_VERT_NORMAL;
 #ifdef DIIS_AUTO_PLAYLIST
 static void autoLayout(int l) { want_screen_layout = l; change_screen_layout = true; }
 #endif
-static volatile int edgeClears = 0;   // XFBs whose edge columns are the game's black (of 2)
 
 static void do_screen_layout()
 {
@@ -1327,6 +1333,34 @@ static void do_screen_layout()
 	gxHiSetLayout(0, top ? scalex : 0, top ? scaley : 0);
 	gxHiSetLayout(1, bottom ? scalex : 0, bottom ? scaley : 0);
 };
+
+// The pointing hand, its fingertip at canvas pixel (px, py), blue while over a shell button. Shadow first, offset (+1,+2).
+static void drawCursor(f32 px, f32 py, bool hover)
+{
+	GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
+	for (int pass = 0; pass < 2; pass++) {
+		const f32 x = px - CURSOR_HOT_X + (pass ? 0 : 1);
+		const f32 y = py - CURSOR_HOT_Y + (pass ? 0 : 2);
+		if (pass && hover) {
+			static const GXColor blue = { 120, 205, 255, 255 };
+			GX_SetTevKColor(GX_KCOLOR3, blue);
+			GX_SetTevKColorSel(GX_TEVSTAGE0, GX_TEV_KCSEL_K3);
+			GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_TEXC, GX_CC_KONST, GX_CC_ZERO);
+		}
+		GX_LoadTexObj(pass ? &CursorTex : &CursorShadowTex, GX_TEXMAP0);
+		GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
+			GX_Position2f32(x, y);
+			GX_TexCoord2f32(0, 0);
+			GX_Position2f32(x, y + CURSOR_TEX_H);
+			GX_TexCoord2f32(0, 1);
+			GX_Position2f32(x + CURSOR_TEX_W, y + CURSOR_TEX_H);
+			GX_TexCoord2f32(1, 1);
+			GX_Position2f32(x + CURSOR_TEX_W, y);
+			GX_TexCoord2f32(1, 0);
+		GX_End();
+	}
+	if (hover) GX_SetTevOp(GX_TEVSTAGE0, GX_REPLACE);
+}
 
 // The game's picture as its last Draw() bound it, on the 640x480 canvas in the present state. Under vidmutex, or
 // with draw_thread parked. Leaves the Z test off.
@@ -1435,31 +1469,54 @@ static void drawPicture(bool withCursor)
 
 		// CURSOR: drawn in 640x480 canvas space at native resolution (one texel per
 		// canvas pixel), not through the DS screen scale/rotate. Only the hotspot
-		// position goes through the screen matrix. Shadow first, offset (+1,+2).
+		// position goes through the screen matrix.
 		if (withCursor){
 			GXDBG_MAIN("draw_thread: cursor quad start");
 			guVector hot = { bottomX + cursor.x, bottomY + cursor.y, 0.0f }, hc;
 			guVecMultiply(mv, &hot, &hc);
-			GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
-			for (int pass = 0; pass < 2; pass++) {
-				const f32 x = roundf(hc.x) - CURSOR_HOT_X + (pass ? 0 : 1);
-				const f32 y = roundf(hc.y) - CURSOR_HOT_Y + (pass ? 0 : 2);
-				GX_LoadTexObj(pass ? &CursorTex : &CursorShadowTex, GX_TEXMAP0);
-				GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
-					GX_Position2f32(x, y);
-					GX_TexCoord2f32(0, 0);
-					GX_Position2f32(x, y + CURSOR_TEX_H);
-					GX_TexCoord2f32(0, 1);
-					GX_Position2f32(x + CURSOR_TEX_W, y + CURSOR_TEX_H);
-					GX_TexCoord2f32(1, 1);
-					GX_Position2f32(x + CURSOR_TEX_W, y);
-					GX_TexCoord2f32(1, 0);
-				GX_End();
-			}
+			drawCursor(roundf(hc.x), roundf(hc.y), false);
 			GX_LoadPosMtxImm(mv, GX_PNMTX0);
 			GXDBG_MAIN("draw_thread: cursor quad end");
 		}
 	}
+}
+
+static void cursorCanvas(int &x, int &y)
+{
+	int ox, oy;
+	float sx, sy;
+	cursorSpace(ox, oy, sx, sy);
+	x = (int)roundf((ox + cursor.x) * sx);
+	y = (int)roundf((oy + cursor.y) * sy);
+}
+
+// The game's picture inside the screen border, with everything that lies over both, for XFB currfb. Under vidmutex.
+static void drawWithBorder()
+{
+	static bool wasConsole;
+	if (show_console || wasConsole) borderInvalidate();   // (it writes in the XFBs)
+	wasConsole = show_console;
+
+	BorderOver over[3];
+	int n = 0, cx, cy;
+	const bool fps = drawfps, cur = s_borderCursor, hover = borderHover();
+	if (fps) over[n++] = FPSOverlay_Rect();
+#ifdef DIIS_AUTO_PLAYLIST
+	over[n] = FPSOverlay_LabelRect();
+	if (over[n].r.w) n++;
+#endif
+	cursorCanvas(cx, cy);
+	if (cur) {
+		const BorderOver o = { { cx - CURSOR_HOT_X, cy - CURSOR_HOT_Y, CURSOR_TEX_W + 1, CURSOR_TEX_H + 2 }, hover };
+		over[n++] = o;
+	}
+	borderPresentBegin(currfb, over, n);
+	drawPicture(false);
+	if (fps) FPSOverlay_DrawPlate();
+#ifdef DIIS_AUTO_PLAYLIST
+	FPSOverlay_LabelDraw(true);
+#endif
+	if (cur) drawCursor(cx, cy, hover);
 }
 
 static void *draw_thread(void*){
@@ -1531,30 +1588,32 @@ static void *draw_thread(void*){
 
 		PR_GPU_BEGIN();
 
-		drawPicture(drawcursor != 0);
+		// The back XFB: free (s_presentReadyFb < 0, which only this thread sets), and the VI
+		// left it at the retrace that flipped to the other one.
+		currfb = s_presentDispFb ^ 1;
 
-		// On-screen FPS counter, top-left corner (outside the DS screen area).
-		if (drawfps) FPSOverlay_Draw();
+		const bool border = borderSelect(gameInfo.isGBA, screen_layout);
+		if (border)
+			drawWithBorder();
+		else {
+			drawPicture(drawcursor != 0);
+
+			// On-screen FPS counter, top-left corner (outside the DS screen area).
+			if (drawfps) FPSOverlay_Draw();
 #ifdef DIIS_AUTO_PLAYLIST
-		FPSOverlay_LabelDraw();
+			FPSOverlay_LabelDraw(false);
 #endif
+		}
 
 		// Task gpu-overlap: no GX_DrawDone under vidmutex. It used to drain the compositor's
 		// queued work too, holding vidmutex (and so the emulation thread's next compositor
 		// pass) for the whole GPU backlog. The FIFO runs the copy after the quads; a fence
 		// covers the CPU-side reuse (Draw() waits on g_gxFencePresent before rewriting the
 		// present textures) and the XFB flip waits for it below, outside the lock.
-		// The back XFB: free (s_presentReadyFb < 0, which only this thread sets), and the VI
-		// left it at the retrace that flipped to the other one.
-		currfb = s_presentDispFb ^ 1;
 
-		// The XFBs' edge columns (xfb.h) hold whatever the menu left there
-		// (black after its launch fade, not if it quit another way): the
-		// game's picture is on black.
-		if (edgeClears < 2) {
-			xfbFillEdges(currfb, XFB_YUYV_BLACK);
-			edgeClears = edgeClears + 1;
-		}
+		// The XFBs' edge columns (xfb.h) hold whatever the menu left there: the border goes
+		// on in them, or the game's picture is on black.
+		borderEdges(currfb, 255);
 
 		GX_SetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);   // GxRestorePresentState's; Z update on so this clear resets Z too
 		// No vertical (deflicker) filter on the display copy (DS and GBA): vf=GX_FALSE loads
@@ -1564,7 +1623,8 @@ static void *draw_thread(void*){
 		// pipe rims, the goal flag) and the GBA's 2x rows. The progressive modes' rmode->vfilter
 		// is already the 1:1 one.
 		GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_FALSE, rmode->vfilter);
-		GX_CopyDisp(xfbCopyDst(currfb),GX_TRUE);
+		if (border) borderPresentCopy(currfb);
+		else GX_CopyDisp(xfbCopyDst(currfb),GX_TRUE);
 		GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_TRUE, rmode->vfilter);
 		GXDBG_MAIN("draw_thread: GX_CopyDisp done");
 		PR_GPU_TAG(PRG_PRESENT);
@@ -2340,6 +2400,9 @@ static void harness_poll_host()
 				// "layout <n>": the screen layout (SCREEN_* number).
 				want_screen_layout = (u32)atoi(_rx + 6);
 				change_screen_layout = true;
+			} else if (!strncmp(_rx, "border", 6)) {
+				// "border <n>": the screen border (BORDER_*: 0 none, 1 silver, 2 dark grey, 3 purple).
+				borderRequest(atoi(_rx + 6));
 #ifdef DIIS_RTDIAG
 			} else if (!strncmp(_rx, "rtdiag", 6)) {
 				rtdCmd(_rx + 6);
@@ -2372,6 +2435,54 @@ static void harness_poll_host()
 }
 #endif
 
+// The cursor and the buttons of a screen border, once per frame. A press that begins on the shell is not a touch.
+#define BORDER_CURSOR_IDLE 180   // frames
+static bool s_offTouch;          // that press is held
+static BorderAction borderTick()
+{
+	const bool gba = gameInfo.isGBA, on = borderOn(gba, screen_layout);
+	static int idle = BORDER_CURSOR_IDLE;
+	static bool wasDown, wasGba;
+	if (gba && !wasGba) { cursor.x = 640 / 4; cursor.y = 480 / 4; }
+	wasGba = gba;
+	if (cursor.moved) idle = 0;
+	else if (idle < BORDER_CURSOR_IDLE && !cursor.down) idle++;
+	// Always there where it is the stylus. Elsewhere (a GBA game, no bottom screen, touch cursor off) it is only for the
+	// buttons, and shows while it is used.
+	const bool bottom = !gba && screen_layout != SCREEN_MAIN_NORMAL && screen_layout != SCREEN_MAIN_STRETCH;
+	const bool shown = on && ((bottom && drawcursor) || idle < BORDER_CURSOR_IDLE);
+	s_borderCursor = shown;
+	if (cursor.down && !wasDown)
+		s_offTouch = on && (gba || cursor.x < 0 || cursor.x > 255 || cursor.y < 0 || cursor.y > 191);
+	else if (!cursor.down)
+		s_offTouch = false;
+	wasDown = cursor.down;
+	int x, y;
+	cursorCanvas(x, y);
+	return borderButtons(gba, screen_layout, x, y, shown, cursor.down);
+}
+
+static void borderAction(BorderAction a)
+{
+	switch (a) {
+	case BA_SAVE_STATE: gameMenu(GP_KIND_GC, "", GM_PAGE_QUICKSAVE); break;
+	case BA_LOAD_STATE: gameMenu(GP_KIND_GC, "", GM_PAGE_QUICKLOAD); break;
+	default: break;
+	}
+}
+
+// After gameMenu(): what it was left with, and the poll again, without what is held now. False: no game any more.
+static bool __attribute__((cold, noinline)) menuClosed()
+{
+	gameActionTick();
+	if (s_noGame) return false;
+	PAD_ScanPads();
+	WPAD_ScanPads();
+	wpad = pad = 0;
+	process_ctrls_event(&keypad, nds_screen_size_ratio);
+	return true;
+}
+
 void DSExec(){
 #ifdef DIIS_HARNESS
 	{
@@ -2397,18 +2508,18 @@ void DSExec(){
 	{
 		const u32 padDown = pad | GECKO_ButtonsDown(), held = PAD_ButtonsHeld(0) | GECKO_ButtonsHeld();
 		const u32 chords = PAD_BUTTON_START | PAD_TRIGGER_L | PAD_TRIGGER_R;
-		if ((held & PAD_TRIGGER_Z) && (padDown & chords)) ctrls_chord();
+		if ((held & PAD_TRIGGER_Z) && (padDown & chords)) { ctrls_chord(); borderCancel(); }
 		const bool padMenu = (held & PAD_TRIGGER_Z) && (padDown & PAD_BUTTON_START);
 		if (padMenu || (wpad & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME)) || menuTestDue()) {
 			WPADData *wd = WPAD_Data(0);
 			gameMenu(padMenu ? GP_KIND_GC : wd->exp.type == WPAD_EXP_CLASSIC ? GP_KIND_CLASSIC :
 			         wd->exp.type == WPAD_EXP_NUNCHUK || (wpad & WPAD_BUTTON_HOME) ? GP_KIND_NUNCHUK : GP_KIND_GC, "");
-			gameActionTick();
-			if (s_noGame) return;
-			PAD_ScanPads();
-			WPAD_ScanPads();
-			wpad = pad = 0;
-			process_ctrls_event(&keypad, nds_screen_size_ratio);
+			if (!menuClosed()) return;
+		}
+		const BorderAction a = borderTick();
+		if (a != BA_NONE) {
+			borderAction(a);
+			if (!menuClosed()) return;
 		}
 	}
 #ifdef DIIS_MENU_TEST
@@ -2426,9 +2537,9 @@ void DSExec(){
 	
 	// Update cursor position and click
 	// The cursor can leave the touch screen; only touch while it is on it, and lift
-	// the stylus when a held touch is dragged off.
+	// the stylus when a held touch is dragged off. Nor for a press that began on the shell.
 	if(cursor.down) {
-		if (cursor.x >= 0 && cursor.x <= 255 && cursor.y >= 0 && cursor.y <= 191)
+		if (!s_offTouch && cursor.x >= 0 && cursor.x <= 255 && cursor.y >= 0 && cursor.y <= 191)
 			NDS_setTouchPos(cursor.x, cursor.y);
 		else
 			NDS_releaseTouch();
@@ -2869,6 +2980,7 @@ static void presentPark()
 static void presentUnpark()
 {
 	s_presentDispFb = currfb;       // the GUI's last flip is on screen
+	borderInvalidate();
 	change_screen_layout = true;    // (also makes draw_thread show the game's picture at once)
 	s_presentPark = false;
 	LWP_ThreadBroadcast(s_presentQueue);
@@ -2891,6 +3003,7 @@ static void applyLaunchModes()
 #endif
 #ifndef DIIS_AUTO_PLAYLIST   // (the playlist's)
 	gxHiRequest(L.hires == LIB_HIRES_DOUBLE ? HIRES_AUTO : HIRES_OFF);
+	borderRequest(L.border - LIB_BORDER_NONE);
 #endif
 }
 
@@ -2913,6 +3026,7 @@ static bool menuApply(GameMenu &m)
 	L.timing = L.game.timing != LIB_TIMING_DEFAULT ? L.game.timing : c.timing;
 	L.skip3d = L.game.skip3d != LIB_SKIP3D_DEFAULT ? L.game.skip3d : c.skip3d;
 	L.hires = L.game.hires != LIB_HIRES_DEFAULT ? L.game.hires : c.hires;
+	L.border = L.game.border != LIB_BORDER_DEFAULT ? L.game.border : c.border;
 #ifdef DIIS_JIT
 	if (L.cpu != cpu) jitRequestMode(L.cpu != LIB_CPU_INTERP);
 #endif
@@ -2943,7 +3057,11 @@ static void menuLayoutRects(int l, GuiRect &top, GuiRect &bottom)
 	do_screen_layout();
 }
 
-static void menuPicture() { drawPicture(false); }
+static void menuPicture()
+{
+	if (borderSelect(gameInfo.isGBA, screen_layout)) borderDrawAll();
+	drawPicture(false);
+}
 
 static std::string menuStatePath(int slot)
 {
@@ -2966,7 +3084,7 @@ static const char *menuSaveState(int slot)
 static GameMenuAction s_action = GM_RESUME;   // what the menu was left with, done between two frames
 static int s_actionSlot;
 
-static void gameMenu(GamePadKind pad, const char *note)
+static void gameMenu(GamePadKind pad, const char *note, GameMenuPage page)
 {
 	const u64 t0 = gettime();
 	spuOutPause(true);
@@ -2980,6 +3098,7 @@ static void gameMenu(GamePadKind pad, const char *note)
 #else
 	m.canLibrary = false;
 #endif
+	m.page = page;
 	m.title = s_launchOk ? s_launch.info.lines[0] : path.RomName;
 	m.note = note;
 	m.pad = pad;
@@ -3000,6 +3119,7 @@ static void gameMenu(GamePadKind pad, const char *note)
 	cheats.running = true;
 	m.cheats = s_launchOk && !m.gba ? &cheats : NULL;
 	m.picture = menuPicture;
+	m.edges = borderEdges;
 	m.statePath = menuStatePath;
 	m.saveState = menuSaveState;
 	const GameMenuAction a = guiGameMenu(m);
@@ -3010,6 +3130,7 @@ static void gameMenu(GamePadKind pad, const char *note)
 	log_console_enable_video(show_console);
 	presentUnpark();
 	ctrls_block_held();
+	borderCancel();
 	// Whatever measures real time does not see the pause.
 	const u64 dt = gettime() - t0;
 	skip3dPaused(dt);
@@ -3039,7 +3160,6 @@ static void __attribute__((cold, noinline)) changeGame()
 		break;
 	}
 	s_noGame = quit_game;
-	edgeClears = 0;
 	presentUnpark();
 	ctrls_block_held();
 	s_limiterDue = 0;

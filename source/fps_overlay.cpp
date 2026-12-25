@@ -144,37 +144,78 @@ static void draw_glyph(int gi, float x, float y, float w, float h) {
 	GX_End();
 }
 
-void FPSOverlay_Draw() {
-	if (!s_ready)
-		return;
-
-	char buf[16];
+static void fpsText(char *buf, size_t n) {
 	float fps = s_fps;
 	if (fps < 0.0f)    fps = 0.0f;
 	if (fps > 999.0f)  fps = 999.0f;
 	int whole  = (int)fps;
 	int tenths = (int)((fps - whole) * 10.0f + 0.5f);
 	if (tenths > 9) { tenths = 0; whole++; }
-	snprintf(buf, sizeof(buf), "FPS %d.%d", whole, tenths);
+	snprintf(buf, n, "FPS %d.%d", whole, tenths);
+}
 
+static void drawText(const char *buf, float ox, float oy, float scale) {
 	// Un-scaled model-view so our coordinates are raw 640x480 ortho pixels,
 	// independent of the DS screen scale/rotation the caller set up.
 	GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
 	GX_LoadTexObj(&s_tex, GX_TEXMAP0);
 
-	const float scale = 3.0f;
 	const float gw = GLYPH_W * scale;
 	const float gh = GLYPH_H * scale;
-	// Clear of TV overscan: a 480p TV measured hiding ~14 lines at the top.
-	const float ox = 12.0f;
-	const float oy = 24.0f;
-
 	float x = ox;
 	for (const char *p = buf; *p; p++, x += gw) {
 		if (*p == ' ')
 			continue;
 		draw_glyph(glyph_index(*p), x, oy, gw, gh);
 	}
+}
+
+void FPSOverlay_Draw() {
+	if (!s_ready)
+		return;
+	char buf[16];
+	fpsText(buf, sizeof(buf));
+	// Clear of TV overscan: a 480p TV measured hiding ~14 lines at the top.
+	drawText(buf, 12.0f, 24.0f, 3.0f);
+}
+
+// A dark, slightly transparent plate behind text on a light shell.
+static void drawPlate(const BorderRect &r) {
+	static u16 texels[16] ATTRIBUTE_ALIGN(32);   // RGB5A3: black, alpha 6 of 7
+	static GXTexObj tex;
+	if (!texels[0]) {
+		for (int i = 0; i < 16; i++) texels[i] = 0x6000;
+		DCFlushRange(texels, sizeof(texels));
+		GX_InitTexObj(&tex, texels, 4, 4, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	}
+	GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
+	GX_LoadTexObj(&tex, GX_TEXMAP0);
+	GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
+		GX_Position2f32(r.x, r.y);             GX_TexCoord2f32(0, 0);
+		GX_Position2f32(r.x, r.y + r.h);       GX_TexCoord2f32(0, 1);
+		GX_Position2f32(r.x + r.w, r.y + r.h); GX_TexCoord2f32(1, 1);
+		GX_Position2f32(r.x + r.w, r.y);       GX_TexCoord2f32(1, 0);
+	GX_End();
+}
+
+static char s_plateText[16];
+static BorderOver s_plate;
+
+BorderOver FPSOverlay_Rect() {
+	fpsText(s_plateText, sizeof(s_plateText));
+	const int len = strlen(s_plateText);
+	s_plate.r.x = 16; s_plate.r.y = 22;
+	s_plate.r.w = len * GLYPH_W * 2 + 14; s_plate.r.h = 24;
+	s_plate.stamp = 0;
+	for (int i = 0; i < len; i++) s_plate.stamp = s_plate.stamp * 31 + s_plateText[i];
+	return s_plate;
+}
+
+void FPSOverlay_DrawPlate() {
+	if (!s_ready)
+		return;
+	drawPlate(s_plate.r);
+	drawText(s_plateText, s_plate.r.x + 8, s_plate.r.y + 5, 2.0f);
 }
 
 #ifdef DIIS_AUTO_PLAYLIST
@@ -191,6 +232,7 @@ extern "C" const u8 console_font_8x16[];
 static u16 *s_labelTex;                 // RGB5A3, allocated for the first label
 static volatile int s_labelRows;        // 0: none
 static volatile bool s_labelNew;
+static volatile u32 s_labelStamp;
 
 void FPSOverlay_Label(const char *text) {
 	s_labelRows = 0;
@@ -216,13 +258,21 @@ void FPSOverlay_Label(const char *text) {
 	}
 	DCFlushRange(s_labelTex, LABEL_W * LABEL_H * 2);
 	s_labelNew = true;
+	s_labelStamp = s_labelStamp + 1;
 	s_labelRows = row + 1;
 }
 
 // Under vidmutex, right after FPSOverlay_Draw() (same state).
-void FPSOverlay_LabelDraw() {
+BorderOver FPSOverlay_LabelRect() {
+	const int rows = s_labelRows;
+	const BorderOver o = { { 6, 60, rows ? LABEL_COLS * 8 + 10 : 0, rows * 16 + 8 }, s_labelStamp };
+	return o;
+}
+
+void FPSOverlay_LabelDraw(bool plate) {
 	const int rows = s_labelRows;
 	if (!rows) return;
+	if (plate) drawPlate(FPSOverlay_LabelRect().r);
 	if (s_labelNew) { GX_InvalidateTexAll(); s_labelNew = false; }
 	GXTexObj t;
 	GX_InitTexObj(&t, s_labelTex, LABEL_W, LABEL_H, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);

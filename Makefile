@@ -22,7 +22,7 @@ SOURCES		:=	source \
 				source/addons source/utils source/gekko_utils \
 				source/jit source/harness source/gx source/library \
 				source/gui
-DATA		:=	data/gui
+DATA		:=	data/gui data/borders
 INCLUDES	:=
 
 #---------------------------------------------------------------------------------
@@ -183,6 +183,16 @@ $(OUTPUT).elf: $(OFILES)
 # This rule links in binary data with the .png extension
 #---------------------------------------------------------------------------------
 %.png.o	:	%.png
+#---------------------------------------------------------------------------------
+	@echo $(notdir $<)
+	$(bin2o)
+
+-include $(DEPENDS)
+
+#---------------------------------------------------------------------------------
+# Screen borders (tools/borders/pack.py)
+#---------------------------------------------------------------------------------
+%.shl.o	:	%.shl
 #---------------------------------------------------------------------------------
 	@echo $(notdir $<)
 	$(bin2o)

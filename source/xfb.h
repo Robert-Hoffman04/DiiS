@@ -6,8 +6,8 @@
  * a black bar either side). GX's EFB can't be wider than 640, so everything
  * is still rendered at 640 (rmode) and copied into the middle of the XFB
  * (xfbCopyDst); the XFB_PAD columns either side are filled by the CPU, once
- * per screen, since nothing animates there: black in game, the menu's
- * backdrop continued in the menu (gui_draw.cpp).
+ * per screen, since nothing animates there: black or the screen border in game
+ * (screen_border.cpp), the menu's backdrop continued in the menu (gui_draw.cpp).
  ***************************************************************************/
 #ifndef DIIS_XFB_H
 #define DIIS_XFB_H

@@ -24,6 +24,7 @@ DiiS is a homebrew DS emulator based on the original port of [DeSmuMEWii](https:
 - A button that blows into the DS microphone
 - Cheat codes for DS games (Action Replay), from your own list or a flash cart database
 - Optional double 3D resolution for DS games
+- Optional screen borders: a DS or GBA around the picture, with buttons that save and load a state
 
 ## Planned Features
 - ~~Per-Game settings~~
@@ -81,6 +82,8 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
   mode and a screen layout with an enlarged screen (Top only, Bottom only, Stacked big, Side big,
   Top full, Bottom full); in the others nothing changes. 2D graphics stay as they are. It costs
   graphics chip time, so heavy scenes may go back to normal for a while or run slower.
+- **Screen border** (Settings and per game): **No outline** by default. **Silver**, **Dark grey** and **Purple** draw a
+  console around the picture, a DS for DS games and a GBA for GBA games. See [Screen borders](#screen-borders).
 - **Game settings** on a game's page overrides these settings for
   just that game; "Default" follows Settings.
 
@@ -121,12 +124,31 @@ pointer, A selects, B goes back.
 - **Save state** / **Load state** - ten slots, with their dates
 - **Screen layout** - DS games; the picture behind the menu changes at once.
   Top only and Bottom only show every DS pixel as 2x2 pixels, like GBA games
-- **Settings** - DS timing, 3D at 30 fps, 3D resolution, render mode, 3D transparency, CPU,
+- **Settings** - DS timing, 3D at 30 fps, 3D resolution, screen border, render mode, 3D transparency, CPU,
   frame skip, FPS display and touch cursor. They work at once, without a restart, and are kept for this game
 - **Cheats** - DS games; see [Cheats](#cheats)
 - **Controls** - what every button does, for each controller
 - **Reset game**, **Quit to library** and **Quit DiiS** - ask first. If the game is writing its
   save, DiiS lets it finish (up to 10 seconds)
+
+### Screen borders
+
+With **Screen border** set to a colour, the black area around the game shows a console. DS games have one in the layouts
+Stacked, Stacked gap, Side by side, Top only and Bottom only. The big and full layouts leave no room for one.
+The game's own picture does not change. The FPS display is smaller, so that it stays off the picture.
+
+Two buttons on the console work: **SAVE** and **LOAD**. They use slot 0, like the hotkeys. Loading always asks first, and
+saving asks before it replaces a state.
+
+| | GameCube controller | Wiimote |
+|---|---|---|
+| Move the cursor onto the button | C-Stick | Point at it, or D-pad |
+| Press it | Z | A |
+
+- The button lights up under the cursor. It works when you let go; move off it first to change your mind.
+- With a Classic Controller, use the Wiimote it is plugged into.
+- In GBA games and in Top only there is normally no cursor. It appears when you move it and hides again after 3 seconds.
+- Nothing you press on the console reaches the game as a touch.
 
 ### Cheats
 

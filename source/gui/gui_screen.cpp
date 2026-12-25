@@ -567,10 +567,10 @@ static int run(GuiScreen *root, bool overlay)
 
 int guiRun(GuiScreen *root) { return run(root, false); }
 
-int guiRunOverlay(GuiScreen *root, void (*picture)())
+int guiRunOverlay(GuiScreen *root, void (*picture)(), void (*edges)(int fb, int keep))
 {
-	guiSetPicture(picture);
+	guiSetPicture(picture, edges);
 	const int r = run(root, true);
-	guiSetPicture(0);
+	guiSetPicture(0, 0);
 	return r;
 }

@@ -8,10 +8,10 @@
  *
  * On the app's device (sd: or usb:, whichever boot.dol was started from):
  *
- *   DiiS/config.ini               cpu=, render=, alpha3d=, timing=, skip3d=, res3d=, folderN= / folderN_subfolders=
+ *   DiiS/config.ini               cpu=, render=, alpha3d=, timing=, skip3d=, res3d=, border=, folderN= / folderN_subfolders=
  *   DiiS/library.cache            path, size, mtime, id, titles, icon per ROM
  *   DiiS/games/<id> <title>/      one per game, found by its id prefix:
- *       game.ini                  id=, rom= (last seen), cpu= / render= / alpha3d= / timing= / skip3d= / res3d= overrides only,
+ *       game.ini                  id=, rom= (last seen), cpu= / render= / alpha3d= / timing= / skip3d= / res3d= / border= overrides only,
  *                                 layout= / frameskip= / fps= / cursor= when not the default
  *       banner.ini, icon.png      GBA only, optional, user-written (line1=..line3=, 32x32)
  *       cheats.txt, cheats_on.txt DS only: the user's own cheats, and which ones are on (lib_cheats.h)
@@ -40,6 +40,8 @@ enum LibTiming { LIB_TIMING_DEFAULT, LIB_TIMING_EXACT, LIB_TIMING_RELAXED };
 enum LibSkip3d { LIB_SKIP3D_DEFAULT, LIB_SKIP3D_OFF, LIB_SKIP3D_AUTO };
 // "3D resolution" (gx/gx_hires.h): DOUBLE = HIRES_AUTO.
 enum LibHires { LIB_HIRES_DEFAULT, LIB_HIRES_NORMAL, LIB_HIRES_DOUBLE };
+// "Screen border" (screen_border.h): BORDER_* + 1.
+enum LibBorder { LIB_BORDER_DEFAULT, LIB_BORDER_NONE, LIB_BORDER_SILVER, LIB_BORDER_GREY, LIB_BORDER_PURPLE };
 
 struct LibFolder {
 	std::string path;
@@ -53,6 +55,7 @@ struct LibConfig {
 	LibTiming timing;   // never DEFAULT
 	LibSkip3d skip3d;   // never DEFAULT
 	LibHires hires;     // never DEFAULT
+	LibBorder border;   // never DEFAULT
 	std::vector<LibFolder> folders;
 };
 
@@ -63,13 +66,14 @@ struct LibGameSettings {
 	LibTiming timing;
 	LibSkip3d skip3d;
 	LibHires hires;
+	LibBorder border;
 	// Set in the in-game menu only, no global value: 0 / on is the default, and not written.
 	int layout;         // screen layout (main.cpp SCREEN_*)
 	int frameskip;      // frames left out after every drawn one
 	bool fps;           // FPS counter
 	bool cursor;        // touch cursor
 	LibGameSettings() : cpu(LIB_CPU_DEFAULT), render(LIB_RENDER_DEFAULT), alpha3d(LIB_A3D_DEFAULT),
-		timing(LIB_TIMING_DEFAULT), skip3d(LIB_SKIP3D_DEFAULT), hires(LIB_HIRES_DEFAULT), layout(0), frameskip(0), fps(true), cursor(true) {}
+		timing(LIB_TIMING_DEFAULT), skip3d(LIB_SKIP3D_DEFAULT), hires(LIB_HIRES_DEFAULT), border(LIB_BORDER_DEFAULT), layout(0), frameskip(0), fps(true), cursor(true) {}
 };
 
 struct LibGame {
@@ -92,6 +96,7 @@ struct LibLaunch {
 	LibTiming timing;
 	LibSkip3d skip3d;
 	LibHires hires;
+	LibBorder border;
 	std::vector<std::string> messages;            // migration notes for the screen
 };
 
@@ -137,5 +142,6 @@ const char *libAlpha3dName(LibAlpha3d a);
 const char *libTimingName(LibTiming t);
 const char *libSkip3dName(LibSkip3d s);     // for the menu; the ini files hold Off / Auto
 const char *libHiresName(LibHires h);       // for the menu; the ini files hold Normal / Double
+const char *libBorderName(LibBorder b);     // for the menu; the ini files hold None / Silver / Grey / Purple
 
 #endif // DIIS_LIBRARY_H

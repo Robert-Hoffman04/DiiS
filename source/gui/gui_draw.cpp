@@ -52,9 +52,10 @@ static std::vector<GuiRect> s_clip;
 // Over a paused game (guiRunOverlay()): the game's picture, and the boxes to show of the canvas.
 #define DIM 150              // black over the picture, of 255
 static void (*s_picture)();
+static void (*s_edges)(int fb, int keep);
 static GuiRect s_box[8];
 static int s_boxes;
-void guiSetPicture(void (*picture)()) { s_picture = picture; }
+void guiSetPicture(void (*picture)(), void (*edges)(int fb, int keep)) { s_picture = picture; s_edges = edges; }
 void guiShowBox(const GuiRect &r)
 {
 	if (s_boxes < 8)
@@ -279,7 +280,7 @@ void guiEndFrame()
 	// The XFB's edge columns continue the backdrop, under the same fade:
 	// every frame a fade runs, then once more per XFB.
 	if (s_picture) {
-		// the game's edges, black, stay
+		s_edges(currfb, 255 - DIM);
 	} else if (s_fadeA) {
 		fillEdges(currfb);
 		s_edgeFills = 0;

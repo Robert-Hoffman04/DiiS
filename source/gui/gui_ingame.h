@@ -16,9 +16,12 @@
 #include "gui_menu.h"
 
 enum GameMenuAction { GM_RESUME, GM_LOAD, GM_RESET, GM_LIBRARY, GM_QUIT };
+// What it opens with: the menu, or only the question and the message of slot 0 (the screen border's buttons).
+enum GameMenuPage { GM_PAGE_MENU, GM_PAGE_QUICKSAVE, GM_PAGE_QUICKLOAD };
 enum GamePadKind { GP_KIND_GC, GP_KIND_NUNCHUK, GP_KIND_CLASSIC, GP_KIND_N };
 
 struct GameMenu {
+	GameMenuPage page;
 	bool gba;
 	bool canLibrary;                 // "Quit to library" exists
 	std::string title;
@@ -39,6 +42,7 @@ struct GameMenu {
 	const CheatsFor *cheats;         // NULL: no Cheats page (GBA, or the game has no folder)
 
 	void (*picture)();               // draws the game's last picture (guiRunOverlay())
+	void (*edges)(int fb, int keep);
 	std::string (*statePath)(int slot);
 	const char *(*saveState)(int slot);   // NULL: done, else what went wrong
 };

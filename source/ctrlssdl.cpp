@@ -19,6 +19,7 @@
     Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 */
 
+#include <math.h>
 #include <ogc/lwp_watchdog.h>
 #include "ctrlssdl.h"
 #include "harness/harness.h"
@@ -26,6 +27,7 @@
 #include "SPU.h"
 #include "NDSSystem.h"
 #include "mic.h"
+#include "xfb.h"
 
 //u16 keyboard_cfg[NB_KEYS];
 //u16 joypad_cfg[NB_KEYS];
@@ -131,15 +133,25 @@ void load_default_config(const u16 kbCfg[])
   memcpy(gamecube_cfg, default_gamecube_cfg, sizeof(gamecube_cfg));
 }
 
+void cursorSpace(int &ox, int &oy, float &sx, float &sy)
+{
+  const bool gba = gameInfo.isGBA;
+  ox = gba ? 0 : bottomX; oy = gba ? 0 : bottomY;
+  sx = gba ? 2.0f : scalex; sy = gba ? 2.0f : scaley;
+}
+
 /* Set cursor coordinates */
 static void set_cursor_coord(signed long x,signed long y)
 {
   // The cursor may roam the whole 640x480 TV canvas (in DS touch-screen units), so
   // it can reach the other screen in every layout; touches only register on the
   // touch screen itself (see DSExec()).
-  long xmin = -bottomX, xmax = 255, ymin = -bottomY, ymax = 191;
-  if (scalex > 0.0f) xmax = (long)(640.0f / scalex) - bottomX - 1;
-  if (scaley > 0.0f) ymax = (long)(480.0f / scaley) - bottomY - 1;
+  int ox, oy;
+  float sx, sy;
+  cursorSpace(ox, oy, sx, sy);
+  long xmin = -ox, xmax = 255, ymin = -oy, ymax = 191;
+  if (sx > 0.0f) xmax = (long)(640.0f / sx) - ox - 1;
+  if (sy > 0.0f) ymax = (long)(480.0f / sy) - oy - 1;
   if (xmax < 255) xmax = 255;
   if (ymax < 191) ymax = 191;
   if (xmin > 0) xmin = 0;
@@ -149,7 +161,7 @@ static void set_cursor_coord(signed long x,signed long y)
   // on the screen counts: one started off it never touched anything.
   static bool wasDown = false, heldOnScreen = false;
   if (cursor.down && !wasDown)
-    heldOnScreen = cursor.x >= 0 && cursor.x <= 255 && cursor.y >= 0 && cursor.y <= 191;
+    heldOnScreen = !gameInfo.isGBA && cursor.x >= 0 && cursor.x <= 255 && cursor.y >= 0 && cursor.y <= 191;
   wasDown = cursor.down;
   if (cursor.down && heldOnScreen) { xmin = 0; xmax = 255; ymin = 0; ymax = 191; }
   if(x<xmin) x = xmin; else if(x>xmax) x = xmax;
@@ -377,6 +389,7 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 		accX += dx * dt60; accY += dy * dt60;
 		const long mx = (long)accX, my = (long)accY;   // truncates toward zero
 		cursor.x += mx; cursor.y += my;
+		cursor.moved = mx || my;
 		accX -= mx; accY -= my;
 	}
 
@@ -391,9 +404,19 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 	// frame -- silently overwriting whatever the GC C-stick/D-pad path above
 	// had just set, which is why neither input method appeared to move the
 	// cursor at all.
-	if (wd_one->ir.valid && scalex != 0.0f && scaley != 0.0f){
-		signed long ir_x = (signed long)(wd_one->ir.x / scalex) - bottomX;
-		signed long ir_y = (signed long)(wd_one->ir.y / scaley) - bottomY;
+	int ox, oy;
+	float sx, sy;
+	cursorSpace(ox, oy, sx, sy);
+	if (wd_one->ir.valid && sx != 0.0f && sy != 0.0f){
+		// The pointer spans the XFB_W-wide line, the canvas is its middle 640 (as in gui_screen.cpp).
+		signed long ir_x = (signed long)((wd_one->ir.x - XFB_PAD) / sx) - ox;
+		signed long ir_y = (signed long)(wd_one->ir.y / sy) - oy;
+		// It trembles by a pixel or so: that is no movement.
+		static float hx, hy;
+		if (fabsf(wd_one->ir.x - hx) + fabsf(wd_one->ir.y - hy) >= 5.0f) {
+			hx = wd_one->ir.x; hy = wd_one->ir.y;
+			cursor.moved = true;
+		}
 		cursor.x = ir_x;   // anywhere on the TV; set_cursor_coord() bounds it
 		cursor.y = ir_y;
 	}

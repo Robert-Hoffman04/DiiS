@@ -49,6 +49,8 @@ void gxRaceCheckInval(void *p, u32 len);
 void gxRaceCheckTick(void);
 void gxRaceCheckFence(u16 t);    // gxFenceIssue: everything issued since the last token is covered by t
 void gxRaceCheckWaited(u16 t);   // gxFenceWait: everything up to t is done
+// draw_thread, under vidmutex, for memory only it draws from and rewrites: it has slept until t (gxFenceWaitSleep).
+void gxRaceCheckPresented(u16 t, const void *p, u32 len);
 void gxRaceCheckRead(const void *p, u32 len);   // GX reads p[0 .. len) as vertex arrays (gxDs3dLaneDraw)
 void gxRaceCheckStore(const void *line);        // behind a dcbst / dcbf written out by hand
 void gxRaceCheckStored(const void *p, u32 len, char kind);   // "lag" of a range, now (gfx3d.cpp: the vertices at the flush)
@@ -61,6 +63,7 @@ static inline void gxRaceCheckPresent(const void *, const void *) {}
 static inline void gxRaceCheckTick(void) {}
 static inline void gxRaceCheckFence(u16) {}
 static inline void gxRaceCheckWaited(u16) {}
+static inline void gxRaceCheckPresented(u16, const void *, u32) {}
 #endif
 
 #endif // GX_RACE_CHECK_H

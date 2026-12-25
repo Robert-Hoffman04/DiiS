@@ -3,6 +3,8 @@
 #ifndef FPS_OVERLAY_H
 #define FPS_OVERLAY_H
 
+#include "screen_border.h"
+
 // Build the glyph atlas texture. Call once, after GX_Init() and the rest of
 // the GX pipeline setup in init().
 void FPSOverlay_Init();
@@ -18,9 +20,15 @@ void FPSOverlay_Paused(unsigned long long ticks);
 // after the DS screen quads and before GX_DrawDone().
 void FPSOverlay_Draw();
 
+// Over a screen border: smaller, on a dark plate, for the shell may be light. Rect() decides the text the
+// next DrawPlate() shows; the stamp changes with it (screen_border.h).
+BorderOver FPSOverlay_Rect();
+void FPSOverlay_DrawPlate();
+
 // Autotest builds (-DDIIS_AUTO_PLAYLIST): a text left of the DS screens. Label() between two
 // playlist entries (NULL or "": none), LabelDraw() right after Draw().
 void FPSOverlay_Label(const char *text);
-void FPSOverlay_LabelDraw();
+void FPSOverlay_LabelDraw(bool plate);
+BorderOver FPSOverlay_LabelRect();   // with the plate; w = 0: no label
 
 #endif // FPS_OVERLAY_H

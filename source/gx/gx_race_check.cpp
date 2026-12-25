@@ -241,6 +241,18 @@ void gxRaceCheckWaited(u16 t)
 	if (t) waited(t, false);
 }
 
+void gxRaceCheckPresented(u16 t, const void *p, u32 len)
+{
+	int w = 0;
+	for (int i = 0; i < s_n; ++i) {
+		const Range &r = s_r[i];
+		if (r.p < (const u8 *)p || r.p >= (const u8 *)p + len || !r.tok || (s16)(u16)(t - r.tok) < 0) { s_r[w++] = r; continue; }
+		++s_checked;
+		if (hashOf(r.p, r.len) != r.hash) { ++s_race; HIT("gxracehit present race %c %p tok=%u waited=%u", r.kind, r.p, r.tok, t); }
+	}
+	s_n = w;
+}
+
 void __wrap_GX_LoadTexObj(GXTexObj *obj, u8 mapid)
 {
 	__real_GX_LoadTexObj(obj, mapid);

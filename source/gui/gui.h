@@ -308,7 +308,8 @@ void guiQuit(int code);         // fades the screen to black first; it stays bla
 // It is dimmed, and of the canvas only the dialog boxes are shown (guiDialogBox()). No fades. Buttons
 // held at the start do nothing until released. Home or Z + Start: returns GUI_CLOSE; Z + L + R: GUI_EXIT.
 #define GUI_CLOSE (-2)
-int guiRunOverlay(GuiScreen *root, void (*picture)());
+// edges(fb, keep) fills XFB fb's outer columns (xfb.h), as bright as the dimmed picture: keep of 255.
+int guiRunOverlay(GuiScreen *root, void (*picture)(), void (*edges)(int fb, int keep));
 #ifdef DIIS_MENU_TEST
 extern u32 (*g_guiTestInput)();  // scripted buttons (GUI_BTN_*), polled once per GUI frame
 #endif

@@ -107,8 +107,10 @@ static void drawGameHeader(const LibEntry &e, const GuiRect &box)
 #define GP_SKIP3D 5
 #define GP_CHEATS 6
 #define GP_HIRES 7
+#define GP_BORDER 8
 #define GP_SLOT 100   // + slot
 #define GP_LABEL_W 100
+#define GP_ROW_H 12
 
 class GamePanel : public GuiScreen {
 public:
@@ -163,6 +165,10 @@ public:
 		for (int h = LIB_HIRES_NORMAL; h <= LIB_HIRES_DOUBLE; h++)
 			hires.add(libHiresName((LibHires)h));
 		hires.sel = ov.hires;   // DEFAULT, NORMAL, DOUBLE
+		border.add(std::string("Default (") + libBorderName(c.border) + ")");
+		for (int b = LIB_BORDER_NONE; b <= LIB_BORDER_PURPLE; b++)
+			border.add(libBorderName((LibBorder)b));
+		border.sel = ov.border;   // DEFAULT, NONE, SILVER, GREY, PURPLE
 	}
 
 	bool opaque() const { return false; }
@@ -181,12 +187,9 @@ public:
 			const std::string on = cheatsLabel(c);
 			cheats = on.empty() ? "Cheats" : "Cheats (" + on + ")";
 		}
-		focus.add(g, GP_CPU, GuiRect(x, y + 22, w, 14));
-		focus.add(g, GP_RENDER, GuiRect(x, y + 36, w, 14));
-		focus.add(g, GP_A3D, GuiRect(x, y + 50, w, 14));
-		focus.add(g, GP_TIMING, GuiRect(x, y + 64, w, 14));
-		focus.add(g, GP_SKIP3D, GuiRect(x, y + 78, w, 14));
-		focus.add(g, GP_HIRES, GuiRect(x, y + 92, w, 14));
+		static const int kRows[] = { GP_CPU, GP_RENDER, GP_A3D, GP_TIMING, GP_SKIP3D, GP_HIRES, GP_BORDER };
+		for (int i = 0; i < (int)(sizeof(kRows) / sizeof(kRows[0])); i++)
+			focus.add(g, kRows[i], GuiRect(x, y + 22 + i * GP_ROW_H, w, GP_ROW_H));
 		for (int i = 0; i < nslots; i++)
 			focus.add(g, GP_SLOT + slot[i], GuiRect(x + (i % 5) * 57, y + 117 + (i / 5) * 26, 55, 26));
 		if (!focus.has(focus.focused()))
@@ -234,8 +237,10 @@ public:
 		              ov.skip3d != LIB_SKIP3D_DEFAULT, GP_LABEL_W);
 		guiChoiceDraw(at(GP_HIRES), "3D resolution", hires, focus.isFocused(GP_HIRES),
 		              ov.hires != LIB_HIRES_DEFAULT, GP_LABEL_W);
+		guiChoiceDraw(at(GP_BORDER), "Screen border", border, focus.isFocused(GP_BORDER),
+		              ov.border != LIB_BORDER_DEFAULT, GP_LABEL_W);
 
-		const GuiRect r0 = at(GP_HIRES);
+		const GuiRect r0 = at(GP_BORDER);
 		guiText(GUI_FONT_BODY, r0.x, r0.y + r0.h + 1, "Load state", GUI_COL_TEXT_LIGHT);
 		if (!error.empty())
 			guiText(GUI_FONT_BODY, r0.x + r0.w, r0.y + r0.h + 1, error.c_str(), GUI_COL_ACCENT, GUI_ALIGN_RIGHT);
@@ -260,7 +265,7 @@ public:
 			focus.setFocus(GP_PLAY);
 			return true;
 		}
-		if (!isOpen() || (id != GP_CPU && id != GP_RENDER && id != GP_A3D && id != GP_TIMING && id != GP_SKIP3D && id != GP_HIRES))
+		if (!isOpen() || (id != GP_CPU && id != GP_RENDER && id != GP_A3D && id != GP_TIMING && id != GP_SKIP3D && id != GP_HIRES && id != GP_BORDER))
 			return !isOpen();   // no navigation while it moves
 		change(id, dir);
 		return true;
@@ -270,7 +275,7 @@ public:
 	{
 		if (!isOpen())
 			return;
-		if (id == GP_CPU || id == GP_RENDER || id == GP_A3D || id == GP_TIMING || id == GP_SKIP3D || id == GP_HIRES) {
+		if (id == GP_CPU || id == GP_RENDER || id == GP_A3D || id == GP_TIMING || id == GP_SKIP3D || id == GP_HIRES || id == GP_BORDER) {
 			change(id, guiChoiceClick(focus.screenRect(id), GP_LABEL_W));
 			return;
 		}
@@ -297,7 +302,7 @@ private:
 	int slot[NUM_SLOTS];
 	char date[NUM_SLOTS][20];
 	LibGameSettings ov;
-	GuiChoice cpu, render, a3d, timing, skip3d, hires;
+	GuiChoice cpu, render, a3d, timing, skip3d, hires, border;
 	std::string error, cheats;
 
 	CheatsFor cheatsFor() const
@@ -338,6 +343,9 @@ private:
 		} else if (id == GP_HIRES) {
 			hires.step(dir);
 			ov.hires = (LibHires)hires.sel;
+		} else if (id == GP_BORDER) {
+			border.step(dir);
+			ov.border = (LibBorder)border.sel;
 		} else {
 			timing.step(dir);
 			ov.timing = (LibTiming)timing.sel;

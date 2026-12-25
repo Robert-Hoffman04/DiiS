@@ -193,6 +193,20 @@ const GuiRect ConfirmBox::kBox(42, 72, 236, 96);
 //---------------------------------------------------------------------------
 // Save state / Load state
 //---------------------------------------------------------------------------
+static void askReplace(int slot, std::function<void()> yes)
+{
+	char buf[96];
+	snprintf(buf, sizeof(buf), "Replace the state in slot %d?", slot);
+	guiPush(new ConfirmBox(buf, "Replace", yes));
+}
+
+static void askLoad(int slot)
+{
+	char buf[96];
+	snprintf(buf, sizeof(buf), "Load slot %d? What happened since your last save is lost.", slot);
+	guiPush(new ConfirmBox(buf, "Load", [slot]() { s_m->slot = slot; finish(GM_LOAD); }));
+}
+
 class SlotPage : public MenuPage {
 public:
 	SlotPage(bool s) : MenuPage(s ? "Save state" : "Load state", 236), save(s), pending(-1), drawn(false) {}
@@ -234,15 +248,64 @@ private:
 	{
 		if (pending >= 0)
 			return;
-		char buf[96];
-		if (save) {
-			snprintf(buf, sizeof(buf), "Replace the state in slot %d?", slot);
-			if (used) guiPush(new ConfirmBox(buf, "Replace", [this, slot]() { pending = slot; }));
-			else pending = slot;
-		} else {
-			snprintf(buf, sizeof(buf), "Load slot %d? What happened since your last save is lost.", slot);
-			guiPush(new ConfirmBox(buf, "Load", [slot]() { s_m->slot = slot; finish(GM_LOAD); }));
-		}
+		if (!save) askLoad(slot);
+		else if (used) askReplace(slot, [this, slot]() { pending = slot; });
+		else pending = slot;
+	}
+};
+
+//---------------------------------------------------------------------------
+// The same for slot 0 only, without the menu (GM_PAGE_QUICKSAVE / QUICKLOAD): the question, then a message. "Saved" goes away by itself.
+//---------------------------------------------------------------------------
+class QuickSlot : public GuiScreen {
+public:
+	QuickSlot(bool s) : save(s), pending(false), drawn(false), left(0) {}
+	void enter()
+	{
+		char date[40];
+		const bool used = stateDate(0, date, sizeof(date));
+		if (!save && !used) message("There is no state in slot 0 yet.", 0);
+		else if (!save) askLoad(0);
+		else if (used) askReplace(0, [this]() { pending = true; });
+		else pending = true;
+	}
+	void resume() { if (!pending) guiPop(); }    // (the question was answered with Cancel, or with Load)
+	void update(const GuiInput &)
+	{
+		if (pending && drawn) {
+			const char *error = s_m->saveState(0);
+			pending = false;
+			if (error) message(error, 0);
+			else message("Saved in slot 0.", 75);
+		} else if (left && !--left)
+			guiPop();
+	}
+	void draw()
+	{
+		if (!pending && text.empty())
+			return;
+		const GuiRect b(70, 96, 180, text.empty() || left ? 48 : 72);
+		guiDialogBox(b);
+		guiTextBox(GUI_FONT_BODY, GuiRect(b.x + 10, b.y + 16, b.w - 20, 16), pending ? "Saving..." : text.c_str(), GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
+		drawn = pending;
+		if (text.empty() || left)
+			return;
+		guiButton(focus.screenRect(0), "OK", false);
+		guiFocusFrame(focus.highlight());
+	}
+	void activate(int) { guiPop(); }
+	bool back() { return !pending; }
+private:
+	bool save, pending, drawn;
+	int left;                                    // frames, 0: until a button is pressed
+	std::string text;
+	void message(const char *t, int frames)
+	{
+		text = t;
+		left = frames;
+		focus.clear();
+		const int g = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
+		focus.add(g, 0, GuiRect(130, 138, 60, 20));
 	}
 };
 
@@ -299,7 +362,7 @@ private:
 //---------------------------------------------------------------------------
 class SettingsPage : public MenuPage {
 public:
-	SettingsPage() : MenuPage("Settings for this game", 292), failed(false), hiresRow(-1) {}
+	SettingsPage() : MenuPage("Settings for this game", 292), failed(false), hiresRow(-1), borderRow(-1) {}
 
 	void build()
 	{
@@ -311,6 +374,8 @@ public:
 			hiresRow = (int)rows.size();
 			override("3D resolution", g.hires, libHiresName(c.hires), LIB_HIRES_DOUBLE, libHiresName);
 		}
+		borderRow = (int)rows.size();
+		override("Screen border", g.border, libBorderName(c.border), LIB_BORDER_PURPLE, libBorderName);
 		override("Render mode", g.render, libRenderName(c.render), LIB_RENDER_GXFAST, libRenderName);
 		if (!s_m->gba)
 			override("3D transparency", g.alpha3d, libAlpha3dName(c.alpha3d), LIB_A3D_CPU, libAlpha3dName);
@@ -334,12 +399,13 @@ public:
 	{
 		if (failed) return "Could not write game.ini.";
 		if (hiresRow >= 0 && focus.isFocused(hiresRow)) return "Double needs a layout with an enlarged screen.";
+		if (!s_m->gba && focus.isFocused(borderRow)) return "Not in the big and full layouts.";
 		return "Changes work at once and are kept for this game.";
 	}
 
 private:
 	bool failed;
-	int hiresRow;
+	int hiresRow, borderRow;
 	void apply() { failed = !s_m->apply(*s_m); enter(); }
 
 	// A setting the library has too: "Default (<global>)", then 1..last.
@@ -459,7 +525,10 @@ GameMenuAction guiGameMenu(GameMenu &m)
 	std::string note = m.note;
 	s_m = &m;
 	s_note = &note;
-	const int r = guiRunOverlay(new RootPage, m.picture);
+	GuiScreen *root;
+	if (m.page == GM_PAGE_MENU) root = new RootPage;
+	else root = new QuickSlot(m.page == GM_PAGE_QUICKSAVE);
+	const int r = guiRunOverlay(root, m.picture, m.edges);
 	s_m = 0;
 	s_note = 0;
 	return r == GUI_EXIT ? GM_QUIT : r == GUI_CLOSE ? GM_RESUME : (GameMenuAction)r;

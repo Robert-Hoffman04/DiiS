@@ -36,19 +36,7 @@ const char *cflash_disk_image_file;
 
 
 // Screen layout/scale etc...
-enum {
-	SCREEN_VERT_NORMAL = 0,
-	SCREEN_VERT_SEPARATED,
-	SCREEN_HORI_NORMAL,
-	SCREEN_VERT_STRETCH,
-	SCREEN_HORI_STRETCH,
-	SCREEN_MAIN_NORMAL,
-	SCREEN_SUB_NORMAL,
-	SCREEN_MAIN_STRETCH,
-	SCREEN_SUB_STRETCH,
-	SCREEN_VERT_SEPARATED_ROT_90,
-	SCREEN_MAX
-};
+#include "screen_layouts.h"
 
 u32 screen_layout = SCREEN_MAX;
 
