@@ -115,26 +115,38 @@ void gbaRequestIrq(u16 bits)
 	}
 }
 
-// Hand-assembled ARM trampoline (devkitARM: arm-none-eabi-as/ld -Ttext=0x18/
-// objcopy -O binary -- not hand-encoded, so the machine code is known-
-// correct), installed at GBA_BIOS+0x18 (armcpu->intVector is 0 for ARM7, so
-// armcpu_irqException() jumps to exactly this address):
-//   push {r0-r3,r12,lr}
-//   ldr  r0, =0x03007FFC   ; the BIOS-convention user-IRQ-handler pointer
-//   ldr  r0, [r0]
-//   mov  lr, pc
-//   bx   r0                ; call through it, ARM or Thumb per bit0
-//   pop  {r0-r3,r12,lr}
-//   subs pc, lr, #4         ; standard IRQ return (lr was set to +4 by
-//                            ; armcpu_irqException, matching this)
-static const u8 s_trampoline[32] = {
-	0x0f,0x50,0x2d,0xe9, 0x10,0x00,0x9f,0xe5, 0x00,0x00,0x90,0xe5, 0x0f,0xe0,0xa0,0xe1,
-	0x10,0xff,0x2f,0xe1, 0x0f,0x50,0xbd,0xe8, 0x04,0xf0,0x5e,0xe2, 0xfc,0x7f,0x00,0x03
-};
+// The BIOS's own IRQ entry, at the BIOS's addresses (armcpu->intVector is 0 for the ARM7, so
+// armcpu_irqException() jumps to 0x18): a handler finds R0 = 0x04000000 and LR = 0x138 as on hardware.
+//   018 b    0x128
+//   128 push {r0-r3,r12,lr}
+//   12C mov  r0, #0x04000000
+//   130 add  lr, pc, #0
+//   134 ldr  pc, [r0, #-4]      ; the handler, at the 0x03FFFFFC mirror of 0x03007FFC
+//   138 pop  {r0-r3,r12,lr}
+//   13C subs pc, lr, #4
+// It must not read data from the BIOS: such a read gets gbaBiosLatch().
+static const u32 s_entry[6] = { 0xE92D500F, 0xE3A00301, 0xE28FE000, 0xE510F004, 0xE8BD500F, 0xE25EF004 };
+
+static u32 s_biosLatch, s_irqSp;
 
 void gbaIrqInstallTrampoline()
 {
-	memcpy(MMU.GBA_BIOS + 0x18, s_trampoline, sizeof(s_trampoline));
+	T1WriteLong(MMU.GBA_BIOS, 0x18, 0xEA000042);
+	for (int i = 0; i < 6; i++) T1WriteLong(MMU.GBA_BIOS, 0x128 + i * 4, s_entry[i]);
+	// where a handler running in a state saved by an older version returns to
+	T1WriteLong(MMU.GBA_BIOS, 0x2C, s_entry[4]);
+	T1WriteLong(MMU.GBA_BIOS, 0x30, s_entry[5]);
+	s_biosLatch = BIOS_LATCH_BOOT;
+}
+
+void gbaBiosLatchSet(u32 opcode) { s_biosLatch = opcode; }
+
+u32 gbaBiosLatch()
+{
+	// The return from an IRQ is ordinary code nobody watches: the IRQ stack is back where it was.
+	const u32 sp = NDS_ARM7.CPSR.bits.mode == IRQ ? NDS_ARM7.R[13] : NDS_ARM7.R13_irq;
+	if (s_biosLatch == BIOS_LATCH_IRQ && sp == s_irqSp) s_biosLatch = BIOS_LATCH_IRQ_DONE;
+	return s_biosLatch;
 }
 
 bool gbaIrqTakeable()
@@ -158,4 +170,6 @@ void gbaIrqDispatchIfPending()
 	if (T1ReadLong(MMU.GBA_IWRAM, 0x7FFC) == 0) return;
 
 	armcpu_irqException(&NDS_ARM7);
+	s_biosLatch = BIOS_LATCH_IRQ;
+	s_irqSp = NDS_ARM7.R[13];
 }

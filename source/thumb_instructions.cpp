@@ -27,6 +27,7 @@
 
 #include "bios.h"
 #include "debug.h"
+#include "bios_gba.h"
 #include "MMU.h"
 #include "NDSSystem.h"
 #include "thumb_instructions.h"
@@ -273,6 +274,7 @@ TEMPLATE static  u32 FASTCALL OP_ADD_SPE(const u32 i)
 	
 	if(Rd==15)
 	{
+		cpu->R[15] &= 0xFFFFFFFE;
 		cpu->next_instruction = cpu->R[15];
 		return 3;
 	}
@@ -364,6 +366,7 @@ TEMPLATE static  u32 FASTCALL OP_MOV_SPE(const u32 i)
 	
 	if(Rd==15)
 	{
+		cpu->R[15] &= 0xFFFFFFFE;
 		cpu->next_instruction = cpu->R[15];
 		return 3;
 	}
@@ -1027,6 +1030,7 @@ TEMPLATE static  u32 FASTCALL OP_SWI_THUMB(const u32 i)
 		//this is probably safer since an invalid opcode could crash the emu
 		//zero 30-jun-2009 - but they say that the ideas 0xFF should crash the device...
 		//u32 swinum = cpu->instruction & 0xFF;
+		if (PROCNUM == ARMCPU_ARM7 && MMU.isGBA && swinum >= 0x20) return gbaSwiHigh(swinum) + 3;
 		swinum &= 0x1F;
 		//printf("%d ARM SWI %d\n",PROCNUM,swinum);
 		return cpu->swi_tab[swinum]() + 3;  

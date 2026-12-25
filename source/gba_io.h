@@ -29,6 +29,8 @@
 // falling through to gba_ppu.cpp's plain backing-buffer write for every
 // other register, same as before any peripheral needed register-specific
 // write behavior.
+void gbaIoReset();                   // builds the read tables; part of the machine's reset
+u16 gbaIoRead16(u32 offset);         // offset even
 void gbaIoWrite8(u32 offset, u8 val);
 void gbaIoWrite16(u32 offset, u16 val);
 void gbaIoWrite32(u32 offset, u32 val);
@@ -75,5 +77,9 @@ u32 gbaCartRomAccessCycles(int region, int bits, bool sequential);
 // always the WAITCNT SRAM-wait-control cost regardless of access width --
 // SRAM itself is only ever accessed 8 bits at a time on real hardware).
 u32 gbaSramAccessCycles();
+
+// The serial port (no partner): time passes / a state was loaded.
+void gbaSioStep(int cycles);
+void gbaSioLoaded();
 
 #endif

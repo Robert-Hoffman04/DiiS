@@ -194,8 +194,7 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 
 			if (rd == 15 && sub != 1) {
 				// MOV pc,Rs / ADD pc,Rs (OP_MOV_SPE / OP_ADD_SPE): R15 = Rs or
-				// R15 + Rs, used as-is as the next fetch address (no interworking,
-				// no bit0 masking), 3 cycles. A guarded dynamic THUMB exit -- the
+				// R15 + Rs, bit 0 dropped (no interworking), 3 cycles. A guarded dynamic THUMB exit -- the
 				// same exit the in-block interpreter fallback took for it.
 				const u32 pc4 = currentPC + 4;
 				if (sub == 2) {                                       // MOV
@@ -209,6 +208,7 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 					*emitPtr++ = PPC_ORI(PPC_R12, PPC_R12, k & 0xFFFF);
 					if (rs != 15) *emitPtr++ = PPC_ADD(PPC_R12, PPC_R12, ctx.readReg(rs, lockedMask));
 				}
+				*emitPtr++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 0, 30);
 				ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, 3, /*targetThumb=*/true);
 				ctx.instrCount++; ctx.currentPC += 2;
 				ctx.endBlock = true; ctx.blockTerminatedEarly = true;
@@ -317,17 +317,19 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 		else {
 			// op 2/3/4/7 : LSL/LSR/ASR/ROR by register
 			// PPC slw/srw/sraw take a 6-bit shift count, so LSL/LSR/ASR amounts
-			// are clamped to 32 (64..255 would otherwise wrap): 32 gives 0
-			// (slw/srw) or all-sign (sraw) and the ARM >=32 carry. ROR rotates
+			// are clamped (64..255 would otherwise wrap): ASR to 32, all-sign and
+			// bit 31 as the carry; LSL/LSR to 33, 0 and carry 0 (32 itself still
+			// takes its carry from the last bit shifted out). ROR rotates
 			// by amt & 31 (rlwnm) and takes its carry from bit (amt-1) & 31.
 			const u8 hRs = ctx.readReg(rs, lockedMask);
 			const u8 hRd = ctx.writeReg(rd, false, lockedMask);
 			*emitPtr++ = PPC_RLWINM(PPC_R12, hRs, 0, 24, 31);      // R12 = Rs & 0xFF
 			*emitPtr++ = PPC_CMPWI(0, PPC_R12, 0);
 			u32* skipZero = emitPtr++;                             // amount 0: only N/Z
-			if (op != 7) { *emitPtr++ = PPC_CMPLI(0, PPC_R12, 32);
+			const u32 most = op == 4 ? 32 : 33;
+			if (op != 7) { *emitPtr++ = PPC_CMPLI(0, PPC_R12, most);
 			               *emitPtr++ = PPC_BLE(8);
-			               *emitPtr++ = PPC_LI(PPC_R12, 32); }            // clamp amt to 32
+			               *emitPtr++ = PPC_LI(PPC_R12, most); }
 			if (op == 2) { *emitPtr++ = PPC_LI(PPC_R11, 32);
 			               *emitPtr++ = PPC_SUBF(PPC_R11, PPC_R12, PPC_R11);  // 32 - amt
 			               *emitPtr++ = PPC_SRW(PPC_R10, hRd, PPC_R11); }

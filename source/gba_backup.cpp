@@ -83,10 +83,11 @@ static GbaBackupType s_type = GBA_BACKUP_NONE;
 
 // Sized for the larger of the two EEPROM chips (8 KB / 1024 records); the
 // smaller 512-byte / 64-record chip just uses the first 512 bytes of it.
-// Also large enough to double as the 32 KB SRAM buffer's storage would
-// need -- kept as two separate buffers below anyway, for clarity over the
-// few hundred bytes it costs.
+// Which one it is shows in the length of the game's first command (0 until
+// then); the file has the chip's size. Older versions wrote 8 KB for both,
+// which still loads.
 static u8 s_eeprom[8192];
+static u32 s_eepromSize = 0;
 static u8 s_sram[0x8000];
 
 // Flash: 64 or 128 KB, allocated only while such a cart is loaded.
@@ -119,33 +120,35 @@ void gbaBackupDetect(const u8* rom, u32 romSize)
 	delete[] s_flash;
 	s_flash = NULL;
 	s_flashSize = 0;
+	s_eepromSize = 0;
 
-	// Manual substring search (not strstr/memmem): `rom` is a raw binary
-	// buffer, not a NUL-terminated string, and newlib on this toolchain
-	// doesn't reliably provide memmem.
-	struct { const char* id; GbaBackupType type; } table[] = {
+	// The library strings are word-aligned; the first of the list that is there counts.
+	static const struct { const char* id; GbaBackupType type; } table[] = {
 		{ "EEPROM_V",    GBA_BACKUP_EEPROM },
 		{ "SRAM_V",      GBA_BACKUP_SRAM   },
+		{ "SRAM_F_V",    GBA_BACKUP_SRAM   },
 		{ "FLASH1M_V",   GBA_BACKUP_FLASH  },
 		{ "FLASH512_V",  GBA_BACKUP_FLASH  },
 		{ "FLASH_V",     GBA_BACKUP_FLASH  },
 	};
-
-	for (size_t t = 0; t < sizeof(table) / sizeof(table[0]); t++)
+	static const size_t N = sizeof(table) / sizeof(table[0]);
+	size_t found = N;
+	for (u32 i = 0; i + 16 <= romSize && found > 0; i += 4)
 	{
-		size_t idLen = strlen(table[t].id);
-		if (romSize < idLen) continue;
-		for (u32 i = 0; i + idLen <= romSize; i++)
-		{
-			if (memcmp(rom + i, table[t].id, idLen) == 0)
-			{
-				s_type = table[t].type;
-				if (s_type == GBA_BACKUP_FLASH) s_flashSize = (t == 2) ? 0x20000 : 0x10000;
-				goto found;
-			}
-		}
+		if (rom[i] != 'E' && rom[i] != 'S' && rom[i] != 'F') continue;
+		for (size_t t = 0; t < found; t++)
+			if (memcmp(rom + i, table[t].id, strlen(table[t].id)) == 0) found = t;
 	}
-found:
+	if (found < N)
+	{
+		s_type = table[found].type;
+		if (s_type == GBA_BACKUP_FLASH) s_flashSize = found == 3 ? 0x20000 : 0x10000;
+	}
+	// Homebrew (no game code in the header) rarely carries a string and mostly wants SRAM. A cartridge with a code
+	// and no string has no save memory, and some games check that nothing sticks there.
+	else if (romSize >= 0xC0 && !((rom[0xAC] >= 'A' && rom[0xAC] <= 'Z') || (rom[0xAC] >= '0' && rom[0xAC] <= '9')))
+		s_type = GBA_BACKUP_SRAM;
+
 	memset(s_eeprom, 0xFF, sizeof(s_eeprom));   // erased EEPROM reads as all-1 on real hardware
 	memset(s_sram, 0xFF, sizeof(s_sram));       // erased SRAM/Flash conventionally reads as all-1 too
 	if (s_flashSize)
@@ -173,7 +176,7 @@ static void changed()
 
 static SafePart contents()
 {
-	SafePart p = { s_eeprom, sizeof(s_eeprom) };
+	SafePart p = { s_eeprom, s_eepromSize ? s_eepromSize : (u32)sizeof(s_eeprom) };
 	if (s_type == GBA_BACKUP_SRAM) { p.p = s_sram; p.len = sizeof(s_sram); }
 	else if (s_type == GBA_BACKUP_FLASH) { p.p = s_flash; p.len = s_flashSize; }
 	return p;
@@ -217,8 +220,9 @@ void gbaBackupLoadFile(const char* path)
 	if (!f) return;
 
 	const SafePart p = contents();
-	fread((void*)p.p, 1, p.len, f);
+	const size_t n = fread((void*)p.p, 1, p.len, f);
 	fclose(f);
+	if (s_type == GBA_BACKUP_EEPROM && n == 512) s_eepromSize = 512;   // until the game's first command
 }
 
 // Called once per frame.
@@ -302,12 +306,14 @@ static void flashWrite8(u32 offset, u8 val)
 u8 gbaSramRead8(u32 offset)
 {
 	if (s_type == GBA_BACKUP_FLASH) return flashRead8(offset & 0xFFFF);
+	if (s_type != GBA_BACKUP_SRAM) return 0xFF;
 	return s_sram[offset & 0x7FFF];
 }
 
 void gbaSramWrite8(u32 offset, u8 val)
 {
 	if (s_type == GBA_BACKUP_FLASH) { flashWrite8(offset & 0xFFFF, val); return; }
+	if (s_type != GBA_BACKUP_SRAM) return;
 	offset &= 0x7FFF;
 	if (s_sram[offset] == val) return;
 	s_sram[offset] = val;
@@ -354,6 +360,8 @@ void gbaEepromCommandWrite(const u16* bits, u32 count)
 	else if (count == 73) { addrBits = 6;  isReadRequest = false; }
 	else if (count == 81) { addrBits = 14; isReadRequest = false; }
 	else return;   // not a recognized command shape -- ignore rather than misparse
+
+	s_eepromSize = addrBits == 6 ? 512 : 8192;
 
 	u32 rawAddr = extractBits(bits, 2, addrBits);
 	// The 8 KB / 14-bit-address chip only has 1024 real 8-byte records

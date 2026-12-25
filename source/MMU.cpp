@@ -33,6 +33,7 @@
 #include "registers.h"
 #include "GPU.h"
 #include "gba_ppu.h"
+#include "gba_irq.h"
 #include "gx/gx_ds_engineb_render.h"
 #include "gba_io.h"
 #include "gx/gx_frameplan.h"
@@ -1108,6 +1109,13 @@ void MMU_Reset()
 	// keypad ever ran yet". Preset the idle value so untouched reads are
 	// at least not actively wrong ahead of real keypad wiring.
 	T1WriteWord(MMU.GBA_IOREG, 0x130, 0x03FF);
+	// what the BIOS leaves behind: forced blank, identity matrices, sound bias, serial port in GPIO mode, POSTFLG
+	T1WriteWord(MMU.GBA_IOREG, 0x000, 0x0080);
+	T1WriteWord(MMU.GBA_IOREG, 0x020, 0x0100); T1WriteWord(MMU.GBA_IOREG, 0x026, 0x0100);
+	T1WriteWord(MMU.GBA_IOREG, 0x030, 0x0100); T1WriteWord(MMU.GBA_IOREG, 0x036, 0x0100);
+	T1WriteWord(MMU.GBA_IOREG, 0x088, 0x0200);
+	T1WriteWord(MMU.GBA_IOREG, 0x134, 0x8000);
+	T1WriteWord(MMU.GBA_IOREG, 0x300, 0x0001);
 	gbaWaitcntReset(); // §4.3 item 4: WAITCNT-driven cartridge bus timing
 
 	IPC_FIFOinit(ARMCPU_ARM9);
@@ -4852,11 +4860,6 @@ u32 FASTCALL _MMU_ARM7_read32(u32 adr)
 // MMU.isGBA -- see those functions' comments for why the guard has to be
 // the very first thing they do.
 //
-// gbaDecodeAddr() is a pure function -- touches no globals -- verified by
-// a standalone host-native unit test (not a "replica" like steps 1-2's:
-// this is new code, not a copy of pre-existing logic) that copies this
-// function verbatim and drives every region's boundary/mirror-wrap case
-// under ASan/UBSan.
 enum GBAMemRegion
 {
 	GBA_REGION_BIOS,
@@ -4880,6 +4883,7 @@ enum GBAMemRegion
 	// comment) means that decision has to live in the accessors below
 	// instead, via gbaEepromAddrHit().
 	GBA_REGION_SRAM,
+	GBA_REGION_VRAMHOLE,
 	GBA_REGION_UNMAPPED
 };
 
@@ -4894,11 +4898,9 @@ static GBADecodedAddr gbaDecodeAddr(u32 addr)
 	switch ((addr >> 24) & 0xFF)
 	{
 		case 0x00:
-			// BIOS: 16 KB, not mirrored. Real hardware also protects BIOS
-			// reads when PC isn't executing from BIOS (returns the last-
-			// fetched BIOS opcode instead); NOT implemented this pass --
-			// a known, explicitly-flagged emulator-specific approximation,
-			// not a silently-dropped hardware requirement.
+			// BIOS: 16 KB, not mirrored. Data reads from outside it return the
+			// opcode the BIOS fetched last (gbaBiosLatch()); our own BIOS code (the
+			// IRQ entry) reads no data there, and opcode fetches do not come here (MMU.h).
 			if (addr < 0x00004000)
 				return GBADecodedAddr{ GBA_REGION_BIOS, addr };
 			return GBADecodedAddr{ GBA_REGION_UNMAPPED, 0 };
@@ -4911,12 +4913,9 @@ static GBADecodedAddr gbaDecodeAddr(u32 addr)
 			// bank.
 			return GBADecodedAddr{ GBA_REGION_IWRAM, addr & 0x00007FFF };
 		case 0x04:
-			// I/O registers: real hardware only decodes 0x04000000-
-			// 0x040003FE (plus a separate, unimplemented 0x04000800-ish
-			// mirror quirk) and returns open-bus garbage for anything
-			// else in the 0x04 bank; masking the whole bank down to the
-			// known 1 KB register block is a documented simplification,
-			// not modeled hardware behavior.
+			// I/O registers: 1 KB, not mirrored (0x04000800, the memory control
+			// register, is not modelled: no wait states to set).
+			if ((addr & 0x00FFFFFF) >= 0x400) return GBADecodedAddr{ GBA_REGION_UNMAPPED, 0 };
 			return GBADecodedAddr{ GBA_REGION_IO, addr & 0x000003FF };
 		case 0x05:
 			// Palette RAM: 1 KB, mirrors every 0x400 across the whole
@@ -4929,8 +4928,13 @@ static GBADecodedAddr gbaDecodeAddr(u32 addr)
 			// 32 KB (0x18000-0x1FFFF) re-mirrors the previous 32 KB
 			// (0x10000-0x17FFF) instead of reading blank -- GBATEK's
 			// documented VRAM mirroring quirk.
+			// In the bitmap modes the first half of that mirror is a hole (mGBA): reads 0, writes are lost.
 			u32 m = addr & 0x0001FFFF;
-			if (m >= 0x00018000) m -= 0x00008000;
+			if (m >= 0x00018000)
+			{
+				if (m < 0x0001C000 && (T1ReadByte(MMU.GBA_IOREG, 0) & 7) >= 3) return GBADecodedAddr{ GBA_REGION_VRAMHOLE, 0 };
+				m -= 0x00008000;
+			}
 			return GBADecodedAddr{ GBA_REGION_VRAM, m };
 		}
 		case 0x07:
@@ -4965,9 +4969,7 @@ static GBADecodedAddr gbaDecodeAddr(u32 addr)
 // writes are dropped (see the two accessors' GBA_REGION_BIOS/CART_ROM
 // special-cases below; neither is listed here, so both fall through this
 // switch's default and every write to them is silently a no-op, same as
-// GBA_REGION_UNMAPPED). GBA_REGION_UNMAPPED itself (I/O/SRAM, step 7) has
-// no backing buffer yet: reads return 0, writes are no-ops -- a
-// placeholder, not real I/O/SRAM behavior.
+// GBA_REGION_UNMAPPED, whose reads return the open bus, gbaOpenBus()).
 static u8* gbaWritableBuffer(GBAMemRegion region)
 {
 	switch (region)
@@ -5036,6 +5038,22 @@ static inline void gbaJitSmc(GBAMemRegion region, u32 adr)
 // NDS_LoadROM has already set both.
 static u32 gbaCartRomOffset(u32 windowOffset) { return windowOffset & MMU.CART_ROM_MASK; }
 
+// Past the end of the cartridge the bus still holds the address: each halfword reads as its own number.
+// (NDS_LoadROM fills the buffer between the file's end and the mask the same way.) Classic NES Series
+// cartridges are mirrored instead, and check that they are (gbaRomMirrored, set at load).
+bool gbaRomMirrored = false;
+static inline bool gbaRomBeyond(u32 windowOffset) { return windowOffset > MMU.CART_ROM_MASK && !gbaRomMirrored; }
+
+// What a read finds that no device answers: the opcode the CPU has prefetched. The JIT only knows where the
+// running block began, so the value is some nearby opcode there.
+u32 gbaOpenBus()
+{
+	const u32 pc = NDS_ARM7.instruct_adr, r = pc >> 24;
+	if (r == 1 || r == 4 || r >= 0xE || (r == 0 && pc >= 0x3FF0)) return 0;   // running where nothing answers either
+	if (!NDS_ARM7.CPSR.bits.T) return _MMU_read32<ARMCPU_ARM7, MMU_AT_CODE>((pc + 8) & ~3u);
+	return _MMU_read16<ARMCPU_ARM7, MMU_AT_CODE>((pc + 4) & ~1u) * 0x10001u;
+}
+
 // EEPROM (§4.3 step 4, gba_backup.cpp) overlaps GBA_REGION_CART_ROM's own
 // address range -- see the enum comment above gbaDecodeAddr. Real hardware
 // only defines the bit-serial protocol via DMA (gba_dma.cpp special-cases
@@ -5044,7 +5062,7 @@ static u32 gbaCartRomOffset(u32 windowOffset) { return windowOffset & MMU.CART_R
 // meaning, so it's serviced as an inert "always ready" stub (1) rather
 // than corrupting cart-ROM data that happens to share the address, and an
 // 8-/32-bit touch (never used by the real protocol) is just unmapped.
-static bool gbaEepromRegionHit(const GBADecodedAddr& d, u32 adr)
+static inline bool gbaEepromRegionHit(const GBADecodedAddr& d, u32 adr)
 {
 	return d.region == GBA_REGION_CART_ROM && gbaEepromAddrHit(adr);
 }
@@ -5056,41 +5074,60 @@ static bool gbaEepromRegionHit(const GBADecodedAddr& d, u32 adr)
 // the 4 bytes *at* EA (unaligned host load) and then rotated them, e.g. Minish
 // Cap's IWRAM entity loop `ldr r0,[r5,#0x3B]` -- a wrong value that sent the
 // JIT'd game into a hang after a few dialogue boxes.
+static u32 gbaNoDevice(const GBADecodedAddr& d)
+{
+	return d.region == GBA_REGION_BIOS ? gbaBiosLatch() : d.region == GBA_REGION_VRAMHOLE ? 0 : gbaOpenBus();
+}
+
 u8 FASTCALL _MMU_ARM7GBA_read08(u32 adr)
 {
 	GBADecodedAddr d = gbaDecodeAddr(adr);
-	if (d.region == GBA_REGION_BIOS) return T1ReadByte(MMU.GBA_BIOS, d.offset);
-	if (gbaEepromRegionHit(d, adr)) return 0;
-	if (d.region == GBA_REGION_CART_ROM) return T1ReadByte(MMU.CART_ROM, gbaCartRomOffset(d.offset));
+	if (d.region == GBA_REGION_CART_ROM)
+	{
+		if (gbaEepromRegionHit(d, adr)) return 0;
+		if (gbaRomBeyond(d.offset)) return (u8)((d.offset >> 1) >> ((adr & 1) * 8));
+		return T1ReadByte(MMU.CART_ROM, gbaCartRomOffset(d.offset));
+	}
+	if (d.region == GBA_REGION_IO) return (u8)(gbaIoRead16(d.offset & ~1u) >> ((adr & 1) * 8));
 	if (d.region == GBA_REGION_SRAM) return gbaSramRead8(d.offset);
 	u8* buf = gbaWritableBuffer(d.region);
-	if (!buf) return 0;
+	if (!buf) return (u8)(gbaNoDevice(d) >> ((adr & 3) * 8));
 	return T1ReadByte(buf, d.offset);
 }
 
 u16 FASTCALL _MMU_ARM7GBA_read16(u32 adr)
 {
+	const u32 raw = adr;
 	adr &= ~1u; // see _MMU_ARM7GBA_read08
 	GBADecodedAddr d = gbaDecodeAddr(adr);
-	if (d.region == GBA_REGION_BIOS) return T1ReadWord_guaranteedAligned(MMU.GBA_BIOS, d.offset);
-	if (gbaEepromRegionHit(d, adr)) return 1;
-	if (d.region == GBA_REGION_CART_ROM) return T1ReadWord_guaranteedAligned(MMU.CART_ROM, gbaCartRomOffset(d.offset));
-	if (d.region == GBA_REGION_SRAM) return gbaSramRead8(d.offset);
+	if (d.region == GBA_REGION_CART_ROM)
+	{
+		if (gbaEepromRegionHit(d, adr)) return 1;
+		if (gbaRomBeyond(d.offset)) return (u16)(d.offset >> 1);
+		return T1ReadWord_guaranteedAligned(MMU.CART_ROM, gbaCartRomOffset(d.offset));
+	}
+	if (d.region == GBA_REGION_IO) return gbaIoRead16(d.offset);
+	if (d.region == GBA_REGION_SRAM) return gbaSramRead8(raw & 0xFFFF) * 0x0101;   // an 8-bit bus: the byte on every lane
 	u8* buf = gbaWritableBuffer(d.region);
-	if (!buf) return 0;
+	if (!buf) return (u16)(gbaNoDevice(d) >> ((adr & 2) * 8));
 	return T1ReadWord_guaranteedAligned(buf, d.offset);
 }
 
 u32 FASTCALL _MMU_ARM7GBA_read32(u32 adr)
 {
+	const u32 raw = adr;
 	adr &= ~3u; // see _MMU_ARM7GBA_read08
 	GBADecodedAddr d = gbaDecodeAddr(adr);
-	if (d.region == GBA_REGION_BIOS) return T1ReadLong_guaranteedAligned(MMU.GBA_BIOS, d.offset);
-	if (gbaEepromRegionHit(d, adr)) return 0;
-	if (d.region == GBA_REGION_CART_ROM) return T1ReadLong_guaranteedAligned(MMU.CART_ROM, gbaCartRomOffset(d.offset));
-	if (d.region == GBA_REGION_SRAM) return gbaSramRead8(d.offset);
+	if (d.region == GBA_REGION_CART_ROM)
+	{
+		if (gbaEepromRegionHit(d, adr)) return 0;
+		if (gbaRomBeyond(d.offset)) return ((d.offset >> 1) & 0xFFFF) | ((d.offset >> 1) + 1) << 16;
+		return T1ReadLong_guaranteedAligned(MMU.CART_ROM, gbaCartRomOffset(d.offset));
+	}
+	if (d.region == GBA_REGION_IO) return gbaIoRead16(d.offset) | (u32)gbaIoRead16(d.offset + 2) << 16;
+	if (d.region == GBA_REGION_SRAM) return gbaSramRead8(raw & 0xFFFF) * 0x01010101u;
 	u8* buf = gbaWritableBuffer(d.region);
-	if (!buf) return 0;
+	if (!buf) return gbaNoDevice(d);
 	return T1ReadLong_guaranteedAligned(buf, d.offset);
 }
 

@@ -371,7 +371,7 @@ Op2 emitOp2(JitTraceCtx& ctx, u32 op, bool immForm, u8 hRm, u8 hRs, bool wantCar
 		break;
 	default: // ROR #n   (n==0 == RRX)
 		if (n == 0) {
-			*p++ = PPC_RLWINM(PPC_R11, hRm, 1, 31, 31);          // stash bit0 -> R11
+			*p++ = PPC_RLWINM(PPC_R11, hRm, 0, 31, 31);          // stash bit0 -> R11
 			*p++ = PPC_SRWI(PPC_R12, hRm, 1);
 			const u8 fC = ctx.readFlag(JITF_C, PPC_R10);
 			*p++ = PPC_RLWIMI(PPC_R12, fC, 31, 0, 0);            // op2 bit31 = old C

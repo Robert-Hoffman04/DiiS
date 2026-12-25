@@ -381,6 +381,9 @@ void NDS_Reset();
 // init/execution entirely. NDS_LoadROM calls it with true for a GBA cart and
 // false for a DS ROM, before its NDS_Reset().
 void NDS_DebugForceGBAMode(bool enable);
+// Savestate: what the GBA frame loop and the BIOS bus latch carry over. Loading, `have` = the state holds it.
+void gbaTimelineSaveState(EMUFILE* os);
+bool gbaTimelineLoadState(EMUFILE* is, bool have);
 int NDS_ImportSave(const char *filename);
 bool NDS_ExportSave(const char *filename);
 

@@ -41,6 +41,7 @@
 #include "gba_ppu.h"
 #include "gba_timers.h"
 #include "gba_keypad.h"
+#include "gba_io.h"
 #include "gba_dma.h"
 #include "gba_irq.h"
 #include "gba_backup.h"
@@ -742,7 +743,8 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 				printf("GBA ROM: no memory for %u KB\n", (unsigned)((gbaMask + 1) >> 10));
 				return -1;
 			}
-			memset(gbaData, 0, (size_t)gbaMask + 1);   // pad past real file size
+			for (u32 i = size; i <= gbaMask; i++)      // past the file's end: the open cartridge bus (MMU.cpp, gbaRomBeyond())
+				gbaData[i] = (u8)((i >> 1) >> ((i & 1) * 8));
 
 			// Raw fopen, bypassing the ROMReader abstraction for this bulk
 			// read -- the same thing Init_VMem() below already does for
@@ -785,6 +787,7 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 			// NDS_Reset()'s GBA block below, or a soft reset (or this
 			// function's own NDS_Reset() call two lines down) would wipe
 			// the player's save.
+			gbaRomMirrored = size == 0x100000 && gbaData[0xAC] == 'F';   // Classic NES Series
 			gbaBackupDetect(gbaData, size);
 			gbaGpioDetect(gbaData, size);
 			{
@@ -2333,8 +2336,9 @@ static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
 // into nds_timer's unit (ARM9-clock ticks) to share a timeline with the
 // ARM9 side -- GBA mode has no ARM9, but nds_timer stays the shared clock
 // armInnerLoop<false,true> advances against, so the same x2 applies here.
-static const s32 GBA_HDRAW_TICKS  = 240 * 4 * 2;
-static const s32 GBA_HBLANK_TICKS = 68  * 4 * 2;
+// The HBlank flag, IRQ and DMA come 46 cycles after the last dot (1006 of 1232; GBATEK "LCD I/O Interrupts and Status").
+static const s32 GBA_HDRAW_TICKS  = 1006 * 2;
+static const s32 GBA_HBLANK_TICKS = (1232 - 1006) * 2;
 static const int GBA_LINES_TOTAL  = 228;
 
 // Runs the ARM7 for `ticks` (one HDraw or HBlank), delivering IRQs in between.
@@ -2350,11 +2354,18 @@ static const int GBA_LINES_TOTAL  = 228;
 // Real ARM-level IRQ dispatch happens only here, between armInnerLoop calls,
 // never nested inside one -- see gba_irq.cpp's file comment for why that
 // placement is load-bearing, not cosmetic.
+//
+// s_gbaAhead: ticks the CPU is past the segment's end already: the last block ran over it, or
+// DMA held the bus (gbaDmaTakeStall()). They come off this segment.
+static s32 s_gbaAhead = 0;
+
 static void gbaRunSegment(bool jit, s32 ticks)
 {
+	s_gbaAhead += 2 * (s32)gbaDmaTakeStall();
+	if (s_gbaAhead >= ticks) { s_gbaAhead -= ticks; return; }
 	const u64 base = nds_timer;   // armInnerLoop keeps nds_timer advanced as it runs
 	s32 arm7 = (s32)(nds_arm7_timer - nds_timer);
-	const s32 target = arm7 + ticks;
+	const s32 target = arm7 + ticks - s_gbaAhead;
 	do
 	{
 		gbaIrqDispatchIfPending();   // also what the PPU / timers raised at the end of the last segment
@@ -2363,6 +2374,28 @@ static void gbaRunSegment(bool jit, s32 ticks)
 		            : armInnerLoop<false,true,false>(base, target, 0, arm7)).second;
 		nds_arm7_timer = base + arm7;
 	} while (arm7 < target);
+	s_gbaAhead = arm7 - target;
+}
+
+// The GBA machine's state that is in no chunk of its own (saves.cpp).
+void gbaTimelineSaveState(EMUFILE* os)
+{
+	write32le((u32)s_gbaAhead, os);
+	write32le(gbaBiosLatch(), os);
+}
+
+bool gbaTimelineLoadState(EMUFILE* is, bool have)
+{
+	s_gbaAhead = 0;
+	gbaIrqInstallTrampoline();    // over the one of an older version that came with the BIOS chunk
+	gbaBiosLatchSet(BIOS_LATCH_IRQ_DONE);
+	gbaSioLoaded();
+	if (MMU.GBA_IWRAM[0x7FFA] == 1) MMU.GBA_IWRAM[0x7FFA] = 0;   // older versions set it at boot; a soft reset would go to EWRAM
+	u32 v;
+	if (!have) return true;
+	if (!read32le(&v, is)) return false; s_gbaAhead = (s32)v < 0 || v > 0x100000 ? 0 : (s32)v;
+	if (!read32le(&v, is)) return false; gbaBiosLatchSet(v);
+	return true;
 }
 
 // Runs exactly one GBA video frame's worth of ARM7 execution, rendering
@@ -2392,14 +2425,16 @@ static void gbaExecFrame(bool jit)
 		gbaRunSegment(jit, GBA_HDRAW_TICKS);
 
 		gbaPpuHDrawEnd(line);
-		gbaDmaOnHblank(line); // HBlank starts right after HDraw ends, for every line (incl. VBlank lines, matching GBATEK); `line` == current VCOUNT at this point in the loop (gba_ppu.cpp's gbaPpuHBlankEnd only advances VCOUNT to line+1 after this call), also gates DMA3 Video Capture Special timing
+		gbaDmaOnHblank(line); // line == VCOUNT here: HBlank DMA on the visible lines, video capture DMA on 2..161
 		gbaTimersStep(GBA_HDRAW_TICKS / 2);
+		gbaSioStep(GBA_HDRAW_TICKS / 2);
 
 		gbaRunSegment(jit, GBA_HBLANK_TICKS);
 
 		gbaPpuHBlankEnd(line);
 		if (line == GBA_SCREEN_H - 1) gbaDmaOnVblank(); // VBlank starts as line 159's HBlank ends (VCOUNT -> 160)
 		gbaTimersStep(GBA_HBLANK_TICKS / 2);
+		gbaSioStep(GBA_HBLANK_TICKS / 2);
 	}
 	gbaPpuEndFrame();
 
@@ -2871,17 +2906,6 @@ void NDS_Reset()
 		NDS_ARM7.R13_irq = 0x03007FA0;
 		NDS_ARM7.R13_usr = 0x03007F00;
 
-		// roadmap #20 (GBA compat), §12.3 step 6: real hardware's BIOS
-		// writes a non-zero "normal cart boot" flag to this IWRAM-mirror
-		// byte (0x03007FFA) during cold boot; bios_gba.cpp's SoftReset
-		// SWI re-reads it to decide whether to jump back to the cartridge
-		// (0x08000000) or to EWRAM (0x02000000, multiboot). We skip real
-		// BIOS cold-boot execution entirely (direct boot), so nothing else
-		// would ever set this -- seed it here so a game's own SoftReset
-		// call (e.g. from a "continue"/game-over screen) resolves back to
-		// the cartridge instead of jumping into empty EWRAM.
-		MMU.GBA_IWRAM[0x7FFA] = 1;
-
 		gbaPpuReset();
 		gbaTimersReset();
 		gbaKeypadReset();
@@ -2889,7 +2913,9 @@ void NDS_Reset()
 		gbaApuReset();
 		gbaBackupReset();
 		gbaGpioReset();
+		gbaIoReset();
 		gbaIrqInstallTrampoline();
+		s_gbaAhead = 0;
 	}
 	else
 	{

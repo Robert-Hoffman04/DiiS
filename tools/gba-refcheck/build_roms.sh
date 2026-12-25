@@ -23,6 +23,14 @@ build_one() {
     python3 make_header.py "${name}.raw" "${name}.gba" "$title" "$code"
 }
 
+# C fixtures: no library, fixture.h has the start-up code
+build_c() {
+    local name="$1" title="$2" code="$3" src="${4:-$1}" def="${5:-}"
+    "${AS%as}gcc" $def -mcpu=arm7tdmi -mthumb -O2 -ffreestanding -fno-delete-null-pointer-checks -nostdlib -Wall -Wno-array-bounds -Wno-misleading-indentation -T fixture.ld -o "${name}.elf" "${src}.c" -lgcc
+    "$OBJCOPY" -O binary "${name}.elf" "${name}.raw"
+    python3 make_header.py "${name}.raw" "${name}.gba" "$title" "$code"
+}
+
 build_one gradient      "GRADIENT"   "AGRE"
 build_one checkerboard  "CHECKER"    "ACHE"
 build_one affinecheck   "AFFCHECK"   "AAFF"
@@ -73,5 +81,9 @@ build_one smcdma        "SMCDMA"     "ASMC"
 build_one biosmath      "BIOSMATH"   "ABMA"
 build_one haltwait      "HALTWAIT"   "AHWT"
 build_one psg           "PSG"        "APSG"
+build_c   bmpaff        "BMPAFF"     "ABAF"
+build_c   regcheck      "REGCHECK"   "ARGC"
+build_c   eeprom512     "EEPROM512"  "AEE5"  eeprom -DBITS=6
+build_c   eeprom8k      "EEPROM8K"   "AEE8"  eeprom -DBITS=14
 
-echo "built: $(pwd)/gradient.gba $(pwd)/checkerboard.gba $(pwd)/affinecheck.gba $(pwd)/irqsoak.gba $(pwd)/dsound.gba $(pwd)/waitcnt.gba $(pwd)/dmavcap.gba $(pwd)/windowcheck.gba $(pwd)/winblend.gba $(pwd)/objcache.gba $(pwd)/bgcache.gba $(pwd)/ci8check.gba $(pwd)/bmp4check.gba $(pwd)/winlayeroff.gba $(pwd)/affinezoom.gba $(pwd)/affinemag.gba $(pwd)/affineshrink.gba $(pwd)/affinenowrap.gba $(pwd)/dirtygate.gba $(pwd)/dirtybmp.gba $(pwd)/lztrans.gba $(pwd)/bgpatch.gba $(pwd)/lzsplit.gba $(pwd)/mosaicbg.gba $(pwd)/winhdma.gba $(pwd)/scrollhdma.gba $(pwd)/objwin.gba $(pwd)/affhdma.gba $(pwd)/effx.gba $(pwd)/fade.gba $(pwd)/alphax.gba $(pwd)/alpha2.gba $(pwd)/blendhdma.gba $(pwd)/bmpfx.gba $(pwd)/bmpprio.gba $(pwd)/bgenable.gba $(pwd)/semiobj.gba $(pwd)/objtile8.gba $(pwd)/bytewrite.gba $(pwd)/objfade.gba $(pwd)/affmosaic.gba $(pwd)/palfx.gba $(pwd)/planepatch.gba $(pwd)/mosfx.gba $(pwd)/biosunpack.gba $(pwd)/smcdma.gba $(pwd)/biosmath.gba $(pwd)/haltwait.gba $(pwd)/psg.gba"
+echo "built: $(ls "$(pwd)"/*.gba | wc -l) ROMs in $(pwd)"

@@ -63,6 +63,7 @@ static inline bool cascade(int i)  { return i > 0 && ((s_t[i].control >> 2) & 1)
 static void syncCounterToBuffer(int i)
 {
 	T1WriteWord(MMU.GBA_IOREG, tmCntL(i), (u16)s_t[i].counter);
+	T1WriteWord(MMU.GBA_IOREG, tmCntH(i), s_t[i].control);
 }
 
 // Forward-declared: cascading into timer i+1 can itself overflow, chaining
@@ -132,7 +133,7 @@ void gbaTimersIoWrite16(u32 offset, u16 val)
 	}
 
 	bool wasRunning = running(i);
-	s_t[i].control = val & 0x00C7; // bits 0-1 prescaler, 2 cascade, 6 IRQ-enable, 7 start
+	s_t[i].control = val & (i ? 0x00C7 : 0x00C3); // bits 0-1 prescaler, 2 cascade, 6 IRQ-enable, 7 start
 	if (running(i) && !wasRunning)
 	{
 		// Rising edge of the start bit: real hardware reloads the counter
@@ -145,14 +146,9 @@ void gbaTimersIoWrite16(u32 offset, u16 val)
 
 void gbaTimersIoWrite8(u32 offset, u8 val)
 {
-	// Byte-granular writes to timer registers are rare in practice (both
-	// halves are normally accessed together); merge against whatever is
-	// currently in the IOREG buffer and delegate to the 16-bit path, same
-	// pattern gba_ppu.cpp uses for DISPSTAT. Note the merge base for
-	// TMxCNT_L is the *live counter* (see file comment), not the reload --
-	// an acceptable simplification for the rare byte-write case.
 	u32 base = offset & ~1u;
-	u16 cur = T1ReadWord(MMU.GBA_IOREG, base);
+	const GbaTimer& t = s_t[(offset - IO_TM0CNT_L) / 4 & 3];
+	u16 cur = (offset & 2) ? t.control : t.reload;
 	u16 merged = (offset & 1) ? (u16)((cur & 0x00FF) | (val << 8)) : (u16)((cur & 0xFF00) | val);
 	gbaTimersIoWrite16(base, merged);
 }

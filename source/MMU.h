@@ -706,6 +706,8 @@ void FASTCALL _MMU_ARM7GBA_write32(u32 adr, u32 val);
 u8  FASTCALL _MMU_ARM7GBA_read08(u32 adr);
 u16 FASTCALL _MMU_ARM7GBA_read16(u32 adr);
 u32 FASTCALL _MMU_ARM7GBA_read32(u32 adr);
+u32 gbaOpenBus();              // what a read finds that nothing answers
+extern bool gbaRomMirrored;    // the cartridge repeats past its end (Classic NES Series)
 
 extern u32 partie;
 
@@ -768,7 +770,11 @@ FORCEINLINE u8 _MMU_read08(const int PROCNUM, const MMU_ACCESS_TYPE AT, const u3
 FORCEINLINE u16 _MMU_read16(const int PROCNUM, const MMU_ACCESS_TYPE AT, const u32 addr)
 {
 	// roadmap #20 (GBA compat), §12.3 step 4: see _MMU_read08's comment.
-	if (PROCNUM==ARMCPU_ARM7 && MMU.isGBA) return _MMU_ARM7GBA_read16(addr);
+	if (PROCNUM==ARMCPU_ARM7 && MMU.isGBA)
+	{
+		if (AT==MMU_AT_CODE && addr < 0x4000) return T1ReadWord_guaranteedAligned(MMU.GBA_BIOS, addr & 0x3FFE);   // data reads there: gbaBiosLatch()
+		return _MMU_ARM7GBA_read16(addr);
+	}
 #if defined(DIIS_JIT) && defined(JIT_DIFFERENTIAL_TESTING)
 	{ u32 v; if (AT == MMU_AT_DATA && jitDiffRead(PROCNUM, addr, 2, &v)) return v; }
 #endif
@@ -813,7 +819,11 @@ dunno:
 FORCEINLINE u32 _MMU_read32(const int PROCNUM, const MMU_ACCESS_TYPE AT, const u32 addr)
 {
 	// roadmap #20 (GBA compat), §12.3 step 4: see _MMU_read08's comment.
-	if (PROCNUM==ARMCPU_ARM7 && MMU.isGBA) return _MMU_ARM7GBA_read32(addr);
+	if (PROCNUM==ARMCPU_ARM7 && MMU.isGBA)
+	{
+		if (AT==MMU_AT_CODE && addr < 0x4000) return T1ReadLong_guaranteedAligned(MMU.GBA_BIOS, addr & 0x3FFC);
+		return _MMU_ARM7GBA_read32(addr);
+	}
 #if defined(DIIS_JIT) && defined(JIT_DIFFERENTIAL_TESTING)
 	{ u32 v; if (AT == MMU_AT_DATA && jitDiffRead(PROCNUM, addr, 4, &v)) return v; }
 #endif

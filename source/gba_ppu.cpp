@@ -461,12 +461,14 @@ static Pixel sampleTextBg(int bg, int line, int x)
 	int colorIdx;
 	if (!colorMode) {
 		u32 tileAddr = charBase + tileNum * 32 + suby * 4 + subx / 2;
+		if (tileAddr >= 0x10000) return out;   // the BGs do not reach the OBJ tiles
 		u8 byte = T1ReadByte(MMU.GBA_VRAM, vramAddr(tileAddr));
 		colorIdx = (subx & 1) ? (byte >> 4) : (byte & 0xF);
 		if (colorIdx == 0) return out;
 		out.color = bgPaletteColor(palNum * 16 + colorIdx);
 	} else {
 		u32 tileAddr = charBase + tileNum * 64 + suby * 8 + subx;
+		if (tileAddr >= 0x10000) return out;
 		colorIdx = T1ReadByte(MMU.GBA_VRAM, vramAddr(tileAddr));
 		if (colorIdx == 0) return out;
 		out.color = bgPaletteColor(colorIdx);
@@ -564,10 +566,8 @@ static Pixel sampleAffineBg(int bg /*2 or 3*/, int line, int x)
 }
 
 // ---------------------------------------------------------------------
-// Bitmap-mode BG2 (modes 3/4/5) -- the only BG that exists in those modes.
-// Same mosaic treatment as the tiled BGs above: snap the screen coordinate
-// before indexing, so a mosaic'd bitmap frame still shows blocky-but-
-// correct content rather than being silently ignored.
+// Bitmap-mode BG2 (modes 3/4/5) -- the only BG that exists in those modes. It is an affine BG:
+// the same reference point, matrix and mosaic as sampleAffineBg; outside the bitmap nothing is drawn.
 // ---------------------------------------------------------------------
 static Pixel sampleBitmapBg2(int mode, u16 dispcnt, int line, int x)
 {
@@ -575,13 +575,18 @@ static Pixel sampleBitmapBg2(int mode, u16 dispcnt, int line, int x)
 	u16 cnt = io16(IO_BG2CNT);
 	out.priority = cnt & 3;
 
-	int sx = x, sline = line;
+	s32 originX = s_affX[0], originY = s_affY[0];
+	int col = x;
 	if ((cnt >> 6) & 1) {
 		u16 mos = io16(IO_MOSAIC);
-		int hSize = mosaicSize(mos, 0), vSize = mosaicSize(mos, 4);
-		sx = x - (x % hSize);
-		sline = line - (line % vSize);
+		int hSize = mosaicSize(mos, 0), k = line % mosaicSize(mos, 4);
+		col = x - (x % hSize);
+		originX -= k * (s16)io16(IO_BG2PA + 2);
+		originY -= k * (s16)io16(IO_BG2PA + 6);
 	}
+	const int sx = (originX + col * (s16)io16(IO_BG2PA)) >> 8, sline = (originY + col * (s16)io16(IO_BG2PA + 4)) >> 8;
+	const int W = mode == 5 ? 160 : GBA_SCREEN_W, H = mode == 5 ? 128 : GBA_SCREEN_H;
+	if (mode > 5 || sx < 0 || sline < 0 || sx >= W || sline >= H) return out;
 
 	if (mode == 3) {
 		out.color = T1ReadWord(MMU.GBA_VRAM, (sline * GBA_SCREEN_W + sx) * 2);
@@ -592,11 +597,8 @@ static Pixel sampleBitmapBg2(int mode, u16 dispcnt, int line, int x)
 		if (idx) { out.color = bgPaletteColor(idx); out.opaque = true; }
 	} else { // mode 5
 		u32 page = ((dispcnt >> 4) & 1) ? 0xA000 : 0;
-		const int W = 160, H = 128;
-		if (sx < W && sline < H) {
-			out.color = T1ReadWord(MMU.GBA_VRAM, page + (sline * W + sx) * 2);
-			out.opaque = true;
-		}
+		out.color = T1ReadWord(MMU.GBA_VRAM, page + (sline * W + sx) * 2);
+		out.opaque = true;
 	}
 	return out;
 }
@@ -672,6 +674,7 @@ static void renderObjLine(int line, Pixel out[GBA_SCREEN_W], bool *winMask)
 
 		int y = a0 & 0xFF;
 		if (y >= 160) y -= 256; // signed
+		if (y + boxH > 256 && line < y && !((a0 >> 12) & 1)) y -= 256;   // a tall box goes on at the top (mosaic sprites: not modelled)
 		int rowInBox = line - y;
 		if (rowInBox < 0 || rowInBox >= boxH) continue;
 
@@ -1326,7 +1329,7 @@ void gbaPpuHDrawEnd(int line)
 	if (line == GBA_SCREEN_H - 1)
 		gbaPpuFrameDecision();
 	s_inHblank = true;
-	setDispstatFlags(/*vblank*/ line >= GBA_SCREEN_H, /*hblank*/ true);
+	setDispstatFlags(/*vblank*/ line >= GBA_SCREEN_H && line < 227, /*hblank*/ true);   // (not in the last line: GBATEK)
 	if (io16(IO_DISPSTAT) & 0x0010) gbaRequestIrq(1 << 1); // HBlank IRQ, on every line (the VBlank ones too)
 	if (line < GBA_SCREEN_H) { advanceAffine(0); advanceAffine(1); }
 }
@@ -1350,7 +1353,7 @@ void gbaPpuHBlankEnd(int line)
 	s_inHblank = false;
 	s_vcount = (u16)((line + 1) % 228);
 	io16w(IO_VCOUNT, s_vcount);
-	setDispstatFlags(/*vblank*/ s_vcount >= GBA_SCREEN_H, /*hblank*/ false);
+	setDispstatFlags(/*vblank*/ s_vcount >= GBA_SCREEN_H && s_vcount < 227, /*hblank*/ false);
 	if (s_vcount == GBA_SCREEN_H) gbaFireVBlankIrqIfNeeded();
 	if ((io16(IO_DISPSTAT) & 0x0024) == 0x0024) gbaRequestIrq(1 << 2); // VCount match IRQ (Minish Cap runs its sound driver from it)
 }

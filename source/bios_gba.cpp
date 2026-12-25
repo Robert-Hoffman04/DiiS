@@ -49,6 +49,7 @@
 #include "bios_gba.h"
 #include "MMU.h"
 #include "gba_ppu.h"
+#include "gba_irq.h"
 #include "debug.h"
 #include "NDSSystem.h"
 #ifdef DIIS_JIT
@@ -75,12 +76,7 @@ static u32 gba_nop()
 // ----------------------------------------------------------------------
 static u32 gba_SoftReset()
 {
-	// Real hardware/BIOS: the reset-destination flag byte at the IWRAM-
-	// mirror address 0x03007FFA is written once during cold boot (cart vs.
-	// multiboot) and re-read here on every SoftReset. We never run real
-	// BIOS cold-boot code (direct boot, §12.3 step 5.5), so NDS_Reset()'s
-	// GBA branch seeds this byte itself to the "normal cart" value -- see
-	// the comment there.
+	// GBATEK: 0 = back to the cartridge, anything else = to EWRAM (a multiboot program sets it).
 	u8 bootFlag = _MMU_read08<ARMCPU_ARM7>(0x03007FFA);
 
 	// GBATEK: SoftReset clears the top 0x200 bytes of IWRAM
@@ -110,7 +106,7 @@ static u32 gba_SoftReset()
 	// the outer interpreter loop does its own prefetch immediately after
 	// this SWI returns, so priming it here too would double-fetch and
 	// skip an instruction of the freshly reset code.
-	u32 dest = bootFlag ? 0x08000000 : 0x02000000;
+	u32 dest = bootFlag ? 0x02000000 : 0x08000000;
 	cpu->R[15] = dest + 8;
 	cpu->next_instruction = dest;
 
@@ -143,8 +139,36 @@ static u32 gba_RegisterRamReset()
 	if (flags & 0x08) memset(MMU.GBA_VRAM,    0, sizeof(MMU.GBA_VRAM));
 	if (flags & 0x10) memset(MMU.GBA_OAM,     0, sizeof(MMU.GBA_OAM));
 	if (flags & 0x1C) gbaPpuMarkAllDirty();   // the GX caches only see MMU-path writes
-	// Bits 5-7 (SIO/Sound/other I/O registers): no-op -- the GBA I/O bank
-	// isn't mapped yet (§12.3 step 7), so there's nothing to clear there.
+	const u32 io = 0x04000000;
+	auto w16 = [&](u32 reg, u16 v) { _MMU_write16<ARMCPU_ARM7>(io + reg, v); };
+	if (flags & 0x20)              // serial port
+	{
+		w16(0x128, 0); w16(0x134, 0x8000); w16(0x12A, 0); w16(0x140, 7);
+		for (u32 r = 0x150; r < 0x158; r += 2) w16(r, 0);
+	}
+	if (flags & 0x40)              // sound
+	{
+		w16(0x84, 0x80);           // (its registers take no writes while it is off)
+		for (u32 r = 0x60; r < 0x84; r += 2) w16(r, 0);
+		w16(0x82, 0x8800);         // empties the FIFOs
+		w16(0x84, 0);
+		w16(0x88, 0x200);
+		for (int bank = 0x40; bank >= 0; bank -= 0x40)
+		{
+			w16(0x84, 0x80); w16(0x70, bank);
+			for (u32 r = 0x90; r < 0xA0; r += 2) w16(r, 0);
+		}
+		w16(0x84, 0);
+	}
+	if (flags & 0x80)              // the rest: display, DMA, timers, interrupts
+	{
+		w16(0x04, 0);
+		for (u32 r = 0x08; r < 0x56; r += 2)
+			if (r != 0x4E) w16(r, r == 0x20 || r == 0x26 || r == 0x30 || r == 0x36 ? 0x100 : 0);
+		for (u32 r = 0xB0; r < 0xE0; r += 2) w16(r, 0);
+		for (u32 r = 0x100; r < 0x110; r += 2) w16(r, 0);
+		w16(0x200, 0); w16(0x202, 0xFFFF); w16(0x204, 0); w16(0x208, 0);
+	}
 
 	return 1;
 }
@@ -243,7 +267,20 @@ static u32 gba_Div()
 	s32 num  = (s32)cpu->R[0];
 	s32 dnum = (s32)cpu->R[1];
 
-	if (dnum == 0) return 0;
+	if (dnum == 0)     // the BIOS loops for ever unless |num| < 2; mGBA's way out of it
+	{
+		cpu->R[0] = num < 0 ? (u32)-1 : 1;
+		cpu->R[1] = (u32)num;
+		cpu->R[3] = 1;
+		return 6;
+	}
+	if (dnum == -1)    // (0x80000000 / -1 overflows)
+	{
+		cpu->R[0] = 0u - (u32)num;
+		cpu->R[1] = 0;
+		cpu->R[3] = num < 0 ? 0u - (u32)num : (u32)num;
+		return 6;
+	}
 
 	s32 res = num / dnum;
 	cpu->R[0] = (u32)res;
@@ -370,11 +407,17 @@ static u32 gba_CpuSet()
 	u32 src = cpu->R[0];
 	u32 dst = cpu->R[1];
 	u32 cnt = cpu->R[2];
+	if (!(src & 0x0E000000)) return 1;     // nothing is copied out of the BIOS area
 
 	switch (BIT26(cnt))
 	{
 		case 0:
-			src &= 0xFFFFFFFE;
+			if (src & 1)                   // LDRH from an odd address: the upper byte alone
+			{
+				for (u32 n = cnt & 0x1FFFFF; n; n--, dst += 2, src += BIT24(cnt) ? 0 : 2)
+					_MMU_write16<ARMCPU_ARM7>(dst & ~1u, _MMU_read16<ARMCPU_ARM7>(src & ~1u) >> 8);
+				break;
+			}
 			dst &= 0xFFFFFFFE;
 			switch (BIT24(cnt))
 			{
@@ -440,11 +483,13 @@ static u32 gba_CpuFastSet()
 	u32 src = cpu->R[0] & 0xFFFFFFFC;
 	u32 dst = cpu->R[1] & 0xFFFFFFFC;
 	u32 cnt = cpu->R[2];
+	if (!(src & 0x0E000000)) return 1;
+	const u32 words = ((cnt & 0x1FFFFF) + 7) & ~7;   // always whole blocks of 8
 
 	switch (BIT24(cnt))
 	{
 		case 0:
-			cnt &= 0x1FFFFF;
+			cnt = words;
 			while (cnt)
 			{
 				_MMU_write32<ARMCPU_ARM7>(dst, _MMU_read32<ARMCPU_ARM7>(src));
@@ -456,7 +501,7 @@ static u32 gba_CpuFastSet()
 		case 1:
 		{
 			u32 val = _MMU_read32<ARMCPU_ARM7>(src);
-			cnt &= 0x1FFFFF;
+			cnt = words;
 			while (cnt)
 			{
 				_MMU_write32<ARMCPU_ARM7>(dst, val);
@@ -1043,17 +1088,39 @@ static u32 gba_Diff16bitUnFilter()
 // ----------------------------------------------------------------------
 static u32 gba_SoundBias()
 {
-	// Real GBA SOUNDBIAS register, 0x04000088 (DS's own SoundBias() in
-	// bios.cpp uses 0x04000504 -- that's the DS-specific address, not
-	// reusable here). No-op today either way (GBA I/O bank unmapped,
-	// step 7 gap) -- kept for forward compatibility and consistency with
-	// bios.cpp's already-established (deliberately approximate) shape.
-	u32 curBias = _MMU_read32<ARMCPU_ARM7>(0x04000088);
-	u32 newBias = (curBias == 0) ? 0x000 : 0x200;
-	u32 delay = (newBias > curBias) ? (newBias - curBias) : (curBias - newBias);
+	// Level 0 or 0x200, reached in steps of 2 with R1 loops each.
+	const u16 cur = _MMU_read16<ARMCPU_ARM7>(0x04000088), lvl = cur & 0x3FE, to = cpu->R[0] ? 0x200 : 0;
+	_MMU_write16<ARMCPU_ARM7>(0x04000088, (u16)((cur & ~0x3FE) | to));
+	return 1 + (cpu->R[1] & 0xFFFF) * (lvl > to ? lvl - to : to - lvl) / 2;
+}
 
-	_MMU_write32<ARMCPU_ARM7>(0x04000088, newBias);
-	return cpu->R[1] * delay;
+// ----------------------------------------------------------------------
+// 0x1F MidiKey2Freq: the sample rate at WaveData +4 for key R1 (plus R2 / 256), 1.0 at key 180
+// ----------------------------------------------------------------------
+static u32 gba_MidiKey2Freq()
+{
+	const u32 freq = _MMU_read32<ARMCPU_ARM7>(cpu->R[0] + 4);
+	cpu->R[0] = (u32)(freq / pow(2.0, (180.0 - (double)cpu->R[1] - cpu->R[2] / 256.0) / 12.0));
+	return 60;
+}
+
+// ----------------------------------------------------------------------
+// 0x20-0x2A, behind the shared SWI handlers' 32-entry table: the sound driver's (unimplemented), MultiBoot and
+// HardReset. MultiBoot answers that nobody is on the cable.
+// ----------------------------------------------------------------------
+u32 gbaSwiHigh(u32 num)
+{
+	gbaBiosLatchSet(BIOS_LATCH_SWI);
+	if (num == 0x25) { cpu->R[0] = 1; return 3; }
+	if (num == 0x26) { _MMU_write08<ARMCPU_ARM7>(0x03007FFA, 0); return gba_SoftReset(); }
+	return gba_nop();
+}
+
+// Every call leaves the BIOS's own last opcode on its bus (gbaBiosLatch()).
+template<u32 (*F)()> static u32 swi()
+{
+	gbaBiosLatchSet(BIOS_LATCH_SWI);
+	return F();
 }
 
 // ----------------------------------------------------------------------
@@ -1061,36 +1128,36 @@ static u32 gba_SoundBias()
 // 0x1F (32 entries) instead of the full 0x00-0x2A real BIOS range.
 // ----------------------------------------------------------------------
 u32 (* ARM7GBA_swi_tab[32])() = {
-	gba_SoftReset,             // 0x00
-	gba_RegisterRamReset,      // 0x01
-	gba_Halt,                  // 0x02
-	gba_Stop,                  // 0x03
-	gba_IntrWait,              // 0x04
-	gba_VBlankIntrWait,        // 0x05
-	gba_Div,                   // 0x06
-	gba_DivArm,                // 0x07
-	gba_Sqrt,                  // 0x08
-	gba_ArcTan,                // 0x09
-	gba_ArcTan2,               // 0x0A
-	gba_CpuSet,                // 0x0B
-	gba_CpuFastSet,            // 0x0C
-	gba_GetBiosChecksum,       // 0x0D
-	gba_BgAffineSet,           // 0x0E
-	gba_ObjAffineSet,          // 0x0F
-	gba_BitUnPack,             // 0x10
-	gba_LZ77UnCompWram,        // 0x11
-	gba_LZ77UnCompVram,        // 0x12
-	gba_HuffUnComp,            // 0x13
-	gba_RLUnCompWram,          // 0x14
-	gba_RLUnCompVram,          // 0x15
-	gba_Diff8bitUnFilterWram,  // 0x16
-	gba_Diff8bitUnFilterVram,  // 0x17
-	gba_Diff16bitUnFilter,     // 0x18
-	gba_SoundBias,             // 0x19
-	gba_nop,                   // 0x1A SoundDriverInit (unimplemented)
-	gba_nop,                   // 0x1B SoundDriverMode
-	gba_nop,                   // 0x1C SoundDriverMain
-	gba_nop,                   // 0x1D SoundDriverVSync
-	gba_nop,                   // 0x1E SoundChannelClear
-	gba_nop,                   // 0x1F MidiKey2Freq
+	swi<gba_SoftReset>,             // 0x00
+	swi<gba_RegisterRamReset>,      // 0x01
+	swi<gba_Halt>,                  // 0x02
+	swi<gba_Stop>,                  // 0x03
+	swi<gba_IntrWait>,              // 0x04
+	swi<gba_VBlankIntrWait>,        // 0x05
+	swi<gba_Div>,                   // 0x06
+	swi<gba_DivArm>,                // 0x07
+	swi<gba_Sqrt>,                  // 0x08
+	swi<gba_ArcTan>,                // 0x09
+	swi<gba_ArcTan2>,               // 0x0A
+	swi<gba_CpuSet>,                // 0x0B
+	swi<gba_CpuFastSet>,            // 0x0C
+	swi<gba_GetBiosChecksum>,       // 0x0D
+	swi<gba_BgAffineSet>,           // 0x0E
+	swi<gba_ObjAffineSet>,          // 0x0F
+	swi<gba_BitUnPack>,             // 0x10
+	swi<gba_LZ77UnCompWram>,        // 0x11
+	swi<gba_LZ77UnCompVram>,        // 0x12
+	swi<gba_HuffUnComp>,            // 0x13
+	swi<gba_RLUnCompWram>,          // 0x14
+	swi<gba_RLUnCompVram>,          // 0x15
+	swi<gba_Diff8bitUnFilterWram>,  // 0x16
+	swi<gba_Diff8bitUnFilterVram>,  // 0x17
+	swi<gba_Diff16bitUnFilter>,     // 0x18
+	swi<gba_SoundBias>,             // 0x19
+	swi<gba_nop>,                   // 0x1A SoundDriverInit (unimplemented)
+	swi<gba_nop>,                   // 0x1B SoundDriverMode
+	swi<gba_nop>,                   // 0x1C SoundDriverMain
+	swi<gba_nop>,                   // 0x1D SoundDriverVSync
+	swi<gba_nop>,                   // 0x1E SoundChannelClear
+	swi<gba_MidiKey2Freq>,     // 0x1F MidiKey2Freq
 };

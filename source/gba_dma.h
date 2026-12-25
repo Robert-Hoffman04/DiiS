@@ -24,17 +24,10 @@
 
 class EMUFILE;
 
-// The four GBA DMA channels (DMA0SAD..DMA3CNT_H,
-// 0x040000B0-0x040000DF). This is a "fires all at once" HLE, not a
-// cycle-accurate one: an immediate-timing transfer runs to completion the
-// instant its enable bit is written, and a VBlank/HBlank-timing transfer
-// runs to completion the instant that scanline boundary is crossed --
-// real hardware instead steals bus cycles from the CPU for the transfer's
-// actual duration. Good enough to unblock code that starts a DMA and
-// polls (or IRQs on) its completion, which is what this was added for
-// (Minish Cap spin-waiting on a DMA enable bit with no DMA engine to ever
-// clear it) -- NOT sufcient for anything timing-sensitive on the exact
-// cycle a transfer finishes.
+// The four GBA DMA channels (DMA0SAD..DMA3CNT_H, 0x040000B0-0x040000DF).
+// A transfer runs to completion the moment its enable bit is written or its
+// VBlank / HBlank / FIFO / video capture trigger comes; the time it takes on
+// the bus is then held back from the CPU (gbaDmaTakeStall()).
 
 void gbaDmaReset();
 
@@ -78,5 +71,8 @@ void gbaDmaOnFifoTrigger(u32 fifoAddr);
 // actually read).
 void gbaDmaSaveState(EMUFILE* os);
 bool gbaDmaLoadState(EMUFILE* is, int size);
+
+// Cycles the CPU has been held up by transfers since the last call.
+u32 gbaDmaTakeStall();
 
 #endif

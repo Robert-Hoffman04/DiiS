@@ -35,13 +35,14 @@ void gbaKeypadReset()
 void gbaKeypadIoWrite16(u16 val)
 {
 	io16w(IO_KEYCNT, val);
+	gbaKeypadCheckIrq();   // a condition that already holds fires at once
 }
 
 void gbaKeypadIoWrite8(u32 offset, u8 val)
 {
 	u16 cur = io16(IO_KEYCNT);
 	u16 merged = (offset == IO_KEYCNT) ? (u16)((cur & 0xFF00) | val) : (u16)((cur & 0x00FF) | (val << 8));
-	io16w(IO_KEYCNT, merged);
+	gbaKeypadIoWrite16(merged);
 }
 
 // GBATEK: KEYCNT bit14 = IRQ enable, bit15 = condition (0 = logical OR --

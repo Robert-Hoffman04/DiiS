@@ -37,4 +37,6 @@
 // ARM7_swi_tab/ARM9_swi_tab, also declared [32]), not something new here.
 extern u32 (* ARM7GBA_swi_tab[32])();
 
+u32 gbaSwiHigh(u32 num);   // 0x20 and up
+
 #endif

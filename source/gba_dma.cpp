@@ -19,10 +19,11 @@
 
 // GBA DMA. New code written from GBATEK's documented
 // DMAxSAD/DAD/CNT_L/CNT_H layout, not a port of any existing emulator's
-// DMA core. See gba_dma.h for the "fires instantly, not cycle-accurate"
-// scope note.
+// DMA core. A transfer is done at once; the time it takes from the CPU
+// is charged afterwards (gbaDmaTakeStall()).
 
 #include "gba_dma.h"
+#include "gba_io.h"
 #include "gba_irq.h"
 #include "gba_backup.h"
 #include "gba_apu.h"
@@ -52,11 +53,32 @@ struct GbaDmaChan
 };
 
 static GbaDmaChan s_d[4];
+static u32 s_bus;      // the last word any channel moved: what one reads from where no device drives the bus
+static u32 s_stall;    // cycles the CPU stood still since gbaDmaTakeStall()
 
 void gbaDmaReset()
 {
 	for (int i = 0; i < 4; i++)
 		s_d[i] = GbaDmaChan{ 0, 0, false, false, false, 0, 0, 0, false };
+	s_bus = s_stall = 0;
+}
+
+u32 gbaDmaTakeStall() { const u32 n = s_stall; s_stall = 0; return n; }
+
+// Address lines per channel: DMA0 only reaches internal memory, and only DMA3 can write to the cartridge.
+static u32 regAddr(int chan, bool dst)
+{
+	const u32 v = T1ReadLong(MMU.GBA_IOREG, dst ? offDAD(chan) : offSAD(chan));
+	return v & ((dst ? chan < 3 : chan == 0) ? 0x07FFFFFFu : 0x0FFFFFFFu);
+}
+
+// Wait states of one access, beside its own cycle.
+static u32 waits(u32 addr, bool size32)
+{
+	const u32 r = addr >> 24;
+	if (r >= 0x08 && r <= 0x0D) { const u32 s = gbaCartTiming.romS[(r - 8) >> 1]; return size32 ? 2 * s + 1 : s; }
+	if (r == 2) return size32 ? 5 : 2;
+	return size32 && (r == 5 || r == 6) ? 1 : 0;
 }
 
 static u32 countMax(int chan) { return chan == 3 ? 0x10000u : 0x4000u; }
@@ -65,25 +87,16 @@ static void doTransfer(int chan)
 {
 	GbaDmaChan &d = s_d[chan];
 	u16 rawCount = T1ReadWord(MMU.GBA_IOREG, offCNTL(chan));
-	u32 count = rawCount ? rawCount : countMax(chan);
+	u32 count = rawCount & (countMax(chan) - 1);
+	if (!count) count = countMax(chan);
 	int size = d.size32 ? 4 : 2;
 	int srcStep = (d.srcCtrl == 1) ? -size : (d.srcCtrl == 2 ? 0 : size);
+	if (d.liveSrc >= 0x08000000u && d.liveSrc < 0x0E000000u) srcStep = size;   // the cartridge counts up by itself
 	int dstStep = (d.destCtrl == 1) ? -size : (d.destCtrl == 2 ? 0 : size);
 
-	// MMU_read32/write32(ARMCPU_ARM7, ...) route through _MMU_ARM7_read/
-	// write32 -- the plain, non-template DS memory map (MMU.MMU_MEM[...]),
-	// which has no isGBA guard at all (only the template _MMU_read/write
-	// <PROCNUM,AT> used by the interpreter's own fetch/execute has that
-	// guard -- see MMU.h's isGBA comment). Using the DS-only wrappers here
-	// silently sent every DMA transfer's bytes into the DS ARM7 memory
-	// table instead of MMU.GBA_IWRAM/EWRAM/etc -- found live: a game's
-	// boot-time IWRAM init copy (almost universally done via DMA) never
-	// actually reached GBA_IWRAM, so real cartridge code copied there
-	// (e.g. an interrupt handler) read back as all zero. _MMU_ARM7GBA_
-	// read/write* are the same GBA-region accessors the interpreter uses,
-	// called directly (not through the isGBA runtime check) since this
-	// function only ever runs when gameInfo.isGBA is already true.
+	// _MMU_ARM7GBA_*, not MMU_read32 / write32(ARMCPU_ARM7): those are the plain DS memory map.
 	u32 src = d.liveSrc, dst = d.liveDst;
+	s_stall += 2 + count * (2 + waits(src, d.size32) + waits(dst, d.size32));
 
 	// §4.3 step 4 (cartridge save memory): EEPROM (gba_backup.cpp) is a
 	// DMA-framed bit-serial protocol, not real memory -- a whole transfer
@@ -113,7 +126,7 @@ static void doTransfer(int chan)
 			src = d.liveSrc + srcStep * (s32)count;
 			dst += dstStep * (s32)count;
 			d.liveSrc = src;
-			d.liveDst = (d.destCtrl == 3) ? T1ReadLong(MMU.GBA_IOREG, offDAD(chan)) : dst;
+			d.liveDst = (d.destCtrl == 3) ? regAddr(chan, true) : dst;
 			if (d.irq) gbaRequestIrq((u16)(1 << (8 + chan)));
 			return;
 		}
@@ -129,21 +142,33 @@ static void doTransfer(int chan)
 			}
 			src += srcStep * (s32)count;
 			d.liveSrc = src;
-			d.liveDst = (d.destCtrl == 3) ? T1ReadLong(MMU.GBA_IOREG, offDAD(chan)) : dst;
+			d.liveDst = (d.destCtrl == 3) ? regAddr(chan, true) : dst;
 			if (d.irq) gbaRequestIrq((u16)(1 << (8 + chan)));
 			return;
 		}
 	}
 
-	for (u32 i = 0; i < count; i++)
+	if (src < 0x02000000u)       // the BIOS (and a DMA0 aimed at the cartridge) cannot be read
 	{
-		if (d.size32) _MMU_ARM7GBA_write32(dst, _MMU_ARM7GBA_read32(src));
-		else          _MMU_ARM7GBA_write16(dst, _MMU_ARM7GBA_read16(src));
-		src += srcStep;
-		dst += dstStep;
+		for (u32 i = 0; i < count; i++, dst += dstStep)
+			if (d.size32) _MMU_ARM7GBA_write32(dst, s_bus);
+			else          _MMU_ARM7GBA_write16(dst, (u16)s_bus);
+		src += srcStep * (s32)count;
+	}
+	else if (d.size32)
+	{
+		u32 v = s_bus;
+		for (u32 i = 0; i < count; i++, src += srcStep, dst += dstStep) _MMU_ARM7GBA_write32(dst, v = _MMU_ARM7GBA_read32(src));
+		s_bus = v;
+	}
+	else
+	{
+		u16 v = (u16)s_bus;
+		for (u32 i = 0; i < count; i++, src += srcStep, dst += dstStep) _MMU_ARM7GBA_write16(dst, v = _MMU_ARM7GBA_read16(src));
+		s_bus = v * 0x10001u;
 	}
 	d.liveSrc = src;
-	d.liveDst = (d.destCtrl == 3) ? T1ReadLong(MMU.GBA_IOREG, offDAD(chan)) : dst;
+	d.liveDst = (d.destCtrl == 3) ? regAddr(chan, true) : dst;
 
 	if (d.irq) gbaRequestIrq((u16)(1 << (8 + chan))); // IE/IF bit8 = DMA0 .. bit11 = DMA3
 }
@@ -171,13 +196,13 @@ static void handleCntHWrite(int chan, u16 val)
 
 	if (d.enabled && !wasEnabled)
 	{
-		d.liveSrc = T1ReadLong(MMU.GBA_IOREG, offSAD(chan));
-		d.liveDst = T1ReadLong(MMU.GBA_IOREG, offDAD(chan));
+		d.liveSrc = regAddr(chan, false) & (d.size32 ? ~3u : ~1u);
+		d.liveDst = regAddr(chan, true) & (d.size32 ? ~3u : ~1u);
 
 		if (d.timing == 0) // immediate: fires right now, not at a scanline boundary
 		{
 			doTransfer(chan);
-			if (!d.repeat) { d.enabled = false; clearEnableInBuffer(chan); }
+			d.enabled = false; clearEnableInBuffer(chan);   // (the repeat bit means nothing here)
 		}
 		else if (d.timing == 3 && chan == 3)
 		{
@@ -269,7 +294,7 @@ void gbaDmaOnHblank(int vcount)
 	// perf_zones: same PZ_DMA zone the DS side's DmaController::exec() uses
 	// (NDSSystem.cpp) -- previously unscoped here, so it fell into PZ_OTHER.
 	PZ_SCOPE(PZ_DMA);
-	fireArmed(2);
+	if (vcount < 160) fireArmed(2);      // none in the VBlank
 
 	// DMA3 Video Capture (Special timing, channel 3 only -- see gba_dma.h's
 	// gbaDmaOnHblank comment for the GBATEK quote). Fires at the same
@@ -278,15 +303,13 @@ void gbaDmaOnHblank(int vcount)
 	// when VCOUNT=162" -- i.e. the last firing is at VCOUNT=161). Reuses
 	// doTransfer(), which re-reads DMA3CNT_L fresh every call, so the
 	// per-scanline word count GBATEK describes falls out naturally with no
-	// extra state. Repeat-bit handling matches every other trigger site in
-	// this file (fireArmed/gbaDmaOnFifoTrigger): if the game didn't set the
-	// repeat bit, this only fires once (at VCOUNT==2) and then disarms,
-	// same as a one-shot HBlank/VBlank DMA would.
+	// extra state. Without the repeat bit it fires once; with it, the channel
+	// switches itself off after the last line.
 	GbaDmaChan &d = s_d[3];
 	if (d.enabled && d.timing == 3 && vcount >= 2 && vcount <= 161)
 	{
 		doTransfer(3);
-		if (!d.repeat) { d.enabled = false; clearEnableInBuffer(3); }
+		if (!d.repeat || vcount == 161) { d.enabled = false; clearEnableInBuffer(3); }
 	}
 }
 void gbaDmaOnVblank() { PZ_SCOPE(PZ_DMA); fireArmed(1); }
@@ -301,9 +324,12 @@ void gbaDmaOnFifoTrigger(u32 fifoAddr)
 		if (!d.enabled || d.timing != 3 || d.liveDst != fifoAddr) continue;
 
 		int srcStep = (d.srcCtrl == 1) ? -4 : (d.srcCtrl == 2 ? 0 : 4);
+		if (d.liveSrc >= 0x08000000u && d.liveSrc < 0x0E000000u) srcStep = 4;
+		s_stall += 2 + 4 * (2 + waits(d.liveSrc, true));
 		for (int w = 0; w < 4; w++)
 		{
-			u32 word = _MMU_ARM7GBA_read32(d.liveSrc);
+			if (d.liveSrc >= 0x02000000u) s_bus = _MMU_ARM7GBA_read32(d.liveSrc);
+			const u32 word = s_bus;
 			gbaApuFifoPushByte(which, (u8)word);
 			gbaApuFifoPushByte(which, (u8)(word >> 8));
 			gbaApuFifoPushByte(which, (u8)(word >> 16));

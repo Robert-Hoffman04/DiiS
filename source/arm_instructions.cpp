@@ -30,6 +30,7 @@
 
 #include "cp15.h"
 #include "debug.h"
+#include "bios_gba.h"
 #include "MMU.h"
 #include "armcpu.h"
 #include "NDSSystem.h"
@@ -6153,6 +6154,7 @@ TEMPLATE static u32 FASTCALL  OP_SWI(const u32 i)
 
 	if(cpu->swi_tab && !bypassBuiltinSWI)
 	{
+		if (PROCNUM == ARMCPU_ARM7 && MMU.isGBA && swinum >= 0x20) return gbaSwiHigh(swinum) + 3;
 		swinum &= 0x1F;
 		//printf("%d ARM SWI %d \n",PROCNUM,swinum);
 		return cpu->swi_tab[swinum]() + 3;
