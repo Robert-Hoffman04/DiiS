@@ -25,9 +25,9 @@ void FPSOverlay_Draw();
 BorderOver FPSOverlay_Rect();
 void FPSOverlay_DrawPlate();
 
-// Autotest builds (-DDIIS_AUTO_PLAYLIST): a text left of the DS screens. Label() between two
-// playlist entries (NULL or "": none), LabelDraw() right after Draw().
-void FPSOverlay_Label(const char *text);
+// Autotest builds (-DDIIS_AUTO_PLAYLIST): a text left of the DS screens, or (wide) above the picture.
+// Label() between two playlist entries (NULL or "": none), LabelDraw() right after Draw().
+void FPSOverlay_Label(const char *text, bool wide);
 void FPSOverlay_LabelDraw(bool plate);
 BorderOver FPSOverlay_LabelRect();   // with the plate; w = 0: no label
 

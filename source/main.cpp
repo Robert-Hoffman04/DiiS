@@ -178,7 +178,8 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	snprintf(dir, sizeof(dir), "%s%s/", DIIS_AUTO_OUTDIR, e.tag);
 	autoMkdir(dir);
 	sdLogSetDir(dir);
-	FPSOverlay_Label(e.label);
+	const size_t romLen = strlen(e.rom);
+	FPSOverlay_Label(e.label, e.layout >= 2 || (romLen > 4 && !strcasecmp(e.rom + romLen - 4, ".gba")));   // (0 and 1, the stacked layouts, have room at the left)
 #ifdef DIIS_PERFRUN
 	int mode, arg;
 	if (!prParseMode(e.pass, &mode, &arg)) autoLogStatus("ERROR %s: unknown pass %s", e.tag, e.pass);

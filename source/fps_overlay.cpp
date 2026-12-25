@@ -222,24 +222,31 @@ void FPSOverlay_DrawPlate() {
 //---------------------------------------------------------------------------
 // Autotest: what this entry is and what to look for, for the person at the TV.
 // Word-wrapped in libogc's 8x16 console font into one texture left of the DS
-// screens (x 12..188), below the FPS counter.
+// screens (x 12..188), below the FPS counter; wide: two rows above the picture,
+// right of the counter, for the layouts that leave no room at the left.
 //---------------------------------------------------------------------------
 extern "C" const u8 console_font_8x16[];
-#define LABEL_W    256
-#define LABEL_H    256
-#define LABEL_COLS 22
+#define LABEL_TEXELS (256 * 256)
+static bool s_labelWide;
+#define LABEL_W    (s_labelWide ? 512 : 256)
+#define LABEL_H    (s_labelWide ? 32 : 256)
+#define LABEL_COLS (s_labelWide ? 52 : 22)
 #define LABEL_ROWS (LABEL_H / 16)
+#define LABEL_X    (s_labelWide ? 208 : 12)
+#define LABEL_Y    (s_labelWide ? 16 : 64)     // (a TV hides ~14 lines at the top)
+#define LABEL_PAD  (s_labelWide ? 0 : 4)       // (the picture begins right below the second row)
 static u16 *s_labelTex;                 // RGB5A3, allocated for the first label
 static volatile int s_labelRows;        // 0: none
 static volatile bool s_labelNew;
 static volatile u32 s_labelStamp;
 
-void FPSOverlay_Label(const char *text) {
+void FPSOverlay_Label(const char *text, bool wide) {
 	s_labelRows = 0;
+	s_labelWide = wide;
 	if (!text || !text[0]) return;
-	if (!s_labelTex) s_labelTex = (u16 *)memalign(32, LABEL_W * LABEL_H * 2);
+	if (!s_labelTex) s_labelTex = (u16 *)memalign(32, LABEL_TEXELS * 2);
 	if (!s_labelTex) return;
-	memset(s_labelTex, 0, LABEL_W * LABEL_H * 2);
+	memset(s_labelTex, 0, LABEL_TEXELS * 2);
 	int row = 0, col = 0;
 	for (const char *w = text; *w && row < LABEL_ROWS; ) {
 		int n = 0;
@@ -256,7 +263,7 @@ void FPSOverlay_Label(const char *text) {
 		while (*w == ' ') w++;
 		col++;
 	}
-	DCFlushRange(s_labelTex, LABEL_W * LABEL_H * 2);
+	DCFlushRange(s_labelTex, LABEL_TEXELS * 2);
 	s_labelNew = true;
 	s_labelStamp = s_labelStamp + 1;
 	s_labelRows = row + 1;
@@ -265,7 +272,7 @@ void FPSOverlay_Label(const char *text) {
 // Under vidmutex, right after FPSOverlay_Draw() (same state).
 BorderOver FPSOverlay_LabelRect() {
 	const int rows = s_labelRows;
-	const BorderOver o = { { 6, 60, rows ? LABEL_COLS * 8 + 10 : 0, rows * 16 + 8 }, s_labelStamp };
+	const BorderOver o = { { LABEL_X - 6, LABEL_Y - LABEL_PAD, rows ? LABEL_COLS * 8 + 10 : 0, rows * 16 + 2 * LABEL_PAD }, s_labelStamp };
 	return o;
 }
 
@@ -278,7 +285,7 @@ void FPSOverlay_LabelDraw(bool plate) {
 	GX_InitTexObj(&t, s_labelTex, LABEL_W, LABEL_H, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObjFilterMode(&t, GX_NEAR, GX_NEAR);
 	GX_LoadTexObj(&t, GX_TEXMAP0);
-	const float w = LABEL_COLS * 8, h = rows * 16, x = 12, y = 64;
+	const float w = LABEL_COLS * 8, h = rows * 16, x = LABEL_X, y = LABEL_Y;
 	const float s1 = w / LABEL_W, t1 = h / LABEL_H;
 	GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 		GX_Position2f32(x,     y);     GX_TexCoord2f32(0,  0);
