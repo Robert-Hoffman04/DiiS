@@ -249,6 +249,7 @@ static bool s_frameObjWin = false;
 // (bits 8-15, read by nothing), and returns before touching any pixel or mosaicColors.obj when
 // both are 0, so an OAM Mosaic bit only needs the CPU on a frame where this is non-zero.
 static u8 s_frameMosaicBg = 0;
+static s16 s_mosSize = -1;   // the BG sizes (that low byte) the frame's mosaicked text BGs are drawn with, -1 none yet (gxDsBMosaicOn)
 // Task 2d-bails-1: BGxCNT of each BG as first seen enabled this frame (bit n of s_frameBgCntKnown),
 // minus the priority (band-tracked) and mosaic (own check) bits: the planes are baked from the
 // frame-final value, so a mid-frame change of anything else (char / screen base, size, colour
@@ -258,6 +259,8 @@ static u8 s_frameBgCntKnown = 0;
 // Task 13: screen offset / (Engine A) DISPCNT base blocks as seen on line 0 of this frame.
 static u16 s_frameOffset = 0;
 static bool s_frameOffsetKnown = false;
+static u8 s_lineBot[kDsBScreenH];      // per line: drawn on the bottom screen (NDS_Screen::offset != 0)
+static bool s_frameSplit = false;      // POWCNT1's swap bit changed in the visible frame (the copy is read back, each line to its screen)
 #if GXDS_CORE == 0
 static u8 s_frameBaseBlocks = 0;
 static bool s_frameBaseBlocksKnown = false;
@@ -1176,6 +1179,9 @@ static void gxDsBSnapshotBandRegs(GPU *gpu, GxDsBBandRegs *r, int line, bool *af
 			r->vofs[i] = (u16)gpu->getVOFS(i);
 		}
 	}
+	if (T1ReadWord((u8 *)&gpu->dispx_st->dispx_MISC.MOSAIC, 0) & 0xFF)
+		for (int i = r->bg3d ? 1 : 0; i < 4; ++i)
+			if (((r->bgEnable >> i) & 1) && r->bgType[i] == (u8)BGType_Text && gpu->dispx_st->dispx_BGxCNT[i].bits.Mosaic_Enable) r->mos |= (u8)(1 << i);
 	// Task 9: window / colour-effect state (see GxDsBBandRegs).
 	r->bldcnt = (u16)(gpu->BLDCNT & 0x3FFF);
 	r->eva = gpu->BLDALPHA_EVA;
@@ -1238,16 +1244,23 @@ static void gxDsBSnapshotBandRegs(GPU *gpu, GxDsBBandRegs *r, int line, bool *af
 // (gxDsACaptureDiscarded), else the flushed CPU lines capture as before. Not exact (the
 // composite is GxFast's, and the bank is written at line 191 instead of line by line, so a
 // CPU read of the LCDC bank mid-frame sees the old image), so GxAccurate still bails.
-// Other sources (3D only, VRAM, FIFO, A+B blends) still bail: PH uses only this one.
+// 3D only (LEGO Indiana Jones, a third of whose frames capture), VRAM and the A+B blends are the same:
+// the unit runs for the discarded lines at frame end, with the composite where Source A is the screen
+// (gxDsACapScreen), the 3D raster (the GX pass's readback, gfx3d_ensureRendered) or VRAM otherwise.
+// The display FIFO as Source B still bails: a DMA feeds it line by line.
 static inline bool gxDsACaptureOnGx(GPU *gpu)
 {
 #ifdef DSA_GXGEOM_MUTATE_CAPBAIL
 	(void)gpu;
 	return false;   // mutation: the old bail on every armed capture
 #else
-	return gxRenderModeIsFast() && gpu->dispCapCnt.capSrc == 0 && gpu->dispCapCnt.srcA == 0;
+	if (!gxRenderModeIsFast()) return false;
+	if (gxOldDraws() & kGxOldCapture) return gpu->dispCapCnt.capSrc == 0 && gpu->dispCapCnt.srcA == 0;
+	return gpu->dispCapCnt.capSrc == 0 || gpu->dispCapCnt.srcB == 0;
 #endif
 }
+// The armed capture reads the composited screen.
+static inline bool gxDsACapScreen(GPU *gpu) { return gpu->dispCapCnt.capSrc != 1 && gpu->dispCapCnt.srcA == 0; }
 static bool s_capReady;    // this frame's copy (pre-MASTER_BRIGHT) is readable for the capture
 static bool s_capTiled;    // ... still in s_copyBackBuf's RGB5A3 blocks (else s_copyBackLinear)
 static int s_capCopySlot = -1;   // task ph-capgpu: GxDsCapSlot this frame's composite was copied into (-1: eager capture)
@@ -1258,6 +1271,15 @@ static int gxDsCapCopySlot();
 // once per frame) precisely because a game can turn any of these on
 // mid-frame -- a frame-end-only check would silently render the first half
 // of such a frame wrong.
+// Text BGs through the mosaic on GX (gxDsBMosaicOn): GxFast.
+static inline bool gxDsBMosaicOnGx()
+{
+#ifdef DSB_MUTATE_MOSAICBAIL
+	return false;   // mutation: the old bail
+#endif
+	return gxRenderModeIsFast() && !(gxOldDraws() & kGxOldMosaic);
+}
+
 static bool gxDsBScanlineOutOfScope(GPU *gpu)
 {
 	const _DISPCNT &d = gpu->dispx_st->dispx_DISPCNT.bits;
@@ -1288,8 +1310,15 @@ static bool gxDsBScanlineOutOfScope(GPU *gpu)
 	// Task 13: which physical screen this engine's scanlines land on (POWCNT1 DISPSWAP
 	// flips MainScreen.offset / SubScreen.offset). The frame is composited in one pass
 	// and written at the frame-final offset, so a swap DURING the visible frame (half the
-	// lines on each screen in the CPU reference) cannot be reproduced.
-	if (s_frameOffsetKnown && GXDS_SCREEN.offset != s_frameOffset) { DSB_WHY("screenswap"); return true; }
+	// lines on each screen in the CPU reference) has the copy read back and its lines written where
+	// they belong: Spirit Tracks slides its map from one screen to the other so.
+	if (s_frameOffsetKnown && GXDS_SCREEN.offset != s_frameOffset) {
+#if !defined(DSB_MUTATE_SWAPBAIL) && !defined(DSB_ABCMP)
+		if (gxOldDraws() & kGxOldSwap)
+#endif
+			{ DSB_WHY("screenswap"); return true; }
+		s_frameSplit = true;
+	}
 	s_frameOffset = GXDS_SCREEN.offset;
 	s_frameOffsetKnown = true;
 #if GXDS_CORE == 0
@@ -1345,7 +1374,11 @@ static bool gxDsBScanlineOutOfScope(GPU *gpu)
 		               (bg == 2) ? d.BG2_Enable : d.BG3_Enable;
 		if (!enabled) continue;
 		const _BGxCNT &cnt = gpu->dispx_st->dispx_BGxCNT[bg].bits;
-		if (cnt.Mosaic_Enable) { DSB_WHY("mosaic"); return true; }
+		if (cnt.Mosaic_Enable && !(GXDS_CORE == 0 && bg == 0 && d.BG0_3D)) {   // (GPU.cpp doesn't mosaic the 3D layer)
+			const s16 size = (s16)(T1ReadWord((u8 *)&gpu->dispx_st->dispx_MISC.MOSAIC, 0) & 0xFF);
+			if (size && (!gxDsBMosaicOnGx() || gpu->BGTypes[bg] != BGType_Text || (s_mosSize >= 0 && s_mosSize != size))) { DSB_WHY("mosaic"); return true; }
+			if (size) s_mosSize = size;
+		}
 #ifndef DSB_MUTATE_BGCNTCHANGE   // mutation: the pre-task silent frame-final bake (lz_c25/c26 must then differ)
 		if (!(GXDS_CORE == 0 && bg == 0 && d.BG0_3D)) {   // BG0 as the 3D layer bakes no plane
 			const u16 v = (u16)(T1ReadWord((u8 *)&gpu->dispx_st->dispx_BGxCNT[bg].val, 0) & 0xFFBC);
@@ -1414,13 +1447,16 @@ static void gxDsBScanlineTrace(int line)
 		return;
 	}
 
+	s_lineBot[line] = GXDS_SCREEN.offset != 0;
 	if (line == 0) {
+		s_frameSplit = false;
 		s_frameSawLine0 = true;
 		s_frameOutOfScope = false;
 		s_affPred[0].valid = s_affPred[1].valid = false;
 		s_frameExtBgPalKnown = false;
 		s_frameObjWin = false;
 		s_frameMosaicBg = 0;
+		s_mosSize = -1;
 		s_frameOffsetKnown = false;
 		s_frameBgCntKnown = 0;
 		s_frameDispOff = gpu->dispMode == 0;
@@ -1788,6 +1824,15 @@ static void gxDsLzOamUnpick()
 // Renders every pending line on the CPU, in order (exactly the GPU_RenderLine call the eager path
 // would have made at that line's hblank, with the state constant since then: see the header
 // comment on s_lzOn). `why`: 0 register write, 1 data write, 2 frame-end bail, 3 out-of-scope line.
+// A pending line, on the screen it was drawn on when it was deferred (a POWCNT1 write is no barrier).
+static void gxDsLzRenderLine(int l)
+{
+	const auto off = GXDS_SCREEN.offset;
+	GXDS_SCREEN.offset = s_lineBot[l] ? kDsBScreenH : 0;
+	GPU_RenderLine(&GXDS_SCREEN, (u16)l, false);
+	GXDS_SCREEN.offset = off;
+}
+
 static void gxDsLzFlush(int why)
 {
 	if (s_lzFlushing)
@@ -1818,7 +1863,7 @@ static void gxDsLzFlush(int why)
 		if (s_lzEntN == 0) {
 			while (s_lzRendered < s_lzSeen) {
 				gxDsLzOamStep(ek, s_lzRendered);
-				GPU_RenderLine(&GXDS_SCREEN, (u16)s_lzRendered, false);
+				gxDsLzRenderLine(s_lzRendered);
 				++s_lzRendered;
 			}
 		} else {
@@ -1849,7 +1894,7 @@ static void gxDsLzFlush(int why)
 					applied = si;
 				}
 				gxDsLzOamStep(ek, s_lzRendered);
-				GPU_RenderLine(&GXDS_SCREEN, (u16)s_lzRendered, false);
+				gxDsLzRenderLine(s_lzRendered);
 				++s_lzRendered;
 			}
 #ifndef DSB_MUTATE_LZSEG
@@ -2128,7 +2173,8 @@ bool GXDS_API(Scanline)(int line)
 		GPU *gpu = GXDS_SCREEN.gpu;
 		// Lines whose CPU pass has state that outlives it and cannot be replayed cheaply stay eager.
 		const u16 mosaic = T1ReadWord((u8 *)&gpu->dispx_st->dispx_MISC.MOSAIC, 0);
-		if (mosaic != 0)
+		// (the BG mosaic's own state restarts at line 0, and a flush renders its lines in order)
+		if (mosaic != 0 && !gxDsBMosaicOnGx())
 			defer = false;
 	}
 	if (defer) {
@@ -3345,6 +3391,7 @@ static int s_owRow0 = 0, s_owRow1 = 0;  // 8-line tile rows the mask has set tex
 // the GPU by gxDsBBuildBlendUnderMask and applied by the same split as the OBJ window's.
 static GXMaskTarget s_buMask;
 static bool s_buMaskInit = false;
+static bool s_dsbMaskOn = false;   // gxDsBObjWinMaskOn .. Off
 static int s_dsbTexGens = 1;   // texgens the current draw wiring needs besides an OBJ-window mask (gxDsBTevAlphaExact: 3)
 enum { kOwTileRowBytes = (kDsBScreenW / 8) * 32 };   // I4: 8x8-texel tiles of 32 bytes
 
@@ -3429,9 +3476,11 @@ static void gxDsBObjWinMaskOn(int mm, int stage, GXMaskTarget *mt = &s_owMask)
 	if (mm == 1) gxMaskApply(mt, (u8)stage, GX_TEXMAP4, GX_TEXCOORD1);
 	else gxMaskApplyInverse(mt, (u8)stage, GX_TEXMAP4, GX_TEXCOORD1);
 	GX_SetNumTevStages((u8)(stage + 1));
+	s_dsbMaskOn = true;
 }
 static void gxDsBObjWinMaskOff(int stage)
 {
+	s_dsbMaskOn = false;
 	GX_SetNumTevStages((u8)stage);
 	GX_SetNumTexGens((u8)s_dsbTexGens);
 }
@@ -4320,10 +4369,11 @@ struct GxDsBBandPlan {
 	                       // of gxDsBDrawBgLayer)
 	u8 blendLive[4];       // per cfg, slot-indexed (BG b -> bit b, OBJ tier p -> bit 4+p): items that really alpha-blend
 	u8 blend3d[4];         // per cfg, as blendLive: ... over a layer set that includes the 3D layer as a 2nd target
-	                       // (the CPU's 6-bit 3D blend: the SRCALPHA draw, not gxDsBTevAlphaExact)
+	                       // (exact all the same: GPU.cpp blends a BG or sprite over it on the 5-bit line; only -DDSB_MUTATE_BLEND3D reads this)
 	u8 sinkBg[4];          // per cfg, bit b: BG b is drawn right after the backdrop instead of in its slot (EVA 0 / EVB 16 over a mixed set)
 	u8 maskBg[4];          // per cfg, bit b: BG b blends over a mixed 2D set -> blended where the mask says the pixel
 	                       // beneath is a 2nd target, plain elsewhere (gxDsBBuildBlendUnderMask)
+	u8 maskObj[4];         // per cfg, bit p: the same for the blended sprites of tier p
 	u8 tierHas, tierSemi;  // bit p: a sprite / a semi-transparent sprite of priority p touches this band
 	u8 tierOrd, tierBmpA;  // item 44: bit p: ... a non-bitmap sprite / a bitmap sprite with alpha 1..14
 	bool backdropFade;
@@ -4488,10 +4538,38 @@ static inline bool gxDsBObjBlends(const GxDsBObjDraw &d, const GxDsBBandPlan &p)
 	return d.semi || (p.mode == 1 && (p.t1 & 0x10));
 }
 
+// The exact blend draws a sprite as an opaque texel computed from the copy of the stack beneath
+// (gxDsBTevAlphaExact), taken before any sprite of its tier, or before the lower tiers that no BG
+// separates from it (gxDsBObjCopyTier): earlier sprites are not in it, and the texel overwrites them, as
+// GPU.cpp's sprite-vs-sprite winner does. Whether `a` over the earlier sprite `o` is such a case.
+static inline bool gxDsBAlphaExact(const GxDsBBandPlan &p, int c, int slot, int eva);
+static inline bool gxDsBAlphaNeedsAB(const GxDsBBandPlan &p);
+static bool gxDsBObjBgBetween(const GxDsBBandRegs &r, int prioLo, int prioHi)   // a BG drawn after tier prioHi's sprites, before tier prioLo's
+{
+	for (int bg = 0; bg < 4; ++bg)
+		if (((r.bgEnable >> bg) & 1) && r.bgPrio[bg] >= prioLo && r.bgPrio[bg] < prioHi) return true;
+	return false;
+}
+static bool gxDsBObjBeneathExact(const GxDsBBandRegs &r, const GxDsBBandPlan &p, const GxDsBObjDraw &a, const GxDsBObjDraw &o)
+{
+#ifdef DSB_MUTATE_OBJOVERLAPBAIL   // mutation: the old bail on every such pair
+	return false;
+#endif
+	if (!a.bmp && gxDsBAlphaNeedsAB(p)) return false;
+	if (o.priority != a.priority && gxDsBObjBgBetween(r, a.priority, o.priority)) return false;
+	const int eva = a.bmp ? a.palIndex + 1 : p.eva;
+	if (eva >= 16) return true;   // (the plain draw)
+	for (int c = 0; c < 4; ++c)
+		if (((p.cfgUsed >> c) & 1) && ((p.blendLive[c] >> (4 + a.priority)) & 1) && !gxDsBAlphaExact(p, c, 4 + a.priority, eva)) return false;
+	return true;
+}
+
 // Builds and validates one band's plan. Returns false (with DSB_WHY set) when
 // the band needs something GX can't do exactly -> the whole frame bails.
 static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan &p)
 {
+	// a mosaic block shows its first line: one split between two bands would need the other's state
+	if (r.mos && y0 % ((s_mosSize >> 4) + 1)) { DSB_WHY("mosaic"); return false; }
 	p.mode = (u8)((r.bldcnt >> 6) & 3);
 	p.t1 = (u8)(r.bldcnt & 0x3F);
 	p.t2 = (u8)((r.bldcnt >> 8) & 0x3F);
@@ -4504,6 +4582,7 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 	p.blend3d[0] = p.blend3d[1] = p.blend3d[2] = p.blend3d[3] = 0;
 	p.sinkBg[0] = p.sinkBg[1] = p.sinkBg[2] = p.sinkBg[3] = 0;
 	p.maskBg[0] = p.maskBg[1] = p.maskBg[2] = p.maskBg[3] = 0;
+	p.maskObj[0] = p.maskObj[1] = p.maskObj[2] = p.maskObj[3] = 0;
 	p.tierHas = p.tierSemi = p.tierOrd = p.tierBmpA = 0;
 	for (int i = 0; i < s_objDrawCount; ++i) {
 		const GxDsBObjDraw &d = s_objDraws[i];
@@ -4628,9 +4707,8 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 				if (want && (under & p.t2)) {
 #if GXDS_CORE == 0
 					// P0-4: a 2D layer alpha-blended over the 3D
-					// layer as 2nd target comes out 1 LSB off the CPU (EFB /255 lerp vs the CPU's
-					// 6-bit-3D-colour blend; SM64DS letter text, row 162). GxAccurate bails it,
-					// GxFast keeps the characterized +-1 LSB.
+					// layer as 2nd target was 1 LSB off the CPU with the EFB /255 lerp (SM64DS letter
+					// text, row 162). GxFast now blends it with the exact TEV; GxAccurate still bails.
 					if (r.bg3d && (under & p.t2 & 1) && !gxRenderModeIsFast()) { DSB_WHY("3dblend"); return false; }
 #endif
 					// EVA 0 / EVB 16 makes the blend `dst` exactly (GPU.cpp: min(31, (c0*0 + c1*16) >> 4)),
@@ -4682,7 +4760,23 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 				want = wantEv || ((p.tierBmpA >> prio) & 1);
 				const u8 u = (u8)(under & ~0x10); // a sprite never blends with another sprite
 				if (want && (u & p.t2)) {
-					if (u & ~p.t2) { DSB_WHY("blendunder"); return false; }
+#ifdef DSB_MUTATE_OBJUNDERBAIL   // mutation: the old bail
+					const bool canMask = false;
+#else
+					// a mixed set: per pixel, as maskBg above (sprites themselves never count: GPU.cpp's
+					// sprite-vs-sprite winner is the only sprite its pixel sees)
+					const bool canMask = gxRenderModeIsFast() && !(r.bg3d && (u & 1)) && !p.objWin;
+#endif
+					if (u & ~p.t2) {
+						if (!canMask) {
+							DSB_WHY("blendunder");
+#ifdef DSB_STATS
+							snprintf(s_dsbNote, sizeof(s_dsbNote), "bu obj under=%02x t1=%02x t2=%02x en=%02x prio=%d%d%d%d,%d 3d=%d ev=%d,%d", under, p.t1, p.t2, r.bgEnable, r.bgPrio[0], r.bgPrio[1], r.bgPrio[2], r.bgPrio[3], prio, r.bg3d, p.eva, p.evb);
+#endif
+							return false;
+						}
+						p.maskObj[c] |= (u8)(1 << prio);
+					}
 #if GXDS_CORE == 0
 					if (r.bg3d && (u & p.t2 & 1) && !gxRenderModeIsFast()) { DSB_WHY("3dblend"); return false; } // P0-4, as above
 #endif
@@ -4713,7 +4807,8 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 		return false;
 	}
 	if (needOverlapCheck) {
-		// A blended sprite must sit directly on the BG/backdrop line buffer. Painter
+		// A blended sprite must sit directly on the BG/backdrop line buffer. The exact blend reads that
+		// from a copy taken before the sprites (gxDsBObjBeneathExact); in the other forms painter
 		// order would blend it with any sprite drawn earlier under it (the CPU
 		// resolves sprite-vs-sprite first and blends only the winner), so any box
 		// overlap with another sprite bails.
@@ -4733,6 +4828,7 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 				// in GxAccurate it put these frames on the then +-1 LSB alpha path (SM64DS
 				// cutscene: == Software before, 5150 px 1 step after), which stays a bail there.
 				if (gxRenderModeIsFast() && (o.priority < a.priority || (o.priority == a.priority && o.oamIndex < a.oamIndex))) continue;
+				if (gxDsBObjBeneathExact(r, p, a, o)) continue;
 				if (gxDsBBoxOverlap(a, o) && (!gxRenderModeIsFast() || gxDsBObjOpaqueOverlap(a, o, y0, y1))) {
 					DSB_WHY("blendobjoverlap");
 #ifdef DSB_STATS
@@ -4858,7 +4954,10 @@ static void *s_blTex = nullptr;   // the copied stack beneath: 256 x (rows) RGB5
 static GXTexObj s_blTexObj;
 static inline bool gxDsBAlphaExact(const GxDsBBandPlan &p, int c, int slot, int eva)
 {
+#ifdef DSB_MUTATE_BLEND3D   // mutation: the old constant-alpha EFB blend over the 3D layer
 	return eva < 16 && !((p.blend3d[c] >> slot) & 1);
+#endif
+	return eva < 16;
 }
 // Copies the band's rows of the EFB's main corner into s_blTex (every layer drawn so far) and points
 // TEXMTX8 at it for a screen-position texgen. Rows are copied in whole 4-line tiles.
@@ -4928,6 +5027,60 @@ static void gxDsBTevAlphaExactEnd()
 	s_dsbTexGens = 1;
 }
 
+// The BG mosaic (GxFast, text BGs): pixel (x, y) shows the layer's texel for (x - x % h, y - y % v). An
+// indirect texture sampled at the screen position holds (x % h, y % v), and its indirect stage takes them off
+// stage 0's texture coordinate, whatever the draw's own TEV wiring is. IA4: a nibble v reads as 17 v, times
+// 60/1024 = v within 1/16 texel.
+static void *s_mosTex = nullptr;
+static GXTexObj s_mosTexObj;
+static int s_mosTexSize = -1;
+static bool gxDsBMosaicOn()
+{
+	const u32 bytes = GX_GetTexBufferSize(kDsBScreenW, kDsBScreenH, GX_TF_IA4, GX_FALSE, 0);
+	if (!s_mosTex) {
+		s_mosTex = memalign(32, bytes);
+		s_mosTexSize = -1;
+		if (!s_mosTex) return false;
+		GX_InitTexObj(&s_mosTexObj, s_mosTex, kDsBScreenW, kDsBScreenH, GX_TF_IA4, GX_CLAMP, GX_CLAMP, GX_FALSE);
+		GX_InitTexObjFilterMode(&s_mosTexObj, GX_NEAR, GX_NEAR);
+	}
+	if (s_mosTexSize != s_mosSize) {
+		gxFenceWait(s_fenceTok);   // an earlier frame's draws may still read it
+		const int h = (s_mosSize & 15) + 1, v = (s_mosSize >> 4) + 1;
+		u8 *d = (u8 *)s_mosTex;   // 8 x 4 tiles, alpha in the high nibble
+		for (int by = 0; by < kDsBScreenH; by += 4)
+			for (int bx = 0; bx < kDsBScreenW; bx += 8)
+				for (int y = by; y < by + 4; ++y)
+					for (int x = bx; x < bx + 8; ++x) *d++ = (u8)(((x % h) << 4) | (y % v));
+		DCFlushRange(s_mosTex, bytes);
+		GX_InvalidateTexAll();
+		s_mosTexSize = s_mosSize;
+	}
+	return true;
+}
+static void gxDsBMosaicWire()
+{
+	static const Mtx kScreenToUv = { { 1.0f / kDsBScreenW, 0, 0, 0 }, { 0, 1.0f / kDsBScreenH, 0, 0 }, { 0, 0, 1, 0 } };
+	GX_LoadTexMtxImm(const_cast<f32 (*)[4]>(kScreenToUv), GX_TEXMTX7, GX_MTX2x4);
+	if (s_dsbTexGens < 2 && !s_dsbMaskOn) GX_SetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);   // (unused, but every generator up to 3 runs)
+	if (s_dsbTexGens < 3) GX_SetTexCoordGen(GX_TEXCOORD2, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
+	GX_SetTexCoordGen(GX_TEXCOORD3, GX_TG_MTX2x4, GX_TG_POS, GX_TEXMTX7);
+	GX_SetNumTexGens(4);
+	GX_LoadTexObj(&s_mosTexObj, GX_TEXMAP6);
+	GX_SetNumIndStages(1);
+	GX_SetIndTexOrder(GX_INDTEXSTAGE0, GX_TEXCOORD3, GX_TEXMAP6);
+	GX_SetIndTexCoordScale(GX_INDTEXSTAGE0, GX_ITS_1, GX_ITS_1);
+	f32 m[2][3] = { { -60.0f / 1024.0f, 0.0f, 0.0f }, { 0.0f, -60.0f / 1024.0f, 0.0f } };   // (s from the alpha, t from the intensity)
+	GX_SetIndTexMatrix(GX_ITM_0, m, 0);
+	GX_SetTevIndirect(GX_TEVSTAGE0, GX_INDTEXSTAGE0, GX_ITF_8, GX_ITB_NONE, GX_ITM_0, GX_ITW_OFF, GX_ITW_OFF, GX_FALSE, GX_FALSE, GX_ITBA_OFF);
+}
+static void gxDsBMosaicOff()
+{
+	GX_SetTevDirect(GX_TEVSTAGE0);
+	GX_SetNumIndStages(0);
+	GX_SetNumTexGens((u8)(s_dsbMaskOn ? std::max(2, s_dsbTexGens) : s_dsbTexGens));
+}
+
 static void gxDsBDrawBgQuad(const GxDsBBgPlaneCache &pcc, const GxDsBBandRegs &r, int bg, int y0, int y1)
 {
 	GxDsBBgPlaneCache &pc = const_cast<GxDsBBgPlaneCache &>(pcc);
@@ -4936,7 +5089,10 @@ static void gxDsBDrawBgQuad(const GxDsBBgPlaneCache &pcc, const GxDsBBandRegs &r
 	f32 s1 = s0 + (f32)kDsBScreenW / pc.wpx;
 	f32 t0 = (f32)(r.vofs[bg] + y0) / pc.hpx;
 	f32 t1 = (f32)(r.vofs[bg] + y1) / pc.hpx;
+	const bool mos = ((r.mos >> bg) & 1) && gxDsBMosaicOn();
+	if (mos) gxDsBMosaicWire();
 	gxDsBDrawQuad(&pc.texObj, 0, (f32)y0, (f32)kDsBScreenW, (f32)y1, s0, t0, s1, t1);
+	if (mos) gxDsBMosaicOff();
 }
 
 // Affine BG band draw. Band [y0,y1) starts at reference point (X0,Y0) -- the
@@ -5043,7 +5199,7 @@ static void gxDsBBuildUnder3DMask(int b, const GxDsBBandRegs &r, const GxDsBBand
 static void gxDsA3dDrawBandTwoPass(const GxDsA3dTex &tB, int hofs, int y0, int y1);
 #endif
 
-static void gxDsBBuildBlendUnderMask(int b, int bg, const GxDsBBandRegs &r, const GxDsBBandPlan &p, int y0, int y1);
+static void gxDsBBuildBlendUnderMask(int b, int bg, int myPrio, const GxDsBBandRegs &r, const GxDsBBandPlan &p, int y0, int y1);
 
 // Item 44: the draws one run needs. A cfg-0 run of a band with the OBJ window split is drawn
 // twice, as cfg 0 outside the mask (mv 2) and as cfg 3 inside it (mv 1); otherwise once, as
@@ -5060,7 +5216,7 @@ static inline int gxDsBObjWinSplit(const GxDsBBandPlan &p, const GxDsBRun &ru, u
 static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBBandPlan &p, int y0, int y1, bool sunk = false)
 {
 	if (!sunk && (((p.maskBg[0] | p.maskBg[1] | p.maskBg[2] | p.maskBg[3]) >> bg) & 1)) {
-		gxDsBBuildBlendUnderMask(b, bg, r, p, y0, y1);
+		gxDsBBuildBlendUnderMask(b, bg, r.bgPrio[bg], r, p, y0, y1);
 		GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
 	}
 	bool copied = false;   // s_blTex holds this band's stack beneath this layer
@@ -5205,13 +5361,38 @@ static void gxDsBDrawBackdropWinFade(int b, const GxDsBBandPlan &p)
 	}
 }
 
-static void gxDsBDrawObjLayer(int prio, const GxDsBBandPlan &p, int y0, int y1)
+static bool s_blObjCopied;   // gxDsBDrawObjLayer's copy is still good: no BG drawn since (the band loop clears it)
+
+// Does a blended sprite follow at tier `prio`, or at a nearer one with no BG between?
+static bool gxDsBObjCopyTier(int prio, const GxDsBBandRegs &r, const GxDsBBandPlan &p, int y0, int y1)
+{
+	for (int q = prio; q >= 0; --q) {
+		if (q != prio && gxDsBObjBgBetween(r, q, prio)) return false;
+		bool live = false;
+		for (int c = 0; c < 4; ++c) live |= ((p.cfgUsed >> c) & 1) && ((p.blendLive[c] >> (4 + q)) & 1);
+		if (!live) continue;
+		for (int i = 0; i < s_objDrawCount; ++i) {
+			const GxDsBObjDraw &d = s_objDraws[i];
+			if (d.priority == q && d.y < y1 && d.y + d.boxH > y0 && gxDsBObjBlends(d, p) && (d.bmp || !gxDsBAlphaNeedsAB(p))) return true;
+		}
+	}
+	return false;
+}
+
+static void gxDsBDrawObjLayer(int b, int prio, const GxDsBBandRegs &r, const GxDsBBandPlan &p, int y0, int y1)
 {
 	// GPU.cpp resolves per-pixel sprite ownership by walking OAM from index
 	// 127 down to 0 with a `prio <= prioTab[x]` test, so within one priority
 	// tier the LOWER OAM index wins. Painter's algorithm reproduces that by
 	// drawing high index first and letting low index overwrite.
-	bool copied = false;   // s_blTex holds this band's stack beneath this tier (gxDsBTevAlphaExact)
+	// s_blTex holds this band's stack beneath this tier's sprites, and beneath the earlier ones' where no
+	// BG lies between (gxDsBTevAlphaExact): copied before the first of them that a blended one may cover.
+	bool &copied = s_blObjCopied;
+	if (((p.maskObj[0] | p.maskObj[1] | p.maskObj[2] | p.maskObj[3]) >> prio) & 1) {
+		gxDsBBuildBlendUnderMask(b, -1, prio, r, p, y0, y1);
+		GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
+	}
+	if (!copied && gxDsBObjCopyTier(prio, r, p, y0, y1)) copied = gxDsBCopyBeneath(y0, y1);
 	for (int i = s_objDrawCount - 1; i >= 0; --i) {
 		const GxDsBObjDraw &d = s_objDraws[i];
 		if (d.priority != prio) continue;
@@ -5251,21 +5432,30 @@ static void gxDsBDrawObjLayer(int prio, const GxDsBBandPlan &p, int y0, int y1)
 					const bool ab = alpha && !d.bmp && gxDsBAlphaNeedsAB(p);
 					const bool ex = alpha && !ab && gxDsBAlphaExact(p, cv[v], 4 + prio, eva) && (copied || (copied = gxDsBCopyBeneath(y0, y1)));
 					const int ns = ab ? 2 : ex ? (int)kExactStages : 1;
-					if (ab) gxDsBTevAlphaAB(p.eva, p.evb);
-					else if (ex) gxDsBTevAlphaExact(eva);
-					else if (alpha) gxDsBTevAlpha(gxDsBAlphaK(eva)); else gxDsBTevReplace();
-					if (slot.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&slot.tlutObj), gxDsBObjSlotFor());
-					GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
-					if (mm) gxDsBObjWinMaskOn(mm, ns);
-					if (d.affine) {
-						gxDsBDrawAffineObj(d, slot);
-					} else {
+					const auto draw = [&]() {
+						if (d.affine) { gxDsBDrawAffineObj(d, slot); return; }
 						f32 s0 = d.hflip ? 1.0f : 0.0f, s1 = d.hflip ? 0.0f : 1.0f;
 						f32 t0 = d.vflip ? 1.0f : 0.0f, t1 = d.vflip ? 0.0f : 1.0f;
 						gxDsBObjUv(slot, d, s0, t0, s1, t1);
 						gxDsBDrawQuad(const_cast<GXTexObj *>(&slot.texObj), (f32)d.x, (f32)d.y,
 						              (f32)(d.x + d.w), (f32)(d.y + d.h), s0, t0, s1, t1);
+					};
+					if (slot.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&slot.tlutObj), gxDsBObjSlotFor());
+					GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
+					const bool um = alpha && ((p.maskObj[cv[v]] >> prio) & 1);   // (never with the OBJ window split)
+					if (um) {   // plain where the pixel beneath is not a 2nd target, then blended where it is
+						gxDsBTevReplace();
+						gxDsBObjWinMaskOn(2, 1, &s_buMask);
+						draw();
+						gxDsBObjWinMaskOff(1);
 					}
+					if (ab) gxDsBTevAlphaAB(p.eva, p.evb);
+					else if (ex) gxDsBTevAlphaExact(eva);
+					else if (alpha) gxDsBTevAlpha(gxDsBAlphaK(eva)); else gxDsBTevReplace();
+					if (um) gxDsBObjWinMaskOn(1, ns, &s_buMask);
+					if (mm) gxDsBObjWinMaskOn(mm, ns);
+					draw();
+					if (um) gxDsBObjWinMaskOff(ns);
 					if (mm) gxDsBObjWinMaskOff(ns);
 					if (ab) gxDsBTevAlphaABEnd();
 					if (ex) gxDsBTevAlphaExactEnd();
@@ -5381,9 +5571,10 @@ static void gxDsBDrawObjLayerForMask(int prio, const GxDsBBandPlan &p, int cfgId
 // for band `b`, in every window region where the plan blends `bg` through it (maskBg): the
 // backdrop, then priority 3 up to bg's own tier (BGs and that tier's OBJ), and in bg's tier only
 // the BGs drawn before it (BG3..bg+1) -- exactly the layers gxDsBPlanBand's `under` held when it
-// reached `bg`. No 3D layer and no sunk BG among them (the plan bails both). Leaves the viewport
+// reached `bg`. bg < 0: beneath the sprites of tier myPrio (maskObj), i.e. every BG up to that tier and
+// no sprite. No 3D layer and no sunk BG among them (the plan bails both). Leaves the viewport
 // and scissor on the scratch corner; the caller restores them.
-static void gxDsBBuildBlendUnderMask(int b, int bg, const GxDsBBandRegs &r, const GxDsBBandPlan &p, int y0, int y1)
+static void gxDsBBuildBlendUnderMask(int b, int bg, int myPrio, const GxDsBBandRegs &r, const GxDsBBandPlan &p, int y0, int y1)
 {
 	if (!s_buMaskInit) {
 		s_buMaskInit = gxMaskTarget_Init(&s_buMask, kDsBScreenW, kDsBScreenH, GX_CTF_R8);
@@ -5393,16 +5584,15 @@ static void gxDsBBuildBlendUnderMask(int b, int bg, const GxDsBBandRegs &r, cons
 	gxDsBTevMaskConst((bool)((p.t2 >> 5) & 1));
 	GX_SetScissor(k3dMaskEfbX, k3dMaskEfbY + y0, kDsBScreenW, y1 - y0);
 	gxDsBDrawQuad(&s_backdropTexObj[b], 0, (f32)y0, (f32)kDsBScreenW, (f32)y1, 0, 0, 1, 1);
-	const int myPrio = r.bgPrio[bg];
 	for (int c = 0; c < 4; ++c) {
-		if (!((p.maskBg[c] >> bg) & 1)) continue;
+		if (!(((bg < 0 ? p.maskObj[c] >> myPrio : p.maskBg[c] >> bg)) & 1)) continue;
 		for (int prio = 3; prio >= myPrio; --prio) {
 			for (int k = 3; k >= 0; --k) {
 				if (prio == myPrio && k == bg) break;
 				if (!((r.bgEnable >> k) & 1) || r.bgPrio[k] != prio) continue;
 				gxDsBDrawBgLayerForMask(k, r, p, c, y0, y1);
 			}
-			if (prio != myPrio && r.objEnable)
+			if (prio != myPrio && r.objEnable && bg >= 0)
 				gxDsBDrawObjLayerForMask(prio, p, c, y0, y1);
 		}
 	}
@@ -6052,7 +6242,8 @@ static void gxDsA3dRenderGeomTex()
 	// the same GX stream) over the same s_3d background and pixel format writes exactly the
 	// texels s_3dGx.texData already holds (nothing else writes it): skip the pass, the copy
 	// and its GX_DrawDone. The EFB corner it would have drawn is repainted by the bands anyway.
-	gxDs3dSetPassRgba6(holes);   // before the replay check: a recording is keyed on it
+	const bool rgba6 = holes || gxDs3dGeomFrameIds();
+	gxDs3dSetPassRgba6(rgba6, holes ? 0 : 255);   // before the replay check: a recording is keyed on it
 	u32 gen = 0;
 	if (s_3dGxKey.valid && gxRenderModeIsFast() && gxDs3dFastReplayGen(&gen) && gen == s_3dGxKey.gen
 	    && s_3dGxKey.bake == s_3dBakeGen && s_3d.valid && s_3dGxKey.holes == holes)
@@ -6081,7 +6272,7 @@ static void gxDsA3dRenderGeomTex()
 		return;
 	}
 #endif
-	if (holes) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
+	if (rgba6) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
 	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
 	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
 	// s_3d as the pass's background, alpha included (no blend: an alpha-0 texel writes alpha 0).
@@ -6134,7 +6325,7 @@ static void gxDsA3dRenderGeomTex()
 	s_3dGxKey.valid = gxRenderModeIsFast() && gxDs3dFastReplayGen(&s_3dGxKey.gen) && s_3d.valid;
 	s_3dGxKey.bake = s_3dBakeGen; s_3dGxKey.holes = holes;
 	++s_3dGxSerial;
-	if (holes) GX_SetPixelFmt(rmode->aa ? GX_PF_RGB565_Z16 : GX_PF_RGB8_Z24, GX_ZC_LINEAR);   // main.cpp InitVideo's choice
+	if (rgba6) GX_SetPixelFmt(rmode->aa ? GX_PF_RGB565_Z16 : GX_PF_RGB8_Z24, GX_ZC_LINEAR);   // main.cpp InitVideo's choice
 	GX_InvalidateTexAll();
 }
 
@@ -6605,8 +6796,9 @@ void gxDsEngineA3dEarlyTex()
 	PR_GPU_BEGIN();
 	gxDsBSetup2DState();
 	s_tevK = -1;
-	gxDs3dSetPassRgba6(holes);
-	if (holes) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
+	const bool rgba6 = holes || gxDs3dGeomFrameIds();
+	gxDs3dSetPassRgba6(rgba6, holes ? 0 : 255);
+	if (rgba6) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
 	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
 	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
 	GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
@@ -6621,9 +6813,9 @@ void gxDsEngineA3dEarlyTex()
 	GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
 	DCInvalidateRange(dst, cb);   // no dirty line may be written back over the copy
 	gxDsZClearOnCopy();
-	GX_CopyTex(dst, holes ? GX_FALSE : GX_TRUE);   // clear: the corner must not ghost under draw_thread
+	GX_CopyTex(dst, rgba6 ? GX_FALSE : GX_TRUE);   // clear: the corner must not ghost under draw_thread
 	GX_PixModeSync();
-	if (holes) {
+	if (rgba6) {
 		// The RGBA6 pass is cleared by a second copy once the format is back (as the readback's):
 		// an I4 copy into s_3dScratch, whose every user rewrites it after gxDsA3dWaitPass.
 		GX_SetPixelFmt(rmode->aa ? GX_PF_RGB565_Z16 : GX_PF_RGB8_Z24, GX_ZC_LINEAR);   // main.cpp InitVideo's choice
@@ -6747,8 +6939,9 @@ bool gxDsEngineA3dReadback(bool *lazy)
 	{ PR_WAIT(PRW_VIDLOCK); LWP_MutexLock(vidmutex); }
 	PR_GPU_BEGIN();
 	gxDsBSetup2DState();
-	if (cover || alphaRb) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
-	gxDs3dSetPassRgba6(cover || alphaRb);
+	const bool rgba6 = cover || alphaRb || gxDs3dGeomFrameIds();
+	if (rgba6) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
+	gxDs3dSetPassRgba6(rgba6, cover ? 0 : (tAlpha && !ciTex && ca != 31) ? (u8)(8 * (ca + 1)) : 255);
 	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
 	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
 	// Background: the clear colour (the overlay's clear-only BG0 texel), or alpha 0 for coverage.
@@ -6863,7 +7056,7 @@ bool gxDsEngineA3dReadback(bool *lazy)
 		// clear=GX_TRUE as the compositor's own copy (the corner must not ghost under draw_thread);
 		// an RGBA6 pass is cleared by a second copy once the format is back.
 		gxDsZClearOnCopy();
-		GX_CopyTex(s_3dScratch, cover ? GX_FALSE : GX_TRUE);
+		GX_CopyTex(s_3dScratch, rgba6 ? GX_FALSE : GX_TRUE);
 		GX_PixModeSync();
 #ifdef DSA_RASTERSKIP_STATS
 		stW0 = gettime();
@@ -6909,7 +7102,7 @@ bool gxDsEngineA3dReadback(bool *lazy)
 #ifdef DSA_RASTERSKIP_STATS
 	const u64 stD1 = gettime();
 #endif
-	if (cover || alphaRb) {
+	if (rgba6) {
 		GX_SetPixelFmt(rmode->aa ? GX_PF_RGB565_Z16 : GX_PF_RGB8_Z24, GX_ZC_LINEAR);   // main.cpp InitVideo's choice
 		// Only the clear matters (nothing reads this copy's texels; every later user of s_3dScratch
 		// rewrites it first), so it is an I4 copy: 24 KB written and flushed instead of 96 KB.
@@ -7275,6 +7468,7 @@ static bool gxDsBRenderFrameImpl()
 	s_capReady = false;
 	const bool capArmed = GXDS_SCREEN.gpu->dispCapCnt.enabled || (GXDS_SCREEN.gpu->dispCapCnt.val & 0x80000000u);
 	if (capArmed && !gxDsACaptureOnGx(GXDS_SCREEN.gpu)) { DSB_WHY("capture"); return false; }
+	const bool capScreen = capArmed && gxDsACapScreen(GXDS_SCREEN.gpu);
 #endif
 	if (!GXDS_API(RenderInit)())
 		return false;
@@ -7374,7 +7568,7 @@ static bool gxDsBRenderFrameImpl()
 	g_gxDs3dAlphaStats.dispA += any3dBand && !gxRenderModeIsSoftware() && gxDs3dGeomFrameSupported() && gxDs3dGeomFrameNeedsAlpha();
 #endif
 	if (pzGate) {
-		geomOverlay = gxDsA3dOverlaySafe(bandCount);
+		geomOverlay = !gxDs3dGeomFrameIds(true) && gxDsA3dOverlaySafe(bandCount);
 		// Not frontmost/untargeted: the pass is drawn to a texture in BG0's slot instead
 		// (gxDsA3dRenderGeomTex), unless the plan below needs what only s_3d can give.
 		s_3dTexMode = !geomOverlay && gxDsA3dEnsureGeomTex();
@@ -7574,14 +7768,16 @@ static bool gxDsBRenderFrameImpl()
 			for (int bg = 3; bg >= 0; --bg)
 				if (((sunk >> bg) & 1) && ((r.bgEnable >> bg) & 1)) gxDsBDrawBgLayer(b, bg, r, pl, y0, y1, true);
 
+		s_blObjCopied = false;
 		for (int prio = 3; prio >= 0; --prio) {
 			for (int bg = 3; bg >= 0; --bg) {
 				if (!((r.bgEnable >> bg) & 1)) continue;
 				if (r.bgPrio[bg] != prio) continue;
 				gxDsBDrawBgLayer(b, bg, r, pl, y0, y1);
+				s_blObjCopied = false;
 			}
 			if (r.objEnable)
-				gxDsBDrawObjLayer(prio, pl, y0, y1);
+				gxDsBDrawObjLayer(b, prio, r, pl, y0, y1);
 		}
 	}
 
@@ -7653,7 +7849,7 @@ static bool gxDsBRenderFrameImpl()
 		if (s_mbMode[y] != 0 && s_mbFac[y] != 0) { anyMb = true; break; }
 	bool mbOnGpu = false;
 #if GXDS_CORE == 0
-	const bool mbKeepPre = capArmed;   // the capture reads the composite before MASTER_BRIGHT: CPU fade below
+	const bool mbKeepPre = capScreen;   // the capture reads the composite before MASTER_BRIGHT: CPU fade below
 #else
 	const bool mbKeepPre = false;
 #endif
@@ -7678,11 +7874,11 @@ static bool gxDsBRenderFrameImpl()
 		if (other != g_gxDsPresentBound[0] && other != g_gxDsPresentBound[1])
 			s_copyBackBuf = other;
 	}
-	gxDsPresentReleaseBuffer(s_copyBackBuf, slot);
+	gxDsPresentReleaseBuffer(s_copyBackBuf, s_frameSplit ? -1 : slot);
 #if GXDS_CORE == 0
 	// Task ph-capgpu: a capture that can stay on the GPU gets its own copy of the (pre-MASTER_BRIGHT)
 	// composite, which outlives the present buffers (gxDsCapRegister).
-	s_capCopySlot = capArmed ? gxDsCapCopySlot() : -1;
+	s_capCopySlot = capScreen ? gxDsCapCopySlot() : -1;
 	if (s_capCopySlot >= 0) GX_CopyTex(g_gxDsCapSlot[s_capCopySlot].buf, GX_FALSE);
 #endif
 	// clear=GX_TRUE (task 12): wipe the 256x192 EFB corner just drawn into so it
@@ -7720,13 +7916,14 @@ static bool gxDsBRenderFrameImpl()
 	u16 *dst = (u16 *)(GPU_screen + (u32)GXDS_SCREEN.offset * 512);
 	bool linearDone = false;   // s_copyBackLinear holds this frame's copy
 #ifndef DSB_ABCMP
-	if (!anyMb || mbOnGpu) {
+	if (!s_frameSplit && (!anyMb || mbOnGpu)) {
 		gxDsPresentSet(slot, s_copyBackBuf, s_fenceTok);
 	} else
 #endif
 	{
 	PZ_SUB_SCOPE(PZ_2D_READBACK);
 	g_gxDsPresentPending[slot] = NULL;
+	if (s_frameSplit) gxDsPresentResolveAll();   // the other screen: this engine writes some of its lines only
 	gxFenceWait(s_fenceTok);   // Task gpu-overlap: the copy must have landed
 	DCInvalidateRange(s_copyBackBuf, (u32)kDsBScreenW * kDsBScreenH * sizeof(u16));
 	GXBlockShape blk = gxBlockShape(GXTEXFMT_RGB5A3);
@@ -7738,8 +7935,8 @@ static bool gxDsBRenderFrameImpl()
 #endif
 	for (int y = 0; y < kDsBScreenH; ++y) {
 		const u16 *src = s_copyBackLinear + (u32)y * kDsBScreenW;
-		u16 *out = dst + (u32)y * kDsBScreenW;
-		const int mode = s_mbMode[y], fac = s_mbFac[y];
+		u16 *out = (s_frameSplit ? (u16 *)GPU_screen + (s_lineBot[y] ? kDsBScreenW * kDsBScreenH : 0) : dst) + (u32)y * kDsBScreenW;
+		const int mode = mbOnGpu ? 0 : s_mbMode[y], fac = s_mbFac[y];
 		if (mode == 0 || fac == 0) {
 			for (int x = 0; x < kDsBScreenW; ++x)
 				out[x] = gxDsBRgb5a3ToNds(src[x]);
@@ -7800,7 +7997,9 @@ static bool gxDsBRenderFrameImpl()
 	// Task gxfast-capture: the capture source is this copy (the present path above only hands it
 	// on, so it is waited for here); the capture itself runs once the CPU lines are known to be
 	// discarded, reading the 4x4 blocks directly (or the readback's linear image).
-	if (capArmed && s_capCopySlot >= 0) {
+	if (capArmed && !capScreen) {
+		s_capReady = true;   // nothing of the composite to read
+	} else if (capArmed && s_capCopySlot >= 0) {
 		s_capTiled = true;   // task ph-capgpu: the slot's copy; nothing waits for it here
 		s_capReady = true;
 	} else if (capArmed) {
@@ -8116,6 +8315,14 @@ static void gxDsACaptureDiscarded()
 		return;
 	}
 	PZ_SUB_SCOPE(PZ_2D_READBACK);
+	if (!gxDsACapScreen(GXDS_SCREEN.gpu)) {
+		for (int l = s_lzRendered; l < s_lzSeen; ++l) GPU_DispCaptureLine((u16)l, NULL);
+		s_lzFlushing = false;
+#ifdef DSB_STATS
+		++s_dsbCapGx;
+#endif
+		return;
+	}
 	// (an armed slot whose capture changed shape since gxDsCapCopySlot holds the same image)
 	const void *src = s_copyBackBuf;
 	if (cs >= 0) {
@@ -8238,6 +8445,7 @@ void GXDS_API(RenderShutdown)()
 	free(s_copyBackBufs[0]); free(s_copyBackBufs[1]); s_copyBackBufs[0] = s_copyBackBufs[1] = s_copyBackBuf = NULL;
 	free(s_copyBackLinear); s_copyBackLinear = NULL;
 	free(s_blTex); s_blTex = NULL;
+	free(s_mosTex); s_mosTex = NULL; s_mosTexSize = -1;
 	gxMaskTarget_Free(&s_owMask); s_owMaskInit = false; s_owRow0 = s_owRow1 = 0;
 	gxMaskTarget_Free(&s_buMask); s_buMaskInit = false;
 #if GXDS_CORE == 0

@@ -219,6 +219,16 @@ static void DebugDumpTexture(TexCacheItem* item)
 }
 #endif
 
+//hash of a part of palette memory (byte addresses, may cross 16k slots), as PAL4X4 reads it
+static u32 HashTexPalette(u32 start, u32 end)
+{
+	u32 h = 2166136261u;
+	if(end > 6*0x4000) end = 6*0x4000;   //(texPalSlot has 6 slots)
+	for(u32 a = start; a < end; a += 2)
+		h = (h ^ *(const u16*)(MMU.texInfo.texPalSlot[a>>14] + (a&0x3FFF))) * 16777619u;
+	return h;
+}
+
 //notes on the cache:
 //I am really unhappy with the ref counting. this needs to be automatic.
 //We could do something better than a linear search through cache items, but it may not be worth it.
@@ -345,7 +355,8 @@ public:
 			//when the palettes dont match:
 			//note that we are considering 4x4 textures to have a palette size of 0.
 			//they really have a potentially HUGE palette, too big for us to handle like a normal palette,
-			//so they go through a different system
+			//so they go through a different system (a hash of the part their blocks use)
+			if(textureMode == TEXMODE_4X4 && curr->dump.pal4x4Hash != HashTexPalette(paletteAddress + curr->dump.pal4x4Start, paletteAddress + curr->dump.pal4x4End)) goto REJECT;
 			if(mspal.size != 0 && memcmp(curr->dump.palette,pal,mspal.size)) goto REJECT;
 
 			//when the texture data doesn't match
@@ -547,6 +558,7 @@ public:
 				//This is flagged whenever a 4x4 overruns its slot.
 				//I am guessing we just generate black in that case
 				bool dead = false;
+				u32 palLo = 0xFFFFFFFF, palHi = 0;   // the palette bytes the blocks use, from paletteAddress
 
 				for (u16 y = 0; y < yTmpSize; ++y)
 				{
@@ -592,6 +604,8 @@ public:
 						u16 pal1offset	= (pal1 & 0x3FFF)<<1;
 						u8  mode		= pal1>>14;
 						u32 tmp_col[4];
+						palLo = min<u32>(palLo, (u32)pal1offset << 1);
+						palHi = max<u32>(palHi, ((u32)pal1offset + ((mode & 1) ? 2 : mode ? 4 : 3)) << 1);
 						
 						tmp_col[0]=RGB16TO32(PAL4X4(pal1offset),255);
 						tmp_col[1]=RGB16TO32(PAL4X4(pal1offset+1),255);
@@ -675,6 +689,9 @@ public:
 				}
 
 
+				newitem->dump.pal4x4Start = min(palLo, palHi);
+				newitem->dump.pal4x4End = palHi;
+				newitem->dump.pal4x4Hash = HashTexPalette(paletteAddress + newitem->dump.pal4x4Start, paletteAddress + palHi);
 				break;
 			}
 		case TEXMODE_A5I3:

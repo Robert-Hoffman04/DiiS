@@ -149,7 +149,7 @@ void gxDsLazyIoWriteSlow(u32 adr, u32 size)
 #ifdef DSLZ_STATS
 		gxDsEngineALazyStatIo(0x7C); gxDsEngineBLazyStatIo(0x7C);
 #endif
-		gxDsLazyFlushAll();
+		if (gxOldDraws() & kGxOldSwap) gxDsLazyFlushAll();   // (else no barrier: a pending line keeps its screen, gxDsLzRenderLine)
 	}
 }
 

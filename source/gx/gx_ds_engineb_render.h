@@ -502,6 +502,7 @@ struct GxDsBBandRegs {
 	u8  winSp;        // bit0 WININ0 effect, bit1 WININ1 effect, bit2 WINOUT effect, bit3 OBJ window effect
 	u8  bg3d;         // task 13: Engine A only -- DISPCNT.BG0_3D (BG0 is the 3D layer this band); always 0 for Engine B
 	u8  eva, evb;     // BLDALPHA EVA/EVB (already clamped to 16 by GPU.h)
+	u8  mos;          // bit n = text BG n drawn through the BG mosaic (sizes: s_mosSize, one a frame); GxFast
 	u8  evy;          // BLDY EVY (already clamped to 16); 0 unless the effect is brighten/darken
 	// --- NOT memcmp'd: task 8 affine state for BG2 (index 0) / BG3 (index 1).
 	// Meaningful only for an enabled, non-text BG; zero otherwise. These are

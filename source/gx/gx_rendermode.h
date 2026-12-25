@@ -84,6 +84,12 @@ enum {
 	kGxOldLane = 8,         // lane vertices sent by the CPU instead of fetched by GX (gxDs3dLaneDraw)
 	kGxOldShadowFull = 16,  // the shadows' integer passes over the whole screen (gxDs3dShadowRects)
 	kGxOldFogPolys = 32,    // the fog mask from the polygons even when all are unfogged (gxDs3dFogRedrawMask)
+	kGxOldFog8 = 64,        // fog looked up by 8 bits of the depth instead of 12 (gxDs3dFogEnsureLut)
+	kGxOldEdge = 128,       // no edge marking (gxDs3dEdgePass)
+	kGxOldCapture = 256,    // only a capture of the composited screen stays on GX (gxDsACaptureOnGx)
+	kGxOldShadowIds = 512,  // the shadows' opaque-ID texture always from a replay of the opaque polygons (gxDs3dShadowPlan)
+	kGxOldSwap = 1024,      // a screen swap inside the visible frame falls back to the CPU (gxDsBScanlineOutOfScope)
+	kGxOldMosaic = 2048,    // a frame with a mosaicked BG falls back to the CPU (gxDsBMosaicOnGx)
 };
 u32 gxOldDraws();
 void gxSetOldDraws(u32 mask);

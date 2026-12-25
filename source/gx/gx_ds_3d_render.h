@@ -132,6 +132,9 @@ bool gxDs3dGeomFrameNeedsAlpha();
 // for 0, instead of the fog pass's 2 a + 1; the background is the clear fragment's own
 // encoding (gxDsEngineA3dReadback).
 bool gxDs3dGeomFrameTransAlpha();
+// The pass keeps the opaque polygons' IDs in the EFB alpha for a while (edge marking, the shadows' ID
+// test): it wants an RGBA6 EFB. must: it cannot do without, so not as the overlay over the 2D bands.
+bool gxDs3dGeomFrameIds(bool must = false);
 #ifdef DSA_RASTERSKIP_STATS
 // docs/3d-alpha-gx.md step 1: the cost of gxDs3dGeomFrameNeedsAlpha frames, emitted with the
 // gate counts as `a3dalpha` (gxDs3dGeomFramePrepare). Index 0: other frames, 1: alpha frames.
@@ -189,7 +192,7 @@ void gxDs3dRenderFast();
 // The EFB pixel format the caller set for the next gxDs3dRenderFast(): true = GX_PF_RGBA6_Z24. Its
 // integer passes (tags, IDs, shadow counters, the fog mask) then switch to RGB8 around themselves
 // (gxDs3dIntPassBegin); a recording is replayed only under the same value.
-void gxDs3dSetPassRgba6(bool on);
+void gxDs3dSetPassRgba6(bool on, u8 bgAlpha = 255);   // bgAlpha: what the EFB alpha holds where nothing is drawn
 // Task a3dgeomtex: true when gxDs3dRenderFast() would replay its recorded list of
 // this seq now; *gen then identifies that pass (equal gens: the same GX stream,
 // so the same EFB result).

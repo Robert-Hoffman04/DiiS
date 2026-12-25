@@ -75,6 +75,8 @@ public:
 		static const int maxTextureSize = 128*1024;
 		u8* texture;
 		u8 palette[256*2];
+		//4x4: the part of palette memory its blocks use (bytes from the palette address) and its hash
+		u32 pal4x4Start, pal4x4End, pal4x4Hash;
 	} dump;
 };
 

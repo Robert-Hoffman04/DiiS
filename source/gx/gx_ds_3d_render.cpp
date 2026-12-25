@@ -1775,6 +1775,9 @@ static GxDs3dShGroup s_shGroups[kMaxTrans];
 static int s_shGroupCount = 0;
 static bool s_shOwnS = false;             // some group has ownS
 static int s_shIdAt = -1;                 // indexlist position of the opaque-ID pass, -1 none
+static bool s_shIdFromA;   // the shadow draws' opaque-ID texture comes from the EFB alpha, not from a replay (gxDs3dShadowPlan)
+static bool s_shIdPatch;   // ... with the alpha-31 fragments of the translucent polygons before them drawn into it
+static bool s_shIdMust;    // ... and a replay could not give it: the pass must run in RGBA6
 static float s_shBox[4];                  // union of the draws' outlines, 1/16 px (x0, y0, x1, y1)
 
 // A polygon's screen box (1/16 px) from its own vertices, 1 px margin (GX transforms them
@@ -1854,6 +1857,7 @@ static bool gxDs3dShadowPlan(bool planOk)
 	int ndb = 0;
 	s_shGroupCount = 0;
 	s_shIdAt = -1;
+	s_shIdFromA = s_shIdMust = s_shIdPatch = false;
 	s_shOwnS = false;
 	s_shBox[0] = s_shBox[1] = 1e30f; s_shBox[2] = s_shBox[3] = -1e30f;
 #ifdef DSA_GXGEOM_MUTATE_SHMARK12
@@ -2038,6 +2042,23 @@ static bool gxDs3dShadowPlan(bool planOk)
 	// fragment matches; an alpha-31 fragment after it, before a draw, would change an ID it
 	// has already taken; so would an opaque polygon (Task shadow-cases: the pass can be in the
 	// opaque list), except a draw of the last group (its draws are interior-disjoint).
+	// Where the first draw that needs the IDs follows every opaque polygon, the opaque polygons' own draws
+	// have left the IDs in the EFB alpha (gxDs3dEdgeId, s_shIdFromA): no replay of them, so a depth write in
+	// between does not matter either. The translucent polygons before that draw which may have alpha-31
+	// fragments under it are replayed over that ID image (s_shIdPatch; a later fragment's depth write on top
+	// of one hides it from the replay: GxFast gap). One after it, before another draw, as below.
+	if (s_shIdAt >= 0 && s_gateNOpq >= 0 && s_shIdAt >= s_gateNOpq && !(gxOldDraws() & kGxOldShadowIds) &&
+	    !gfx3d.enableClearImage) {   // (its depths are per pixel: gxDs3dEdgeCopyId could not tell what is covered)
+		s_shIdFromA = true;
+		for (int n = s_gateNOpq; n < lastDraw && s_shIdFromA; ++n) {
+			POLY &p = gfx3d.polylist->list[gfx3d.indexlist[n]];
+			if (!gxDs3dShadowA31(p)) continue;
+			float b[4];
+			gxDs3dShadowPolyBox(p, b);
+			if (!gxDs3dShadowBoxMeet(b, s_shBox)) continue;
+			if (n < s_shIdAt) s_shIdPatch = true; else s_shIdFromA = false;
+		}
+	}
 	if (s_shIdAt >= 0) {
 		int lastD0 = 0;
 		for (int k = s_shGroupCount - 1; k >= 0; --k)
@@ -2057,7 +2078,10 @@ static bool gxDs3dShadowPlan(bool planOk)
 			} else if (before ? !((p.polyAttr >> 11) & 1) || !gxDs3dTransDraws(p) : !gxDs3dShadowA31(p)) continue;
 			float b[4];
 			gxDs3dShadowPolyBox(p, b);
-			if (gxDs3dShadowBoxMeet(b, s_shBox)) { GXDS3D_SHWHY(before ? 5 : 7); return false; }
+			if (gxDs3dShadowBoxMeet(b, s_shBox)) {
+				if (s_shIdFromA) { s_shIdMust = true; break; }   // the replay would fail: only the alpha has them
+				GXDS3D_SHWHY(before ? 5 : 7); return false;
+			}
 		}
 	}
 	for (int k = 0; k < s_shGroupCount; ++k) {
@@ -2523,6 +2547,9 @@ static int gxDs3dLaneGate(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, boo
 
 // requireTex: textured polygons need a texture prepared for this frame (false only
 // for the VBlank-end call that decides whether to prepare them).
+static bool s_gateEdge;                  // the frame's outlines are drawn (gxDs3dEdgePass)
+static bool gxDs3dEdgeOn();
+
 static int gxDs3dFrameGate(bool requireTex)
 {
 	if (!gfx3d.polylist || !gfx3d.vertlist) return kGateNoList;
@@ -2531,7 +2558,7 @@ static int gxDs3dFrameGate(bool requireTex)
 	const GeLaneVtx *lv;
 	const int nlr = gfx3d_laneRuns(gfx3d.polylist, &lr, &lv);   // Task ge-lane (see its section)
 	const bool fast = gxRenderModeIsFast();
-	if (polycount <= 0 && !nlr && (!fast || gfx3d.enableClearImage || gfx3d.enableFog)) return kGateEmpty;
+	if (polycount <= 0 && !nlr && (!fast || gfx3d.enableClearImage)) return kGateEmpty;   // (fog without a polygon: the rear plane's alone, below)
 	if (gfx3d.polylist->mtxOverflow) return kGatePolyMtx;   // POLYMTX pool full: zero matrices (gfx3d.h)
 	if (nlr && !fast) return kGateLane;
 	// W-buffer mode: GxFast only, drawn with the depth mapping of gxDs3dWDepthInv()
@@ -2550,14 +2577,14 @@ static int gxDs3dFrameGate(bool requireTex)
 		return kGateClearImage;
 #endif
 	// Antialiasing is deliberately not checked: rasterize.cpp never implements it.
-	// Edge marking: no polygon-ID pass yet (13f handoff item), so GxAccurate bails. GxFast
-	// inaccurate path (Task gxfast-edge): draw the frame without the outlines until that
-	// pass exists (Phantom Hourglass turns edge marking on in every scene).
+	// Edge marking: GxFast draws the outlines from the polygon IDs its pass leaves in the EFB alpha
+	// (gxDs3dEdgePass); close to rasterize.cpp's, not exact, so GxAccurate bails.
 #ifdef DSA_GXGEOM_MUTATE_EDGEBAIL
 	if (gfx3d.enableEdgeMarking) return kGateEdge;     // mutation: the pre-change bail, for A/B
 #else
 	if (gfx3d.enableEdgeMarking && !fast) return kGateEdge;
 #endif
+	s_gateEdge = fast && (polycount > 0 || nlr) && gxDs3dEdgeOn();   // (no polygon: the layer beneath may be a loaded state's image, whose alpha the pass must leave)
 	s_gateFog = gfx3d.enableFog && CommonSettings.GFX3D_Fog;
 	s_gateFogPass = s_gateFogColor = s_gateFogAlpha = false;
 	s_fogMask = kFogMaskGeom;
@@ -2885,8 +2912,7 @@ static int gxDs3dFrameGate(bool requireTex)
 	s_texUseCount = polycount;
 
 	// Task trans-blendclear (see the translucent section): which 3D alpha the translucent
-	// polygons leave. Not with the fog pass (its alpha LUT assumes alpha 31 under it) or
-	// shadow volumes (their passes don't keep the EFB alpha): those keep the old bails.
+	// polygons leave. With blending off the fog pass keeps the old bail (its alpha LUT assumes alpha 31 under it).
 	s_transMode = kTransPlain;
 	s_transPrefill = false;
 	if (anyTrans) {
@@ -2899,7 +2925,14 @@ static int gxDs3dFrameGate(bool requireTex)
 #ifdef DSA_GXGEOM_MUTATE_TCFOGSH
 		const bool fxBail = s_transMode != kTransPlain && (s_gateFogPass || anyShadow);
 #else
-		const bool fxBail = s_transMode == kTransBlendOff ? (s_gateFogPass || anyShadow) :
+		// Blending off keeps shadow volumes the same way (a drawn shadow fragment replaces colour and
+		// alpha like any other): nearly half of the 3D frames of Mario Kart DS's menus took the CPU raster for it.
+#ifdef DSA_GXGEOM_MUTATE_BLENDOFFSH   // mutation: the old bail
+		const bool offBail = s_gateFogPass || anyShadow;
+#else
+		const bool offBail = s_gateFogPass;
+#endif
+		const bool fxBail = s_transMode == kTransBlendOff ? offBail :
 		                    s_transMode == kTransDstAlpha && s_gateFogPass &&
 		                    (gfx3d.enableClearImage || (gfx3d_rasterClearColor() & 0x8000));
 #endif
@@ -2952,6 +2985,8 @@ static int gxDs3dFrameGate(bool requireTex)
 bool gxDs3dGeomFrameHasTranslucent() { return s_gateHasTrans; }
 
 bool gxDs3dGeomFrameNeedsAlpha() { return (s_gateFogPass && s_gateFogAlpha) || gxDs3dGeomFrameTransAlpha(); }
+
+bool gxDs3dGeomFrameIds(bool must) { return s_gateEdge || (s_shGroupCount > 0 && (must ? s_shIdMust : s_shIdFromA)); }
 
 bool gxDs3dGeomFrameTransAlpha() { return s_transMode != kTransPlain && s_gateHasTrans; }
 
@@ -4079,6 +4114,9 @@ struct GxDs3dFastCtx {
 	int toonKey;           // stage installed after the tag stages: 0 none, 1 toon multiply, 2 highlight add, 3 decal scale
 	bool zEqBase;          // every polygon draws with GX_EQUAL / no Z write (the fog redraw), not LESS / write
 	bool prefill;          // Task trans-blendclear: gxDs3dTransPrefill's draws (every fragment, no Z write)
+	bool shIdA;            // that texture holds the ID as the EFB alpha did (id << 2 | id >> 4), not ID + 1
+	bool edge;             // the opaque polygons leave their ID in the EFB alpha (gxDs3dEdgeId)
+	s8 edgeId;             // the ID GX_SetDstAlpha holds; -1: off
 	bool fogMask;          // gxDs3dFogRedrawMask: a translucent polygon's every fragment, in one pass
 	const u8 *vis;         // Task 3d-percost: s_polyVis when valid for this list, else NULL
 	const float *lastMvP, *lastProjP;   // Task 3d-percost: the POLYMTX entries lastMv/lastProj hold
@@ -4089,6 +4127,15 @@ struct GxDs3dFastCtx {
 	int bTook;             // how many of them it took
 	s8 tagMtx;             // GX_TEXMTX1 is gxDs3dTagTexMtx's for the loaded matrices, 0 / 1 = clipped; -1: not
 };
+
+// Edge marking: the opaque polygons' draws write their ID (6 bits, the RGBA6 EFB's alpha) through
+// the pixel engine's constant alpha, which comes after the alpha compare; id -1: off.
+static inline void gxDs3dEdgeId(GxDs3dFastCtx &c, int id)
+{
+	if (c.edgeId == id) return;
+	c.edgeId = (s8)id;
+	GX_SetDstAlpha(id >= 0 ? GX_ENABLE : GX_DISABLE, (u8)(id >= 0 ? (id << 2) | (id >> 4) : 0));
+}
 
 static inline void gxDs3dKColor(GxDs3dFastCtx &c, int k, u8 r, u8 g, u8 b, u8 a)
 {
@@ -4784,7 +4831,7 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 	}
 	if (mode >= 3) {
 		gxDs3dKColor(c, 2, 0, 0, 0, 0);
-		gxDs3dKColor(c, 3, 0, 0, 0, (u8)(gxDs3dPolyId(p) + 1));
+		{ const int id = gxDs3dPolyId(p); gxDs3dKColor(c, 3, 0, 0, 0, (u8)(c.shIdA ? (id << 2) | (id >> 4) : id + 1)); }
 		if (mode == 4) gxDs3dKColor(c, 0, (u8)(-tag & 255), 0, (u8)(-tag >> 8), 0);
 		gxDs3dTagTexMtx(c, clipped);
 	} else if (mode) {
@@ -5003,7 +5050,8 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 	const GeLaneRun *last = NULL;       // the run the GX state is set for
 	bool white = false;                 // the stand-in texture is bound
 	int attrs = 0;                      // indexed attributes a vertex sends
-	const u32 attrBits = 0xC0u | (kind == kLaneId ? 0x3Fu << 24 : 0);   // POLYGON_ATTR bits the pass's state depends on
+	const bool edge = c.edge && kind == kLaneMain;
+	const u32 attrBits = 0xC0u | (kind == kLaneId || edge ? 0x3Fu << 24 : 0);   // POLYGON_ATTR bits the pass's state depends on
 	for (int kk = 0; kk < nlr; ++kk) {
 		const GeLaneRun &r = lr[kind == kLaneId ? nlr - 1 - kk : kk];
 		const u32 cm = (r.polyAttr >> 6) & 3;
@@ -5046,6 +5094,7 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 			gxDs3dKColor(c, 0, (u8)t, 0, 0, (u8)t);
 			gxDs3dKColor(c, 1, 0, 0, 0, 0);
 		}
+		if (edge) gxDs3dEdgeId(c, (r.polyAttr >> 24) & 0x3F);
 		if (attrDiff & 0xC0) GX_SetCullMode(cm == 3 ? GX_CULL_NONE : cm == 1 ? GX_CULL_BACK : GX_CULL_FRONT);
 		last = &r;
 		// The run's projection (its slots share it, gxDs3dLaneGate), with the +0.5 px sample
@@ -5173,9 +5222,9 @@ static inline float gxDs3dFogQuadZ(float z)
 	return (z < in && !(gxOldDraws() & kGxOldFogQuad)) ? in : z;
 }
 
-// A full-screen quad at the pass's EFB origin: colour (r, 0, 0) (tex NULL) or tex, no Z, no blend.
+// A full-screen quad at the pass's EFB origin: colour (r, 0, 0), alpha a (tex NULL) or tex, no Z, no blend.
 // nearer (a depth as GX_Position takes it, < 0): only where the depth buffer holds something nearer.
-static void gxDs3dTagScreenQuad(GXTexObj *tex, u8 r = 0, float nearer = 0.0f)
+static void gxDs3dTagScreenQuad(GXTexObj *tex, u8 r = 0, float nearer = 0.0f, u8 a = 255)
 {
 	GXDS3D_PASS(kPpQuads);
 	GXDS3D_PRIM(2, 4);
@@ -5206,7 +5255,7 @@ static void gxDs3dTagScreenQuad(GXTexObj *tex, u8 r = 0, float nearer = 0.0f)
 	for (int j = 0; j < 4; ++j) {
 		GX_Position3f32(xy[j][0] * kScreenW, xy[j][1] * kScreenH, nearer);
 		if (tex) GX_TexCoord2f32(xy[j][0], xy[j][1]);
-		else     GX_Color4u8(r, 0, 0, 255);
+		else     GX_Color4u8(r, 0, 0, a);
 	}
 	GX_End();
 }
@@ -5292,7 +5341,8 @@ static void gxDs3dShadowRects()
 // pass lost the fog mask's tag 1 on hardware (NSMB's Mario drawn fogged; Dolphin's default
 // true-colour EFB kept it). -DDSA_GXGEOM_MUTATE_INTPASS6: left in RGBA6, as before.
 static bool s_passRgba6 = false;
-void gxDs3dSetPassRgba6(bool on) { s_passRgba6 = on; }
+static u8 s_passBgA = 255;
+void gxDs3dSetPassRgba6(bool on, u8 bgAlpha) { s_passRgba6 = on; s_passBgA = bgAlpha; }
 
 static inline void gxDs3dIntPassBegin()
 {
@@ -5454,7 +5504,9 @@ static bool gxDs3dShadowPolyMayHit(const POLY &p)
 	return l != n && r != n && t != n && b != n;
 }
 
-static void gxDs3dShadowIdPass(GxDs3dFastCtx &c)
+// base: the opaque polygons' IDs from the EFB alpha (s_shIdFromA, in its id << 2 | id >> 4 form), over
+// which only the translucent polygons are drawn.
+static void gxDs3dShadowIdPass(GxDs3dFastCtx &c, GXTexObj *base = NULL)
 {
 	GXDS3D_PASS(kPpIdPoly);
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
@@ -5462,13 +5514,14 @@ static void gxDs3dShadowIdPass(GxDs3dFastCtx &c)
 	gxDs3dTagCopyRect(s_tagSaveBuf, GX_TF_RGBA8, q);
 	gxDs3dScissor(q);
 	gxDs3dIntPassBegin();
-	gxDs3dTagScreenQuad(NULL, (u8)(((gfx3d_rasterClearColor() >> 24) & 0x3F) + 1));
+	if (base) gxDs3dTagScreenQuad(base);
+	else gxDs3dTagScreenQuad(NULL, (u8)(((gfx3d_rasterClearColor() >> 24) & 0x3F) + 1));
 	c.first = true; c.haveLast = false; c.curMtx = -1; c.tagMode = -1;
 	c.blendOn = true;   // blend off (the screen quad's), owned here
 	GX_SetZMode(GX_TRUE, GX_EQUAL, GX_FALSE);
 	GX_SetAlphaCompare(GX_GREATER, 0, GX_AOP_AND, GX_ALWAYS, 0);   // the opaque draw's (texel alpha 0)
 	c.shIdPass = true;
-	for (int n = s_shIdAt - 1; n >= 0; --n) {
+	for (int n = s_shIdAt - 1; n >= (base ? s_gateNOpq : 0); --n) {
 		POLY &p = gfx3d.polylist->list[gfx3d.indexlist[n]];
 		const bool trans = p.isTranslucent();
 		if ((trans && !gxDs3dShadowA31(p)) || gxDs3dShadowMask(p)) continue;   // (opaque-list masks: Task shadow-cases)
@@ -5482,11 +5535,12 @@ static void gxDs3dShadowIdPass(GxDs3dFastCtx &c)
 			if (b[2] + 32.0f < s_shBox[0] || b[0] - 32.0f > s_shBox[2] || b[3] + 32.0f < s_shBox[1] || b[1] - 32.0f > s_shBox[3]) continue;
 		} else if (!gxDs3dShadowPolyMayHit(p)) continue;
 		if (!trans) GX_SetAlphaCompare(GX_GREATER, 0, GX_AOP_AND, GX_ALWAYS, 0);   // after a translucent one's
-		gxDs3dFastPolyRun(c, n, -1, -1, -(gxDs3dPolyId(p) + 1));
+		const int id = gxDs3dPolyId(p);   // (+ 256: a tag of 0 would be a plain draw; only the low byte is written)
+		gxDs3dFastPolyRun(c, n, -1, -1, base ? -(256 + ((id << 2) | (id >> 4))) : -(id + 1));
 		n -= c.bTook;
 	}
 	GX_SetAlphaCompare(GX_GREATER, 0, GX_AOP_AND, GX_ALWAYS, 0);
-	gxDs3dLaneDraw(c, kLaneId);   // Task ge-lane: drawn first in the main pass, so last here
+	if (!base) gxDs3dLaneDraw(c, kLaneId);   // Task ge-lane: drawn first in the main pass, so last here
 	c.shIdPass = false;
 #ifndef DSA_GXGEOM_MUTATE_SHBOX
 	s_shRec = false;   // (Task rec-prep-opt: nothing reads a later polygon's entry)
@@ -5735,6 +5789,181 @@ static void gxPpFrame()
 }
 #endif
 
+// ---------------------------------------------------------------------------------
+// Edge marking (DISP3DCNT bit 5; GxFast). rasterize.cpp's SoftRastFramebufferProcess, after every
+// polygon and before the fog: a pixel N whose opaque polygon ID is greater than its neighbour P's blends
+// EDGE_COLOR[ID >> 3] half and half onto P, if its ID is not also greater on the opposite side.
+// The four straight directions; its four diagonal cases, the tip pixel of a corner (about 5% of the marked
+// pixels in Phantom Hourglass and Spirit Tracks), would take 28 more TEV stages a screen pixel than these 20.
+// The IDs need no pass of their own: the opaque polygons draw into an RGBA6 EFB with their ID as
+// the pixel engine's constant alpha (gxDs3dEdgeId), and the alpha is copied out as an I8 texture before
+// the first translucent polygon (gxDs3dEdgeCopyId), then set to what the callers expect: 255 under
+// geometry, their background's elsewhere. The shadow draws' opaque-ID test reads the same texture where it can
+// (s_shIdFromA), instead of the replay of the opaque polygons (gxDs3dShadowIdPass).
+// gxDs3dEdgePass draws one screen quad per direction: the ID texture is sampled at P, N and
+// N's other side through shifted coordinates, compared in the TEV, and N's ID looks its colour up in a
+// 256 x 4 table through an indirect stage.
+// Not exact: a texel of alpha 31 of a translucent polygon keeps the opaque polygon's ID beneath it
+// (the CPU takes the translucent one's, and lets it mark nothing); the EFB blend may be off by one step.
+// Not with a clear image. gxOldDraws() & kGxOldEdge: no outlines, as before.
+// ---------------------------------------------------------------------------------
+static void *s_edIdBuf = nullptr, *s_edLutBuf = nullptr;
+static GXTexObj s_edIdTex, s_edLutTex;
+
+static inline u16 gxDs3dEdgeColor(int k) { return T1ReadWord(MMU.MMU_MEM[ARMCPU_ARM9][0x40], 0x330 + k * 2); }
+
+static bool gxDs3dEdgeOn()
+{
+	if (!gfx3d.enableEdgeMarking || !CommonSettings.GFX3D_EdgeMark || gfx3d.enableClearImage || (gxOldDraws() & kGxOldEdge)) return false;
+	for (int k = 0; k < 8; ++k)
+		if (gxDs3dEdgeColor(k) != 0x7FFF) return true;   // (0x7FFF: that group marks nothing, as rasterize.cpp)
+	return false;
+}
+
+static bool gxDs3dEdgeBuffers()
+{
+	if (s_edIdBuf && s_edLutBuf) return true;
+	const u32 ib = GX_GetTexBufferSize(kScreenW, kScreenH, GX_TF_I8, GX_FALSE, 0), lb = GX_GetTexBufferSize(256, 4, GX_TF_RGBA8, GX_FALSE, 0);
+	if (!s_edIdBuf) s_edIdBuf = memalign(32, ib);
+	if (!s_edLutBuf) s_edLutBuf = memalign(32, lb);
+	if (!s_edIdBuf || !s_edLutBuf) return false;
+	DCInvalidateRange(s_edIdBuf, ib);
+	GX_InitTexObj(&s_edIdTex, s_edIdBuf, kScreenW, kScreenH, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	GX_InitTexObjFilterMode(&s_edIdTex, GX_NEAR, GX_NEAR);
+	GX_InitTexObj(&s_edLutTex, s_edLutBuf, 256, 4, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	GX_InitTexObjFilterMode(&s_edLutTex, GX_NEAR, GX_NEAR);
+	return true;
+}
+
+// A screen quad that writes the EFB alpha alone; nearer as gxDs3dTagScreenQuad's.
+static void gxDs3dEdgeAlphaQuad(u8 a, float nearer = 0.0f)
+{
+	GX_SetColorUpdate(GX_FALSE);
+	gxDs3dTagScreenQuad(NULL, 0, nearer, a);
+	GX_SetColorUpdate(GX_TRUE);
+}
+
+// The rear plane's ID, before any polygon.
+static void gxDs3dEdgeBegin()
+{
+	const u32 id = (gfx3d_rasterClearColor() >> 24) & 0x3F;
+	gxDs3dEdgeAlphaQuad((u8)((id << 2) | (id >> 4)));
+	gxDs3dSetupCommonState();
+	gxDs3dLoadScreenOrtho();
+}
+
+static void gxDs3dEdgeCopyId(GxDs3dFastCtx &c)
+{
+	c.edge = false;
+	gxDs3dEdgeId(c, -1);
+	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
+	gxDs3dTagCopy(s_edIdBuf, GX_CTF_A8);
+	GX_PixModeSync();
+	GX_InvalidateTexAll();
+	gxDs3dEdgeAlphaQuad(s_passBgA);
+	if (s_passBgA != 255) gxDs3dEdgeAlphaQuad(255, gxDs3dFogQuadZ(gxDs3dClearZ()));
+	GX_SetZMode(GX_TRUE, GX_LESS, GX_TRUE);
+	GX_SetAlphaCompare(GX_GREATER, 0, GX_AOP_AND, GX_ALWAYS, 0);
+	c.first = true; c.haveLast = false; c.curMtx = -1; c.blendOn = false; c.tagMode = -1;
+}
+
+// 256 x 4 RGBA8, texel = the ID as the alpha copy gives it (id << 2 | id >> 4): rasterize.cpp's
+// edgeMarkColors (the 5-bit colour in its 6-bit scale), alpha 128, or 0 where the group marks nothing.
+static void gxDs3dEdgeLut()
+{
+	u8 *d = (u8 *)s_edLutBuf;
+	for (int b = 0; b < 64; ++b, d += 64)
+		for (int j = 0; j < 16; ++j) {
+			const u16 col = gxDs3dEdgeColor((b * 4 + (j & 3)) >> 5);
+			d[2 * j] = col == 0x7FFF ? 0 : 128;
+			d[2 * j + 1] = (u8)((col & 0x1F) << 2);
+			d[32 + 2 * j] = (u8)(((col >> 5) & 0x1F) << 2);
+			d[32 + 2 * j + 1] = (u8)(((col >> 10) & 0x1F) << 2);
+		}
+	DCFlushRange(s_edLutBuf, 256 * 4 * 4);
+}
+
+static void gxDs3dEdgePass()
+{
+	GXDS3D_PASS(kPpQuads);
+	gxDs3dEdgeLut();
+	GX_InvalidateTexAll();
+	gxDs3dLoadScreenOrtho();
+	GX_SetViewport(0, 0, (f32)kScreenW, (f32)kScreenH, 0, 1);
+	GX_SetCullMode(GX_CULL_NONE);
+	GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
+	GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
+	GX_SetAlphaCompare(GX_GREATER, 0, GX_AOP_AND, GX_ALWAYS, 0);
+	GX_SetAlphaUpdate(GX_FALSE);
+	GX_SetNumChans(0);
+	GX_LoadTexObj(&s_edIdTex, GX_TEXMAP0);
+	GX_LoadTexObj(&s_edLutTex, GX_TEXMAP1);
+	GX_ClearVtxDesc();
+	GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
+	GX_SetVtxAttrFmt(GX_VTXFMT1, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+	GX_SetNumTexGens(4);
+	for (int t = 0; t < 4; ++t) {
+		GX_SetVtxDesc(GX_VA_TEX0 + t, GX_DIRECT);
+		GX_SetVtxAttrFmt(GX_VTXFMT1, GX_VA_TEX0 + t, GX_TEX_ST, GX_F32, 0);
+		GX_SetTexCoordGen(GX_TEXCOORD0 + t, GX_TG_MTX2x4, GX_TG_TEX0 + t, GX_IDENTITY);
+	}
+	GX_SetNumIndStages(1);
+	GX_SetIndTexOrder(GX_INDTEXSTAGE0, GX_TEXCOORD0, GX_TEXMAP0);
+	GX_SetIndTexCoordScale(GX_INDTEXSTAGE0, GX_ITS_1, GX_ITS_1);
+	f32 im[2][3] = { { 0.5f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } };   // (as the fog's: + texel texels in s)
+	GX_SetIndTexMatrix(GX_ITM_0, im, 1);
+	// S0: REG0 = ID(N). S1: PREV = ID(N) > ID(P) ? 1 : 0. S2, S3: PREV where ID(other side) >= ID(N), as > plus
+	// == (TEV has no >=). S4: N's colour, alpha = the table's * PREV.
+	enum { kEdgeStages = 5 };
+	static const u8 kTc[kEdgeStages] = { GX_TEXCOORD0, GX_TEXCOORD1, GX_TEXCOORD2, GX_TEXCOORD2, GX_TEXCOORD3 };
+	for (int st = 0; st < kEdgeStages; ++st) {
+		const bool last = st == kEdgeStages - 1;
+		GX_SetTevOrder(GX_TEVSTAGE0 + st, kTc[st], last ? GX_TEXMAP1 : GX_TEXMAP0, GX_COLORNULL);
+		GX_SetTevDirect(GX_TEVSTAGE0 + st);
+		GX_SetTevColorIn(GX_TEVSTAGE0 + st, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, last ? GX_CC_TEXC : GX_CC_ZERO);
+		GX_SetTevColorOp(GX_TEVSTAGE0 + st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	}
+	GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA);
+	GX_SetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVREG0);
+	GX_SetTevKAlphaSel(GX_TEVSTAGE1, GX_TEV_KASEL_1);
+	GX_SetTevAlphaIn(GX_TEVSTAGE1, GX_CA_A0, GX_CA_TEXA, GX_CA_KONST, GX_CA_ZERO);
+	GX_SetTevAlphaOp(GX_TEVSTAGE1, GX_TEV_COMP_A8_GT, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	GX_SetTevAlphaIn(GX_TEVSTAGE2, GX_CA_TEXA, GX_CA_A0, GX_CA_APREV, GX_CA_ZERO);
+	GX_SetTevAlphaOp(GX_TEVSTAGE2, GX_TEV_COMP_A8_GT, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVREG1);
+	GX_SetTevAlphaIn(GX_TEVSTAGE3, GX_CA_TEXA, GX_CA_A0, GX_CA_APREV, GX_CA_A1);
+	GX_SetTevAlphaOp(GX_TEVSTAGE3, GX_TEV_COMP_A8_EQ, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	GX_SetTevIndirect(GX_TEVSTAGE4, GX_INDTEXSTAGE0, GX_ITF_8, GX_ITB_NONE, GX_ITM_0, GX_ITW_OFF, GX_ITW_OFF, GX_FALSE, GX_FALSE, GX_ITBA_OFF);
+	GX_SetTevAlphaIn(GX_TEVSTAGE4, GX_CA_ZERO, GX_CA_TEXA, GX_CA_APREV, GX_CA_ZERO);
+	GX_SetTevAlphaOp(GX_TEVSTAGE4, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	GX_SetNumTevStages(kEdgeStages);
+	static const s8 kDir[4][2] = { { 0, -1 }, { -1, 0 }, { 1, 0 }, { 0, 1 } };   // N - P, in the order N is scanned
+	for (int d = 0; d < 4; ++d) {
+		const float dx = kDir[d][0], dy = kDir[d][1];
+		GXDS3D_PRIM(2, 4);
+		GX_Begin(GX_QUADS, GX_VTXFMT1, 4);
+		for (int j = 0; j < 4; ++j) {
+			const float x = (j == 1 || j == 2) ? kScreenW : 0, y = j >= 2 ? kScreenH : 0;
+			GX_Position3f32(x, y, 0);
+			GX_TexCoord2f32((x + dx) / kScreenW, (y + dy) / kScreenH);           // N
+			GX_TexCoord2f32(x / kScreenW, y / kScreenH);                         // P
+			GX_TexCoord2f32((x + 2 * dx) / kScreenW, (y + 2 * dy) / kScreenH);   // N's other side
+			GX_TexCoord2f32(0.5f / 256.0f, 0.5f / 4.0f);                         // the table's texel 0
+		}
+		GX_End();
+	}
+	GX_SetTevDirect(GX_TEVSTAGE4);
+	GX_SetNumIndStages(0);
+	GX_SetNumTevStages(1);
+	GX_SetNumTexGens(0);
+	GX_SetNumChans(1);
+	GX_SetAlphaUpdate(GX_TRUE);
+	GX_SetBlendMode(GX_BM_NONE, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
+	GX_SetZMode(GX_TRUE, GX_LESS, GX_TRUE);
+	GX_ClearVtxDesc();
+	GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
+	GX_SetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+}
+
 static void gxDs3dRenderFastDraw()
 {
 #ifdef DSA_GXGEOM_PASSSTATS
@@ -5752,6 +5981,10 @@ static void gxDs3dRenderFastDraw()
 
 	GxDs3dFastCtx c;
 	memset(&c, 0, sizeof(c));
+	c.edgeId = -1;
+	c.edge = gxDs3dGeomFrameIds() && s_passRgba6 && gxDs3dEdgeBuffers();
+	if (c.edge) gxDs3dEdgeBegin();
+	const bool ids = c.edge, edges = ids && s_gateEdge, shIdA = ids && s_shIdFromA;
 	c.toonLut = toonLut;
 	c.first = true;
 	c.curMtx = -1;
@@ -5775,7 +6008,7 @@ static void gxDs3dRenderFastDraw()
 	// Shadow volumes (see the shadow section). Without the buffers (heap) the draws are left out.
 	const bool sh = s_shGroupCount > 0 && gxDs3dShadowBuffers() && (!s_shKeepCount || gxDs3dShadowKeepBuffers(s_shKeepCount));
 	if (sh) gxDs3dShadowRects();
-	s_shRec = sh && s_shIdAt >= 0 && gxDs3dShBoxAlloc(gfx3d.polylist->count);
+	s_shRec = sh && s_shIdAt >= 0 && !shIdA && gxDs3dShBoxAlloc(gfx3d.polylist->count);
 	bool shCnt = false;
 	int sg = 0;
 	bool prefill = s_transPrefill;
@@ -5797,18 +6030,27 @@ static void gxDs3dRenderFastDraw()
 		GXDS3D_PS(kPsMain);
 		if (c.vis && (c.vis[i] & (kVisCull | kVisSpecial)) == kVisCull) {
 			// an opaque polygon that draws nothing: gxDs3dFastPoly's cull return, without the POLY load
-			if (sh && n == s_shIdAt) gxDs3dShadowIdPass(c);
+			if (sh && n == s_shIdAt && !shIdA) { gxDs3dEdgeId(c, -1); gxDs3dShadowIdPass(c); }
 			if (s_shRec) s_shBoxState[i] = kShBoxNone;
 			GXDS3D_PS(kPsCalls); GXDS3D_PS(kPsCull);
 			continue;
 		}
 		POLY &p = gfx3d.polylist->list[i];
+		if (c.edge && p.isTranslucent()) {
+			gxDs3dEdgeCopyId(c);
+			if (shIdA) c.shIdA = true;
+		}
 		if (fogMask && p.isTranslucent()) { gxDs3dFogRedrawMask(c, n); fogMask = false; }
 		if (prefill && p.isTranslucent()) { gxDs3dTransPrefill(c, n); prefill = false; }
 		if (gxDs3dPolyMode(p) == 3) {   // only in a frame the shadow plan passed
-			if (sh && n == s_shIdAt) gxDs3dShadowIdPass(c);
+			if (sh && (n == s_shIdAt || (sg < s_shGroupCount && n == s_shGroups[sg].m0))) gxDs3dEdgeId(c, -1);
+			if (sh && n == s_shIdAt) {
+				if (!shIdA || s_shIdPatch) gxDs3dShadowIdPass(c, shIdA ? &s_edIdTex : NULL);
+				else { GX_LoadTexObj(&s_edIdTex, GX_TEXMAP5); c.shId = true; }
+			}
 			if (sh && sg < s_shGroupCount && n == s_shGroups[sg].m0) gxDs3dShadowPrepass(c, sg++, shCnt);
 			if (!sh || gxDs3dShadowMask(p)) continue;
+			if (c.edge) gxDs3dEdgeId(c, gxDs3dPolyId(p));
 			c.shTest = true;
 			GXDS3D_PASS(kPpShDraw);
 			// never in a tagged run (gxDs3dShadowPlan); up to the end of its group
@@ -5817,7 +6059,8 @@ static void gxDs3dRenderFastDraw()
 			c.shTest = false;
 			continue;
 		}
-		if (sh && n == s_shIdAt) gxDs3dShadowIdPass(c);
+		if (sh && n == s_shIdAt && !shIdA) { gxDs3dEdgeId(c, -1); gxDs3dShadowIdPass(c); }
+		if (c.edge) gxDs3dEdgeId(c, gxDs3dPolyId(p));
 		const int r = (tags && p.isTranslucent()) ? s_tagRun[i] : 0;
 		if (r && r != curRun) {
 			GXDS3D_TP_BEGIN(tp0);
@@ -5840,10 +6083,17 @@ static void gxDs3dRenderFastDraw()
 	}
 	if (c.tagMode > 0) GX_SetNumTevStages(1);
 	s_shRec = false;
+	if (c.edge) gxDs3dEdgeCopyId(c);   // no translucent polygon
 	if (fogMask) {   // no translucent polygon
 		gxDs3dFogRedrawMask(c, polycount);
 		if (c.tagMode > 0) GX_SetNumTevStages(1);
 	}
+	if (ids && s_gateHasTrans && s_transMode == kTransPlain) {
+		// the blends moved the alpha, which this EFB keeps: opaque everywhere (kTransPlain: over an opaque clear)
+		gxDs3dEdgeAlphaQuad(255);
+		c.first = true; c.tagMode = -1;
+	}
+	if (edges) { gxDs3dEdgePass(); c.kOk = 0; c.first = true; c.tagMode = -1; }
 	if (s_gateFogPass) {
 		// Task gxfast-fog: fog post-pass over everything drawn (part of the recorded list,
 		// so replayed frames get it too). The CPU fogs only pixels whose polygon has
@@ -6089,16 +6339,20 @@ static void gxDs3dFogBuildTable()
 // codebase already learned, just the tiling half of it instead of the format half).
 // Four identical rows (v is always 0 at sample time, see gxDs3dApplyFogFast) satisfy
 // the block-height requirement without adding a second real dimension of data.
-static const int kFogLutH = 4;
-static u8 s_fogLut[256];
-static u8 s_fogLutLinear[256 * kFogLutH];
+//
+// The Z8 copy's 256 steps are not enough in W mode: depth = 1 - K/w puts everything past w = 256 K into the last
+// one (Spirit Tracks' title: the far mountains came out in the plain fog colour). So the LUT is 256 x 16:
+// column = the depth's top byte, row = the 4 bits below it (a second copy, GX_CTF_Z8M, through a second
+// indirect stage). gxOldDraws() & kGxOldFog8: every row the same, as before.
+static const int kFogLutH = 16;
+static u8 s_fogLut[256 * kFogLutH];
 static GXTexObj s_fogLutTex;
 static void *s_fogLutTexData = nullptr;
 // Task fog-edge: the alpha LUT (fog alpha != 31): texel k = 8 * a' + 4, a' the CPU's
 // ((128 - fog) * 31 + fogAlpha * fog) >> 7 for an opaque pixel (every pixel the pass fogs
 // starts at alpha 31, see gxDs3dApplyFogFast). The RGBA6 EFB keeps 2 * a' + 1: odd, so a
 // fogged pixel of alpha 0 still reads back as covered (gxDsEngineA3dReadback).
-static u8 s_fogALut[256];
+static u8 s_fogALut[256 * kFogLutH];
 static GXTexObj s_fogALutTex;
 static void *s_fogALutTexData = nullptr;
 static bool s_fogLutValid = false;
@@ -6138,9 +6392,7 @@ static void gxDs3dFogLutTex(const u8 *lut, void **data, GXTexObj *obj)
 	const u32 size = GX_GetTexBufferSize(256, kFogLutH, GX_TF_I8, GX_FALSE, 0);
 	if (!*data) *data = memalign(32, size);
 	if (!*data) return;
-	for (int row = 0; row < kFogLutH; ++row)
-		memcpy(s_fogLutLinear + row * 256, lut, 256);
-	gxSwizzle8bpp(s_fogLutLinear, (u8 *)*data, 8, 4, 256, kFogLutH);
+	gxSwizzle8bpp(lut, (u8 *)*data, 8, 4, 256, kFogLutH);
 	DCFlushRange(*data, size);
 	GX_InitTexObj(obj, *data, 256, kFogLutH, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObjFilterMode(obj, GX_NEAR, GX_NEAR);
@@ -6157,12 +6409,11 @@ static void gxDs3dFogEnsureLut()
 	    (!wbuf || (s_wK == s_fogLutWK && s_wC == s_fogLutWC)) && fogA == s_fogLutA)
 		return;
 
-	// Texel k = the GX depth bucket D in [k/256, (k+1)/256) (the Z8 copy's top byte),
-	// sampled at its centre and turned into the CPU's fogIndex = depth >> 9:
+	// Texel (k, r) = the GX depth bucket D in [n/4096, (n+1)/4096), n = 16 k + r (the top 12 bits of
+	// the depth), sampled at its centre and turned into the CPU's fogIndex = depth >> 9:
 	//   Z mode: GX D = DS z (gxDs3dFastXformBuild), CPU depth = floor(z*0x7FFF) << 9.
 	//   W mode: GX D = 1 - K/w (gxDs3dWDepthInv), CPU depth = floor(4096*w).
-	for (int k = 0; k < 256; ++k) {
-		const float d = ((float)k + 0.5f) / 256.0f;
+	const auto weightAt = [&](float d) {
 		u32 idx;
 		if (wbuf) {
 			const float w = s_wK / (1.0f - d / s_wC);
@@ -6172,12 +6423,20 @@ static void gxDs3dFogEnsureLut()
 			idx = (u32)(d * 32767.0f);
 		}
 		if (idx > 32767) idx = 32767;
-		u32 fog = s_fogTable[idx];
-		if (fog == 127) fog = 128;
-		u32 weight = fog * 2;
-		if (weight > 255) weight = 255;
-		s_fogLut[k] = (u8)weight;
-		s_fogALut[k] = (u8)(8 * (((128 - fog) * 31 + fogA * fog) >> 7) + 4);
+		const u32 fog = s_fogTable[idx];
+		return fog == 127 ? 128u : fog;
+	};
+	const bool old = (gxOldDraws() & kGxOldFog8) != 0;
+	for (int k = 0; k < 256; ++k) {
+		// Most columns are flat (before the fog starts, past its end): the ends and the middle say so.
+		const u32 f0 = weightAt(((float)k + (old ? 0.5f : 0.5f / kFogLutH)) / 256.0f);
+		const bool flat = old || (weightAt(((float)k + 0.5f) / 256.0f) == f0 && weightAt(((float)k + 1.0f - 0.5f / kFogLutH) / 256.0f) == f0);
+		for (int r = 0; r < kFogLutH; ++r) {
+			const u32 fog = flat ? f0 : weightAt(((float)(k * kFogLutH + r) + 0.5f) / (256.0f * kFogLutH));
+			const u32 weight = fog * 2;
+			s_fogLut[r * 256 + k] = (u8)(weight > 255 ? 255 : weight);
+			s_fogALut[r * 256 + k] = (u8)(8 * (((128 - fog) * 31 + fogA * fog) >> 7) + 4);
+		}
 	}
 	gxDs3dFogLutTex(s_fogLut, &s_fogLutTexData, &s_fogLutTex);
 	gxDs3dFogLutTex(s_fogALut, &s_fogALutTexData, &s_fogALutTex);
@@ -6194,17 +6453,19 @@ static void gxDs3dFogEnsureLut()
 // gx_mask.h lesson was written about, but the same low-nibble-only trap applies: 0x11's
 // low nibble is 0x1 = GX_TF_I8, so the texture object must be told to SAMPLE as GX_TF_I8
 // even though the EFB copy itself specifies GX_TF_Z8 as the destination format.
-static GXTexObj s_fogZTex;
-static void *s_fogZTexData = nullptr;
+static GXTexObj s_fogZTex, s_fogZMTex;   // the top byte; the middle one
+static void *s_fogZTexData = nullptr, *s_fogZMTexData = nullptr;
 
 static void gxDs3dFogCopyZ(u16 w, u16 h)
 {
-	if (!s_fogZTexData) {
-		u32 size = GX_GetTexBufferSize(w, h, GX_TF_I8, GX_FALSE, 0);
-		s_fogZTexData = memalign(32, size);
-		if (s_fogZTexData) DCInvalidateRange(s_fogZTexData, size);   // (an EFB copy target, as gxDs3dTagBuffers')
+	for (int k = 0; k < 2; ++k) {
+		void *&p = k ? s_fogZMTexData : s_fogZTexData;
+		if (p) continue;
+		const u32 size = GX_GetTexBufferSize(w, h, GX_TF_I8, GX_FALSE, 0);
+		p = memalign(32, size);
+		if (!p) return;
+		DCInvalidateRange(p, size);   // (an EFB copy target, as gxDs3dTagBuffers')
 	}
-	if (!s_fogZTexData) return;
 
 	// 1:1 copy: without a tag/shadow prepass the filter in force is the display copy's
 	// (GxRestorePresentState, or gxMaskEnd before the geometry overlay).
@@ -6212,11 +6473,15 @@ static void gxDs3dFogCopyZ(u16 w, u16 h)
 	GX_SetTexCopySrc(0, 0, w, h);
 	GX_SetTexCopyDst(w, h, GX_TF_Z8, GX_FALSE);
 	GX_CopyTex(s_fogZTexData, GX_FALSE);
+	GX_SetTexCopyDst(w, h, GX_CTF_Z8M, GX_FALSE);
+	GX_CopyTex(s_fogZMTexData, GX_FALSE);
 	GX_PixModeSync();
 	GX_InvalidateTexAll();
 
 	GX_InitTexObj(&s_fogZTex, s_fogZTexData, w, h, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObjFilterMode(&s_fogZTex, GX_NEAR, GX_NEAR);
+	GX_InitTexObj(&s_fogZMTex, s_fogZMTexData, w, h, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	GX_InitTexObjFilterMode(&s_fogZMTex, GX_NEAR, GX_NEAR);
 }
 
 // Task transclear-fogsh: the EFB alpha as an I8 mask (GX_CTF_A8: a6 63 -> 255), TEXMAP4.
@@ -6243,10 +6508,11 @@ static bool gxDs3dFogCopyAlpha()
 }
 
 // The fog pass's full-screen quad: TEXCOORD0 = screen 0..1 (the Z8 copy, the clear image's
-// depths), TEXCOORD1 = the LUT's texel 0 (the indirect offset adds the depth byte).
+// depths), TEXCOORD1 = the LUT's texel (0, 0) (the indirect offsets add the depth byte, and 1/16 of the next
+// one: its low 4 bits stay a fraction of the texel, so the row is entered 1/32 above its top edge).
 static void gxDs3dFogQuad(float z)
 {
-	const f32 lu = 0.5f / 256.0f, lv = 0.5f / (f32)kFogLutH;   // LUT texel 0's centre
+	const f32 lu = 0.5f / 256.0f, lv = 1.0f / 32.0f / (f32)kFogLutH;
 	GX_Begin(GX_QUADS, GX_VTXFMT1, 4);
 		GX_Position3f32(0, 0, z);
 		GX_TexCoord2f32(0.0f, 0.0f); GX_TexCoord2f32(lu, lv);
@@ -6276,6 +6542,7 @@ void gxDs3dApplyFogFast()
 	gxDs3dFogEnsureLut();
 	if (!s_fogLutValid) return;
 	gxDs3dFogCopyZ(kScreenW, kScreenH);
+	if (!s_fogZMTexData) return;
 
 	// gxDs3dRenderFast() leaves whichever per-polygon perspective matrix its last
 	// polygon used loaded (GX_PNMTX0 / the projection register) -- this quad is fed
@@ -6351,9 +6618,12 @@ void gxDs3dApplyFogFast()
 	GX_LoadTexObj(&s_fogLutTex, GX_TEXMAP1);
 	GX_LoadTexObj(&s_fogALutTex, GX_TEXMAP3);
 
-	GX_SetNumIndStages(1);
+	GX_LoadTexObj(&s_fogZMTex, GX_TEXMAP6);
+	GX_SetNumIndStages(2);
 	GX_SetIndTexOrder(GX_INDTEXSTAGE0, GX_TEXCOORD0, GX_TEXMAP0);
 	GX_SetIndTexCoordScale(GX_INDTEXSTAGE0, GX_ITS_1, GX_ITS_1);
+	GX_SetIndTexOrder(GX_INDTEXSTAGE1, GX_TEXCOORD0, GX_TEXMAP6);
+	GX_SetIndTexCoordScale(GX_INDTEXSTAGE1, GX_ITS_1, GX_ITS_1);
 	// Task gxfast-fog: the indirect offset is in TEXELS of the stage's texture (GX adds it to
 	// the s/t coordinate in its fixed-point texel form, u*width with 7 fraction bits), not in
 	// normalized texcoords: offset = M * c * 2^exp texels. The 13f-fog version used
@@ -6363,6 +6633,11 @@ void gxDs3dApplyFogFast()
 	// (texel 0's centre), so texel k of the 256-wide LUT = depth byte k.
 	f32 indMtx[2][3] = { { 0.5f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } };
 	GX_SetIndTexMatrix(GX_ITM_0, indMtx, 1);
+	// The row: the middle byte / 16 texels in t, added to stage 0's coordinate in stage 1.
+	f32 indMtxM[2][3] = { { 0.0f, 0.0f, 0.0f }, { 0.5f, 0.0f, 0.0f } };
+	GX_SetIndTexMatrix(GX_ITM_1, indMtxM, -3);
+	GX_SetTevIndirect(GX_TEVSTAGE1, GX_INDTEXSTAGE1, GX_ITF_8, GX_ITB_NONE, GX_ITM_1,
+	                   GX_ITW_0, GX_ITW_0, GX_TRUE, GX_FALSE, GX_ITBA_OFF);
 
 #ifdef DSA_GXGEOM_MUTATE_FOGNOINDIRECT
 	GX_SetTevIndirect(GX_TEVSTAGE0, GX_INDTEXSTAGE0, GX_ITF_8, GX_ITB_NONE, GX_ITM_OFF,
@@ -6378,16 +6653,20 @@ void gxDs3dApplyFogFast()
 	fogGx.b = (u8)(GFX3D_5TO6((gfx3d.fogColor >> 10) & 0x1F) << 2);
 	fogGx.a = 255;
 	GX_SetTevKColor(GX_KCOLOR0, fogGx);
-	GX_SetTevKColorSel(GX_TEVSTAGE0, GX_TEV_KCSEL_K0);
-	GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_KONST);
-	GX_SetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
-	GX_SetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
-	// Mask stages after stage 0 (Task transclear-fogsh): alpha = (texel == K) ? alpha : 0, the
+	// Stage 0 only finds the LUT's column (its texel is dropped), stage 1 adds the row and looks up.
+	for (int st = GX_TEVSTAGE0; st <= GX_TEVSTAGE1; ++st) {
+		GX_SetTevKColorSel(st, GX_TEV_KCSEL_K0);
+		GX_SetTevColorIn(st, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_KONST);
+		GX_SetTevColorOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+		GX_SetTevAlphaIn(st, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO);
+		GX_SetTevAlphaOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	}
+	// Mask stages after stage 1 (Task transclear-fogsh): alpha = (texel == K) ? alpha : 0, the
 	// alpha compare dropping the pixel (a fog weight of 0 leaves it as it is either way; the
 	// alpha LUT is >= 4). aMask: the EFB alpha is 255 (opaque); s_fogRMask: the unfogged-polygon
 	// mask is 0 (gxDs3dFogRedrawMask). The clear image's Z stage stays last (GX_SetZTexture
 	// takes the last stage's texel).
-	int ns = 1;
+	int ns = 2;
 	for (int k = 0; k < 2; ++k) {
 		if (!(k ? s_fogRMask : aMask)) continue;
 		const u8 stage = (u8)(GX_TEVSTAGE0 + ns++), map = k ? GX_TEXMAP5 : GX_TEXMAP4;
@@ -6418,11 +6697,12 @@ void gxDs3dApplyFogFast()
 
 	if (s_gateFogColor) {
 		GX_SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD1, GX_TEXMAP1, GX_COLORNULL);
+		GX_SetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD1, GX_TEXMAP1, GX_COLORNULL);
 #ifdef DSA_GXGEOM_MUTATE_FOGCONSTALPHA
-		GX_SetTevKAlphaSel(GX_TEVSTAGE0, GX_TEV_KASEL_1_2);   // debug: constant 1/2 alpha, no texture/indirect involved
-		GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_KONST);
+		GX_SetTevKAlphaSel(GX_TEVSTAGE1, GX_TEV_KASEL_1_2);   // debug: constant 1/2 alpha, no texture/indirect involved
+		GX_SetTevAlphaIn(GX_TEVSTAGE1, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_KONST);
 #else
-		GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA);
+		GX_SetTevAlphaIn(GX_TEVSTAGE1, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA);
 #endif
 		GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
 		GX_SetColorUpdate(GX_TRUE);
@@ -6437,7 +6717,8 @@ void gxDs3dApplyFogFast()
 		// straight from the alpha LUT, colour untouched. Only gxDs3dGeomFrameNeedsAlpha frames,
 		// whose pass runs in an RGBA6 EFB and is read back (gxDsEngineA3dReadback).
 		GX_SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD1, GX_TEXMAP3, GX_COLORNULL);
-		GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA);
+		GX_SetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD1, GX_TEXMAP3, GX_COLORNULL);
+		GX_SetTevAlphaIn(GX_TEVSTAGE1, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA);
 		GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
 		GX_SetColorUpdate(GX_FALSE);
 		GX_SetAlphaUpdate(GX_TRUE);
@@ -6446,8 +6727,9 @@ void gxDs3dApplyFogFast()
 	}
 	GX_SetAlphaUpdate(GX_TRUE);
 	GX_SetTevDirect(GX_TEVSTAGE0);
+	GX_SetTevDirect(GX_TEVSTAGE1);
 	if (s_fogMask == kFogMaskCi) GX_SetZTexture(GX_ZT_DISABLE, GX_TF_Z8, 0);
-	if (ns > 1) GX_SetNumTevStages(1);
+	GX_SetNumTevStages(1);
 
 	// Restore what this draw doesn't own the caller relying on (mirrors
 	// gxDs3dSetupCommonState's own contract): the next thing to run in
@@ -6476,5 +6758,6 @@ void gxDs3dRenderShutdown()
 	drop(s_shSBuf); drop(s_shCntBuf); drop(s_shIdBuf); drop(s_fogRBuf);
 	drop(s_dl); s_dlCap = s_dlSize = 0; s_dlWant = kDlMin;
 	drop(s_fogLutTexData); drop(s_fogALutTexData); s_fogLutValid = false;
-	drop(s_fogZTexData); drop(s_fogAMaskData);
+	drop(s_edIdBuf); drop(s_edLutBuf);
+	drop(s_fogZTexData); drop(s_fogZMTexData); drop(s_fogAMaskData);
 }

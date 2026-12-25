@@ -1361,12 +1361,15 @@ static void SoftRastRender()
 	for(int i=0;i<gfx3d.vertlist->count;i++)
 		gfx3d.vertlist->list[i].color_to_float();
 
-	//submit all polys to clipper (clamped to the clip-scratch buffer's
+	//submit all polys to clipper (up to the clip-scratch buffer's
 	//capacity - see SOFTRAST_MAX_CLIPPED_POLYS above; real DS content
-	//can't legitimately exceed the hardware's own 2048-poly frame limit)
+	//can't legitimately exceed the hardware's own 2048-poly frame limit).
+	//That limit counts what is left after clipping: the list holds the
+	//off-screen polygons too (New Super Mario Bros.' intro 4452), so the
+	//list's length must not be capped, or the last ones, the translucent
+	//ones, go missing.
 	clipper.clippedPolyCounter = 0;
-	int numPolysToClip = min<int>(gfx3d.polylist->count, SOFTRAST_MAX_CLIPPED_POLYS);
-	for(int i=0;i<numPolysToClip;i++)
+	for(int i=0;i<gfx3d.polylist->count && clipper.clippedPolyCounter < SOFTRAST_MAX_CLIPPED_POLYS;i++)
 	{
 		POLY* poly = &gfx3d.polylist->list[gfx3d.indexlist[i]];
 		VERT* clipVerts[4] = {
