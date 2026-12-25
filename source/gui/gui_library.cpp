@@ -22,6 +22,7 @@
 #include <string>
 
 #include "gui_menu.h"
+#include "../safe_file.h"
 
 #define NUM_SLOTS 10
 
@@ -126,7 +127,7 @@ public:
 			char p[512];
 			snprintf(p, sizeof(p), "%sstate%d.ds%d", dir.c_str(), s, s);
 			struct stat st;
-			if (stat(p, &st) != 0 || !S_ISREG(st.st_mode))
+			if (!sfStat(p, &st))
 				continue;
 			slot[nslots] = s;
 			const time_t t = st.st_mtime;

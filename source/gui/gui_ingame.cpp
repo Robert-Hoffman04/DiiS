@@ -14,6 +14,7 @@
 
 #include "gui_ingame.h"
 #include "gui_menu.h"
+#include "../safe_file.h"
 
 #define NUM_SLOTS 10
 
@@ -28,7 +29,7 @@ static void finish(GameMenuAction a) { guiQuit(a); }
 static bool stateDate(int slot, char *out, size_t n)
 {
 	struct stat st;
-	if (stat(s_m->statePath(slot).c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+	if (!sfStat(s_m->statePath(slot).c_str(), &st))
 		return false;
 	const time_t t = st.st_mtime;
 	struct tm *tm = localtime(&t);

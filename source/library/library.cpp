@@ -5,6 +5,7 @@
 #include "library.h"
 #include "lib_ini.h"
 #include "lib_png.h"
+#include "../safe_file.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -565,25 +566,12 @@ const std::vector<LibGame> &libGames() { return s_games; }
 // Migration of old saves
 //---------------------------------------------------------------------------
 
-// Copy src -> dst, check the size, then delete src. On any failure dst is
-// removed and src stays.
+// Copy src -> dst (empty or complete, whatever happens), check the size, then delete src.
 static bool move_file(const std::string &src, const std::string &dst, long long srcSize)
 {
-	FILE *in = fopen(src.c_str(), "rb");
-	if (!in) return false;
-	FILE *out = fopen(dst.c_str(), "wb");
-	if (!out) { fclose(in); return false; }
-	static char buf[64 * 1024];
-	bool ok = true;
-	size_t n;
-	while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
-		if (fwrite(buf, 1, n, out) != n) { ok = false; break; }
-	if (ferror(in)) ok = false;
-	fclose(in);
-	if (fclose(out) != 0) ok = false;
 	long long dsz, dmt;
-	if (!ok || !file_stat(dst, dsz, dmt) || dsz != srcSize) { remove(dst.c_str()); return false; }
-	return remove(src.c_str()) == 0;
+	if (!sfCopy(src.c_str(), dst.c_str()) || !file_stat(dst, dsz, dmt) || dsz != srcSize) { sfRemove(dst.c_str()); return false; }
+	return sfRemove(src.c_str());
 }
 
 int libMigrate(const LibRomInfo &info, const char *romPath, const std::string &dir, std::vector<std::string> &msgs)
@@ -604,7 +592,7 @@ int libMigrate(const LibRomInfo &info, const char *romPath, const std::string &d
 		const std::string dst = join(dir, pairs[i].second);
 		long long sz, mt;
 		if (!file_stat(src, sz, mt)) continue;
-		if (file_stat(dst, sz, mt) || is_dir(dst)) {
+		if ((file_stat(dst, sz, mt) && sz) || is_dir(dst)) {
 			msgs.push_back("Kept " + src + ": " + pairs[i].second + " already exists in the game folder");
 			continue;
 		}

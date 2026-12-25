@@ -4,6 +4,7 @@
 #pragma GCC optimize ("Os")   // menu code: small, or the static data takes MEM1 from the 3D lane (docs/ARCHITECTURE.md "Memory over a session")
 #include "lib_cheats.h"
 #include "library.h"
+#include "../safe_file.h"
 #include "../cheat_ar.h"
 
 #include <stdio.h>
@@ -412,27 +413,28 @@ bool LibCheats::save(const char *dir) const
 {
 	const std::string p = std::string(dir) + KEPT;
 	if (!countOn()) {
-		remove(p.c_str());
-		FILE *f = fopen(p.c_str(), "rb");
-		if (f) fclose(f);
-		return !f;
+		return sfRemove(p.c_str());
 	}
-	FILE *f = fopen(p.c_str(), "wb");
-	if (!f) return false;
-	fprintf(f, "# The cheats that are on (written by DiiS)\n");
+	std::string s = "# The cheats that are on (written by DiiS)\n";
 	const char *folder = "";
 	for (size_t i = 0; i < items.size(); i++) {
 		if (items[i].flags & CHEAT_FOLDER) folder = name(i);
 		if (!on(i)) continue;
 		const bool in = items[i].flags & CHEAT_IN_FOLDER;
-		fprintf(f, "%08X %s%s%s\n", (unsigned)items[i].id, in ? folder : "", in ? " / " : "", name(i));
+		char id[12];
+		snprintf(id, sizeof(id), "%08X ", (unsigned)items[i].id);
+		s += id;
+		if (in) s += std::string(folder) + " / ";
+		s += std::string(name(i)) + "\n";
 	}
-	return fclose(f) == 0;
+	return sfReplace(p.c_str(), s.data(), s.size());
 }
 
 static void keptIds(const char *dir, std::vector<uint32_t> &ids)
 {
-	FILE *f = *dir ? fopen((std::string(dir) + KEPT).c_str(), "rb") : 0;
+	const std::string p = std::string(dir) + KEPT;
+	struct stat st;
+	FILE *f = *dir && sfStat(p.c_str(), &st) ? fopen(p.c_str(), "rb") : 0;
 	if (!f) return;
 	char line[256];
 	bool start = true;

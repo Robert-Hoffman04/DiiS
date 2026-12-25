@@ -75,6 +75,7 @@
 #include "gba_backup.h"
 #include "MMU.h"
 #include "readwrite.h"
+#include "safe_file.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -95,8 +96,14 @@ static u32 s_flashBank = 0;          // offset of the 64 KB bank in the window
 static u8  s_flashStep = 0;          // unlock progress: 0 none, 1 after AA, 2 after AA 55
 static u8  s_flashCmd = 0;           // command waiting for its second half: 80 erase, A0 program, B0 bank
 static bool s_flashId = false;       // chip ID mapped at 0 / 1
-static int s_flushDelay = 0;         // frames until a changed Flash is written to the SD card
-static const int FLASH_FLUSH_FRAMES = 20;
+
+// The file: a save is many writes over many frames, so it is written once nothing came for a moment, a step per
+// frame; the old one becomes the backup when the first write arrives (safe_file.h).
+static const int FLUSH_FRAMES = 12;
+static int s_flushDelay = 0;         // frames until a change is written to the SD card
+static u32 s_pending = 0;            // frames since the first change the file does not have
+static u32 s_quiet = 0;              // frames until a save counts as over (gbaBackupSaving())
+static SafeSave s_file;
 
 static bool s_dirty = false;
 static char s_savePath[512];
@@ -157,12 +164,32 @@ void gbaBackupReset()
 	s_flashId = false;
 }
 
-static u32 s_quiet;   // frames until a save counts as over (gbaBackupSaving())
+static void changed()
+{
+	s_dirty = true;
+	s_flushDelay = FLUSH_FRAMES;
+	s_quiet = 30;
+}
+
+static SafePart contents()
+{
+	SafePart p = { s_eeprom, sizeof(s_eeprom) };
+	if (s_type == GBA_BACKUP_SRAM) { p.p = s_sram; p.len = sizeof(s_sram); }
+	else if (s_type == GBA_BACKUP_FLASH) { p.p = s_flash; p.len = s_flashSize; }
+	return p;
+}
 
 void gbaBackupClose()
 {
+	if (s_dirty && s_haveSavePath)
+	{
+		const SafePart p = contents();
+		s_file.writeAll(&p, 1);
+	}
+	s_file.finish();
+	s_dirty = false;
 	s_flushDelay = 0;
-	gbaBackupFlushIfDirty();
+	s_pending = 0;
 	s_quiet = 0;
 	s_type = GBA_BACKUP_NONE;
 	s_haveSavePath = false;
@@ -182,46 +209,43 @@ void gbaBackupLoadFile(const char* path)
 	s_savePath[sizeof(s_savePath) - 1] = 0;
 	s_haveSavePath = true;
 
-	FILE* f = fopen(path, "rb");
-	if (!f) return;   // no prior save -- not an error
-
-	if (s_type == GBA_BACKUP_SRAM)
-		fread(s_sram, 1, sizeof(s_sram), f);
-	else if (s_type == GBA_BACKUP_EEPROM)
-		fread(s_eeprom, 1, sizeof(s_eeprom), f);
-	else if (s_type == GBA_BACKUP_FLASH)
-		fread(s_flash, 1, s_flashSize, f);
-
-	fclose(f);
 	s_dirty = false;
+	s_flushDelay = 0;
+	s_pending = 0;
+	if (!s_file.begin(path)) return;   // no prior save -- not an error
+	FILE* f = fopen(path, "rb");
+	if (!f) return;
+
+	const SafePart p = contents();
+	fread((void*)p.p, 1, p.len, f);
+	fclose(f);
 }
 
-// Called once per frame. SRAM and EEPROM saves are many writes over many frames too, but the file follows them:
-// over once nothing was written for half a second.
+// Called once per frame.
 bool gbaBackupSaving()
 {
 	if (s_quiet) --s_quiet;
-	return s_quiet || (s_type == GBA_BACKUP_FLASH && s_dirty && s_flushDelay > 0);
+	return s_quiet || (s_haveSavePath && (s_dirty || s_file.busy()));
 }
 
 void gbaBackupFlushIfDirty()
 {
-	if (!s_dirty || !s_haveSavePath) return;
-	if (s_type == GBA_BACKUP_FLASH && s_flushDelay > 0) { s_flushDelay--; return; }   // a save is many sectors over many frames: write the file once
+	if (!s_haveSavePath) return;
+	bool due = s_file.busy();
+	if (s_dirty)
+	{
+		if (s_flushDelay > 0) s_flushDelay--;
+		++s_pending;
+		if (s_file.backup() && (s_flushDelay == 0 || s_pending > 300)) due = true;   // (5 s: a game that never stops writing)
+	}
+	if (!due) return;
 
-	FILE* f = fopen(s_savePath, "wb");
-	if (!f) return;
-
-	if (s_type == GBA_BACKUP_SRAM)
-		fwrite(s_sram, 1, sizeof(s_sram), f);
-	else if (s_type == GBA_BACKUP_EEPROM)
-		fwrite(s_eeprom, 1, sizeof(s_eeprom), f);
-	else if (s_type == GBA_BACKUP_FLASH)
-		fwrite(s_flash, 1, s_flashSize, f);
-
-	fclose(f);
-	s_dirty = false;
-	if (s_type != GBA_BACKUP_FLASH) s_quiet = 30;
+	const SafePart p = contents();
+	bool ok;
+	if (!s_file.step(&p, 1, ok)) return;
+	s_dirty = !ok;   // refused by the card: once more a little later
+	s_flushDelay = ok ? 0 : 300;
+	s_pending = ok ? 0 : 1;
 }
 
 // Flash chip IDs (manufacturer, device), one the game's library knows for each size:
@@ -236,15 +260,13 @@ static u8 flashRead8(u32 offset)
 	return s_flash[s_flashBank + offset];
 }
 
-static void flashChanged() { s_dirty = true; s_flushDelay = FLASH_FLUSH_FRAMES; }
-
 static void flashWrite8(u32 offset, u8 val)
 {
 	if (s_flashStep == 0 && s_flashCmd == 0xA0)
 	{
 		u8& b = s_flash[s_flashBank + offset];
 		s_flashCmd = 0;
-		if (b & ~val) { b &= val; flashChanged(); }   // programming only clears bits; an erase sets them
+		if (b & ~val) { b &= val; changed(); }   // programming only clears bits; an erase sets them
 		return;
 	}
 	if (s_flashStep == 0 && s_flashCmd == 0xB0)
@@ -261,11 +283,11 @@ static void flashWrite8(u32 offset, u8 val)
 		if (erase && val == 0x30)
 		{
 			memset(s_flash + s_flashBank + (offset & 0xF000), 0xFF, 0x1000);
-			flashChanged();
+			changed();
 		}
 		else if (offset == 0x5555)
 		{
-			if (erase && val == 0x10) { memset(s_flash, 0xFF, s_flashSize); flashChanged(); }
+			if (erase && val == 0x10) { memset(s_flash, 0xFF, s_flashSize); changed(); }
 			else if (val == 0x90) s_flashId = true;
 			else if (val == 0xF0) s_flashId = false;
 			else if (val == 0x80 || val == 0xA0 || (val == 0xB0 && s_flashSize > 0x10000)) s_flashCmd = val;
@@ -289,7 +311,7 @@ void gbaSramWrite8(u32 offset, u8 val)
 	offset &= 0x7FFF;
 	if (s_sram[offset] == val) return;
 	s_sram[offset] = val;
-	s_dirty = true;
+	changed();
 }
 
 bool gbaEepromAddrHit(u32 addr)
@@ -365,7 +387,7 @@ void gbaEepromCommandWrite(const u16* bits, u32 count)
 	if (memcmp(dst, data, 8) != 0)
 	{
 		memcpy(dst, data, 8);
-		s_dirty = true;
+		changed();
 	}
 }
 
@@ -408,7 +430,7 @@ bool gbaBackupLoadState(EMUFILE* is, int size)
 	if (!read32le(&v, is)) return false;   // the type: the loaded ROM's own stands (states from before Flash support say NONE)
 	if (!read32le(&s_eepromPendingAddr, is)) return false;
 	if (!read8le(&b, is)) return false; s_eepromHavePending = b != 0;
-	if (!read8le(&b, is)) return false; s_dirty = b != 0;
+	if (!read8le(&b, is)) return false; if (b) s_dirty = true;   // (a save made since then still has to reach the card)
 	gbaBackupReset();
 	if (version == 2)
 	{

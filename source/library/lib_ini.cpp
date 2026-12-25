@@ -3,6 +3,7 @@
  ***************************************************************************/
 #pragma GCC optimize ("Os")   // menu code: small, or the static data takes MEM1 from the 3D lane (docs/ARCHITECTURE.md "Memory over a session")
 #include "lib_ini.h"
+#include "../safe_file.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -19,6 +20,8 @@ static std::string trim(const std::string &s)
 bool LibIni::load(const char *path)
 {
 	kv.clear();
+	struct stat st;
+	if (!sfStat(path, &st)) return false;
 	FILE *f = fopen(path, "rb");
 	if (!f) return false;
 	char line[1024];
@@ -35,12 +38,11 @@ bool LibIni::load(const char *path)
 
 bool LibIni::save(const char *path, const char *header) const
 {
-	FILE *f = fopen(path, "wb");
-	if (!f) return false;
-	if (header) fprintf(f, "# %s\n", header);
+	std::string s;
+	if (header) s = std::string("# ") + header + "\n";
 	for (size_t i = 0; i < kv.size(); i++)
-		fprintf(f, "%s=%s\n", kv[i].first.c_str(), kv[i].second.c_str());
-	return fclose(f) == 0;
+		s += kv[i].first + "=" + kv[i].second + "\n";
+	return sfReplace(path, s.data(), s.size());
 }
 
 const std::string *LibIni::find(const char *key) const

@@ -28,6 +28,7 @@
 #include <string>
 #include "types.h"
 #include "emufile.h"
+#include "safe_file.h"
 
 #define MC_TYPE_AUTODETECT      0x0
 #define MC_TYPE_EEPROM1         0x1
@@ -78,7 +79,7 @@ public:
 
 	void reset();
 	void close_rom();	// writes a save that is still pending: before the ROM, a reset or the program ends
-	bool saving();		// call once per frame: the game is (or was until half a second ago) writing its save
+	bool frame();		// call once per frame: writes the file; true while the game saves (until half a second after)
 	void release();		// ROM change: close_rom(), then frees the save's memory (load_rom() follows)
 
 	bool save_state(EMUFILE* os);
@@ -134,10 +135,15 @@ private:
 	void loadfile();
 	bool _loadfile(const char *fname);
 	void ensure(u32 addr);
-	void flush();
+	int parts(SafePart *out, u8 *footer);	//the file's contents
+	bool flush();
 
-	bool flushPending, lazyFlushPending;
-	u32 quietFrames;	// since the last byte written, counted by saving()
+	bool flushPending, lazyFlushPending, unsaved;	// unsaved: the card refused it
+	u32 quietFrames;	// since the last byte written, counted by frame()
+	u32 pendingFrames;	// since the first one the file does not have
+	SafeSave file;
+	bool idSeen;		// the game asked for the flash chip's ID
+	bool rawFile;		// the save came without its chip type
 };
 
 #define NDS_FW_SIZE_V1 (256 * 1024)		/* size of fw memory on nds v1 */

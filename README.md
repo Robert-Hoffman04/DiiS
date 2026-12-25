@@ -222,6 +222,9 @@ slot 0. What the hotkeys change is not kept; what the menu changes is.
 - If you quit while a game is saving, DiiS lets it finish first (up to 10 seconds).
 - Save states and battery saves are written to the game's folder,
   `DiiS/games/<id> <title>/`.
+- The game's save is `save.dsv` (DS) or `save.sav` (GBA). A power cut while it is being written does not lose it: the
+  version before it is kept in `save.dsv.bak` / `save.sav.bak` and comes back by itself at the next start
+  (`save.dsv.chk` belongs to that). To start a game from scratch, delete all three.
 
 
 ## Advance Input Expansion Pak - TODO

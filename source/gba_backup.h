@@ -56,11 +56,11 @@ void gbaBackupLoadFile(const char* path);
 // Writes the backup buffer to `path` (remembered from gbaBackupLoadFile)
 // if anything has changed since the last flush. Cheap to call
 // unconditionally every frame (checks a dirty flag first before doing any
-// I/O) -- gbaExecFrame() does exactly that. Flash (up to 128 KB) waits for
-// 20 frames without a change first.
+// I/O) -- gbaExecFrame() does exactly that. Waits for a few frames without
+// a change first.
 void gbaBackupFlushIfDirty();
 
-// The game is still writing flash sectors (the file follows a while after the last one).
+// Once per frame: the game is (or was until half a second ago) writing its save, or the file does not have it yet.
 bool gbaBackupSaving();
 
 // --- SRAM: flat byte-addressable 32 KB window at 0x0E000000/0x0E010000+,

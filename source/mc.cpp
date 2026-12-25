@@ -50,6 +50,7 @@
 #define BM_CMD_WRITEENABLE      0x06
 #define BM_CMD_WRITEHIGH        0x0A
 #define BM_CMD_READHIGH         0x0B
+#define BM_CMD_READ_ID          0x9F
 
 /* FLASH*/
 #define COMM_PAGE_WRITE				0x0A
@@ -68,13 +69,20 @@
 static const u8 kUninitializedSaveDataValue = 0xFF; 
 
 static const char* kDesmumeSaveCookie = "|-DESMUME SAVE-|";
+static const char kFooterText[] = "|<--Snip above here to create a raw sav by excluding this DeSmuME savedata footer:";
+#define FOOTER_TEXT (sizeof(kFooterText) - 1)
+#define FOOTER_SIZE (FOOTER_TEXT + 6*4 + 16)
+
+#define FLUSH_QUIET_FRAMES 12	//the pages of one save come closer together than this
 
 static const u32 saveSizes[] = {512,			// 4k
 								8*1024,			// 64k
-								32*1024,		// 512k
-								64*1024,		// 1Mbit
+								32*1024,		// 256k
+								64*1024,		// 512k
+								128*1024,		// 1Mbit
 								256*1024,		// 2Mbit
 								512*1024,		// 4Mbit
+								1024*1024,		// 8Mbit
 								0xFFFFFFFF};
 static const u32 saveSizes_count = ARRAY_SIZE(saveSizes);
 
@@ -301,12 +309,15 @@ void BackupDevice::reset()
 	addr = addr_counter = 0;
 	flushPending = false;
 	lazyFlushPending = false;
+	unsaved = false;
+	pendingFrames = 0;
 	data.resize(0);
 	write_enable = FALSE;
 	data_autodetect.resize(0);
 
 	state = DETECTING;
 	addr_size = 0;
+	idSeen = rawFile = false;
 	loadfile();
 	apply_known_game_save_type();
 
@@ -358,7 +369,19 @@ void BackupDevice::apply_known_game_save_type()
 	const u32 want_size = kSaveDbSize[type];
 	printf("Save type from game list: %.4s -> %u bytes, addr_size %u\n", (const char*)code, want_size, want_addr);
 	if(state == RUNNING && addr_size == want_addr)
-		return; //existing save already has the right geometry (its size is kept)
+	{
+		ensure(want_size); //right geometry; the old autodetect only stored what the game had touched
+		return;
+	}
+	if(data.size() && (rawFile || addr_size - 1 >= 3))
+	{
+		//a raw .sav: its address size was only guessed from its length (flash cards make them all 512 KB)
+		state = RUNNING;
+		addr_size = want_addr;
+		ensure(want_size);
+		flush();
+		return;
+	}
 	if(state == RUNNING)
 	{
 		//an existing .dsv made by the old autodetect with the wrong address size:
@@ -366,9 +389,7 @@ void BackupDevice::apply_known_game_save_type()
 		//keep a copy as <name>.dsv.bad and start from a blank save of the right type.
 		printf("Save file has addr_size %u, game %.4s needs %u; resetting it (old file kept as .bad)\n",
 			addr_size, (const char*)code, want_addr);
-		std::string bad = filename + ".bad";
-		remove(bad.c_str());
-		rename(filename.c_str(), bad.c_str());
+		sfCopy(filename.c_str(), (filename + ".bad").c_str());
 		data.resize(0);
 	}
 	state = RUNNING;
@@ -382,13 +403,37 @@ void BackupDevice::apply_known_game_save_type()
 //writes what the game saved and has not reached the file yet
 void BackupDevice::close_rom()
 {
-	if(flushPending && filename.length()) flush();
-	flushPending = lazyFlushPending = false;	//(lazy: only read, nothing to lose)
+	if((flushPending || unsaved) && filename.length()) flush();
+	file.finish();
+	flushPending = lazyFlushPending = unsaved = false;	//(lazy: only read, nothing to lose)
 }
 
-bool BackupDevice::saving()
+//A save is many pages over many frames. The old file becomes the backup when the first one arrives; the new one is
+//written, a step per frame, once the game has been quiet for a moment (or has kept writing for 5 s).
+bool BackupDevice::frame()
 {
-	return quietFrames < 30 && ++quietFrames < 30;
+	if(quietFrames < 30) ++quietFrames;
+	if(!filename.length()) flushPending = false;
+	bool due = file.busy();
+	if(flushPending)
+	{
+		++pendingFrames;
+		if(file.backup() && (quietFrames >= FLUSH_QUIET_FRAMES || pendingFrames > 300)) due = true;
+	}
+	if(due)
+	{
+		SafePart part[3];
+		u8 footer[FOOTER_SIZE];
+		bool ok;
+		if(file.step(part, parts(part, footer), ok))
+		{
+			flushPending = false;
+			pendingFrames = 0;
+			unsaved = !ok;	//(tried again with the next page or at the end)
+			if(!ok) printf("Unable to write savefile %s\n", filename.c_str());
+		}
+	}
+	return quietFrames < 30 || flushPending || file.busy();
 }
 
 void BackupDevice::release()
@@ -403,15 +448,6 @@ void BackupDevice::release()
 
 void BackupDevice::reset_command()
 {
-	//for a performance hack, save files are only flushed after each reset command
-	//(hopefully, after each page)
-	if(flushPending)
-	{
-		flush();
-		flushPending = false;
-		lazyFlushPending = false;
-	}
-
 	if(state == DETECTING && data_autodetect.size()>0)
 	{
 		//we can now safely detect the save address size
@@ -450,12 +486,16 @@ void BackupDevice::reset_command()
 					//the archaic case: write the address and then some modulo-4 number of bytes
 					//why modulo 4? who knows.
 					addr_size = autodetect_size & 3;
+					//0 is no address size (8, 12.. bytes): 2 bytes are the most common
+					if(addr_size == 0) addr_size = 2;
 					break;
 			}
+		//only flash chips have an ID, and data_command() has told the game that it is one
+		if(idSeen && autodetect_size >= 3) addr_size = 3;
 
 		state = RUNNING;
 		data_autodetect.resize(0);
-		flush();
+		flushPending = true;
 	}
 
 	com = 0;
@@ -512,6 +552,15 @@ u8 BackupDevice::data_command(u8 val, int cpu)
 			}
 		}
 	}
+	else if(com == BM_CMD_READ_ID)
+	{
+		//the JEDEC ID: ST M45PE10 / 20 / 40 / 80 for a flash chip, EEPROM and FRAM do not answer
+		if(state == RUNNING && addr_size != 3) return 0xFF;
+		const u32 size = state == RUNNING ? pad_up_size(data.size()) : 512*1024;
+		const u8 id[3] = { 0x20, 0x40, (u8)(size <= 128*1024 ? 0x11 : size <= 256*1024 ? 0x12 : size <= 512*1024 ? 0x13 : 0x14) };
+		val = addr_counter < 3 ? id[addr_counter] : 0;
+		addr_counter++;
+	}
 	else if(com == BM_CMD_READSTATUS)
 	{
 		//handle request to read status
@@ -539,6 +588,12 @@ u8 BackupDevice::data_command(u8 val, int cpu)
 
 			case BM_CMD_WRITEENABLE:
 				write_enable = TRUE;
+				break;
+
+			case BM_CMD_READ_ID:
+				com = val;
+				addr_counter = 0;
+				idSeen = true;
 				break;
 
 			case BM_CMD_WRITELOW:
@@ -836,8 +891,9 @@ void BackupDevice::loadfile()
 
 	if(filename.length() ==0) return; //No sense crashing if no filename supplied
 
+	const bool have = file.begin(filename.c_str());	//(repairs it if the power went while it was written)
 	EMUFILE_FILE* inf = new EMUFILE_FILE(filename.c_str(),"rb");
-	if(inf->fail())
+	if(!have || inf->fail())
 	{
 		delete inf;
 		//no dsv found; we need to try auto-importing a file with .sav extension
@@ -899,11 +955,12 @@ void BackupDevice::loadfile()
 		read32le(&info.mem_size,inf);
 
 		//establish the save data
+		if(info.size > (u32)inf->size()) info.size = inf->size();
 		data.resize(info.size);
 		inf->fseek(0, SEEK_SET);
 		if(info.size>0)
 			inf->fread(&data[0],info.size); //read all the raw data we have
-		state = RUNNING;
+		state = info.addr_size - 1 < 3 ? RUNNING : DETECTING;
 		addr_size = info.addr_size;
 		//none of the other fields are used right now
 
@@ -948,51 +1005,48 @@ void BackupDevice::lazy_flush()
 	}
 }
 
-void BackupDevice::flush()
+//The contents of the .dsv: the data, padding up to the next largest known save size, and a footer.
+//We use a footer so that we can maximize the chance of the
+//save file being recognized as a raw save file by other emulators etc.
+int BackupDevice::parts(SafePart *out, u8 *footer)
 {
+	const u32 size = data.size(), padSize = pad_up_size(size);
+	out[0].p = size ? &data[0] : footer; out[0].len = size;
+	out[1].p = NULL; out[1].len = padSize - size;	//0xFF: kUninitializedSaveDataValue
+	out[2].p = footer; out[2].len = FOOTER_SIZE;
 
-	EMUFILE* outf = new EMUFILE_FILE(filename.c_str(),"wb");
-	if(!outf->fail())
-	{
-		if(data.size()>0)
-			outf->fwrite(&data[0],data.size());
-		
-		//write the footer. we use a footer so that we can maximize the chance of the
-		//save file being recognized as a raw save file by other emulators etc.
-		
-		//first, pad up to the next largest known save size.
-		u32 size = data.size();
-		u32 padSize = pad_up_size(size);
+	//this is just for humans to read
+	memcpy(footer, kFooterText, FOOTER_TEXT);
+	//and now the actual footer
+	const u32 info[6] = { size,	//the size of data that has actually been written
+		padSize,				//the size we padded it to
+		0,						//save memory type
+		addr_size,
+		0,						//save memory size
+		0 };					//version number
+	for(int i=0;i<24;i++) footer[FOOTER_TEXT + i] = (u8)(info[i >> 2] >> ((i & 3) * 8));
+	memcpy(footer + FOOTER_TEXT + 24, kDesmumeSaveCookie, 16); //this is what we'll use to recognize the desmume format save
+	return 3;
+}
 
-		for(u32 i=size;i<padSize;i++)
-			outf->fputc(kUninitializedSaveDataValue);
-
-		//this is just for humans to read
-		outf->fprintf("|<--Snip above here to create a raw sav by excluding this DeSmuME savedata footer:");
-
-		//and now the actual footer
-		write32le(size,outf); //the size of data that has actually been written
-		write32le(padSize,outf); //the size we padded it to
-		write32le(0,outf); //save memory type
-		write32le(addr_size,outf);
-		write32le(0,outf); //save memory size
-		write32le(0,outf); //version number
-		outf->fprintf("%s", kDesmumeSaveCookie); //this is what we'll use to recognize the desmume format save
-
-		delete outf;
-	}
-	else
-	{
-		delete outf;
-		printf("Unable to open savefile %s\n", filename.c_str());
-	}
+//Writes the file now, all of it.
+bool BackupDevice::flush()
+{
+	SafePart part[3];
+	u8 footer[FOOTER_SIZE];
+	const bool ok = file.writeAll(part, parts(part, footer));
+	if(!ok) printf("Unable to write savefile %s\n", filename.c_str());
+	return ok;
 }
 
 void BackupDevice::raw_applyUserSettings(u32& size)
 {
 	//respect the user's choice of backup memory type
 	if(CommonSettings.manualBackupType == MC_TYPE_AUTODETECT)
+	{
 		addr_size = addr_size_for_old_save_size(size);
+		rawFile = true;
+	}
 	else
 	{
 		int savetype = save_types[CommonSettings.manualBackupType][0];
@@ -1001,7 +1055,7 @@ void BackupDevice::raw_applyUserSettings(u32& size)
 		if((u32)savesize<size) size = savesize;
 	}
 
-	state = RUNNING;
+	state = addr_size - 1 < 3 ? RUNNING : DETECTING;	//(a size no chip has: the game shows it)
 }
 
 

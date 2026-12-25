@@ -59,6 +59,7 @@
 #include "gba_timers.h"
 #include "gba_apu.h"
 #include "gba_backup.h"
+#include "safe_file.h"
 #include "gba_gpio.h"
 #include "gba_ppu.h"
 
@@ -1195,7 +1196,6 @@ bool savestate_save(EMUFILE* outstream, int compressionLevel)
 bool savestate_save (const char *file_name)
 {
 	EMUFILE_MEMORY ms;
-	size_t elems_written;
 	SSTRACE("savestate_save(\"%s\"): enter", file_name);
 #ifdef HAVE_LIBZ
 	if(!savestate_save(&ms, Z_DEFAULT_COMPRESSION))
@@ -1206,20 +1206,10 @@ bool savestate_save (const char *file_name)
 		SSTRACE("savestate_save(\"%s\"): inner savestate_save() FAILED", file_name);
 		return false;
 	}
-	SSTRACE("savestate_save(\"%s\"): before fopen, total size=%u", file_name, (unsigned)ms.size());
-	FILE* file = fopen(file_name,"wb");
-	if(file)
-	{
-		SSTRACE("savestate_save(\"%s\"): before fwrite", file_name);
-		elems_written = fwrite(ms.buf(), 1, ms.size(), file);
-		SSTRACE("savestate_save(\"%s\"): after fwrite, wrote=%u", file_name, (unsigned)elems_written);
-		fclose(file);
-		SSTRACE("savestate_save(\"%s\"): after fclose, returning %d", file_name, elems_written == (size_t)(ms.size()));
-		return (elems_written == (size_t)(ms.size()));
-	} else {
-		SSTRACE("savestate_save(\"%s\"): fopen FAILED", file_name);
-		return false;
-	}
+	SSTRACE("savestate_save(\"%s\"): before writing, total size=%u", file_name, (unsigned)ms.size());
+	const bool ok = sfReplace(file_name, ms.buf(), ms.size());   // the old state stays until the new one is complete
+	SSTRACE("savestate_save(\"%s\"): written, returning %d", file_name, ok);
+	return ok;
 }
 
 extern SFORMAT SF_RTC[];
@@ -1452,6 +1442,8 @@ bool savestate_load(EMUFILE* is)
 
 bool savestate_load(const char *file_name)
 {
+	struct stat st;
+	if(!sfStat(file_name, &st)) return false;
 	EMUFILE_FILE f(file_name,"rb");
 	if(f.fail()) return false;
 

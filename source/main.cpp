@@ -2501,7 +2501,8 @@ void DSExec(){
 	wpad = WPAD_ButtonsDown(WPAD_CHAN_0);
 	pad = PAD_ButtonsDown(0);
 
-	s_saving = MMU_new.backupDevice.saving() || gbaBackupSaving();
+	s_saving = MMU_new.backupDevice.frame();
+	if (gbaBackupSaving()) s_saving = true;
 	if (s_settle > 0) { --s_settle; s_saving = true; }
 	gameActionTick();
 	if (s_noGame) return;

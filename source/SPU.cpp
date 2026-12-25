@@ -670,7 +670,7 @@ void SPU_Reset(void)
 
 void spu_savestate(EMUFILE* os)
 {
-	write32le(4, os);
+	write32le(5, os);
 	if (s_running) spuCatchUp(spuNow());
 	for (int i = 0; i < 16; i++)
 	{
@@ -683,6 +683,12 @@ void spu_savestate(EMUFILE* os)
 	{
 		const Capture &c = s_cap[u];
 		write8le(c.on, os); write32le(c.phase, os); write32le(c.pos, os);
+	}
+	for (int u = 0; u < 2; u++)                          // version 5
+	{
+		const ReadAhead &r = s_ahead[u];
+		write32le(r.at, os); write32le(r.n, os);
+		for (int k = 0; k < AHEAD; k++) write16le(r.s[k], os);
 	}
 }
 
@@ -764,6 +770,15 @@ bool spu_loadstate(EMUFILE* is, int size)
 			c.phase = phase; c.pos = pos < c.bytes ? pos : 0;
 		}
 	}
+	for (int u = 0; u < 2 && version >= 5; u++)
+	{
+		ReadAhead &r = s_ahead[u];
+		read32le(&r.at, is); read32le(&r.n, is);
+		for (int k = 0; k < AHEAD; k++) if (read16le((u16 *)&r.s[k], is) != 1) return false;
+		if (r.n > AHEAD) r.n = 0;
+	}
+	s_running = true; s_done = spuNow();                 // (everything up to the save was rendered; the clock is loaded already)
+	spuPlan();
 	return true;
 }
 
