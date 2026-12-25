@@ -2435,7 +2435,8 @@ static void harness_poll_host()
 }
 #endif
 
-// The cursor and the buttons of a screen border, once per frame. A press that begins on the shell is not a touch.
+// The cursor and the buttons of a screen border, once per frame. A press that begins on the shell, or while the bottom
+// screen is not shown, is not a touch.
 #define BORDER_CURSOR_IDLE 180   // frames
 static bool s_offTouch;          // that press is held
 static BorderAction borderTick()
@@ -2452,8 +2453,10 @@ static BorderAction borderTick()
 	const bool bottom = !gba && screen_layout != SCREEN_MAIN_NORMAL && screen_layout != SCREEN_MAIN_STRETCH;
 	const bool shown = on && ((bottom && drawcursor) || idle < BORDER_CURSOR_IDLE);
 	s_borderCursor = shown;
-	if (cursor.down && !wasDown)
-		s_offTouch = on && (gba || cursor.x < 0 || cursor.x > 255 || cursor.y < 0 || cursor.y > 191);
+	if (cursor.down && !bottom)
+		s_offTouch = true;
+	else if (cursor.down && !wasDown)
+		s_offTouch = on && (cursor.x < 0 || cursor.x > 255 || cursor.y < 0 || cursor.y > 191);
 	else if (!cursor.down)
 		s_offTouch = false;
 	wasDown = cursor.down;
@@ -2537,7 +2540,7 @@ void DSExec(){
 	
 	// Update cursor position and click
 	// The cursor can leave the touch screen; only touch while it is on it, and lift
-	// the stylus when a held touch is dragged off. Nor for a press that began on the shell.
+	// the stylus when a held touch is dragged off. Nor for a press that is none (borderTick()).
 	if(cursor.down) {
 		if (!s_offTouch && cursor.x >= 0 && cursor.x <= 255 && cursor.y >= 0 && cursor.y <= 191)
 			NDS_setTouchPos(cursor.x, cursor.y);

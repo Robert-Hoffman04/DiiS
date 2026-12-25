@@ -525,7 +525,7 @@ private:
 		LibFolder &f = libConfig().folders[i];
 		f.subfolders = !f.subfolders;
 		save();
-		scan(false, std::string(f.subfolders ? "Including" : "Not including") + " subfolders of " + f.path);
+		scan(false, std::string(f.subfolders ? "Subfolders on: " : "Subfolders off: ") + f.path);
 	}
 
 	void removeFolder(int i)

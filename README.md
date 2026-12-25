@@ -107,7 +107,8 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
 | Blow into the microphone | Hold D-pad Down | Hold ZR | Hold B |
 
 The Wiimote's D-pad also moves the touch cursor. Games that need X, Y, L, R, Start or
-Select need a Classic or GameCube controller.
+Select need a Classic or GameCube controller. In the layouts that hide the bottom screen (Top only, Top full)
+there is no touch.
 
 There is no voice input: the microphone button only makes the sound of someone blowing.
 

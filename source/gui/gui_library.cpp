@@ -61,7 +61,7 @@ static const char *const kTabs[4] = { "All", "DS", "GBA", "Settings" };
 // under the grid; the game panel grows it up over the top bar to the safe edge.
 #define DLG_BOTTOM (GUI_H - GUI_SAFE_Y)
 #define DLG_CLOSED_H (DLG_BOTTOM - (GRID_Y + GRID_ROWS * CELL_H + 4))
-#define DLG_OPEN_H (DLG_BOTTOM - GUI_SAFE_Y)   // over the top bar: room for 2 rows of slots
+#define DLG_OPEN_H (DLG_BOTTOM - GUI_SAFE_Y)   // over the top bar
 // Opening / closing eases out: each frame covers this share of what's
 // left (at least DLG_MIN_STEP px), about 18 frames end to end. Steps are
 // even: guiDialogBox() draws even heights (stripes in phase), so an odd
@@ -110,11 +110,15 @@ static void drawGameHeader(const LibEntry &e, const GuiRect &box)
 #define GP_BORDER 8
 #define GP_SLOT 100   // + slot
 #define GP_LABEL_W 100
-#define GP_ROW_H 12
+// 7 setting rows and one row of slots (it scrolls) fill the box; without slots the settings get the room.
+#define GP_ROW_H 15
+#define GP_ROW_H_NOSLOTS 18
+#define GP_SLOTS_X 5   // slots in a row
+#define GP_SLOT_H 26
 
 class GamePanel : public GuiScreen {
 public:
-	GamePanel(const LibEntry &e) : entry(e), h(DLG_CLOSED_H), closing(false), nslots(0)
+	GamePanel(const LibEntry &e) : entry(e), h(DLG_CLOSED_H), closing(false), nslots(0), slots(0)
 	{
 		// Slots that exist in the game's folder (none until it has one).
 		const std::string &dir = e.game->dir;
@@ -187,11 +191,13 @@ public:
 			const std::string on = cheatsLabel(c);
 			cheats = on.empty() ? "Cheats" : "Cheats (" + on + ")";
 		}
+		const int rowH = nslots ? GP_ROW_H : GP_ROW_H_NOSLOTS;
 		static const int kRows[] = { GP_CPU, GP_RENDER, GP_A3D, GP_TIMING, GP_SKIP3D, GP_HIRES, GP_BORDER };
 		for (int i = 0; i < (int)(sizeof(kRows) / sizeof(kRows[0])); i++)
-			focus.add(g, kRows[i], GuiRect(x, y + 22 + i * GP_ROW_H, w, GP_ROW_H));
+			focus.add(g, kRows[i], GuiRect(x, y + 23 + i * rowH, w, rowH));
+		slots = focus.addGroup(GuiRect(x, y + 141, w, GP_SLOT_H), GP_SLOT_H);
 		for (int i = 0; i < nslots; i++)
-			focus.add(g, GP_SLOT + slot[i], GuiRect(x + (i % 5) * 57, y + 117 + (i / 5) * 26, 55, 26));
+			focus.add(slots, GP_SLOT + slot[i], GuiRect((i % GP_SLOTS_X) * 57, (i / GP_SLOTS_X) * GP_SLOT_H, 55, GP_SLOT_H));
 		if (!focus.has(focus.focused()))
 			focus.setFocus(GP_PLAY, true);
 	}
@@ -246,6 +252,9 @@ public:
 			guiText(GUI_FONT_BODY, r0.x + r0.w, r0.y + r0.h + 1, error.c_str(), GUI_COL_ACCENT, GUI_ALIGN_RIGHT);
 		if (!nslots)
 			guiText(GUI_FONT_BODY, r0.x + 60, r0.y + r0.h + 1, "none saved yet", kDlgDim);
+		GuiRect view = focus.view(slots);
+		view.y += dy;
+		guiPushClip(view);
 		for (int i = 0; i < nslots; i++) {
 			const GuiRect r = at(GP_SLOT + slot[i]);
 			char label[16];
@@ -253,6 +262,13 @@ public:
 			guiButton(r, "", false);
 			guiTextBox(GUI_FONT_BODY, GuiRect(r.x, r.y + 2, r.w, 11), label, GUI_COL_TEXT, GUI_ALIGN_CENTER);
 			guiTextBox(GUI_FONT_BODY, GuiRect(r.x, r.y + 13, r.w, 11), date[i], GUI_COL_DIM, GUI_ALIGN_CENTER);
+		}
+		guiPopClip();
+		const int rows = (nslots + GP_SLOTS_X - 1) / GP_SLOTS_X;
+		if (rows > 1) {
+			const int thumb = view.h / rows, sy = view.y + (view.h - thumb) * focus.scroll(slots) / ((rows - 1) * GP_SLOT_H);
+			guiRect(GuiRect(view.x + view.w + 2, view.y, 3, view.h), guiRgba(200, 200, 200));
+			guiRect(GuiRect(view.x + view.w + 2, sy, 3, thumb), GUI_COL_ACCENT);
 		}
 		const GuiRect hl = focus.highlight();
 		guiFocusFrame(GuiRect(hl.x, hl.y + dy, hl.w, hl.h));
@@ -299,6 +315,7 @@ private:
 	int h;          // the box's current height
 	bool closing;
 	int nslots;
+	int slots;      // their focus group
 	int slot[NUM_SLOTS];
 	char date[NUM_SLOTS][20];
 	LibGameSettings ov;

@@ -685,7 +685,9 @@ public:
 
 		if(polyAttr.decalMode)
 		{
-			if(depth != destFragment.depth)
+			//equal within the DS's margin: +-0x200, w-buffer +-0xFF (GBATEK)
+			const u32 margin = gfx3d.wbuffer ? 0xFF : 0x200;
+			if((u32)(destFragment.depth - depth + margin) > 2*margin)
 			{
 				goto depth_fail;
 			}
