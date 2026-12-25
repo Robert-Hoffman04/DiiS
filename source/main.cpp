@@ -64,6 +64,7 @@
 #include "gx/gx_gba_render.h"
 #include "gx/gx_rendermode.h"
 #include "mem_opt.h"
+#include "gx/gx_hires.h"
 #include "gx/gx_ds_present.h"
 #include "gx/gx_fence.h"      // Task gpu-overlap
 #include "perf_run.h"
@@ -111,6 +112,8 @@ struct AutoPlaylistEntry {
 	char label[160];  // optional 10th field: text shown left of the DS screens, empty = none
 	u32  sound;       // optional 11th field, a sum: 2 = record what the
 	                  // audio DMA plays (aud_rec.h, the last 20 s), 4 = at most real speed, for listening
+	int  hires;       // optional 12th field: the 3D picture at 2x (gx_hires.h): 0 (or empty) no, 1 double, 2 without the guard
+	int  layout;      // optional 13th field: SCREEN_* layout, empty = the usual one
 	bool skip;        // done, or crashed, in an earlier start of the same run (autoResume)
 };
 #define AUTO_MAX 64
@@ -148,6 +151,7 @@ static void autoLogMem(int when) {
 #endif
 }
 static void frameLimiterTick();
+static void autoLayout(int l);
 static void autoReleasedHook() { autoLogMem(1); }
 
 static void autoMkdir(const char *p) {
@@ -161,6 +165,8 @@ static void autoMkdir(const char *p) {
 static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	rtRequest(e.relaxed >= 0 ? (u32)e.relaxed : DIIS_RELAXED);
 	skip3dRequest(e.skip3d >= 0 ? e.skip3d : DIIS_SKIP3D);
+	gxHiRequest(e.hires);
+	autoLayout(e.layout);
 	gxSetOldDraws(e.gxOld);
 	moRequest(e.memOpt >= 0 ? (u32)e.memOpt : DIIS_MEMOPT);
 	autoMkdir("sd:/autotest");
@@ -275,6 +281,10 @@ static void autoPlaylistLoad() {
 		if (p9) *p9 = 0;
 		if (p10) *p10 = 0;
 		e.sound = p10 ? (u32)strtoul(p10 + 1, 0, 0) : 0;
+		char *p11 = p10 ? strchr(p10 + 1, '|') : 0;
+		char *p12 = p11 ? strchr(p11 + 1, '|') : 0;
+		e.hires = p11 ? (int)strtol(p11 + 1, 0, 0) : 0;
+		e.layout = p12 && p12[1] ? (int)strtol(p12 + 1, 0, 0) : 0;
 		snprintf(e.pass, sizeof(e.pass), "%s", p8 ? p8 + 1 : "");
 		snprintf(e.label, sizeof(e.label), "%s", p9 ? p9 + 1 : "");
 		e.skip = false;
@@ -1129,7 +1139,7 @@ static void Draw(void) {
 	for (int s = 0; s < 2; ++s) {
 		DsUseDirectTex[s] = !gameInfo.isGBA && g_gxDsPresentPending[s] != NULL;
 		if (DsUseDirectTex[s])
-			GX_InitTexObj(&DsDirectTex[s], (void *)g_gxDsPresentPending[s], 256, 192, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+			GX_InitTexObj(&DsDirectTex[s], (void *)g_gxDsPresentPending[s], 256 * g_gxDsPresentSx[s], 192 * g_gxDsPresentSy[s], GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
 		g_gxDsPresentBound[s] = DsUseDirectTex[s] ? g_gxDsPresentPending[s] : NULL;   // Task ph-swapflicker
 	}
 #ifdef DSP_SWAPLOG
@@ -1227,6 +1237,9 @@ static void Draw(void) {
 static volatile bool change_screen_layout = true;
 enum { LAYOUTS = SCREEN_VERT_SEPARATED_ROT_90 };   // (the 90 degree one never turned anything)
 static volatile u32 want_screen_layout = SCREEN_VERT_NORMAL;
+#ifdef DIIS_AUTO_PLAYLIST
+static void autoLayout(int l) { want_screen_layout = l; change_screen_layout = true; }
+#endif
 static volatile int edgeClears = 0;   // XFBs whose edge columns are the game's black (of 2)
 
 static void do_screen_layout()
@@ -1294,9 +1307,10 @@ static void do_screen_layout()
 
 		case SCREEN_MAIN_NORMAL: 
 		case SCREEN_SUB_NORMAL:
-			topX = bottomX = int((rmode->viWidth /2) - (width / 2));
-			topY = bottomY = int((rmode->viHeight /2) - (height / 2));
-			scaley = scalex = 1.0;
+			// exactly 2x, as GBA games: 512x384 at (64, 48) of the 640x480 canvas
+			scaley = scalex = 2.0;
+			topX = bottomX = (640 / 2 - width) / 2;
+			topY = bottomY = (480 / 2 - height) / 2;
 			break;
 
 		case SCREEN_VERT_SEPARATED_ROT_90:
@@ -1307,6 +1321,11 @@ static void do_screen_layout()
 			scaley = scalex = 1.0;
 			break;
 	}
+	// Where the 3D picture is worth drawing at 2x (gx_hires.h).
+	const bool top = screen_layout != SCREEN_SUB_NORMAL && screen_layout != SCREEN_SUB_STRETCH;
+	const bool bottom = screen_layout != SCREEN_MAIN_NORMAL && screen_layout != SCREEN_MAIN_STRETCH;
+	gxHiSetLayout(0, top ? scalex : 0, top ? scaley : 0);
+	gxHiSetLayout(1, bottom ? scalex : 0, bottom ? scaley : 0);
 };
 
 // The game's picture as its last Draw() bound it, on the 640x480 canvas in the present state. Under vidmutex, or
@@ -1368,9 +1387,10 @@ static void drawPicture(bool withCursor)
 	// models the same), so bilinear there mixed 1/12 of the texel to the right and 1/12 of the
 	// one below into every pixel (Dolphin XFB dump: 0.85 own + 0.07 right + 0.07 below): each
 	// 1-pixel edge got a ghost on its right / lower side (NSMB pipe rims, the goal flag looked
-	// ~1 px off). Nearest picks the right texel for any sample point within the texel. The
+	// ~1 px off). Nearest picks the right texel for any sample point within the texel. So do the
+	// single-screen layouts, exactly 2x (every DS pixel 2x2, or a 2x 3D picture 1:1). The
 	// stretched layouts keep bilinear (non-integer scale).
-	const u8 dsFilter = (scalex == 1.0f && scaley == 1.0f && rotate_angle == 0.0f) ? GX_NEAR : GX_LINEAR;
+	const u8 dsFilter = (scalex == scaley && (scalex == 1.0f || scalex == 2.0f) && rotate_angle == 0.0f) ? GX_NEAR : GX_LINEAR;
 
 	// TOP SCREEN
 	if (!gbaPresent && (screen_layout != SCREEN_SUB_NORMAL) && (screen_layout != SCREEN_SUB_STRETCH)){
@@ -2308,6 +2328,18 @@ static void harness_poll_host()
 				char _l[64];
 				snprintf(_l, sizeof(_l), "skip3d %s (applies next frame)", _m);
 				harness_send(HARNESS_PKT_LOG, _l, strlen(_l));
+			} else if (!strncmp(_rx, "hires", 5)) {
+				// The 3D picture at 2x (gx_hires.h): "hires off|double|force", the next frame.
+				const char *_m = _rx + 5;
+				while (*_m == ' ') _m++;
+				gxHiRequest(!strncmp(_m, "force", 5) ? HIRES_FORCE : !strncmp(_m, "double", 6) ? HIRES_AUTO : HIRES_OFF);
+				char _l[64];
+				snprintf(_l, sizeof(_l), "hires %s", _m);
+				harness_send(HARNESS_PKT_LOG, _l, strlen(_l));
+			} else if (!strncmp(_rx, "layout", 6)) {
+				// "layout <n>": the screen layout (SCREEN_* number).
+				want_screen_layout = (u32)atoi(_rx + 6);
+				change_screen_layout = true;
 #ifdef DIIS_RTDIAG
 			} else if (!strncmp(_rx, "rtdiag", 6)) {
 				rtdCmd(_rx + 6);
@@ -2842,7 +2874,7 @@ static void presentUnpark()
 	LWP_ThreadBroadcast(s_presentQueue);
 }
 
-// The render, 3D transparency, timing and 3D-skip modes of s_launch: the core takes them over at its next frame.
+// The render, 3D transparency, timing, 3D-skip and 3D-resolution modes of s_launch: the core takes them over at its next frame.
 static void applyLaunchModes()
 {
 	const LibLaunch &L = s_launch;
@@ -2856,6 +2888,9 @@ static void applyLaunchModes()
 #endif
 #ifdef DIIS_SKIP3D_UNSET
 	skip3dRequest(L.skip3d == LIB_SKIP3D_AUTO ? SKIP3D_AUTO : SKIP3D_OFF);
+#endif
+#ifndef DIIS_AUTO_PLAYLIST   // (the playlist's)
+	gxHiRequest(L.hires == LIB_HIRES_DOUBLE ? HIRES_AUTO : HIRES_OFF);
 #endif
 }
 
@@ -2877,6 +2912,7 @@ static bool menuApply(GameMenu &m)
 	L.alpha3d = L.game.alpha3d != LIB_A3D_DEFAULT ? L.game.alpha3d : c.alpha3d;
 	L.timing = L.game.timing != LIB_TIMING_DEFAULT ? L.game.timing : c.timing;
 	L.skip3d = L.game.skip3d != LIB_SKIP3D_DEFAULT ? L.game.skip3d : c.skip3d;
+	L.hires = L.game.hires != LIB_HIRES_DEFAULT ? L.game.hires : c.hires;
 #ifdef DIIS_JIT
 	if (L.cpu != cpu) jitRequestMode(L.cpu != LIB_CPU_INTERP);
 #endif

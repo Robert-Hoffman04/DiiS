@@ -23,13 +23,14 @@ DiiS is a homebrew DS emulator based on the original port of [DeSmuMEWii](https:
 - A menu during the game: save states, screen layout, settings, reset, quit
 - A button that blows into the DS microphone
 - Cheat codes for DS games (Action Replay), from your own list or a flash cart database
+- Optional double 3D resolution for DS games
 
 ## Planned Features
 - ~~Per-Game settings~~
 - ~~Better UI~~
 - ~~GBA Compatability~~
 - Better overall preformance
-- Enhanced 3D resolution options
+- ~~Enhanced 3D resolution options~~
 - Prebuilt Channel WAD
 - [Advance Input Expansion Pak](#advance-input-expansion-pak)
 
@@ -75,6 +76,11 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
 - **3D at 30 fps** (Settings and per game): **Off** by default. **When slow** draws
   every other 3D frame while the game runs below full speed. Game logic, sound and
   2D stay at full rate. It helps games with 60 fps 3D, such as Mario Kart DS.
+- **3D resolution** (Settings and per game): **Normal** by default. **Double** draws the 3D
+  picture of DS games with up to twice the pixels in each direction. It needs the GxFast render
+  mode and a screen layout with an enlarged screen (Top only, Bottom only, Stacked big, Side big,
+  Top full, Bottom full); in the others nothing changes. 2D graphics stay as they are. It costs
+  graphics chip time, so heavy scenes may go back to normal for a while or run slower.
 - **Game settings** on a game's page overrides these settings for
   just that game; "Default" follows Settings.
 
@@ -113,9 +119,10 @@ pointer, A selects, B goes back.
 
 - **Resume**
 - **Save state** / **Load state** - ten slots, with their dates
-- **Screen layout** - DS games; the picture behind the menu changes at once
-- **Settings** - DS timing, 3D at 30 fps, render mode, 3D transparency, CPU, frame skip, FPS
-  display and touch cursor. They work at once, without a restart, and are kept for this game
+- **Screen layout** - DS games; the picture behind the menu changes at once.
+  Top only and Bottom only show every DS pixel as 2x2 pixels, like GBA games
+- **Settings** - DS timing, 3D at 30 fps, 3D resolution, render mode, 3D transparency, CPU,
+  frame skip, FPS display and touch cursor. They work at once, without a restart, and are kept for this game
 - **Cheats** - DS games; see [Cheats](#cheats)
 - **Controls** - what every button does, for each controller
 - **Reset game**, **Quit to library** and **Quit DiiS** - ask first. If the game is writing its

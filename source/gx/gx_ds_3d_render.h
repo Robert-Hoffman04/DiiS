@@ -193,6 +193,9 @@ void gxDs3dRenderFast();
 // integer passes (tags, IDs, shadow counters, the fog mask) then switch to RGB8 around themselves
 // (gxDs3dIntPassBegin); a recording is replayed only under the same value.
 void gxDs3dSetPassRgba6(bool on, u8 bgAlpha = 255);   // bgAlpha: what the EFB alpha holds where nothing is drawn
+// gx_hires.h: EFB pixels per DS pixel (1 or 2) of the passes from here on, part of a recording's key. The
+// caller sizes its own viewport and copy.
+void gxDs3dSetScale(int sx, int sy);
 // Task a3dgeomtex: true when gxDs3dRenderFast() would replay its recorded list of
 // this seq now; *gen then identifies that pass (equal gens: the same GX stream,
 // so the same EFB result).

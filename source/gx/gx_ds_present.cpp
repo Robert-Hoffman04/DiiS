@@ -10,6 +10,7 @@
 #include <ogc/machine/processor.h>   // _CPU_ISR_Disable/Restore
 
 const void *g_gxDsPresentPending[2] = { NULL, NULL };
+u8 g_gxDsPresentSx[2] = { 1, 1 }, g_gxDsPresentSy[2] = { 1, 1 };
 static u16 s_presentFence[2];   // Task gpu-overlap: the copy that fills each pending slot's buffer
 const void *g_gxDsPresentBound[2] = { NULL, NULL };   // Task ph-swapflicker (header)
 bool g_gxDsPresentHold = false;
@@ -101,8 +102,9 @@ void gxFenceWaitSleep(u16 t)
 
 static const int kW = 256, kH = 192;
 
-void gxDsPresentSet(int slot, const void *buf, u16 fence)
+void gxDsPresentSet(int slot, const void *buf, u16 fence, int sx, int sy)
 {
+	g_gxDsPresentSx[slot] = (u8)sx; g_gxDsPresentSy[slot] = (u8)sy;
 	g_gxDsPresentPending[slot] = buf;
 	s_presentFence[slot] = fence;
 }
@@ -152,18 +154,31 @@ static GXTexObj s_mbTex[3];
 static u16 s_mbTlutData[32][256] ATTRIBUTE_ALIGN(32);   // [(mode-1)*16 + fac-1]
 static GXTlutObj s_mbTlut[32];
 static bool s_mbInit = false;
+static int s_mbSx, s_mbSy, s_mbArea;   // the copies' scale, and their memory in screens
 static const u8 kMbTlutName = GX_TLUT5;   // GX_TLUT0..5 are unused on the DS path (engine impl header comment)
 
-static bool gxDsPresentMbInit()
+static bool gxDsPresentMbInit(int sx, int sy)
 {
-	if (s_mbInit) return true;
-	for (int c = 0; c < 3; ++c) {
-		if (!s_mbChan[c]) s_mbChan[c] = (u8 *)memalign(32, kMbTexBytes);
-		if (!s_mbChan[c]) return false;
-		DCInvalidateRange(s_mbChan[c], kMbTexBytes);   // (an EFB copy target)
-		GX_InitTexObjCI(&s_mbTex[c], s_mbChan[c], kW, kH, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, kMbTlutName);
-		GX_InitTexObjFilterMode(&s_mbTex[c], GX_NEAR, GX_NEAR);
+	const int area = sx * sy > 1 ? 4 : 1;
+	if (s_mbArea < area) {
+		if (s_mbArea) GX_DrawDone();   // (freed)
+		s_mbArea = 0;
+		for (int c = 0; c < 3; ++c) {
+			free(s_mbChan[c]);
+			s_mbChan[c] = (u8 *)memalign(32, kMbTexBytes * area);
+			if (!s_mbChan[c]) return false;
+			DCInvalidateRange(s_mbChan[c], kMbTexBytes * area);   // (an EFB copy target)
+		}
+		s_mbArea = area; s_mbSx = 0;
 	}
+	if (s_mbSx != sx || s_mbSy != sy) {
+		s_mbSx = sx; s_mbSy = sy;
+		for (int c = 0; c < 3; ++c) {
+			GX_InitTexObjCI(&s_mbTex[c], s_mbChan[c], kW * sx, kH * sy, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, kMbTlutName);
+			GX_InitTexObjFilterMode(&s_mbTex[c], GX_NEAR, GX_NEAR);
+		}
+	}
+	if (s_mbInit) return true;
 	for (int m = 1; m <= 2; ++m) {
 		for (int f = 1; f <= 16; ++f) {
 			u16 *t = s_mbTlutData[(m - 1) * 16 + f - 1];
@@ -186,14 +201,14 @@ static bool gxDsPresentMbInit()
 	return true;
 }
 
-bool gxDsPresentMasterBright(const u8 *mode, const u8 *fac)
+bool gxDsPresentMasterBright(const u8 *mode, const u8 *fac, int sx, int sy)
 {
 	PZ_SCOPE(PZ_MBRIGHT);
-	if (!gxDsPresentMbInit()) return false;
+	if (!gxDsPresentMbInit(sx, sy)) return false;
 	static const u32 kCopyFmt[3] = { GX_CTF_R8, GX_CTF_G8, GX_CTF_B8 };
-	GX_SetTexCopySrc(0, 0, kW, kH);
+	GX_SetTexCopySrc(0, 0, kW * sx, kH * sy);
 	for (int c = 0; c < 3; ++c) {
-		GX_SetTexCopyDst(kW, kH, kCopyFmt[c], GX_FALSE);
+		GX_SetTexCopyDst(kW * sx, kH * sy, kCopyFmt[c], GX_FALSE);
 		GX_CopyTex(s_mbChan[c], GX_FALSE);
 	}
 	GX_PixModeSync();
@@ -259,6 +274,7 @@ void gxDsPresentRelease()
 	g_gxDsPresentBound[0] = g_gxDsPresentBound[1] = NULL;
 	for (int c = 0; c < 3; ++c) { free(s_mbChan[c]); s_mbChan[c] = NULL; }
 	s_mbInit = false;
+	s_mbArea = 0;
 }
 
 // The old engine readback (gxUnswizzle16bpp + gxDsBRgb5a3ToNds, MASTER_BRIGHT off) fused
@@ -267,10 +283,20 @@ void gxDsPresentResolveSlotImpl(int slot)
 {
 	PZ_SCOPE(PZ_2D_READBACK);
 	const u16 *src = (const u16 *)g_gxDsPresentPending[slot];
+	const int sx = g_gxDsPresentSx[slot], sy = g_gxDsPresentSy[slot];
 	g_gxDsPresentPending[slot] = NULL;
 	gxFenceWait(s_presentFence[slot]);   // Task gpu-overlap: the copy may still be in flight
-	DCInvalidateRange((void *)src, kW * kH * 2);
+	DCInvalidateRange((void *)src, kW * kH * 2 * sx * sy);
 	u16 *dst = (u16 *)(GPU_screen + (u32)slot * 192 * 512);
+	if (sx * sy > 1) {
+		for (int y = 0; y < kH; ++y)
+			for (int x = 0; x < kW; ++x) {
+				const int tx = x * sx, ty = y * sy;
+				const u16 v = src[((ty >> 2) * (kW * sx >> 2) + (tx >> 2)) * 16 + (ty & 3) * 4 + (tx & 3)];
+				dst[y * kW + x] = (u16)(((v & 0x1F) << 10) | (v & 0x03E0) | ((v >> 10) & 0x1F));   // (all opaque)
+			}
+		return;
+	}
 	for (int ty = 0; ty < kH / 4; ++ty) {
 		for (int tx = 0; tx < kW / 4; ++tx) {
 			for (int r = 0; r < 4; ++r) {

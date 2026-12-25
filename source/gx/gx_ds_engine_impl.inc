@@ -33,6 +33,7 @@
 #include "gx_ds_3d_render.h"   // task 13e: GX geometry pass
 #endif
 #include "gx_ds_present.h"     // Task directpresent
+#include "gx_hires.h"
 #include "gx_fence.h"          // Task gpu-overlap
 #include "gx_tlut.h"
 #include "../NDSSystem.h"
@@ -163,6 +164,19 @@ static const u32 kDsBOamOff    = (u32)GXDS_CORE * 0x400;
 
 static const int kDsBScreenW = 256;
 static const int kDsBScreenH = 192;
+// gx_hires.h: EFB pixels per DS pixel of the pass being issued (Engine A only, gxDsAPickScale). Quads keep their
+// 256x192 coordinates and textures their 0..1 ones; only viewports, scissors, EFB copies and the textures
+// those copies fill know the scale. At 2x such textures get memory for 2x in both directions.
+#if GXDS_CORE == 0
+static int s_hx = 1, s_hy = 1;
+#else
+enum { s_hx = 1, s_hy = 1 };
+#endif
+static inline u32 gxDsBScrArea() { return s_hx * s_hy > 1 ? 4 : 1; }
+static inline void gxDsBViewport() { GX_SetViewport(0, 0, (f32)(kDsBScreenW * s_hx), (f32)(kDsBScreenH * s_hy), 0, 1); }
+static inline void gxDsBScissor(int x, int y, int w, int h) { GX_SetScissor(x * s_hx, y * s_hy, w * s_hx, h * s_hy); }
+static inline void gxDsBCopySrc() { GX_SetTexCopySrc(0, 0, kDsBScreenW * s_hx, kDsBScreenH * s_hy); }
+static inline void gxDsBCopyDst(u32 fmt) { GX_SetTexCopyDst(kDsBScreenW * s_hx, kDsBScreenH * s_hy, fmt, GX_FALSE); }
 
 // ---------------------------------------------------------------------
 // Colour helpers. Local duplicates of gx_gba_render.cpp's, deliberately not
@@ -503,6 +517,7 @@ struct GxDsA3dTex {
 	bool valid;
 	u32 seq;       // g_gfx3dRenderSeq this texture was baked from
 	u16 cfgFx;
+	u8 sx, sy;     // its scale (gx_hires.h): 256 sx x 256 sy texels; 0: not laid out yet
 };
 static GxDsA3dTex s_3d, s_3dFx;
 // ("3D at its real priority"): the GX geometry pass's own
@@ -530,6 +545,7 @@ static struct { bool valid, holes; u32 gen, bake; } s_3dGxKey;
 // Want: the last compositor frame was a texture-mode frame (gxDsA3dRenderGeomTex ran).
 static struct { bool valid, holes; u32 gen, bake; } s_3dEarly;
 static u16 *s_3dEarlyBuf;
+static u32 s_3dEarlyArea;
 static bool s_3dEarlyWant;
 #endif
 // Task a3dtex-slow: s_3dGx with the BLDCNT brighten/darken of the bands' fade3d runs applied
@@ -548,6 +564,7 @@ static u16 s_3dTexFence;
 // under vidmutex before the bands); set by gxDsA3dEnsureTex, cleared when issued or by the next frame.
 static struct { bool pending; u8 mode, lvl; } s_3dFxGpu;
 static u16 *s_3dScratch;
+static u32 s_3dScratchArea;        // times 128 KB (gxDsA3dScratch)
 static const void *s_3dPadBuf;      // the s_3d.texData whose padding rows are zero in memory (MO_PADSKIP; compared only)
 static u8  s_3dLineTrans[192];     // line has a texel with alpha 1..30
 static u8  s_3dLineHole[192];      // line has a texel with alpha 0 (the 3D layer does not cover the whole line)
@@ -557,6 +574,7 @@ static bool s_3dScanValid;
 // (gxDsEngineA3dReadback) does that scan and the s_3d bake itself (gxDsA3dFeed*), keyed s_3dFeedKey.
 static bool s_3dFeed;
 static u32 s_3dFeedKey;
+static u8 s_3dAskX, s_3dAskY;       // the scale the last such scan asked for
 // Deferred-raster frames (gfx3d_VBlankEndSignal / gxDsA3dScan): when set, the 3D layer
 // is read as a uniform clear-colour texel line instead of gfx3d_convertedScreen.
 static bool s_3dClearOnly;
@@ -580,6 +598,7 @@ static const int k3dTexH = 256;
 // (g_gfx3dRenderSeq) so it never gets rebuilt more than once per rendered 3D frame.
 static void *s_3dAlphaTexData;
 static u32 s_3dAlphaTexDataCap;
+static u8 s_3dAlphaSx, s_3dAlphaSy;   // its scale
 static GXTexObj s_3dAlphaTexObj;
 static bool s_3dAlphaValid;
 static u8 *s_3dRbAlpha;   // allocated only while gxDsEngineA3dReadback's RGBA8 readback (`rgba` there) is in use
@@ -604,8 +623,41 @@ static int s_3dMaskBand = -1, s_3dMaskCfg = -1;   // which (band,cfg) s_3dMask c
 
 #endif
 // The scratch EFB corner the per-pixel 2nd-target masks are built in (s_3dMask above, s_buMask):
-// beside the (0,0,256,192) main render corner.
-static const u16 k3dMaskEfbX = 256, k3dMaskEfbY = 0;
+// beside the (0,0,256,192) main render corner. The masks are 1x at any scale (2D layers only). Beside a
+// 256x384 corner there is still room, a 512x192 one has it beneath; under 512x384 only a strip of 96
+// rows is left, so there the mask is built in two halves, one after the other (gxDsBMaskPass).
+static u16 k3dMaskEfbX = 256, k3dMaskEfbY = 0;
+static int s_maskRow0 = 0, s_maskRow1 = kDsBScreenH;   // the rows of this pass
+template <typename F> static void gxDsBMaskPass(GXMaskTarget *mt, int y0, int y1, F draw)
+{
+	if (s_hx == 1 || s_hy == 1) {
+		k3dMaskEfbX = s_hx == 1 ? 256 : 0; k3dMaskEfbY = s_hx == 1 ? 0 : kDsBScreenH;
+		s_maskRow0 = 0; s_maskRow1 = kDsBScreenH;
+		gxMaskBegin(mt, k3dMaskEfbX, k3dMaskEfbY);
+		draw();
+		gxMaskEnd(mt, k3dMaskEfbX, k3dMaskEfbY);
+		return;
+	}
+	enum { kHalf = kDsBScreenH / 2 };
+	k3dMaskEfbX = 0;
+	for (int h = 0; h < 2; ++h) {
+		s_maskRow0 = h * kHalf; s_maskRow1 = s_maskRow0 + kHalf;
+		if (y1 <= s_maskRow0 || y0 >= s_maskRow1) continue;
+		k3dMaskEfbY = (u16)(2 * kDsBScreenH - s_maskRow0);
+		gxMaskBegin(mt, k3dMaskEfbX, k3dMaskEfbY);
+		draw();
+		GX_SetTexCopySrc(k3dMaskEfbX, 2 * kDsBScreenH, kDsBScreenW, kHalf);
+		gxCopyEfbToTex((u8 *)mt->texData + s_maskRow0 * kDsBScreenW, kDsBScreenW, kHalf, mt->texFmt, true);
+	}
+}
+// A scissor in the scratch corner, cut to the pass's rows. False: nothing of it there.
+static bool gxDsBMaskScissor(int x, int y, int w, int h)
+{
+	const int ya = std::max(y, s_maskRow0), yb = std::min(y + h, s_maskRow1);
+	if (yb <= ya) return false;
+	GX_SetScissor(k3dMaskEfbX + x, k3dMaskEfbY + ya, w, yb - ya);
+	return true;
+}
 
 // Palette RAM and OAM are tracked here (pre-MMU_LCDmap address; they are not remapped).
 // VRAM is NOT: it is tracked in LCDC space by gxDsEngineBMarkVram() below, fed by
@@ -909,6 +961,34 @@ static void *s_copyBackBuf;
 // draw_thread does not bind (g_gxDsPresentBound), so the screen it shows keeps last frame's
 // content until Draw() rebinds; [1] NULL (no memory): one buffer, gx_ds_present.h's hold.
 static void *s_copyBackBufs[2];
+#if GXDS_CORE == 0
+static void *s_hiBackBufs[2];   // the same two for a 2x frame (512x384), made on first use
+static bool gxDsAHiBufs()
+{
+	for (int i = 0; i < 2; ++i) {
+		if (s_hiBackBufs[i]) continue;
+		s_hiBackBufs[i] = memalign(32, 4 * kDsBScreenW * kDsBScreenH * 2);
+		if (!s_hiBackBufs[i]) return false;
+		DCInvalidateRange(s_hiBackBufs[i], 4 * kDsBScreenW * kDsBScreenH * 2);
+	}
+	return true;
+}
+#endif
+// Task ph-swapflicker: not into the buffer draw_thread still shows (on either screen).
+static void gxDsBPickCopyBuf()
+{
+#if GXDS_CORE == 0
+	void *const *const set = s_hx * s_hy > 1 ? s_hiBackBufs : s_copyBackBufs;
+	if (s_copyBackBuf != set[0] && s_copyBackBuf != set[1]) s_copyBackBuf = set[0];
+#else
+	void *const *const set = s_copyBackBufs;
+#endif
+	if ((s_copyBackBuf == g_gxDsPresentBound[0] || s_copyBackBuf == g_gxDsPresentBound[1]) && set[1]) {
+		void *other = (s_copyBackBuf == set[0]) ? set[1] : set[0];
+		if (other != g_gxDsPresentBound[0] && other != g_gxDsPresentBound[1])
+			s_copyBackBuf = other;
+	}
+}
 // Task gpu-overlap (gx_fence.h): fence after this engine's last GX batch (its copy); waited on
 // before the CPU next rewrites anything that batch read.
 static u16 s_fenceTok;
@@ -4076,6 +4156,7 @@ static bool gxDsA3dScan(bool clearOnly = false)
 		// Task scan-feed: a GX readback resolving the raster here (GxFast: a frame whose 3D alpha
 		// matters, a texture-mode fallback) also writes s_3dLinear, the line flags and s_3d.
 		s_3dFeed = true; s_3dFeedKey = key;
+		s_3dAskX = (u8)s_hx; s_3dAskY = (u8)s_hy;
 		gfx3d_ensureRendered();
 		s_3dFeed = false;
 		if (s_3dScanValid && s_3dScanSeq == key) return true;
@@ -4119,6 +4200,25 @@ static bool gxDsA3dScan(bool clearOnly = false)
 	return true;
 }
 
+// The staging buffer, 256x256 RGB5A3 times `area`. Every user of it is behind the last 3D pass's fence.
+static bool gxDsA3dScratch(u32 area = 1)
+{
+	if (s_3dScratch && s_3dScratchArea >= area) return true;
+	gxDsA3dWaitPass();
+	free(s_3dScratch);
+	s_3dScratch = (u16 *)memalign(32, (size_t)k3dW * k3dTexH * sizeof(u16) * area);
+	s_3dScratchArea = s_3dScratch ? area : 0;
+	return s_3dScratch != NULL;
+}
+
+// Points t's texture object at its texels, 256 sx x 256 sy RGB5A3.
+static void gxDsA3dTexObj(GxDsA3dTex &t, int sx, int sy)
+{
+	GX_InitTexObj(&t.texObj, t.texData, k3dW * sx, k3dTexH * sy, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	GX_InitTexObjFilterMode(&t.texObj, GX_NEAR, GX_NEAR);
+	t.sx = (u8)sx; t.sy = (u8)sy;
+}
+
 // A 3D-layer texture the CPU rewrites in place (s_3dGx, s_3dGxFx, s_3d/s_3dFx, the alpha texture)
 // gets a new stamp in its never-sampled padding rows (192..255) every rewrite. Dolphin's default
 // texture cache accuracy hashes only sampled 8-byte words (128 or 512 per texture, evenly spaced
@@ -4132,8 +4232,9 @@ static bool gxDsA3dScan(bool clearOnly = false)
 #ifdef DSA_GXTEX_DOLPHINSTAMP
 static u32 s_3dPadStamp;
 #endif
-static void gxDsA3dStampPad(void *texData, u32 texelBytes)
+static void gxDsA3dStampPad(void *texData, u32 texelBytes, u32 area = 1)
 {
+	texelBytes *= area;   // (the padding starts at 3/4 at any scale)
 #ifndef DSA_GXTEX_DOLPHINSTAMP
 	(void)texData; (void)texelBytes;
 #else
@@ -4166,7 +4267,7 @@ static void gxDsA3dLinearFromTex(u16 *lin)
 #endif
 		gxFenceWait(s_3dTexFence);
 		s_3dTexFence = 0;
-		DCInvalidateRange(s_3d.texData, (u32)k3dW * k3dH * sizeof(u16));   // the GPU wrote it
+		DCInvalidateRange(s_3d.texData, (u32)k3dW * k3dH * sizeof(u16) * s_3d.sx * s_3d.sy);   // the GPU wrote it
 #ifdef DSA_RASTERSKIP_STATS
 		++g_gxDs3dAlphaStats.syncN;
 		g_gxDs3dAlphaStats.syncUs += ticks_to_microsecs(gettime() - t0);
@@ -4175,6 +4276,16 @@ static void gxDsA3dLinearFromTex(u16 *lin)
 #ifdef DSA_GXTEX_DIRECTCOPY
 	DCInvalidateRange(s_3d.texData, (u32)k3dW * k3dH * sizeof(u16));   // the GPU wrote it
 #endif
+	if (s_3d.sx * s_3d.sy > 1) {   // a 2x picture: every other texel
+		const u32 stride = (u32)(k3dW * s_3d.sx) >> 2;   // 4x4 blocks a row
+		for (int y = 0; y < k3dH; ++y)
+			for (int x = 0; x < k3dW; ++x) {
+				const u32 tx = (u32)x * s_3d.sx, ty = (u32)y * s_3d.sy;
+				const u16 g = t[((ty >> 2) * stride + (tx >> 2)) * 16 + (ty & 3) * 4 + (tx & 3)];
+				lin[y * k3dW + x] = (g & 0x8000) ? (u16)(0x8000 | ((g >> 10) & 0x1F) | (g & 0x03E0) | ((g & 0x1F) << 10)) : 0;
+			}
+		return;
+	}
 	for (int by = 0; by < k3dH; by += 4)
 		for (int bx = 0; bx < k3dW; bx += 4)
 			for (int y = by; y < by + 4; ++y) {
@@ -4193,19 +4304,29 @@ static void gxDsA3dEnsureTex(GxDsA3dTex &t, int fadeMode, int fadeLvl)
 	if (t.valid && t.seq == s_3dScanSeq && t.cfgFx == fx)
 		return;
 	t.valid = false;
-	const u32 needed = (u32)k3dW * k3dTexH * sizeof(u16);
+#ifndef DSA_A3DGPUFX_OFF
+	const bool onGpu = &t == &s_3dFx && s_3dTexFence && fadeMode && s_3dScratch;
+#else
+	const bool onGpu = false;
+#endif
+	const int sx = onGpu ? s_3d.sx : 1, sy = onGpu ? s_3d.sy : 1;   // (what the CPU bakes is 1x)
+	const u32 needed = (u32)k3dW * k3dTexH * sizeof(u16), area = sx * sy > 1 ? 4 : 1;
 	const u32 cap0 = t.texDataCap;
-	if (cap0 && cap0 < needed) gxDsA3dWaitPass();   // (freed)
-	if (!gxDsBEnsureCap(&t.texData, &t.texDataCap, needed))
+	if (cap0 && cap0 < needed * area) gxDsA3dWaitPass();   // (freed)
+	if (!gxDsBEnsureCap(&t.texData, &t.texDataCap, needed * area))
 		return;
 #ifndef DSA_A3DGPUFX_OFF
-	if (&t == &s_3dFx && s_3dTexFence && fadeMode && s_3dScratch) {
+	if (onGpu) {
 		// Mode gpu: s_3d's texels are an unsynced GPU copy, so the fade is done on the GPU
 		// (gxDsA3dGpuFade) rather than waiting for them; valid once that is issued.
-		if (cap0 < needed) {
-			u8 *const pad = (u8 *)t.texData + (u32)k3dW * k3dH * sizeof(u16);
-			memset(pad, 0, (u32)k3dW * (k3dTexH - k3dH) * sizeof(u16));   // padding rows: transparent (never copied into)
-			DCFlushRange(pad, (u32)k3dW * (k3dTexH - k3dH) * sizeof(u16));
+		if (!gxDsA3dScratch(area)) return;
+		if (cap0 < needed * area || t.sx != sx || t.sy != sy) {
+			gxDsA3dWaitPass();
+			const u32 padBytes = (u32)k3dW * (k3dTexH - k3dH) * sizeof(u16) * sx * sy;
+			u8 *const pad = (u8 *)t.texData + needed * sx * sy - padBytes;
+			memset(pad, 0, padBytes);   // padding rows: transparent (never copied into)
+			DCFlushRange(pad, padBytes);
+			t.sx = (u8)sx; t.sy = (u8)sy;
 		}
 		s_3dFxGpu.pending = true; s_3dFxGpu.mode = (u8)fadeMode; s_3dFxGpu.lvl = (u8)fadeLvl;
 		return;
@@ -4214,8 +4335,7 @@ static void gxDsA3dEnsureTex(GxDsA3dTex &t, int fadeMode, int fadeLvl)
 	(void)cap0;
 #endif
 	gxDsA3dWaitPass();
-	if (!s_3dScratch) s_3dScratch = (u16 *)memalign(32, needed);   // 32-aligned: also gxDsA3dRenderGeomTex's copy target
-	if (!s_3dScratch) return;
+	if (!gxDsA3dScratch()) return;   // 32-aligned: also gxDsA3dRenderGeomTex's copy target
 	memset(s_3dScratch + (size_t)k3dW * k3dH, 0, (size_t)k3dW * (k3dTexH - k3dH) * sizeof(u16));   // padding rows: transparent
 	if (s_3dLinearLazy) { gxDsA3dLinearFromTex(s_3dLinear); s_3dLinearLazy = false; }
 	s_bakeFadeMode = fadeMode; s_bakeFadeLvl = fadeLvl;
@@ -4228,8 +4348,7 @@ static void gxDsA3dEnsureTex(GxDsA3dTex &t, int fadeMode, int fadeLvl)
 	gxSwizzle16bpp(s_3dScratch, (u16 *)t.texData, blk.texelsWide, blk.texelsTall, k3dW, k3dTexH);
 	DCFlushRange(t.texData, needed);
 	gxDsA3dStampPad(t.texData, sizeof(u16));
-	GX_InitTexObj(&t.texObj, t.texData, k3dW, k3dTexH, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObjFilterMode(&t.texObj, GX_NEAR, GX_NEAR);
+	gxDsA3dTexObj(t, 1, 1);
 	t.seq = s_3dScanSeq;
 	t.cfgFx = fx;
 	t.valid = true;
@@ -4276,8 +4395,8 @@ static void gxDsA3dEnsureAlphaTex()
 	const u32 needed = (u32)k3dW * k3dTexH * sizeof(u8);
 	if (!gxDsBEnsureCap(&s_3dAlphaTexData, &s_3dAlphaTexDataCap, needed))
 		return;
-	if (!s_3dScratch) s_3dScratch = (u16 *)memalign(32, (size_t)k3dW * k3dTexH * sizeof(u16));
-	if (!s_3dScratch) return;
+	if (!gxDsA3dScratch()) return;
+	s_3dAlphaSx = s_3dAlphaSy = 1;
 	u8 *lin = (u8 *)s_3dScratch;   // reuse the scratch buffer's storage, byte-sized here
 	for (int y = 0; y < k3dH; ++y) {
 		if (s_3dClearCi) {
@@ -4950,7 +5069,8 @@ static const u8 kExactC[16] = { 251, 239, 223, 207, 191, 175, 159, 143, 126, 112
 static const u8 kExactA[16] = { 2, 2, 2, 3, 0, 0, 3, 1, 33, 2, 0, 3, 1, 0, 1, 1 };
 static const u8 kExactB[16] = { 2, 10, 6, 11, 2, 8, 7, 9, 2, 10, 4, 11, 3, 8, 5, 9 };
 static const u8 kExactK[16] = { 20, 86, 53, 86, 20, 53, 53, 53, 152, 53, 20, 53, 20, 20, 20, 20 };
-static void *s_blTex = nullptr;   // the copied stack beneath: 256 x (rows) RGB565
+static void *s_blTex = nullptr;   // the copied stack beneath: 256 x (rows) RGB565, times the scale
+static u32 s_blTexArea = 0;
 static GXTexObj s_blTexObj;
 static inline bool gxDsBAlphaExact(const GxDsBBandPlan &p, int c, int slot, int eva)
 {
@@ -4963,15 +5083,19 @@ static inline bool gxDsBAlphaExact(const GxDsBBandPlan &p, int c, int slot, int 
 // TEXMTX8 at it for a screen-position texgen. Rows are copied in whole 4-line tiles.
 static bool gxDsBCopyBeneath(int y0, int y1)
 {
-	if (!s_blTex) {
-		s_blTex = memalign(32, GX_GetTexBufferSize(kDsBScreenW, kDsBScreenH, GX_TF_RGB565, GX_FALSE, 0));
-		if (!s_blTex) return false;
-		DCInvalidateRange(s_blTex, GX_GetTexBufferSize(kDsBScreenW, kDsBScreenH, GX_TF_RGB565, GX_FALSE, 0));   // no dirty line of the heap's previous user may land on the copy
+	if (s_blTexArea < gxDsBScrArea()) {
+		gxFenceWait(s_fenceTok);   // the last frame's draws (this frame's copies all have one scale)
+		free(s_blTex);
+		s_blTexArea = gxDsBScrArea();
+		const u32 bytes = (u32)kDsBScreenW * kDsBScreenH * 2 * s_blTexArea;
+		s_blTex = memalign(32, bytes);
+		if (!s_blTex) { s_blTexArea = 0; return false; }
+		DCInvalidateRange(s_blTex, bytes);   // no dirty line of the heap's previous user may land on the copy
 	}
 	const int ya = y0 & ~3, yb = std::min((y1 + 3) & ~3, (int)kDsBScreenH), h = yb - ya;
-	GX_SetTexCopySrc(0, ya, kDsBScreenW, h);
-	gxCopyEfbToTex(s_blTex, kDsBScreenW, h, GX_TF_RGB565, false);
-	GX_InitTexObj(&s_blTexObj, s_blTex, kDsBScreenW, h, GX_TF_RGB565, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	GX_SetTexCopySrc(0, ya * s_hy, kDsBScreenW * s_hx, h * s_hy);
+	gxCopyEfbToTex(s_blTex, kDsBScreenW * s_hx, h * s_hy, GX_TF_RGB565, false);
+	GX_InitTexObj(&s_blTexObj, s_blTex, kDsBScreenW * s_hx, h * s_hy, GX_TF_RGB565, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObjFilterMode(&s_blTexObj, GX_NEAR, GX_NEAR);
 	Mtx m = { { 1.0f / kDsBScreenW, 0, 0, 0 }, { 0, 1.0f / h, 0, -(f32)ya / h }, { 0, 0, 1, 0 } };
 	GX_LoadTexMtxImm(m, GX_TEXMTX8, GX_MTX2x4);
@@ -5217,7 +5341,7 @@ static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBB
 {
 	if (!sunk && (((p.maskBg[0] | p.maskBg[1] | p.maskBg[2] | p.maskBg[3]) >> bg) & 1)) {
 		gxDsBBuildBlendUnderMask(b, bg, r.bgPrio[bg], r, p, y0, y1);
-		GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
+		gxDsBViewport();
 	}
 	bool copied = false;   // s_blTex holds this band's stack beneath this layer
 	for (int si = 0; si < p.nslab; ++si) {
@@ -5270,7 +5394,7 @@ static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBB
 #endif
 							gxDsBBuildUnder3DMask(b, r, p, c, y0, y1);
 							s_3dMaskBand = b; s_3dMaskCfg = c;
-							GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
+							gxDsBViewport();
 						}
 #ifndef DSA_MASK3D_BISECT_SKIP_DRAW
 						const GxDsA3dTex &tB = ((p.fade3dCfg >> c) & 1) ? s_3dFx : s_3d;
@@ -5278,7 +5402,7 @@ static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBB
 #ifdef DSA_RASTERSKIP_STATS
 							++g_gxDs3dAlphaStats.tpN[gxDs3dGeomFrameNeedsAlpha()];
 #endif
-							GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
+							gxDsBScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
 							gxDsA3dDrawBandTwoPass(tB, (int)r.hofs[0] & 0x1FF, y0, y1);
 						}
 #endif
@@ -5289,7 +5413,7 @@ static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBB
 					const GxDsA3dTex &t3 = s_3dTexMode ? (fx3 ? s_3dGxFx : s_3dGx) : fx3 ? s_3dFx : s_3d;
 					if (!t3.valid) continue;
 					gxDsBTevReplace();
-					GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
+					gxDsBScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
 					if (mm) gxDsBObjWinMaskOn(mm, 1);
 					gxDsA3dDrawBand(t3, (int)r.hofs[0] & 0x1FF, y0, y1);
 					if (mm) gxDsBObjWinMaskOff(1);
@@ -5303,7 +5427,7 @@ static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBB
 				const bool ex = alpha && !ab && gxDsBAlphaExact(p, c, bg, p.eva) && (copied || (copied = gxDsBCopyBeneath(y0, y1)));
 				const int ns = ab ? 2 : ex ? (int)kExactStages : 1;
 				if (pc.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&pc.tlutObj), gxDsBBgSlotFor(bg));
-				GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
+				gxDsBScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
 				if (alpha && ((p.maskBg[c] >> bg) & 1)) {
 					// maskBg (never with the OBJ window split, mm == 0): plain where the pixel beneath is
 					// not a 2nd target, then blended where it is.
@@ -5353,7 +5477,7 @@ static void gxDsBDrawBackdropWinFade(int b, const GxDsBBandPlan &p)
 			for (int ri = 0; ri < sl.nrun; ++ri) {
 				const GxDsBRun &ru = sl.run[ri];
 				if (!p.cfg[ru.cfg].effect) continue;
-				GX_SetScissor(ru.x0, y, ru.x1 - ru.x0, ye - y);
+				gxDsBScissor(ru.x0, y, ru.x1 - ru.x0, ye - y);
 				gxDsBDrawQuad(&s_backdropFxTexObj[b], 0, (f32)y, (f32)kDsBScreenW, (f32)ye, 0, 0, 1, 1);
 			}
 			y = ye;
@@ -5390,7 +5514,7 @@ static void gxDsBDrawObjLayer(int b, int prio, const GxDsBBandRegs &r, const GxD
 	bool &copied = s_blObjCopied;
 	if (((p.maskObj[0] | p.maskObj[1] | p.maskObj[2] | p.maskObj[3]) >> prio) & 1) {
 		gxDsBBuildBlendUnderMask(b, -1, prio, r, p, y0, y1);
-		GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
+		gxDsBViewport();
 	}
 	if (!copied && gxDsBObjCopyTier(prio, r, p, y0, y1)) copied = gxDsBCopyBeneath(y0, y1);
 	for (int i = s_objDrawCount - 1; i >= 0; --i) {
@@ -5441,7 +5565,7 @@ static void gxDsBDrawObjLayer(int b, int prio, const GxDsBBandRegs &r, const GxD
 						              (f32)(d.x + d.w), (f32)(d.y + d.h), s0, t0, s1, t1);
 					};
 					if (slot.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&slot.tlutObj), gxDsBObjSlotFor());
-					GX_SetScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
+					gxDsBScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
 					const bool um = alpha && ((p.maskObj[cv[v]] >> prio) & 1);   // (never with the OBJ window split)
 					if (um) {   // plain where the pixel beneath is not a 2nd target, then blended where it is
 						gxDsBTevReplace();
@@ -5517,7 +5641,7 @@ static void gxDsBDrawBgLayerForMask(int bg, const GxDsBBandRegs &r, const GxDsBB
 		for (int ri = 0; ri < sl.nrun; ++ri) {
 			const GxDsBRun &ru = sl.run[ri];
 			if (ru.cfg != cfgIdx) continue;
-			GX_SetScissor(k3dMaskEfbX + ru.x0, k3dMaskEfbY + sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
+			if (!gxDsBMaskScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0)) continue;
 			if (r.bgType[bg] == (u8)BGType_Text) gxDsBDrawBgQuad(pc, r, bg, y0, y1);
 			else gxDsBDrawAffineBgQuad(pc, r, bg, y0, y1);
 		}
@@ -5555,7 +5679,7 @@ static void gxDsBDrawObjLayerForMask(int prio, const GxDsBBandPlan &p, int cfgId
 				const GxDsBRun &ru = sl.run[ri];
 				if (ru.cfg != cfgIdx) continue;
 				if (d.x >= ru.x1 || d.x + d.boxW <= ru.x0) continue;
-				GX_SetScissor(k3dMaskEfbX + ru.x0, k3dMaskEfbY + sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
+				if (!gxDsBMaskScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0)) continue;
 				if (d.affine) { gxDsBDrawAffineObj(d, slot); continue; }
 				f32 s0 = d.hflip ? 1.0f : 0.0f, s1 = d.hflip ? 0.0f : 1.0f;
 				f32 t0 = d.vflip ? 1.0f : 0.0f, t1 = d.vflip ? 0.0f : 1.0f;
@@ -5580,9 +5704,9 @@ static void gxDsBBuildBlendUnderMask(int b, int bg, int myPrio, const GxDsBBandR
 		s_buMaskInit = gxMaskTarget_Init(&s_buMask, kDsBScreenW, kDsBScreenH, GX_CTF_R8);
 		if (!s_buMaskInit) return;
 	}
-	gxMaskBegin(&s_buMask, k3dMaskEfbX, k3dMaskEfbY);
+	gxDsBMaskPass(&s_buMask, y0, y1, [&]() {
 	gxDsBTevMaskConst((bool)((p.t2 >> 5) & 1));
-	GX_SetScissor(k3dMaskEfbX, k3dMaskEfbY + y0, kDsBScreenW, y1 - y0);
+	gxDsBMaskScissor(0, y0, kDsBScreenW, y1 - y0);
 	gxDsBDrawQuad(&s_backdropTexObj[b], 0, (f32)y0, (f32)kDsBScreenW, (f32)y1, 0, 0, 1, 1);
 	for (int c = 0; c < 4; ++c) {
 		if (!(((bg < 0 ? p.maskObj[c] >> myPrio : p.maskBg[c] >> bg)) & 1)) continue;
@@ -5596,7 +5720,7 @@ static void gxDsBBuildBlendUnderMask(int b, int bg, int myPrio, const GxDsBBandR
 				gxDsBDrawObjLayerForMask(prio, p, c, y0, y1);
 		}
 	}
-	gxMaskEnd(&s_buMask, k3dMaskEfbX, k3dMaskEfbY);
+	});
 	s_tevK = -2;   // gxDsBTevMaskConst() left stage 0 in its own wiring
 }
 
@@ -5613,11 +5737,10 @@ static void gxDsBBuildUnder3DMask(int b, const GxDsBBandRegs &r, const GxDsBBand
 		s_3dMaskInit = gxMaskTarget_Init(&s_3dMask, kDsBScreenW, kDsBScreenH, GX_CTF_R8);
 		if (!s_3dMaskInit) return;
 	}
-	gxMaskBegin(&s_3dMask, k3dMaskEfbX, k3dMaskEfbY);
-
+	gxDsBMaskPass(&s_3dMask, y0, y1, [&]() {
 	// Backdrop: always beneath everything, never windowed, never has a hole.
 	gxDsBTevMaskConst((bool)((p.t2 >> 5) & 1));
-	GX_SetScissor(k3dMaskEfbX, k3dMaskEfbY + y0, kDsBScreenW, y1 - y0);
+	gxDsBMaskScissor(0, y0, kDsBScreenW, y1 - y0);
 	gxDsBDrawQuad(&s_backdropTexObj[b], 0, (f32)y0, (f32)kDsBScreenW, (f32)y1, 0, 0, 1, 1);
 
 	const int bg0Prio = r.bgPrio[0];
@@ -5631,7 +5754,7 @@ static void gxDsBBuildUnder3DMask(int b, const GxDsBBandRegs &r, const GxDsBBand
 			gxDsBDrawObjLayerForMask(prio, p, cfgIdx, y0, y1);
 	}
 
-	gxMaskEnd(&s_3dMask, k3dMaskEfbX, k3dMaskEfbY);
+	});
 	s_tevK = -2;   // gxDsBTevMaskConst() calls above never kept s_tevK in sync
 #ifdef DSB_STATS_DBG
 	{
@@ -6024,6 +6147,27 @@ static bool gxDsA3dOverlaySafe(int bandCount)
 	return true;
 }
 
+// gx_hires.h: the scale of the frame (or early 3D pass) about to be drawn, into s_hx / s_hy. 1x for a frame
+// that captures the screen, as the DS's memory takes 256x192 pixels, and until k3dHoldAge frames later (a game with 3D on
+// both screens captures every other frame); and for one split between the two screens (it is read back).
+static bool s_hiShown;         // the last composited frame was a 2x one
+static bool s_hiLate;          // the last 3D picture was still being drawn when this frame's compositor started
+static bool s_hiEarlyDrawn;    // gxDsEngineA3dEarlyTex drew the newest 3D picture (and asked the guard)
+static void gxDsAPickScale()
+{
+	s_hx = s_hy = 1;
+#if !defined(DSA_GXTEX_DIRECTCOPY) && !defined(DSA_GXGEOM_A3DDIAG) && !defined(DSB_ABCMP)
+	if (!g_gxHiMode || !gxRenderModeIsFast() || rmode->aa || s_frameSplit || g_gxDsCapAge < k3dHoldAge) return;
+	const GxHiScale h = gxHiWant(GXDS_SCREEN.offset ? 1 : 0);
+	s_hx = h.x; s_hy = h.y;
+#endif
+}
+// The compositor draws a new 3D picture itself: tell the guard (gxHiPicture).
+static void gxDsAHiPicture()
+{
+	if (s_hx * s_hy > 1 && !s_hiEarlyDrawn) gxHiPicture(s_hiLate);
+}
+
 // the geometry pass drawn at the 3D layer's real priority.
 // Frames that fail gxDsA3dOverlaySafe (a BG/OBJ above BG0, a window, a scroll, BG0 targeted)
 // render the pass first into the EFB corner the bands later use, on top of the same BG0
@@ -6043,23 +6187,30 @@ static bool gxDsA3dOverlaySafe(int bandCount)
 // 5 the RGB5A3 copy takes, and no blending happens in that case (translucent polygons need a
 // hole-free clear). docs/ARCHITECTURE.md deviation: Stage 3 renders to texture, but the
 // target is the Engine A EFB corner itself, copied before the 2D bands overwrite it.
-static bool gxDsA3dInitGeomTexBuf(GxDsA3dTex &t, u32 bytes)
+static bool gxDsA3dInitGeomTexBuf(GxDsA3dTex &t)
 {
-	t.texData = memalign(32, bytes);
-	if (!t.texData) return false;
+	if (t.texData && t.sx == s_hx && t.sy == s_hy) return true;
+	const u32 full = (u32)k3dW * k3dTexH * sizeof(u16), bytes = full * s_hx * s_hy;
+	if (t.texData) {
+		gxFenceWait(s_fenceTok);
+		gxDsA3dWaitPass();
+	}
+	t.valid = false;
+	if (&t == &s_3dGx) s_3dGxKey.valid = false;   // what they held is gone
+#ifndef DSA_GXTEX_DIRECTCOPY
+	if (&t == &s_3dGxBack) s_3dEarly.valid = false;
+#endif
+	if (!gxDsBEnsureCap(&t.texData, &t.texDataCap, full * gxDsBScrArea())) return false;
 	memset(t.texData, 0, bytes);   // rows 192.. stay transparent padding (never copied into)
 	DCFlushRange(t.texData, bytes);
-	GX_InitTexObj(&t.texObj, t.texData, k3dW, k3dTexH, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObjFilterMode(&t.texObj, GX_NEAR, GX_NEAR);
+	gxDsA3dTexObj(t, s_hx, s_hy);
 	t.valid = true;
 	return true;
 }
 
 static bool gxDsA3dEnsureGeomTex()
 {
-	const u32 bytes = (u32)k3dW * k3dTexH * sizeof(u16);
-	if (!s_3dScratch) s_3dScratch = (u16 *)memalign(32, bytes);   // the copy's staging buffer
-	if (!s_3dScratch) return false;
+	if (!gxDsA3dScratch(gxDsBScrArea())) return false;   // the copy's staging buffer
 #ifndef DSA_GXTEX_DIRECTCOPY
 	if (!s_3dGxDirectSet) {
 		// Task gxtex-direct: Dolphin (which has /dev/dolphin) keeps the staging copy;
@@ -6077,10 +6228,9 @@ static bool gxDsA3dEnsureGeomTex()
 #endif
 		harness_profile_emitf(GXDS_TAG "geomtex copy=%s", s_3dGxDirect ? "direct" : "staged");
 	}
-	if (s_3dGxDirect && !s_3dGxBack.texData && !gxDsA3dInitGeomTexBuf(s_3dGxBack, bytes)) return false;
+	if (s_3dGxDirect && !gxDsA3dInitGeomTexBuf(s_3dGxBack)) return false;
 #endif
-	if (s_3dGx.texData) return true;
-	return gxDsA3dInitGeomTexBuf(s_3dGx, bytes);
+	return gxDsA3dInitGeomTexBuf(s_3dGx);
 }
 
 #ifndef DSA_GXTEX_DIRECTCOPY
@@ -6095,8 +6245,9 @@ static void gxDsA3dFlipGeomTex()
 static void gxDsA3dGeomDraw()
 {
 	PR_GPU_MARK(PRG_SETUP3D);
-	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
-	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
+	gxDs3dSetScale(s_hx, s_hy);
+	gxDsBViewport();
+	gxDsBScissor(0, 0, kDsBScreenW, kDsBScreenH);
 	if (gxRenderModeIsFast()) {
 		gxDs3dRenderFast();   // includes the GxFast fog pass (gxDs3dApplyFogFast)
 	} else {
@@ -6105,7 +6256,7 @@ static void gxDsA3dGeomDraw()
 	// The 3D pass leaves a perspective projection, a POS+CLR vertex format, Z on and
 	// blending off; everything after this (TevReplace, the GxFast alpha stamp, the
 	// copy) assumes the 2D pass's state.
-	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
+	gxDsBViewport();
 	gxDsBSetup2DState();
 	s_tevK = -2;
 	PR_GPU_MARK(PRG_3D);
@@ -6196,8 +6347,8 @@ static void gxDsA3dDiagCheck(bool holes)
 		gxDsA3dDrawBand(s_3d, 0, 0, k3dH);
 		gxDsA3dGeomDraw();   // a replay of the list just recorded
 		GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
-		GX_SetTexCopySrc(0, 0, kDsBScreenW, kDsBScreenH);
-		GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
+		gxDsBCopySrc();
+		gxDsBCopyDst(GX_TF_RGB5A3);
 		DCInvalidateRange(s_3dScratch, cb);
 		GX_CopyTex(s_3dScratch, GX_FALSE);
 		GX_PixModeSync();
@@ -6244,6 +6395,7 @@ static void gxDsA3dRenderGeomTex()
 	// and its GX_DrawDone. The EFB corner it would have drawn is repainted by the bands anyway.
 	const bool rgba6 = holes || gxDs3dGeomFrameIds();
 	gxDs3dSetPassRgba6(rgba6, holes ? 0 : 255);   // before the replay check: a recording is keyed on it
+	gxDs3dSetScale(s_hx, s_hy);                   // (and on that)
 	u32 gen = 0;
 	if (s_3dGxKey.valid && gxRenderModeIsFast() && gxDs3dFastReplayGen(&gen) && gen == s_3dGxKey.gen
 	    && s_3dGxKey.bake == s_3dBakeGen && s_3d.valid && s_3dGxKey.holes == holes)
@@ -6262,9 +6414,9 @@ static void gxDsA3dRenderGeomTex()
 			s_3dGxPending = false;  // (behind g_gxFence3d, not only in the FIFO)
 		} else {
 			gxDsA3dWaitPass();
-			gxDsA3dMoveCopy(s_3dGx.texData, s_3dEarlyBuf, (u32)k3dW * k3dH * sizeof(u16));
+			gxDsA3dMoveCopy(s_3dGx.texData, s_3dEarlyBuf, (u32)k3dW * k3dH * sizeof(u16) * s_hx * s_hy);
 		}
-		gxDsA3dStampPad(s_3dGx.texData, sizeof(u16));
+		gxDsA3dStampPad(s_3dGx.texData, sizeof(u16), s_hx * s_hy);
 		s_3dGxKey.valid = true;
 		s_3dGxKey.gen = gen; s_3dGxKey.bake = s_3dBakeGen; s_3dGxKey.holes = holes;
 		++s_3dGxSerial;
@@ -6272,9 +6424,10 @@ static void gxDsA3dRenderGeomTex()
 		return;
 	}
 #endif
+	gxDsAHiPicture();
 	if (rgba6) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
-	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
-	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
+	gxDsBViewport();
+	gxDsBScissor(0, 0, kDsBScreenW, kDsBScreenH);
 	// s_3d as the pass's background, alpha included (no blend: an alpha-0 texel writes alpha 0).
 	GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
 	GX_SetTevOp(GX_TEVSTAGE0, GX_REPLACE);
@@ -6283,8 +6436,8 @@ static void gxDsA3dRenderGeomTex()
 	gxDsA3dGeomDraw();
 	// Task gpu-overlap: no GX_DrawDone here; the FIFO runs the copy after the pass anyway.
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
-	GX_SetTexCopySrc(0, 0, kDsBScreenW, kDsBScreenH);
-	GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
+	gxDsBCopySrc();
+	gxDsBCopyDst(GX_TF_RGB5A3);
 	// Dolphin serves a texture overlapping an EFB copy from its own GPU-side copy, which keeps
 	// the EFB's 8-bit colour instead of the RGB5A3 quantization (measured: a3_c42 GxAccurate,
 	// 1097 px of BG3-over-3D blend off by 1 step against the identical CPU-baked texture). Real
@@ -6304,10 +6457,10 @@ static void gxDsA3dRenderGeomTex()
 		GX_CopyTex(s_3dGxBack.texData, GX_FALSE);   // the bands' backdrop quads repaint every pixel
 		GX_PixModeSync();
 		gxDsA3dFlipGeomTex();
-		gxDsA3dStampPad(s_3dGx.texData, sizeof(u16));
+		gxDsA3dStampPad(s_3dGx.texData, sizeof(u16), s_hx * s_hy);
 		s_3dGxPending = true;
 	} else {
-		const u32 cb = (u32)k3dW * k3dH * sizeof(u16);
+		const u32 cb = (u32)k3dW * k3dH * sizeof(u16) * s_hx * s_hy;
 		// No dirty bake line may be written back over the copy; its contents are dead (s_3d is
 		// baked), so they are dropped rather than written back.
 		DCInvalidateRange(s_3dScratch, cb);
@@ -6315,7 +6468,7 @@ static void gxDsA3dRenderGeomTex()
 		GX_PixModeSync();
 		{ PZ_SUB_SCOPE(PZ_GX_WAIT); PR_WAIT(PRW_DRAWDONE); GX_DrawDone(); }
 		gxDsA3dMoveCopy(s_3dGx.texData, s_3dScratch, cb);
-		gxDsA3dStampPad(s_3dGx.texData, sizeof(u16));
+		gxDsA3dStampPad(s_3dGx.texData, sizeof(u16), s_hx * s_hy);
 #ifdef DSA_GXGEOM_A3DDIAG
 		gxDsA3dDiagCheck(holes);
 #endif
@@ -6342,22 +6495,21 @@ static void gxDsA3dRenderGeomTex()
 // view is the copy; the DIRECTCOPY build (GPU-written, not synced) keeps the old fallback.
 // Task gxtex-direct: written by the GPU (s_3dGxDirect), so it waits for a copy still queued and
 // drops whatever lines of it an earlier read left in the cache.
+static void gxDsA3dGpuFadeTex(GxDsA3dTex &src, GxDsA3dTex &t, int mode, int lvl);
 static void gxDsA3dEnsureGeomTexFx(int fadeMode, int fadeLvl)
 {
 	const u16 fx = (u16)((fadeMode << 8) | fadeLvl);
 	if (s_3dGxFx.valid && s_3dGxFx.seq == s_3dGxSerial && s_3dGxFx.cfgFx == fx)
 		return;
 	gxDsBWaitLast();
-	const u32 bytes = (u32)k3dW * k3dTexH * sizeof(u16);
-	if (!s_3dGxFx.texData) {
-		s_3dGxFx.texData = memalign(32, bytes);
-		if (!s_3dGxFx.texData) return;
-		memset(s_3dGxFx.texData, 0, bytes);   // rows 192.. stay transparent padding (never written)
-		DCFlushRange(s_3dGxFx.texData, bytes);
-		GX_InitTexObj(&s_3dGxFx.texObj, s_3dGxFx.texData, k3dW, k3dTexH, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
-		GX_InitTexObjFilterMode(&s_3dGxFx.texObj, GX_NEAR, GX_NEAR);
-	}
+	if (!gxDsA3dInitGeomTexBuf(s_3dGxFx)) return;   // rows 192.. stay transparent padding (never written)
 	s_3dGxFx.valid = false;
+	if (s_hx * s_hy > 1) {   // up to four times the texels: the GPU's work (the same texels: gxDsA3dGpuFade)
+		gxDsA3dGpuFadeTex(s_3dGx, s_3dGxFx, fadeMode, fadeLvl);
+		s_3dGxFx.seq = s_3dGxSerial;
+		s_3dGxFx.valid = true;
+		return;
+	}
 	// The opaque RGB5A3 sub-format is 1:R5:G5:B5, three independent 5-bit channels like the
 	// NDS colour the fade tables were built for (gxDsBFadeColor), so one table serves all three.
 	const u8 *t = (fadeMode == 2) ? s_fadeUp[fadeLvl] : s_fadeDown[fadeLvl];
@@ -6409,17 +6561,17 @@ static void gxDsA3dEnsureGeomTexFx(int fadeMode, int fadeLvl)
 static u16 s_3dFxTlutData[256] ATTRIBUTE_ALIGN(32);
 static GXTlutObj s_3dFxTlut;
 static const u8 k3dFxTlutSlot = GX_TLUT3;   // one of the 3D path's GX_TLUT0..5
-static void gxDsA3dGpuFade()
+// `t` is laid out at `src`'s scale; the frame's own scale is put back afterwards.
+static void gxDsA3dGpuFadeTex(GxDsA3dTex &src, GxDsA3dTex &t, int mode, int lvl)
 {
 	gxDsBWaitLast();
-	s_3dFxGpu.pending = false;
-	GxDsA3dTex &t = s_3dFx;
-	const int mode = s_3dFxGpu.mode;
-	int lvl = s_3dFxGpu.lvl;
 #ifdef DSA_A3DGPUFX_MUTATE_LVL
 	if (lvl > 0) --lvl;
 #endif
-	const u32 cb8 = (u32)k3dW * k3dH, cb16 = cb8 * sizeof(u16);
+	const int hx0 = s_hx, hy0 = s_hy;
+	s_hx = src.sx; s_hy = src.sy;
+	const u16 tw = (u16)(k3dW * s_hx), th = (u16)(k3dH * s_hy);
+	const u32 cb8 = (u32)tw * th, cb16 = cb8 * sizeof(u16);
 	u8 *const ch[3] = { (u8 *)s_3dScratch, (u8 *)s_3dScratch + cb8, (u8 *)t.texData };
 	const u8 *ft = (mode == 2) ? s_fadeUp[lvl] : s_fadeDown[lvl];
 	for (int i = 0; i < 256; ++i) {
@@ -6430,20 +6582,20 @@ static void gxDsA3dGpuFade()
 	GX_InitTlutObj(&s_3dFxTlut, s_3dFxTlutData, GX_TL_RGB5A3, 256);
 
 	GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
-	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
-	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
+	gxDsBViewport();
+	gxDsBScissor(0, 0, kDsBScreenW, kDsBScreenH);
 	GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
 	GX_SetTevOp(GX_TEVSTAGE0, GX_REPLACE);
-	gxDsBDrawQuad(&s_3d.texObj, 0, 0, (f32)k3dW, (f32)k3dH, 0.0f, 0.0f, 1.0f, (f32)k3dH / (f32)k3dTexH);
+	gxDsBDrawQuad(&src.texObj, 0, 0, (f32)k3dW, (f32)k3dH, 0.0f, 0.0f, 1.0f, (f32)k3dH / (f32)k3dTexH);
 	static const u32 kCopyFmt[3] = { GX_CTF_R8, GX_CTF_G8, GX_CTF_B8 };
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
-	GX_SetTexCopySrc(0, 0, k3dW, k3dH);
+	gxDsBCopySrc();
 	GXTexObj tc[3];
 	for (int c = 0; c < 3; ++c) {
-		GX_SetTexCopyDst(k3dW, k3dH, kCopyFmt[c], GX_FALSE);
+		gxDsBCopyDst(kCopyFmt[c]);
 		DCFlushRange(ch[c], cb8);   // no dirty line may be written back over the copy
 		GX_CopyTex(ch[c], GX_FALSE);
-		GX_InitTexObjCI(&tc[c], ch[c], k3dW, k3dH, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, k3dFxTlutSlot);
+		GX_InitTexObjCI(&tc[c], ch[c], tw, th, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, k3dFxTlutSlot);
 		GX_InitTexObjFilterMode(&tc[c], GX_NEAR, GX_NEAR);
 	}
 	GX_PixModeSync();
@@ -6468,7 +6620,7 @@ static void gxDsA3dGpuFade()
 	GX_SetAlphaUpdate(GX_FALSE);   // keeps the s_3d draw's 255 / 0
 	gxDsBDrawQuad(&tc[0], 0, 0, (f32)k3dW, (f32)k3dH, 0.0f, 0.0f, 1.0f, 1.0f);
 	GX_SetAlphaUpdate(GX_TRUE);
-	GX_SetTexCopyDst(k3dW, k3dH, GX_TF_RGB5A3, GX_FALSE);
+	gxDsBCopyDst(GX_TF_RGB5A3);
 	DCFlushRange(t.texData, cb16);
 	GX_CopyTex(t.texData, GX_FALSE);   // the bands' backdrop quads repaint every pixel
 	GX_PixModeSync();
@@ -6484,9 +6636,17 @@ static void gxDsA3dGpuFade()
 	// Any later CPU writer of these buffers waits for this (a bail's readback, the next frame's bakes).
 	PR_GPU_TAG(PRG_FADE3D);
 	s_fenceTok = g_gxFence3d = gxFenceIssue();
-	gxDsA3dStampPad(t.texData, sizeof(u16));
-	GX_InitTexObj(&t.texObj, t.texData, k3dW, k3dTexH, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObjFilterMode(&t.texObj, GX_NEAR, GX_NEAR);
+	gxDsA3dStampPad(t.texData, sizeof(u16), s_hx * s_hy);
+	gxDsA3dTexObj(t, s_hx, s_hy);
+	t.cfgFx = (u16)((mode << 8) | lvl);
+	s_hx = hx0; s_hy = hy0;
+}
+
+static void gxDsA3dGpuFade()
+{
+	s_3dFxGpu.pending = false;
+	GxDsA3dTex &t = s_3dFx;
+	gxDsA3dGpuFadeTex(s_3d, t, s_3dFxGpu.mode, s_3dFxGpu.lvl);
 	t.seq = s_3dScanSeq;
 	t.cfgFx = (u16)((s_3dFxGpu.mode << 8) | s_3dFxGpu.lvl);
 	t.valid = true;
@@ -6498,6 +6658,8 @@ static void gxDsA3dGpuFade()
 	// Every texel against gxDsA3dEnsureTex's CPU bake of the same fade (from s_3d's texels).
 	{
 		static u32 s_vN, s_vBadN, s_vBad, s_vMax;
+		const int mode = s_3dFxGpu.mode, lvl = s_3dFxGpu.lvl;
+		const u32 cb8 = (u32)k3dW * k3dH * t.sx * t.sy, cb16 = cb8 * sizeof(u16);
 		GX_DrawDone();
 		DCInvalidateRange(s_3d.texData, cb16);
 		DCInvalidateRange(t.texData, cb16);
@@ -6536,7 +6698,7 @@ static bool gxDsA3dFeedBegin()
 	s_3d.valid = false;
 	s_3dScanValid = false;
 	s_3dLinearLazy = false;
-	if (!gxDsBEnsureCap(&s_3d.texData, &s_3d.texDataCap, (u32)k3dW * k3dTexH * sizeof(u16)))
+	if (!gxDsBEnsureCap(&s_3d.texData, &s_3d.texDataCap, (u32)k3dW * k3dTexH * sizeof(u16) * gxDsBScrArea()))
 		return false;
 	memset(s_3dLineTrans, 0, sizeof(s_3dLineTrans));
 	memset(s_3dLineHole, 0, sizeof(s_3dLineHole));
@@ -6568,18 +6730,18 @@ static inline void gxDsA3dFeedBlock(int bx, int by, bool tex3d)
 
 static void gxDsA3dFeedEnd(bool gpuTex)
 {
-	const u32 needed = (u32)k3dW * k3dTexH * sizeof(u16);
-	u16 *const pad = (u16 *)s_3d.texData + (size_t)k3dW * k3dH;
-	const u32 padBytes = (u32)k3dW * (k3dTexH - k3dH) * sizeof(u16);
+	const u32 needed = (u32)k3dW * k3dTexH * sizeof(u16) * s_hx * s_hy;
+	u16 *const pad = (u16 *)s_3d.texData + (size_t)k3dW * k3dH * s_hx * s_hy;
+	const u32 padBytes = (u32)k3dW * (k3dTexH - k3dH) * sizeof(u16) * s_hx * s_hy;
+	if (s_3d.sx != s_hx || s_3d.sy != s_hy) s_3dPadBuf = NULL;   // (the rows are elsewhere)
 	// MO_PADSKIP (mem_opt.h): every writer of s_3d leaves these rows zero, so one clear per buffer does
 	const bool padDone = (g_memOpt & MO_PADSKIP) && s_3dPadBuf == s_3d.texData;
 	if (!padDone) memset(pad, 0, padBytes);   // padding rows: transparent
 	s_3dPadBuf = s_3d.texData;
 	if (!gpuTex) DCFlushRange(s_3d.texData, padDone ? needed - padBytes : needed);
 	else if (!padDone) DCFlushRange(pad, padBytes);   // rows 0..191: the GPU copy (gxDsA3dGpuTexCopy)
-	gxDsA3dStampPad(s_3d.texData, sizeof(u16));
-	GX_InitTexObj(&s_3d.texObj, s_3d.texData, k3dW, k3dTexH, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObjFilterMode(&s_3d.texObj, GX_NEAR, GX_NEAR);
+	gxDsA3dStampPad(s_3d.texData, sizeof(u16), s_hx * s_hy);
+	gxDsA3dTexObj(s_3d, s_hx, s_hy);
 	s_3d.seq = s_3dFeedKey;
 	s_3d.cfgFx = 0;
 	s_3d.valid = true;
@@ -6610,14 +6772,16 @@ static bool s_inVidLock;
 // image, or with a fogged clear fragment of alpha > 0) keep the CPU bakes.
 static bool gxDsA3dGpuTexBegin(bool tAlpha)
 {
-	const u32 needed = (u32)k3dW * k3dTexH;
-	const bool fresh = s_3dAlphaTexDataCap < needed;
+	const u32 needed = (u32)k3dW * k3dTexH * gxDsBScrArea();
+	const bool fresh = s_3dAlphaTexDataCap < needed || s_3dAlphaSx != s_hx || s_3dAlphaSy != s_hy;
 	if (!gxDsBEnsureCap(&s_3dAlphaTexData, &s_3dAlphaTexDataCap, needed)) return false;
 	if (fresh) {
-		u8 *const pad = (u8 *)s_3dAlphaTexData + (u32)k3dW * k3dH;
-		memset(pad, 0, (u32)k3dW * (k3dTexH - k3dH));   // padding rows: alpha 0 (never copied into)
-		DCFlushRange(pad, (u32)k3dW * (k3dTexH - k3dH));
+		u8 *const pad = (u8 *)s_3dAlphaTexData + (u32)k3dW * k3dH * s_hx * s_hy;
+		const u32 padBytes = (u32)k3dW * (k3dTexH - k3dH) * s_hx * s_hy;
+		memset(pad, 0, padBytes);   // padding rows: alpha 0 (never copied into)
+		DCFlushRange(pad, padBytes);
 	}
+	s_3dAlphaSx = (u8)s_hx; s_3dAlphaSy = (u8)s_hy;
 	static bool s_tlutInit;
 	if (!s_tlutInit) {
 		for (int k = 0; k < 2; ++k) {
@@ -6643,12 +6807,12 @@ static bool gxDsA3dGpuTexBegin(bool tAlpha)
 // wait; exact on hardware, but Dolphin samples its own 6-bit GPU-side copy (see gxDsA3dRenderGeomTex).
 static void gxDsA3dGpuTexCopy(bool direct)
 {
-	const u32 cb16 = (u32)k3dW * k3dH * sizeof(u16);
-	GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_CTF_A8, GX_FALSE);
-	DCFlushRange(s_3dAlphaTexData, (u32)k3dW * k3dH);
+	const u32 cb16 = (u32)k3dW * k3dH * sizeof(u16) * s_hx * s_hy;
+	gxDsBCopyDst(GX_CTF_A8);
+	DCFlushRange(s_3dAlphaTexData, cb16 / 2);
 	GX_CopyTex(s_3dAlphaTexData, GX_FALSE);
 	GX_PixModeSync();
-	GX_InitTexObjCI(&s_3dAlphaTexObj, s_3dAlphaTexData, k3dW, k3dTexH, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, k3dAlphaTlutSlot);
+	GX_InitTexObjCI(&s_3dAlphaTexObj, s_3dAlphaTexData, k3dW * s_hx, k3dTexH * s_hy, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, k3dAlphaTlutSlot);
 	GX_InitTexObjFilterMode(&s_3dAlphaTexObj, GX_NEAR, GX_NEAR);
 #ifndef DSA_A3DGPU_MUTATE_NOPRES
 	// EFB alpha = (weight > 0) ? 255 : 0, colour untouched.
@@ -6667,7 +6831,7 @@ static void gxDsA3dGpuTexCopy(bool direct)
 	GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);   // gxDsBSetup2DState's
 	s_tevK = -2;
 #endif
-	GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
+	gxDsBCopyDst(GX_TF_RGB5A3);
 #ifdef DSA_GXTEX_DIRECTCOPY
 	direct = true;
 #endif
@@ -6776,12 +6940,23 @@ void gxDsEngineA3dEarlyTex()
 {
 #if !defined(GXDS_FORCE_CPU) && !defined(DSA_GXTEX_DIRECTCOPY) && !defined(DSA_GXGEOM_A3DDIAG) && !defined(DSA_EARLYTEX_OFF)
 	s_3dEarly.valid = false;
+	s_hiEarlyDrawn = false;
 	if (!s_3dEarlyWant || !s_initDone || !gxRenderModeIsFast() || s_inVidLock || vidmutex == LWP_MUTEX_NULL) return;
 	if (!s_3d.valid || !s_3dGx.texData || !s_3dScratch) return;
 	if (!gxDs3dGeomFrameSupported() || gxDs3dGeomFrameNeedsAlpha()) return;   // the compositor's gate (pzGate)
-	const u32 cb = (u32)k3dW * k3dH * sizeof(u16);
-	if (!s_3dGxDirect && !s_3dEarlyBuf) s_3dEarlyBuf = (u16 *)memalign(32, cb);
-	if (!s_3dGxDirect && !s_3dEarlyBuf) { s_3dEarlyWant = false; return; }
+	const bool late = !gxFenceReached(g_gxFence3d);
+	gxDsAPickScale();
+	if (s_hx * s_hy > 1) { gxHiPicture(late); s_hiEarlyDrawn = true; }
+	const u32 cb = (u32)k3dW * k3dH * sizeof(u16) * s_hx * s_hy;
+	if (s_3dGxDirect) {
+		if (!gxDsA3dInitGeomTexBuf(s_3dGxBack)) { s_3dEarlyWant = false; return; }
+	} else if (s_3dEarlyArea < gxDsBScrArea()) {
+		gxDsA3dWaitPass();
+		free(s_3dEarlyBuf);
+		s_3dEarlyArea = gxDsBScrArea();
+		s_3dEarlyBuf = (u16 *)memalign(32, (size_t)k3dW * k3dH * sizeof(u16) * s_3dEarlyArea);
+		if (!s_3dEarlyBuf) { s_3dEarlyArea = 0; s_3dEarlyWant = false; return; }
+	}
 	// Task gxtex-direct: on hardware straight into the s_3dGx buffer nothing samples.
 	void *const dst = s_3dGxDirect ? s_3dGxBack.texData : (void *)s_3dEarlyBuf;
 	PZ_SUB_SCOPE(PZ_2DA_3DGEOMTEX);
@@ -6799,8 +6974,8 @@ void gxDsEngineA3dEarlyTex()
 	const bool rgba6 = holes || gxDs3dGeomFrameIds();
 	gxDs3dSetPassRgba6(rgba6, holes ? 0 : 255);
 	if (rgba6) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
-	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
-	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
+	gxDsBViewport();
+	gxDsBScissor(0, 0, kDsBScreenW, kDsBScreenH);
 	GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
 	GX_SetTevOp(GX_TEVSTAGE0, GX_REPLACE);
 	s_tevK = -1;
@@ -6809,18 +6984,18 @@ void gxDsEngineA3dEarlyTex()
 	u32 gen = 0;
 	const bool keyed = gxDs3dFastReplayGen(&gen);   // false: the recording overflowed (drawn directly)
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
-	GX_SetTexCopySrc(0, 0, kDsBScreenW, kDsBScreenH);
-	GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
+	gxDsBCopySrc();
+	gxDsBCopyDst(GX_TF_RGB5A3);
 	DCInvalidateRange(dst, cb);   // no dirty line may be written back over the copy
 	gxDsZClearOnCopy();
 	GX_CopyTex(dst, rgba6 ? GX_FALSE : GX_TRUE);   // clear: the corner must not ghost under draw_thread
 	GX_PixModeSync();
 	if (rgba6) {
 		// The RGBA6 pass is cleared by a second copy once the format is back (as the readback's):
-		// an I4 copy into s_3dScratch, whose every user rewrites it after gxDsA3dWaitPass.
+		// an I4 copy into s_3dScratch, whose every user rewrites it after gxDsA3dWaitPass (at 2x still smaller).
 		GX_SetPixelFmt(rmode->aa ? GX_PF_RGB565_Z16 : GX_PF_RGB8_Z24, GX_ZC_LINEAR);   // main.cpp InitVideo's choice
-		const u32 cbClr = (u32)k3dW * k3dH / 2;
-		GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_I4, GX_FALSE);
+		const u32 cbClr = (u32)k3dW * k3dH / 2 * s_hx * s_hy;
+		gxDsBCopyDst(GX_TF_I4);
 		DCFlushRange(s_3dScratch, cbClr);
 		gxDsZClearOnCopy();
 		GX_CopyTex(s_3dScratch, GX_TRUE);
@@ -6874,8 +7049,7 @@ bool gxDsEngineA3dReadback(bool *lazy)
 	if (!gxRenderModeIsFast() || s_inVidLock || vidmutex == LWP_MUTEX_NULL) return false;
 	if (!GXDS_API(RenderInit)() || !gxDs3dGeomFrameSupported()) return false;
 	const u32 cb = (u32)k3dW * k3dH * sizeof(u16);
-	if (!s_3dScratch) s_3dScratch = (u16 *)memalign(32, (size_t)k3dW * k3dTexH * sizeof(u16));
-	if (!s_3dScratch) return false;
+	if (!gxDsA3dScratch()) return false;
 	const u32 cc = gfx3d_rasterClearColor();
 	const u8 ca = (u8)((cc >> 16) & 0x1F);
 	const u8 c5[3] = { (u8)(cc & 0x1F), (u8)((cc >> 5) & 0x1F), (u8)((cc >> 10) & 0x1F) };   // r, g, b
@@ -6909,11 +7083,25 @@ bool gxDsEngineA3dReadback(bool *lazy)
 	u64 stW0 = stT0, stW1 = stT0;
 #endif
 
+	// gx_hires.h: the compositor's scale (s_hx, s_hy) only where the texels stay on the GPU, i.e. mode gpu below
+#if !defined(DSA_A3DWAIT_OFF) && !defined(DSA_A3DWAIT_VERIFY) && !defined(DSA_A3DGPU_VERIFY)
+	const bool hiOk = s_3dFeed && alphaRb && !(cover && (ci || cfrag[0])) && gxA3dMode() == A3dMode::Gpu;
+#else
+	const bool hiOk = false;
+#endif
+	struct ScaleBack {
+		const int x, y;
+		ScaleBack() : x(s_hx), y(s_hy) {}
+		~ScaleBack() { s_hx = x; s_hy = y; }
+	} scaleBack;
+	if (!hiOk) s_hx = s_hy = 1;
+	if (hiOk) gxDsAHiPicture();
 	gxFenceWait(s_fenceTok);   // Task gpu-overlap: the pass below may re-record s_dl, which the GPU may still read
 	gxDsA3dWaitPass();
 	const bool feed = s_3dFeed && gxDsA3dFeedBegin();   // after the wait: s_3d's texels are rewritten below
 	// docs/3d-alpha-gx.md step 3: s_3d and the alpha texture from the EFB (gxDsA3dGpuTexBegin).
 	const bool gpuTex = feed && alphaRb && !(cover && (ci || cfrag[0])) && gxDsA3dGpuTexBegin(tAlpha);
+	if (!gpuTex) s_hx = s_hy = 1;   // (no memory for the alpha texture)
 #if !defined(DSA_A3DWAIT_OFF) && !defined(DSA_A3DWAIT_VERIFY) && !defined(DSA_A3DGPU_VERIFY)
 	const bool gpuMode = gpuTex && gxA3dMode() == A3dMode::Gpu;   // mode gpu (step 6)
 #else
@@ -6942,8 +7130,8 @@ bool gxDsEngineA3dReadback(bool *lazy)
 	const bool rgba6 = cover || alphaRb || gxDs3dGeomFrameIds();
 	if (rgba6) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
 	gxDs3dSetPassRgba6(rgba6, cover ? 0 : (tAlpha && !ciTex && ca != 31) ? (u8)(8 * (ca + 1)) : 255);
-	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
-	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
+	gxDsBViewport();
+	gxDsBScissor(0, 0, kDsBScreenW, kDsBScreenH);
 	// Background: the clear colour (the overlay's clear-only BG0 texel), or alpha 0 for coverage.
 	GX_ClearVtxDesc();
 	GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
@@ -6976,10 +7164,10 @@ bool gxDsEngineA3dReadback(bool *lazy)
 	gxDsBSetup2DState();
 	gxDsA3dGeomDraw();
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
-	GX_SetTexCopySrc(0, 0, kDsBScreenW, kDsBScreenH);
+	gxDsBCopySrc();
 	if (alphaRb) {
 		if (rgbaOk) {
-			GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGBA8, GX_FALSE);
+			gxDsBCopyDst(GX_TF_RGBA8);
 			DCFlushRange(s_3dRbAlpha, cb32);
 			GX_CopyTex(s_3dRbAlpha, GX_FALSE);   // cleared by the second copy below
 		}
@@ -7051,7 +7239,7 @@ bool gxDsEngineA3dReadback(bool *lazy)
 		}
 #endif
 	} else {
-		GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
+		gxDsBCopyDst(GX_TF_RGB5A3);
 		DCFlushRange(s_3dScratch, cb);   // no dirty line may be written back over the copy
 		// clear=GX_TRUE as the compositor's own copy (the corner must not ghost under draw_thread);
 		// an RGBA6 pass is cleared by a second copy once the format is back.
@@ -7106,8 +7294,8 @@ bool gxDsEngineA3dReadback(bool *lazy)
 		GX_SetPixelFmt(rmode->aa ? GX_PF_RGB565_Z16 : GX_PF_RGB8_Z24, GX_ZC_LINEAR);   // main.cpp InitVideo's choice
 		// Only the clear matters (nothing reads this copy's texels; every later user of s_3dScratch
 		// rewrites it first), so it is an I4 copy: 24 KB written and flushed instead of 96 KB.
-		const u32 cbClr = (u32)k3dW * k3dH / 2;
-		GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_I4, GX_FALSE);
+		const u32 cbClr = (u32)k3dW * k3dH / 2 * s_hx * s_hy;
+		gxDsBCopyDst(GX_TF_I4);
 		DCFlushRange(s_3dScratch, cbClr);
 		gxDsZClearOnCopy();
 		GX_CopyTex(s_3dScratch, GX_TRUE);
@@ -7168,8 +7356,8 @@ static bool gxDsBConstFrame(const u8 *lineV, u16 off)
 	s_inVidLock = true;
 #endif
 	gxDsBSetup2DState();
-	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
-	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
+	gxDsBViewport();
+	gxDsBScissor(0, 0, kDsBScreenW, kDsBScreenH);
 	GX_ClearVtxDesc();
 	GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
 	GX_SetVtxDesc(GX_VA_CLR0, GX_DIRECT);
@@ -7194,15 +7382,11 @@ static bool gxDsBConstFrame(const u8 *lineV, u16 off)
 	s_tevK = -2;   // stage 0 wiring left non-standard -- force a resync next use
 	// The composite's copy (see the end of gxDsBRenderFrameImpl).
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
-	GX_SetTexCopySrc(0, 0, kDsBScreenW, kDsBScreenH);
-	GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
+	gxDsBCopySrc();
+	gxDsBCopyDst(GX_TF_RGB5A3);
 	PZ_SUB_SCOPE(PZ_EFB_COPY);
 	const int slot = GXDS_SCREEN.offset ? 1 : 0;
-	if ((s_copyBackBuf == g_gxDsPresentBound[0] || s_copyBackBuf == g_gxDsPresentBound[1]) && s_copyBackBufs[1]) {
-		void *other = (s_copyBackBuf == s_copyBackBufs[0]) ? s_copyBackBufs[1] : s_copyBackBufs[0];
-		if (other != g_gxDsPresentBound[0] && other != g_gxDsPresentBound[1])
-			s_copyBackBuf = other;
-	}
+	gxDsBPickCopyBuf();
 	gxDsPresentReleaseBuffer(s_copyBackBuf, slot);
 	gxDsZClearOnCopy();
 	GX_CopyTex(s_copyBackBuf, GX_TRUE);
@@ -7290,6 +7474,10 @@ static bool gxDsBRenderFrameImpl()
 	if (curSlot != s_lastSlot) s_3dSwapAge = 0; else if (s_3dSwapAge < 255) ++s_3dSwapAge;
 	s_lastSlot = curSlot;
 	if (g_gxDsCapAge < 255) ++g_gxDsCapAge;
+	gxHiFrame(s_hiShown);
+	s_hiShown = false;
+	s_hx = s_hy = 1;
+	s_hiLate = g_gxHiMode && !gxFenceReached(g_gxFence3d);
 #endif
 	// Task gpu-overlap: last frame's draws of this engine may still be reading the textures the
 	// bakes below rewrite: each of those waits first (gxDsBWaitLast, gxDsA3dWaitPass). Waiting here
@@ -7558,6 +7746,14 @@ static bool gxDsBRenderFrameImpl()
 	// geometry pass draws scans a clear-colour layer and never runs the deferred raster.
 	bool geomPass = false, geomOverlay = false;
 	s_3dTexMode = false;
+	if (any3dBand && !capArmed && g_gxHiMode && gxDs3dGeomFrameSupported()) {
+		gxDsAPickScale();
+		if (s_hx * s_hy > 1 && !gxDsAHiBufs()) s_hx = s_hy = 1;
+	}
+	// An alpha frame's textures were made with the scan, maybe at another scale (setting, layout, guard): again.
+	if (any3dBand && s_3dScanValid && !s_3dClearOnly && (s_3dAskX != s_hx || s_3dAskY != s_hy) &&
+	    gxRenderModeIsFast() && gxA3dMode() == A3dMode::Gpu && gxDs3dGeomFrameNeedsAlpha() && gfx3d_renderDeferred())
+		s_3dScanValid = false;
 	bool pzGate;
 	{ PZ_SUB_SCOPE(PZ_GX3D_GATE); pzGate = any3dBand && !gxRenderModeIsSoftware() && gxDs3dGeomFrameSupported(); }
 	// Task fog-edge: per-pixel 3D alpha (fog alpha != 31) only survives the readback, so such a
@@ -7674,6 +7870,7 @@ static bool gxDsBRenderFrameImpl()
 	if (any3dBand) {
 		PZ_SUB_SCOPE(PZ_2DA_3DTEX);
 		gxDsA3dEnsureTex(s_3d, 0, 0);
+		if (!geomPass && s_3d.sx * s_3d.sy == 1) s_hx = s_hy = 1;   // a 1x 3D layer (the CPU has it): nothing to gain
 		if (fade3dAny && !s_3dTexMode) gxDsA3dEnsureTex(s_3dFx, fadeMode, fadeLvl);   // texture mode: s_3dGxFx below
 	}
 #endif
@@ -7746,14 +7943,14 @@ static bool gxDsBRenderFrameImpl()
 #endif
 	if (s_3dFxGpu.pending) { PZ_SUB_SCOPE(PZ_2DA_3DTEX); gxDsA3dGpuFade(); }   // mode gpu: s_3dFx (gxDsA3dEnsureTex)
 #endif
-	GX_SetViewport(0, 0, (f32)kDsBScreenW, (f32)kDsBScreenH, 0, 1);
-	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
+	gxDsBViewport();
+	gxDsBScissor(0, 0, kDsBScreenW, kDsBScreenH);
 
 	for (int b = 0; b < bandCount; ++b) {
 		const GxDsBBandRegs &r = GXDS_REGS[b];
 		const GxDsBBandPlan &pl = s_bandPlan[b];
 		const int y0 = bandStarts[b], y1 = bandEnds[b];
-		GX_SetScissor(0, y0, kDsBScreenW, y1 - y0);
+		gxDsBScissor(0, y0, kDsBScreenW, y1 - y0);
 		gxDsBTevReplace();
 
 		// Backdrop first (always drawn, never windowed), then ascending priority
@@ -7762,7 +7959,7 @@ static bool gxDsBRenderFrameImpl()
 		// order (itemsForPriority[].BGs is filled by GPU_resortBGs() walking
 		// i = 3..0, and the sprite composite runs after the BG loop).
 		gxDsBDrawQuad(&s_backdropTexObj[b], 0, (f32)y0, (f32)kDsBScreenW, (f32)y1, 0, 0, 1, 1);
-		if (pl.backdropWinFade) { gxDsBDrawBackdropWinFade(b, pl); GX_SetScissor(0, y0, kDsBScreenW, y1 - y0); }
+		if (pl.backdropWinFade) { gxDsBDrawBackdropWinFade(b, pl); gxDsBScissor(0, y0, kDsBScreenW, y1 - y0); }
 		// A sunk BG (EVA 0 / EVB 16 over a mixed set, gxDsBPlanBand) goes directly over the backdrop.
 		if (const u8 sunk = (u8)(pl.sinkBg[0] | pl.sinkBg[1] | pl.sinkBg[2] | pl.sinkBg[3]))
 			for (int bg = 3; bg >= 0; --bg)
@@ -7792,6 +7989,8 @@ static bool gxDsBRenderFrameImpl()
 #endif
 	if (geomOverlay) {
 		gxDs3dSetPassRgba6(false);   // the bands' EFB format
+		gxDs3dSetScale(s_hx, s_hy);
+		if (u32 gen; !gxDs3dFastReplayGen(&gen)) gxDsAHiPicture();
 		gxDsA3dGeomDraw();
 #if defined(DSA_GXGEOM_A3DDIAG) && !defined(DSA_GXTEX_DIRECTCOPY)
 		harness_profile_emitf("a3ddiag seq=%u ovl", (unsigned)g_gfx3dRenderSeq);
@@ -7811,7 +8010,7 @@ static bool gxDsBRenderFrameImpl()
 
 	gxDsBTevReplace();
 
-	GX_SetScissor(0, 0, kDsBScreenW, kDsBScreenH);
+	gxDsBScissor(0, 0, kDsBScreenW, kDsBScreenH);
 #if GXDS_CORE == 0
 	// Task 13d follow-up: re-opaque the EFB alpha channel before the frame's
 	// one EFB->texture copy below -- see gxDsA3dStampOpaqueAlpha()'s comment.
@@ -7856,24 +8055,19 @@ static bool gxDsBRenderFrameImpl()
 	(void)mbKeepPre;
 #ifndef DSB_ABCMP
 	if (anyMb && !mbKeepPre) {
-		mbOnGpu = gxDsPresentMasterBright(s_mbMode, s_mbFac);
+		mbOnGpu = gxDsPresentMasterBright(s_mbMode, s_mbFac, s_hx, s_hy);
 		s_tevK = -2;   // stage0 wiring left non-standard -- force a resync next use
 	}
 #endif
-	GX_SetTexCopySrc(0, 0, kDsBScreenW, kDsBScreenH);
-	GX_SetTexCopyDst(kDsBScreenW, kDsBScreenH, GX_TF_RGB5A3, GX_FALSE);
+	gxDsBCopySrc();
+	gxDsBCopyDst(GX_TF_RGB5A3);
 	// Task directpresent: a GPU_screen slot may still point at last frame's copy (e.g. the
 	// other slot after a screen swap); read it back before the copy below overwrites it.
 	// Task lazyfix: not this frame's own slot -- every path below rewrites it whole (pending
 	// copy or eager readback), so last frame's copy there is dropped unconverted.
 	PZ_SUB_SCOPE(PZ_EFB_COPY);   // to the end of the function; the readbacks below re-zone themselves
 	const int slot = GXDS_SCREEN.offset ? 1 : 0;
-	// Task ph-swapflicker: not into the buffer draw_thread still shows (on either screen).
-	if ((s_copyBackBuf == g_gxDsPresentBound[0] || s_copyBackBuf == g_gxDsPresentBound[1]) && s_copyBackBufs[1]) {
-		void *other = (s_copyBackBuf == s_copyBackBufs[0]) ? s_copyBackBufs[1] : s_copyBackBufs[0];
-		if (other != g_gxDsPresentBound[0] && other != g_gxDsPresentBound[1])
-			s_copyBackBuf = other;
-	}
+	gxDsBPickCopyBuf();
 	gxDsPresentReleaseBuffer(s_copyBackBuf, s_frameSplit ? -1 : slot);
 #if GXDS_CORE == 0
 	// Task ph-capgpu: a capture that can stay on the GPU gets its own copy of the (pre-MASTER_BRIGHT)
@@ -7916,8 +8110,11 @@ static bool gxDsBRenderFrameImpl()
 	u16 *dst = (u16 *)(GPU_screen + (u32)GXDS_SCREEN.offset * 512);
 	bool linearDone = false;   // s_copyBackLinear holds this frame's copy
 #ifndef DSB_ABCMP
-	if (!s_frameSplit && (!anyMb || mbOnGpu)) {
-		gxDsPresentSet(slot, s_copyBackBuf, s_fenceTok);
+	if (!s_frameSplit && (!anyMb || mbOnGpu || s_hx * s_hy > 1)) {   // (a 2x frame has no CPU fade: unfaded without the buffers)
+		gxDsPresentSet(slot, s_copyBackBuf, s_fenceTok, s_hx, s_hy);
+#if GXDS_CORE == 0
+		s_hiShown = s_hx * s_hy > 1;
+#endif
 	} else
 #endif
 	{
@@ -8443,8 +8640,13 @@ void GXDS_API(RenderShutdown)()
 	free(s_objBakeScratch); s_objBakeScratch = NULL;
 	free(s_backdropTexData); s_backdropTexData = NULL;
 	free(s_copyBackBufs[0]); free(s_copyBackBufs[1]); s_copyBackBufs[0] = s_copyBackBufs[1] = s_copyBackBuf = NULL;
+#if GXDS_CORE == 0
+	free(s_hiBackBufs[0]); free(s_hiBackBufs[1]); s_hiBackBufs[0] = s_hiBackBufs[1] = NULL;
+	s_hx = s_hy = 1;
+	gxHiReset();
+#endif
 	free(s_copyBackLinear); s_copyBackLinear = NULL;
-	free(s_blTex); s_blTex = NULL;
+	free(s_blTex); s_blTex = NULL; s_blTexArea = 0;
 	free(s_mosTex); s_mosTex = NULL; s_mosTexSize = -1;
 	gxMaskTarget_Free(&s_owMask); s_owMaskInit = false; s_owRow0 = s_owRow1 = 0;
 	gxMaskTarget_Free(&s_buMask); s_buMaskInit = false;
@@ -8453,11 +8655,11 @@ void GXDS_API(RenderShutdown)()
 	for (int i = 0; i < kGxDsCapSlots; ++i) { free(g_gxDsCapSlot[i].buf); g_gxDsCapSlot[i].buf = NULL; }
 	free(s_3d.texData); s_3d.texData = NULL; s_3d.texDataCap = 0; s_3d.valid = false; s_3dPadBuf = NULL;
 	free(s_3dFx.texData); s_3dFx.texData = NULL; s_3dFx.texDataCap = 0; s_3dFx.valid = false;
-	free(s_3dLinear); s_3dLinear = NULL; free(s_3dScratch); s_3dScratch = NULL; s_3dScanValid = false; s_3dLinearLazy = false;
-	free(s_3dGx.texData); s_3dGx.texData = NULL; s_3dGx.valid = false; s_3dGxKey.valid = false;
+	free(s_3dLinear); s_3dLinear = NULL; free(s_3dScratch); s_3dScratch = NULL; s_3dScratchArea = 0; s_3dScanValid = false; s_3dLinearLazy = false;
+	free(s_3dGx.texData); s_3dGx.texData = NULL; s_3dGx.texDataCap = 0; s_3dGx.valid = false; s_3dGxKey.valid = false;
 #ifndef DSA_GXTEX_DIRECTCOPY
-	free(s_3dGxBack.texData); s_3dGxBack.texData = NULL; s_3dGxBack.valid = false; s_3dGxPending = false;
-	free(s_3dEarlyBuf); s_3dEarlyBuf = NULL; s_3dEarly.valid = false; s_3dEarlyWant = false;
+	free(s_3dGxBack.texData); s_3dGxBack.texData = NULL; s_3dGxBack.texDataCap = 0; s_3dGxBack.valid = false; s_3dGxPending = false;
+	free(s_3dEarlyBuf); s_3dEarlyBuf = NULL; s_3dEarlyArea = 0; s_3dEarly.valid = false; s_3dEarlyWant = false;
 #endif
 	free(s_3dGxFx.texData); s_3dGxFx.texData = NULL; s_3dGxFx.texDataCap = 0; s_3dGxFx.valid = false;
 	free(s_3dAlphaTexData); s_3dAlphaTexData = NULL; s_3dAlphaTexDataCap = 0; s_3dAlphaValid = false;

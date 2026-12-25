@@ -88,6 +88,17 @@ extern GXRModeObj *rmode;   // main.cpp (EFB pixel format choice: the polygon-ID
 // ever differ) rather than pulling in that whole translation unit's static state.
 static const int kScreenW = 256;
 static const int kScreenH = 192;
+// gx_hires.h: EFB pixels per DS pixel of the pass (gxDs3dSetScale). Everything is drawn in 256x192 coordinates and
+// samples the screen-sized textures with 0..1 ones, so only viewports, scissors, copies and texture sizes know it.
+static int s_sx = 1, s_sy = 1;
+static int s_scrArea = 1;   // the screen-sized textures' memory: 1, or 4 once a pass ran at 2x
+static inline void gxDs3dFullViewport() { GX_SetViewport(0, 0, (f32)(kScreenW * s_sx), (f32)(kScreenH * s_sy), 0, 1); }
+static inline u32 gxDs3dScreenBytes(u32 bytesPerTexel) { return (u32)kScreenW * kScreenH * bytesPerTexel * s_scrArea; }
+static void gxDs3dScreenTex(GXTexObj *t, void *buf, u32 fmt)
+{
+	GX_InitTexObj(t, buf, (u16)(kScreenW * s_sx), (u16)(kScreenH * s_sy), fmt, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	GX_InitTexObjFilterMode(t, GX_NEAR, GX_NEAR);
+}
 // GX samples pixel centres, the DS rasterizer pixel corners (see gxDs3dRenderAccurate).
 static const float kGxDs3dSampleOffset = 0.5f;
 // GxFast (Task gxfast-toon): the offset goes into the projection, not the viewport
@@ -4188,8 +4199,8 @@ static bool gxDs3dShBoxAlloc(int n)
 static bool gxDs3dTagBuffers()
 {
 	if (s_tagSaveBuf) return true;
-	const u32 cb = GX_GetTexBufferSize(kScreenW, kScreenH, GX_TF_RGBA8, GX_FALSE, 0);
-	const u32 ib = GX_GetTexBufferSize(kScreenW, kScreenH, GX_TF_I8, GX_FALSE, 0);
+	const u32 cb = gxDs3dScreenBytes(4);
+	const u32 ib = gxDs3dScreenBytes(1);
 	s_tagSaveBuf = memalign(32, cb);
 	s_tagLoBuf = memalign(32, ib);
 	s_tagHiBuf = memalign(32, ib);
@@ -4202,12 +4213,9 @@ static bool gxDs3dTagBuffers()
 	DCInvalidateRange(s_tagSaveBuf, cb);
 	DCInvalidateRange(s_tagLoBuf, ib);
 	DCInvalidateRange(s_tagHiBuf, ib);
-	GX_InitTexObj(&s_tagSaveTex, s_tagSaveBuf, kScreenW, kScreenH, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObj(&s_tagLoTex, s_tagLoBuf, kScreenW, kScreenH, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObj(&s_tagHiTex, s_tagHiBuf, kScreenW, kScreenH, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObjFilterMode(&s_tagSaveTex, GX_NEAR, GX_NEAR);
-	GX_InitTexObjFilterMode(&s_tagLoTex, GX_NEAR, GX_NEAR);
-	GX_InitTexObjFilterMode(&s_tagHiTex, GX_NEAR, GX_NEAR);
+	gxDs3dScreenTex(&s_tagSaveTex, s_tagSaveBuf, GX_TF_RGBA8);
+	gxDs3dScreenTex(&s_tagLoTex, s_tagLoBuf, GX_TF_I8);
+	gxDs3dScreenTex(&s_tagHiTex, s_tagHiBuf, GX_TF_I8);
 	return true;
 }
 
@@ -4215,12 +4223,11 @@ static bool gxDs3dTagBuffers()
 static bool gxDs3dTagCarryBuffer()
 {
 	if (s_tagCarryBuf) return true;
-	const u32 ib = GX_GetTexBufferSize(kScreenW, kScreenH, GX_TF_I8, GX_FALSE, 0);
+	const u32 ib = gxDs3dScreenBytes(1);
 	s_tagCarryBuf = memalign(32, ib);
 	if (!s_tagCarryBuf) return false;
 	DCInvalidateRange(s_tagCarryBuf, ib);
-	GX_InitTexObj(&s_tagCarryTex, s_tagCarryBuf, kScreenW, kScreenH, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObjFilterMode(&s_tagCarryTex, GX_NEAR, GX_NEAR);
+	gxDs3dScreenTex(&s_tagCarryTex, s_tagCarryBuf, GX_TF_I8);
 	return true;
 }
 
@@ -4238,14 +4245,13 @@ static void gxDs3dShadowKeepFree()
 
 static bool gxDs3dShadowKeepBuffers(int n)
 {
-	const u32 ib = GX_GetTexBufferSize(kScreenW, kScreenH, GX_TF_I8, GX_FALSE, 0);
+	const u32 ib = gxDs3dScreenBytes(1);
 	for (int k = 0; k < n; ++k) {
 		if (s_shKeepBuf[k]) continue;
 		s_shKeepBuf[k] = memalign(32, ib);
 		if (!s_shKeepBuf[k]) { gxDs3dShadowKeepFree(); return false; }
 		DCInvalidateRange(s_shKeepBuf[k], ib);
-		GX_InitTexObj(&s_shKeepTex[k], s_shKeepBuf[k], kScreenW, kScreenH, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
-		GX_InitTexObjFilterMode(&s_shKeepTex[k], GX_NEAR, GX_NEAR);
+		gxDs3dScreenTex(&s_shKeepTex[k], s_shKeepBuf[k], GX_TF_I8);
 	}
 	return true;
 }
@@ -4258,13 +4264,12 @@ static GXTexObj s_shSTex;
 static bool gxDs3dShadowBuffers()
 {
 	if (!gxDs3dTagBuffers()) return false;
-	const u32 ib = GX_GetTexBufferSize(kScreenW, kScreenH, GX_TF_I8, GX_FALSE, 0);
+	const u32 ib = gxDs3dScreenBytes(1);
 	if (s_shOwnS && !s_shSBuf) {
 		s_shSBuf = memalign(32, ib);
 		if (!s_shSBuf) return false;
 		DCInvalidateRange(s_shSBuf, ib);
-		GX_InitTexObj(&s_shSTex, s_shSBuf, kScreenW, kScreenH, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
-		GX_InitTexObjFilterMode(&s_shSTex, GX_NEAR, GX_NEAR);
+		gxDs3dScreenTex(&s_shSTex, s_shSBuf, GX_TF_I8);
 	}
 	if (s_shCntBuf) return true;
 	s_shCntBuf = memalign(32, ib);
@@ -4276,10 +4281,8 @@ static bool gxDs3dShadowBuffers()
 	}
 	DCInvalidateRange(s_shCntBuf, ib);
 	DCInvalidateRange(s_shIdBuf, ib);
-	GX_InitTexObj(&s_shCntTex, s_shCntBuf, kScreenW, kScreenH, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObj(&s_shIdTex, s_shIdBuf, kScreenW, kScreenH, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObjFilterMode(&s_shCntTex, GX_NEAR, GX_NEAR);
-	GX_InitTexObjFilterMode(&s_shIdTex, GX_NEAR, GX_NEAR);
+	gxDs3dScreenTex(&s_shCntTex, s_shCntBuf, GX_TF_I8);
+	gxDs3dScreenTex(&s_shIdTex, s_shIdBuf, GX_TF_I8);
 	return true;
 }
 
@@ -4383,7 +4386,7 @@ static void gxDs3dTagTexMtx(GxDs3dFastCtx &c, bool clipped)
 		}
 	}
 	const float hw = 0.5f * (float)c.vp.width, hh = 0.5f * (float)c.vp.height;
-	const float ox = (float)c.vp.x + hw + 0.5f, oy = (float)(kScreenH - c.vp.y) - hh + 0.5f;
+	const float ox = (float)c.vp.x + hw + 0.5f / s_sx, oy = (float)(kScreenH - c.vp.y) - hh + 0.5f / s_sy;
 	Mtx T;
 	for (int k = 0; k < 4; ++k) {
 		T[0][k] = (ox * C[2][k] + hw * C[0][k]) / (float)kScreenW;
@@ -4714,7 +4717,7 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 		               (f32)(kScreenH - c.vp.y - c.vp.height) + kGxDs3dSampleOffset,
 		               (f32)c.vp.width, (f32)c.vp.height, 0, 1);
 #else
-		GX_SetViewport((f32)c.vp.x, (f32)(kScreenH - c.vp.y - c.vp.height), (f32)c.vp.width, (f32)c.vp.height, 0, 1);
+		GX_SetViewport((f32)(c.vp.x * s_sx), (f32)((kScreenH - c.vp.y - c.vp.height) * s_sy), (f32)(c.vp.width * s_sx), (f32)(c.vp.height * s_sy), 0, 1);
 		vpNew = true;   // the projection carries the sample offset in this viewport's NDC units
 #endif
 		c.lastVp = p.viewport;
@@ -4737,10 +4740,10 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 		else GX_LoadPosMtxImm(x.pos, GX_PNMTX0);
 #ifndef DSA_GXGEOM_MUTATE_VPOFFSET
 		{
-			// Screen +7/16 px right and down (GX y down, NDC y up), as
+			// Screen +7/16 (EFB) px right and down (GX y down, NDC y up), as
 			// clip-space x += dx*w, y -= dy*w (perspective w = -z_in, orthographic w = 1).
-			const float dx = 2.0f * kGxDs3dFastSampleOffset / (float)c.vp.width;
-			const float dy = 2.0f * kGxDs3dFastSampleOffset / (float)c.vp.height;
+			const float dx = 2.0f * kGxDs3dFastSampleOffset / (float)(c.vp.width * s_sx);
+			const float dy = 2.0f * kGxDs3dFastSampleOffset / (float)(c.vp.height * s_sy);
 			if (x.projType == GX_ORTHOGRAPHIC) { x.proj[0][3] += dx; x.proj[1][3] -= dy; }
 			else                               { x.proj[0][2] -= dx; x.proj[1][2] += dy; }
 		}
@@ -5030,8 +5033,8 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 #endif
 	}
 	const u8 attr = inl ? GX_DIRECT : GX_INDEX16;
-	GX_SetViewport(0, 0, (f32)kScreenW, (f32)kScreenH, 0, 1);   // (lane runs: full-screen viewport only)
-	const float dx = 2.0f * kGxDs3dFastSampleOffset / (float)kScreenW, dy = 2.0f * kGxDs3dFastSampleOffset / (float)kScreenH;
+	gxDs3dFullViewport();   // (lane runs: full-screen viewport only)
+	const float dx = 2.0f * kGxDs3dFastSampleOffset / (float)(kScreenW * s_sx), dy = 2.0f * kGxDs3dFastSampleOffset / (float)(kScreenH * s_sy);
 	int pn[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };   // the slot in PNMTX2 + i
 	u32 projKey[7];
 	bool haveProj = false;
@@ -5229,7 +5232,7 @@ static void gxDs3dTagScreenQuad(GXTexObj *tex, u8 r = 0, float nearer = 0.0f, u8
 	GXDS3D_PASS(kPpQuads);
 	GXDS3D_PRIM(2, 4);
 	gxDs3dLoadScreenOrtho();
-	GX_SetViewport(0, 0, (f32)kScreenW, (f32)kScreenH, 0, 1);
+	gxDs3dFullViewport();
 	if (nearer < 0.0f) GX_SetZMode(GX_TRUE, GX_GREATER, GX_FALSE);
 	else               GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
 	GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
@@ -5262,8 +5265,8 @@ static void gxDs3dTagScreenQuad(GXTexObj *tex, u8 r = 0, float nearer = 0.0f, u8
 
 static void gxDs3dTagCopy(void *dst, u32 fmt)
 {
-	GX_SetTexCopySrc(0, 0, kScreenW, kScreenH);
-	GX_SetTexCopyDst(kScreenW, kScreenH, fmt, GX_FALSE);
+	GX_SetTexCopySrc(0, 0, kScreenW * s_sx, kScreenH * s_sy);
+	GX_SetTexCopyDst(kScreenW * s_sx, kScreenH * s_sy, fmt, GX_FALSE);
 	GX_CopyTex(dst, GX_FALSE);
 }
 
@@ -5286,12 +5289,13 @@ static GxDs3dRect gxDs3dRectOf(const float *b, float m)
 // stride is the whole texture's); the rest of it keeps what it held.
 static void gxDs3dTagCopyRect(void *dst, u32 fmt, const GxDs3dRect &q)
 {
-	const u32 off = fmt == GX_TF_RGBA8 ? (q.y >> 2) * (kScreenW >> 2) * 64 + (q.x >> 2) * 64 : (q.y >> 2) * (kScreenW >> 3) * 32 + (q.x >> 3) * 32;
-	GX_SetTexCopySrc(q.x, q.y, q.w, q.h);
-	GX_SetTexCopyDst(kScreenW, kScreenH, fmt, GX_FALSE);
+	const u32 w = kScreenW * s_sx, x = q.x * s_sx, y = q.y * s_sy;
+	const u32 off = fmt == GX_TF_RGBA8 ? (y >> 2) * (w >> 2) * 64 + (x >> 2) * 64 : (y >> 2) * (w >> 3) * 32 + (x >> 3) * 32;
+	GX_SetTexCopySrc(x, y, q.w * s_sx, q.h * s_sy);
+	GX_SetTexCopyDst(w, kScreenH * s_sy, fmt, GX_FALSE);
 	GX_CopyTex((u8 *)dst + off, GX_FALSE);
 }
-static inline void gxDs3dScissor(const GxDs3dRect &q) { GX_SetScissor(q.x, q.y, q.w, q.h); }
+static inline void gxDs3dScissor(const GxDs3dRect &q) { GX_SetScissor(q.x * s_sx, q.y * s_sy, q.w * s_sx, q.h * s_sy); }
 
 // The shadow groups' integer passes only touch the pixels their polygons can: s_shRect, around every
 // mask and draw of the frame (one rectangle for all groups: they carry a counter), and s_shIdRect,
@@ -5365,7 +5369,7 @@ static inline void gxDs3dIntPassEnd()
 static void gxDs3dTagChainMask(bool prevTwo, bool prevMask)
 {
 	gxDs3dLoadScreenOrtho();
-	GX_SetViewport(0, 0, (f32)kScreenW, (f32)kScreenH, 0, 1);
+	gxDs3dFullViewport();
 	GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
 	GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
 	GX_SetAlphaCompare(GX_ALWAYS, 0, GX_AOP_AND, GX_ALWAYS, 0);
@@ -5581,12 +5585,11 @@ static void gxDs3dFogRedrawMask(GxDs3dFastCtx &c, int n0)
 {
 	GXDS3D_PASS(kPpFogPoly);
 	if (!s_fogRBuf) {
-		const u32 ib = GX_GetTexBufferSize(kScreenW, kScreenH, GX_TF_I8, GX_FALSE, 0);
+		const u32 ib = gxDs3dScreenBytes(1);
 		s_fogRBuf = memalign(32, ib);
 		if (!s_fogRBuf) return;
 		DCInvalidateRange(s_fogRBuf, ib);
-		GX_InitTexObj(&s_fogRTex, s_fogRBuf, kScreenW, kScreenH, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
-		GX_InitTexObjFilterMode(&s_fogRTex, GX_NEAR, GX_NEAR);
+		gxDs3dScreenTex(&s_fogRTex, s_fogRBuf, GX_TF_I8);
 	}
 	if (!gxDs3dTagBuffers()) return;
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
@@ -5823,13 +5826,12 @@ static bool gxDs3dEdgeOn()
 static bool gxDs3dEdgeBuffers()
 {
 	if (s_edIdBuf && s_edLutBuf) return true;
-	const u32 ib = GX_GetTexBufferSize(kScreenW, kScreenH, GX_TF_I8, GX_FALSE, 0), lb = GX_GetTexBufferSize(256, 4, GX_TF_RGBA8, GX_FALSE, 0);
+	const u32 ib = gxDs3dScreenBytes(1), lb = GX_GetTexBufferSize(256, 4, GX_TF_RGBA8, GX_FALSE, 0);
 	if (!s_edIdBuf) s_edIdBuf = memalign(32, ib);
 	if (!s_edLutBuf) s_edLutBuf = memalign(32, lb);
 	if (!s_edIdBuf || !s_edLutBuf) return false;
 	DCInvalidateRange(s_edIdBuf, ib);
-	GX_InitTexObj(&s_edIdTex, s_edIdBuf, kScreenW, kScreenH, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObjFilterMode(&s_edIdTex, GX_NEAR, GX_NEAR);
+	gxDs3dScreenTex(&s_edIdTex, s_edIdBuf, GX_TF_I8);
 	GX_InitTexObj(&s_edLutTex, s_edLutBuf, 256, 4, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObjFilterMode(&s_edLutTex, GX_NEAR, GX_NEAR);
 	return true;
@@ -5889,7 +5891,7 @@ static void gxDs3dEdgePass()
 	gxDs3dEdgeLut();
 	GX_InvalidateTexAll();
 	gxDs3dLoadScreenOrtho();
-	GX_SetViewport(0, 0, (f32)kScreenW, (f32)kScreenH, 0, 1);
+	gxDs3dFullViewport();
 	GX_SetCullMode(GX_CULL_NONE);
 	GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
 	GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
@@ -6157,12 +6159,14 @@ static struct {
 	const void *list;
 	int count;
 	bool rgba6;   // the integer passes' pixel-format switches are in the list (gxDs3dIntPassBegin)
+	u8 sx, sy;    // the scale its viewports and copies were made for
 } s_dlKey;            // the last recorded pass (s_dlSize)
 static u32 s_dlGen;   // bumped per successful recording (gxDs3dFastReplayGen)
 
 static inline bool gxDs3dDlKeyNow(int count)
 {
-	return s_dlKey.seq == g_gfx3dRenderSeq && s_dlKey.list == gfx3d.polylist && s_dlKey.count == count && s_dlKey.rgba6 == s_passRgba6;
+	return s_dlKey.seq == g_gfx3dRenderSeq && s_dlKey.list == gfx3d.polylist && s_dlKey.count == count && s_dlKey.rgba6 == s_passRgba6 &&
+	       s_dlKey.sx == s_sx && s_dlKey.sy == s_sy;
 }
 
 // Task a3dgeomtex: would gxDs3dRenderFast() replay its recorded list now? If so, *gen names that
@@ -6259,7 +6263,8 @@ void gxDs3dRenderFast()
 #endif
 		if (n) {
 			s_dlSize = n;
-			s_dlKey.seq = g_gfx3dRenderSeq; s_dlKey.list = gfx3d.polylist; s_dlKey.count = count; s_dlKey.rgba6 = s_passRgba6; ++s_dlGen;
+			s_dlKey.seq = g_gfx3dRenderSeq; s_dlKey.list = gfx3d.polylist; s_dlKey.count = count; s_dlKey.rgba6 = s_passRgba6;
+			s_dlKey.sx = (u8)s_sx; s_dlKey.sy = (u8)s_sy; ++s_dlGen;
 			GXDS3D_TP_BEGIN(tp0);
 			GX_CallDispList(s_dl, s_dlSize);
 #ifdef DSA_GXGEOM_TAGPROF
@@ -6461,7 +6466,7 @@ static void gxDs3dFogCopyZ(u16 w, u16 h)
 	for (int k = 0; k < 2; ++k) {
 		void *&p = k ? s_fogZMTexData : s_fogZTexData;
 		if (p) continue;
-		const u32 size = GX_GetTexBufferSize(w, h, GX_TF_I8, GX_FALSE, 0);
+		const u32 size = gxDs3dScreenBytes(1);
 		p = memalign(32, size);
 		if (!p) return;
 		DCInvalidateRange(p, size);   // (an EFB copy target, as gxDs3dTagBuffers')
@@ -6491,19 +6496,18 @@ static void *s_fogAMaskData = nullptr;
 static bool gxDs3dFogCopyAlpha()
 {
 	if (!s_fogAMaskData) {
-		const u32 size = GX_GetTexBufferSize(kScreenW, kScreenH, GX_TF_I8, GX_FALSE, 0);
+		const u32 size = gxDs3dScreenBytes(1);
 		s_fogAMaskData = memalign(32, size);
 		if (!s_fogAMaskData) return false;
 		DCInvalidateRange(s_fogAMaskData, size);
 	}
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
-	GX_SetTexCopySrc(0, 0, kScreenW, kScreenH);
-	GX_SetTexCopyDst(kScreenW, kScreenH, GX_CTF_A8, GX_FALSE);
+	GX_SetTexCopySrc(0, 0, kScreenW * s_sx, kScreenH * s_sy);
+	GX_SetTexCopyDst(kScreenW * s_sx, kScreenH * s_sy, GX_CTF_A8, GX_FALSE);
 	GX_CopyTex(s_fogAMaskData, GX_FALSE);
 	GX_PixModeSync();
 	GX_InvalidateTexAll();
-	GX_InitTexObj(&s_fogAMaskTex, s_fogAMaskData, kScreenW, kScreenH, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObjFilterMode(&s_fogAMaskTex, GX_NEAR, GX_NEAR);
+	gxDs3dScreenTex(&s_fogAMaskTex, s_fogAMaskData, GX_TF_I8);
 	return true;
 }
 
@@ -6541,7 +6545,7 @@ void gxDs3dApplyFogFast()
 	if (!CommonSettings.GFX3D_Fog) return;   // as rasterize.cpp
 	gxDs3dFogEnsureLut();
 	if (!s_fogLutValid) return;
-	gxDs3dFogCopyZ(kScreenW, kScreenH);
+	gxDs3dFogCopyZ(kScreenW * s_sx, kScreenH * s_sy);
 	if (!s_fogZMTexData) return;
 
 	// gxDs3dRenderFast() leaves whichever per-polygon perspective matrix its last
@@ -6553,7 +6557,7 @@ void gxDs3dApplyFogFast()
 	// fog draw was a silent, invisible no-op -- verified via a PEEK probe showing the
 	// unfogged raster colour unchanged after this function ran.
 	gxDs3dLoadScreenOrtho();
-	GX_SetViewport(0, 0, (f32)kScreenW, (f32)kScreenH, 0, 1);   // the polygons' own viewports are still bound
+	gxDs3dFullViewport();   // the polygons' own viewports are still bound
 
 	// Mask: only pixels the geometry pass actually wrote get fogged. gxDs3dClearDepth()
 	// seeded every pixel in this region to the same reference Z before the geometry draw;
@@ -6740,6 +6744,40 @@ void gxDs3dApplyFogFast()
 	GX_SetNumTexGens(1);
 }
 
+// The screen-sized buffers of the passes above; each is made again on its next use.
+static void gxDs3dScreenBufsFree()
+{
+	const auto drop = [](auto &p) { free(p); p = nullptr; };
+	drop(s_tagSaveBuf); drop(s_tagLoBuf); drop(s_tagHiBuf); drop(s_tagCarryBuf);
+	gxDs3dShadowKeepFree();
+	drop(s_shSBuf); drop(s_shCntBuf); drop(s_shIdBuf); drop(s_fogRBuf);
+	drop(s_edIdBuf);
+	drop(s_fogZTexData); drop(s_fogZMTexData); drop(s_fogAMaskData);
+	s_dlSize = 0;   // (the recording draws with them)
+}
+
+void gxDs3dSetScale(int sx, int sy)
+{
+	if (sx == s_sx && sy == s_sy) return;
+	if (sx * sy > 1 && s_scrArea == 1) {
+		gxDs3dGpuReuseWait();
+		gxDs3dScreenBufsFree();
+		s_scrArea = 4;
+	}
+	s_sx = sx; s_sy = sy;
+	if (s_tagSaveBuf) {
+		gxDs3dScreenTex(&s_tagSaveTex, s_tagSaveBuf, GX_TF_RGBA8);
+		gxDs3dScreenTex(&s_tagLoTex, s_tagLoBuf, GX_TF_I8);
+		gxDs3dScreenTex(&s_tagHiTex, s_tagHiBuf, GX_TF_I8);
+	}
+	if (s_tagCarryBuf) gxDs3dScreenTex(&s_tagCarryTex, s_tagCarryBuf, GX_TF_I8);
+	for (int k = 0; k < kShKeepMax; ++k) if (s_shKeepBuf[k]) gxDs3dScreenTex(&s_shKeepTex[k], s_shKeepBuf[k], GX_TF_I8);
+	if (s_shSBuf) gxDs3dScreenTex(&s_shSTex, s_shSBuf, GX_TF_I8);
+	if (s_shCntBuf) { gxDs3dScreenTex(&s_shCntTex, s_shCntBuf, GX_TF_I8); gxDs3dScreenTex(&s_shIdTex, s_shIdBuf, GX_TF_I8); }
+	if (s_fogRBuf) gxDs3dScreenTex(&s_fogRTex, s_fogRBuf, GX_TF_I8);
+	if (s_edIdBuf) gxDs3dScreenTex(&s_edIdTex, s_edIdBuf, GX_TF_I8);
+}
+
 // ROM change (NDS_ReleaseGame, GPU drained): frees every buffer made on demand above and forgets
 // what they held.
 void gxDs3dRenderShutdown()
@@ -6753,11 +6791,9 @@ void gxDs3dRenderShutdown()
 	drop(s_ciColor); drop(s_ciDep); drop(s_ciFog); drop(s_ciZData); drop(s_ciTexData);
 	s_ciKey.valid = s_ciFogKey.valid = s_ciFogOn = false; s_ciSeq = 0xFFFFFFFF;
 	drop(s_shBoxState); drop(s_shPolyBox); s_shBoxCap = 0;
-	drop(s_tagSaveBuf); drop(s_tagLoBuf); drop(s_tagHiBuf); drop(s_tagCarryBuf);
-	gxDs3dShadowKeepFree();
-	drop(s_shSBuf); drop(s_shCntBuf); drop(s_shIdBuf); drop(s_fogRBuf);
+	gxDs3dScreenBufsFree();
+	s_sx = s_sy = s_scrArea = 1;
 	drop(s_dl); s_dlCap = s_dlSize = 0; s_dlWant = kDlMin;
 	drop(s_fogLutTexData); drop(s_fogALutTexData); s_fogLutValid = false;
-	drop(s_edIdBuf); drop(s_edLutBuf);
-	drop(s_fogZTexData); drop(s_fogZMTexData); drop(s_fogAMaskData);
+	drop(s_edLutBuf);
 }

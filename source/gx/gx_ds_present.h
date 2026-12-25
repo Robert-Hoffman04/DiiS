@@ -41,6 +41,7 @@
 
 // Pending tiled-RGB5A3 copy buffer per GPU_screen slot, NULL when GPU_screen is current.
 extern const void *g_gxDsPresentPending[2];
+extern u8 g_gxDsPresentSx[2], g_gxDsPresentSy[2];   // its size: 256 Sx x 192 Sy (gx_hires.h)
 
 // Task ph-swapflicker: the copy buffer draw_thread binds for each physical screen (set by
 // Draw() under vidmutex, NULL for the converted TopTex/BottomTex). Draw() runs at the end of
@@ -61,9 +62,10 @@ extern bool g_gxDsPresentHold;
 extern bool g_gxDsPresentHoldWrong;
 #endif
 
-// Engine side: record `buf` (256x192 tiled RGB5A3, all texels opaque) as slot's content.
+// Engine side: record `buf` (256 sx x 192 sy tiled RGB5A3, all texels opaque) as slot's content. A reader of
+// GPU_screen gets every other texel of a 2x one.
 // fence (gx_fence.h): the token issued after that copy; readers wait for it.
-void gxDsPresentSet(int slot, const void *buf, u16 fence);
+void gxDsPresentSet(int slot, const void *buf, u16 fence, int sx = 1, int sy = 1);
 // Engine side, before its GX_CopyTex overwrites `buf`: resolve any slot still pointing at it,
 // except keepSlot, which the caller rewrites whole right after (dropped unconverted; lazyfix).
 // Called before EVERY copy into an engine's present buffer (also sets g_gxDsPresentHold).
@@ -88,9 +90,9 @@ void gxDsPresentDropAll();
 void gxDsPresentRelease();
 
 // Task mbright: apply MASTER_BRIGHT (per line: mode 0 none / 1 up / 2 down, factor 0..16)
-// to the 256x192 EFB corner in place, before the engine's RGB5A3 copy. Under vidmutex, copy
+// to the 256 sx x 192 sy EFB corner in place, before the engine's RGB5A3 copy. Under vidmutex, copy
 // filter off, EFB RGB8/RGB565. Leaves TEV/blend state non-standard (caller resyncs). Returns
 // false (EFB untouched) if its buffers can't be allocated.
-bool gxDsPresentMasterBright(const u8 *mode, const u8 *fac);
+bool gxDsPresentMasterBright(const u8 *mode, const u8 *fac, int sx = 1, int sy = 1);
 
 #endif

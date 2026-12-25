@@ -299,7 +299,7 @@ private:
 //---------------------------------------------------------------------------
 class SettingsPage : public MenuPage {
 public:
-	SettingsPage() : MenuPage("Settings for this game", 292), failed(false) {}
+	SettingsPage() : MenuPage("Settings for this game", 292), failed(false), hiresRow(-1) {}
 
 	void build()
 	{
@@ -308,6 +308,8 @@ public:
 		if (!s_m->gba) {
 			override("DS timing", g.timing, libTimingName(c.timing), LIB_TIMING_RELAXED, libTimingName);
 			override("3D at 30 fps", g.skip3d, libSkip3dName(c.skip3d), LIB_SKIP3D_AUTO, libSkip3dName);
+			hiresRow = (int)rows.size();
+			override("3D resolution", g.hires, libHiresName(c.hires), LIB_HIRES_DOUBLE, libHiresName);
 		}
 		override("Render mode", g.render, libRenderName(c.render), LIB_RENDER_GXFAST, libRenderName);
 		if (!s_m->gba)
@@ -328,10 +330,16 @@ public:
 		if (!s_m->gba)
 			onOff("Touch cursor", s_m->cursor, g.cursor);
 	}
-	std::string sub() { return failed ? "Could not write game.ini." : "Changes work at once and are kept for this game."; }
+	std::string sub()
+	{
+		if (failed) return "Could not write game.ini.";
+		if (hiresRow >= 0 && focus.isFocused(hiresRow)) return "Double needs a layout with an enlarged screen.";
+		return "Changes work at once and are kept for this game.";
+	}
 
 private:
 	bool failed;
+	int hiresRow;
 	void apply() { failed = !s_m->apply(*s_m); enter(); }
 
 	// A setting the library has too: "Default (<global>)", then 1..last.

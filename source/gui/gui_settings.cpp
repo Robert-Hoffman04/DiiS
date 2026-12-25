@@ -269,6 +269,7 @@ private:
 #define SET_A3D 6
 #define SET_TIMING 7
 #define SET_SKIP3D 8
+#define SET_HIRES 9
 #define SET_SUB 100   // + folder: include-subfolders toggle
 #define SET_DEL 200   // + folder: Remove
 
@@ -305,6 +306,9 @@ public:
 		for (int s = LIB_SKIP3D_OFF; s <= LIB_SKIP3D_AUTO; s++)
 			skip3d.add(libSkip3dName((LibSkip3d)s));
 		skip3d.sel = c.skip3d - LIB_SKIP3D_OFF;
+		for (int h = LIB_HIRES_NORMAL; h <= LIB_HIRES_DOUBLE; h++)
+			hires.add(libHiresName((LibHires)h));
+		hires.sel = c.hires - LIB_HIRES_NORMAL;
 		const size_t n = libGames().size();
 		char buf[64];
 		snprintf(buf, sizeof(buf), "%d game%s in the library", (int)n, n == 1 ? "" : "s");
@@ -315,11 +319,12 @@ public:
 	{
 		focus.clear();
 		const int top = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
-		focus.add(top, SET_CPU, GuiRect(20, 31, 280, 18));
-		focus.add(top, SET_RENDER, GuiRect(20, 50, 280, 18));
-		focus.add(top, SET_A3D, GuiRect(20, 69, 280, 18));
-		focus.add(top, SET_TIMING, GuiRect(20, 88, 280, 18));
-		focus.add(top, SET_SKIP3D, GuiRect(20, 107, 280, 18));
+		focus.add(top, SET_CPU, GuiRect(20, 30, 280, 16));
+		focus.add(top, SET_RENDER, GuiRect(20, 46, 280, 16));
+		focus.add(top, SET_A3D, GuiRect(20, 62, 280, 16));
+		focus.add(top, SET_TIMING, GuiRect(20, 78, 280, 16));
+		focus.add(top, SET_SKIP3D, GuiRect(20, 94, 280, 16));
+		focus.add(top, SET_HIRES, GuiRect(20, 110, 280, 16));
 		list = focus.addGroup(GuiRect(20, 142, 280, FOLDER_ROWS * FOLDER_ROW_H), FOLDER_ROW_H);
 		nfolders = (int)libConfig().folders.size();
 		for (int i = 0; i < nfolders; i++) {
@@ -359,6 +364,7 @@ public:
 		guiChoiceDraw(focus.screenRect(SET_A3D), "3D transparency", a3d, focus.isFocused(SET_A3D), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_TIMING), "DS timing", timing, focus.isFocused(SET_TIMING), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_SKIP3D), "3D at 30 fps", skip3d, focus.isFocused(SET_SKIP3D), false, LABEL_W);
+		guiChoiceDraw(focus.screenRect(SET_HIRES), "3D resolution", hires, focus.isFocused(SET_HIRES), false, LABEL_W);
 
 		guiText(GUI_FONT_BODY, 20, 128, "ROM folders", GUI_COL_TEXT);
 		const LibConfig &c = libConfig();
@@ -387,7 +393,8 @@ public:
 			guiRect(GuiRect(view.x + view.w + 4, y, 3, thumb), GUI_COL_ACCENT);
 		}
 
-		guiText(GUI_FONT_BODY, 20, 187, scanPending ? "Scanning..." : status.c_str(), GUI_COL_DIM, GUI_ALIGN_LEFT, 280);
+		guiText(GUI_FONT_BODY, 20, 187, scanPending ? "Scanning..." :
+		        focus.isFocused(SET_HIRES) ? "Double needs a screen layout with an enlarged screen." : status.c_str(), GUI_COL_DIM, GUI_ALIGN_LEFT, 280);
 		if (scanPending)
 			scanDrawn = true;
 
@@ -402,7 +409,7 @@ public:
 
 	bool step(int id, int dir)
 	{
-		if (id == SET_CPU || id == SET_RENDER || id == SET_A3D || id == SET_TIMING || id == SET_SKIP3D) {
+		if (id == SET_CPU || id == SET_RENDER || id == SET_A3D || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES) {
 			change(id, dir);
 			return true;
 		}
@@ -413,7 +420,7 @@ public:
 	{
 		if (id == SET_CPU)
 			change(id, guiChoiceClick(focus.screenRect(id), LABEL_W));
-		else if (id == SET_RENDER || id == SET_A3D || id == SET_TIMING || id == SET_SKIP3D)
+		else if (id == SET_RENDER || id == SET_A3D || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES)
 			change(id, guiChoiceClick(focus.screenRect(id), LABEL_W));
 		else if (id >= SET_SUB && id < SET_SUB + nfolders)
 			toggleSubfolders(id - SET_SUB);
@@ -450,7 +457,7 @@ public:
 	}
 
 private:
-	GuiChoice cpu, render, a3d, timing, skip3d;
+	GuiChoice cpu, render, a3d, timing, skip3d, hires;
 	int nfolders;                 // rows built by the last enter()
 	std::string status, scanNote;   // scanNote: what led to the pending scan
 	int list;
@@ -494,6 +501,10 @@ private:
 		} else if (id == SET_SKIP3D) {
 			skip3d.step(dir);
 			c.skip3d = (LibSkip3d)(LIB_SKIP3D_OFF + skip3d.sel);
+			save();
+		} else if (id == SET_HIRES) {
+			hires.step(dir);
+			c.hires = (LibHires)(LIB_HIRES_NORMAL + hires.sel);
 			save();
 		}
 	}
