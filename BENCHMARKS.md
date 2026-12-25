@@ -21,8 +21,9 @@ same in-game savestates where the table shows both.
 † Measured with an older, slower build. The current one should be faster.
 
 All of these use the default settings. In the crowded part of Mario Kart DS single frames still take
-longer than a DS frame, which can cause brief dips. "DS timing: Relaxed" lowers the average there
-from 16.7 to 15.6 ms.
+longer than a DS frame, which can cause brief dips. With both optional speed
+settings on ("DS timing: Relaxed" and "3D at 30 fps: When slow") the average there drops from 16.7
+to 15.6 ms.
 
 A real DS runs at 59.8 fps, so anything at that rate is full speed. The DiiS numbers are
 measured without the frame limiter to show the headroom; in normal play DiiS stops at full speed.
