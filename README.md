@@ -22,12 +22,12 @@ DiiS is a homebrew DS emulator based on the original port of [DeSmuMEWii](https:
 - Wiimote, Nunchuk, Classic Controller, and GameCube controller input
 - A menu during the game: save states, screen layout, settings, reset, quit
 - A button that blows into the DS microphone
+- Cheat codes for DS games (Action Replay), from your own list or a flash cart database
 
 ## Planned Features
 - ~~Per-Game settings~~
 - ~~Better UI~~
 - ~~GBA Compatability~~
-- Cheat codes
 - Better overall preformance
 - Enhanced 3D resolution options
 - Prebuilt Channel WAD
@@ -116,9 +116,59 @@ pointer, A selects, B goes back.
 - **Screen layout** - DS games; the picture behind the menu changes at once
 - **Settings** - DS timing, 3D at 30 fps, render mode, 3D transparency, CPU, frame skip, FPS
   display and touch cursor. They work at once, without a restart, and are kept for this game
+- **Cheats** - DS games; see [Cheats](#cheats)
 - **Controls** - what every button does, for each controller
 - **Reset game**, **Quit to library** and **Quit DiiS** - ask first. If the game is writing its
   save, DiiS lets it finish (up to 10 seconds)
+
+### Cheats
+
+DS games can use **Action Replay DS** codes. **Cheats can damage your saves**: a code for another
+version of a game, or one switched on at the wrong moment, may break the game or what it
+saves. Copy `save.dsv` from the game's folder first.
+
+DiiS comes without any cheats. It looks for two kinds of files:
+
+- **A cheat database** for flash carts, `usrcheat.dat`. Put it at `DiiS/usrcheat.dat`; the places
+  TWiLight Menu++ uses, `_nds/TWiLightMenu/extras/usrcheat.dat` and `_nds/usrcheat.dat`, work too.
+  DiiS only reads the part for your game, so the file can be large. It must hold your exact version
+  of the game. Names in Chinese or Japanese are shown as boxes or question marks.
+- **Your own list**, `cheats.txt` in the game's folder, `DiiS/games/<id> <title>/`. Start the game once
+  and the folder is there. It is a plain text file:
+
+```
+  # a comment
+  Infinite coins
+  Note: Shown below the list.
+  0208B37C 00000063
+
+  [Speed] one
+  Fast
+  12345678 00000002
+  Slow
+  12345678 00000001
+  []
+```
+
+  A name, then its code lines. `[Name]` starts a folder and `[]` ends it; with `one` behind it, only one
+  of its cheats can be on.
+
+Both are looked for on the device DiiS starts from, then on the SD card, then on USB. If both exist, your
+own list comes first.
+
+Open **Cheats** in the menu during the game, or on the game's page in the library:
+
+| Action | Control |
+|---|---|
+| Switch a cheat on or off, open a folder | A |
+| One page back / forward | Left / Right |
+| First / last entry | L / R, or Minus / Plus |
+
+A change works at once and is kept for that game. A cheat that is switched off only stops writing: what it has
+changed stays until the game changes it (or until a reset, for codes that patch the game itself).
+DiiS stops a broken code that never ends, and says so below the list.
+
+CodeBreaker codes and cheats for GBA games are not supported.
 
 ### Hotkeys
 

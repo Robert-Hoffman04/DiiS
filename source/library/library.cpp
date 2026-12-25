@@ -240,13 +240,15 @@ static void list_game_dirs(std::map<std::string, std::string> &out)
 	closedir(d);
 }
 
-std::string libFindGameDir(const std::string &id)
+std::string libFindGameDir(const std::string &id) { return libFindGameDir(id, games_dir()); }
+
+std::string libFindGameDir(const std::string &id, const std::string &games)
 {
-	DIR *d = opendir(games_dir().c_str());
+	DIR *d = opendir(games.c_str());
 	if (!d) return std::string();
 	std::string found;
 	while (struct dirent *e = readdir(d)) {
-		if (id_matches(e->d_name, id)) { found = join(games_dir(), e->d_name) + "/"; break; }
+		if (id_matches(e->d_name, id)) { found = join(games, e->d_name) + "/"; break; }
 	}
 	closedir(d);
 	return found;

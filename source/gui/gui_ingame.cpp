@@ -37,7 +37,7 @@ static bool stateDate(int slot, char *out, size_t n)
 	return true;
 }
 
-static void scrollBar(const GuiFocus &f, int group, int contentH)
+void menuScrollBar(const GuiFocus &f, int group, int contentH)
 {
 	const GuiRect v = f.view(group);
 	if (contentH <= v.h)
@@ -94,7 +94,7 @@ public:
 			guiTextBox(GUI_FONT_BODY, t, r.value.c_str(), r.enabled ? GUI_COL_DIM : kOff, GUI_ALIGN_RIGHT);
 		}
 		guiPopClip();
-		scrollBar(focus, list, (int)rows.size() * ROW_H);
+		menuScrollBar(focus, list, (int)rows.size() * ROW_H);
 		if (focus.focused() >= 0)
 			guiFocusFrame(focus.highlight());
 	}
@@ -430,6 +430,8 @@ public:
 		if (!s_m->gba)
 			button("Screen layout", []() { guiPush(new LayoutPage); });
 		button("Settings", []() { guiPush(new SettingsPage); });
+		if (s_m->cheats)
+			button("Cheats", []() { guiPush(newCheatsPage(*s_m->cheats)); }, true, cheatsLabel(*s_m->cheats).c_str());
 		button("Controls", []() { guiPush(new ControlsPage); });
 		button("Reset game", []() { ask("Reset the game?", "Reset", GM_RESET); });
 		if (s_m->canLibrary)

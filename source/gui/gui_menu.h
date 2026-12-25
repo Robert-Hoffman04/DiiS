@@ -26,6 +26,18 @@ static inline void menuHeader(const char *title)
 		guiTextBox(GUI_FONT_BODY, GuiRect(bar.x + w + 8, bar.y, bar.w - w - 8, bar.h), title, guiRgba(210, 222, 230));
 }
 
+// The scroll bar right of a focus group (gui_ingame.cpp).
+void menuScrollBar(const GuiFocus &f, int group, int contentH);
+
+// gui_cheats.cpp: a DS game's cheats.
+struct CheatsFor {
+	LibRomInfo info;
+	std::string rom, dir;    // dir: its folder ("" if it has none yet: made when the first cheat is switched on)
+	bool running;            // it is the paused game: a change takes effect at once
+};
+GuiScreen *newCheatsPage(const CheatsFor &g);
+std::string cheatsLabel(const CheatsFor &g);   // "3 on", or ""
+
 // gui_settings.cpp.
 GuiScreen *newSettingsScreen();
 // The CPU choices (JIT if built in, Interpreter), for a GuiChoice.

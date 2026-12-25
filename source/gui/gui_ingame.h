@@ -13,6 +13,7 @@
 #include <string>
 #include "gui.h"
 #include "../library/library.h"
+#include "gui_menu.h"
 
 enum GameMenuAction { GM_RESUME, GM_LOAD, GM_RESET, GM_LIBRARY, GM_QUIT };
 enum GamePadKind { GP_KIND_GC, GP_KIND_NUNCHUK, GP_KIND_CLASSIC, GP_KIND_N };
@@ -34,6 +35,8 @@ struct GameMenu {
 	const char *(*layoutName)(int layout);
 	// Where the two screens are on the 640x480 picture (empty: not shown).
 	void (*layoutRects)(int layout, GuiRect &top, GuiRect &bottom);
+
+	const CheatsFor *cheats;         // NULL: no Cheats page (GBA, or the game has no folder)
 
 	void (*picture)();               // draws the game's last picture (guiRunOverlay())
 	std::string (*statePath)(int slot);

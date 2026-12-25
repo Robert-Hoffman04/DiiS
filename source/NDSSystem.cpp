@@ -51,6 +51,7 @@
 #include "readwrite.h"
 #include "GPU.h"
 #include "mem_track.h"
+#include "cheats.h"
 #include "gx/gx_ds_engineb_render.h"
 #include "gx/gx_ds_enginea_render.h"
 #include "gx/gx_ds_present.h"
@@ -406,12 +407,6 @@ void NDS_DeInit(void) {
 	gpu3D->NDS_3D_Close();
 
 	WIFI_DeInit();
-	/*
-	if (cheats)
-		delete cheats;
-	if (cheatSearch)
-		delete cheatSearch;
-	//*/
 }
 
 BOOL NDS_SetROM(u8 * rom, u32 mask)
@@ -622,6 +617,7 @@ static void NDS_ReleaseGame()
 	jitInit();
 #endif
 	MMU_new.backupDevice.release();
+	cheatsClear();
 	delete firmware;	// (NDS_Reset() makes the next one)
 	firmware = NULL;
 	// The new ROM's name was taken while the last game still filled the heap: copies further down.
@@ -861,8 +857,6 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 	}
 #endif
 
-	//if (cheatSearch)
-	//	cheatSearch->close();
 	MMU_unsetRom();
 	NDS_SetROM(data, mask);
 
@@ -882,13 +876,6 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 	strcat(buf, ".dsv");							// DeSmuME memory card	:)
 
 	MMU_new.backupDevice.load_rom(buf);
-
-	memset(buf, 0, MAX_PATH);
-
-	path.getpathnoext(path.CHEATS, buf);
-	
-	strcat(buf, ".dct");							// DeSmuME cheat		:)
-	//cheats->init(buf);
 
 	gameInfo.populate();
 	//gameInfo.crc = crc32(0,data,size);
@@ -1818,6 +1805,9 @@ static void execHardware_hstart_vblankStart()
 	if(T1ReadWord(MMU.ARM9_REG, 4) & 0x8) NDS_makeIrq(ARMCPU_ARM9,IRQ_BIT_LCD_VBLANK);
 	if(T1ReadWord(MMU.ARM7_REG, 4) & 0x8) NDS_makeIrq(ARMCPU_ARM7,IRQ_BIT_LCD_VBLANK);
 
+	//where an Action Replay runs its codes: the ARM7's vblank interrupt
+	if (__builtin_expect(g_cheatsOn, 0)) cheatsRun();
+
 	//some emulation housekeeping
 	gfx3d_VBlankSignal(frameSkipper.ShouldSkip3D());
 
@@ -2615,9 +2605,6 @@ void NDS_exec(s32 nb)
 		lastLag = lagframecounter;
 		lagframecounter = 0;
 	}
-
-	//if (cheats)
-	//	cheats->process();
 }
 
 void execHardware_interrupts()

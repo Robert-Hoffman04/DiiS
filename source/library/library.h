@@ -14,6 +14,7 @@
  *       game.ini                  id=, rom= (last seen), cpu= / render= / alpha3d= / timing= / skip3d= overrides only,
  *                                 layout= / frameskip= / fps= / cursor= when not the default
  *       banner.ini, icon.png      GBA only, optional, user-written (line1=..line3=, 32x32)
+ *       cheats.txt, cheats_on.txt DS only: the user's own cheats, and which ones are on (lib_cheats.h)
  *       save.dsv | save.sav       backup memory
  *       state0.ds0 .. state9.ds9  savestates
  *       perfzones.log, gxstats.log
@@ -107,6 +108,7 @@ const std::vector<LibGame> &libGames();   // the last scan's result
 
 // Existing game folder for `id` ("" if none), and create-on-demand.
 std::string libFindGameDir(const std::string &id);
+std::string libFindGameDir(const std::string &id, const std::string &games);   // in another DiiS/games
 std::string libEnsureGameDir(const LibRomInfo &info);
 
 bool libLoadGameSettings(const std::string &dir, LibGameSettings &out);

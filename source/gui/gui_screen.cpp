@@ -215,6 +215,8 @@ void GuiFocus::add(int group, int id, const GuiRect &r, bool enabled)
 
 int GuiFocus::find(int id) const
 {
+	if ((size_t)id < items.size() && items[id].id == id)   // (a list: ids count up; the Cheats page can have thousands)
+		return id;
 	for (size_t i = 0; i < items.size(); i++)
 		if (items[i].id == id)
 			return (int)i;

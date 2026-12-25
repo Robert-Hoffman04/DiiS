@@ -239,7 +239,7 @@ public:
 	// Per-game folder (ROM library, source/library/library.h), with trailing
 	// '/'. Set before NDS_LoadROM; empty = the old flat layout
 	// (<module dir>/<rom name>.ext), which harness/benchmark builds keep.
-	// With it set: save.dsv / save.sav, state<N>.ds<N>, cheats.dct.
+	// With it set: save.dsv / save.sav, state<N>.ds<N>.
 	char gameDir[MAX_PATH];
 
 	void setGameDir(const char *dir)
@@ -250,9 +250,9 @@ public:
 
 	void getpathnoext(KnownPath path, char *buffer)
 	{
-		if (gameDir[0] && (path == BATTERY || path == STATES || path == CHEATS)) {
+		if (gameDir[0] && (path == BATTERY || path == STATES)) {
 			strcpy(buffer, gameDir);
-			strcat(buffer, path == BATTERY ? "save" : path == STATES ? "state" : "cheats");
+			strcat(buffer, path == BATTERY ? "save" : "state");
 			return;
 		}
 		getpath(path, buffer);

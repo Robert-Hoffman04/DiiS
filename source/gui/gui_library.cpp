@@ -105,6 +105,7 @@ static void drawGameHeader(const LibEntry &e, const GuiRect &box)
 #define GP_A3D 3
 #define GP_TIMING 4
 #define GP_SKIP3D 5
+#define GP_CHEATS 6
 #define GP_SLOT 100   // + slot
 #define GP_LABEL_W 100
 
@@ -169,6 +170,12 @@ public:
 		focus.clear();
 		const int g = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
 		focus.add(g, GP_PLAY, GuiRect(x, y + 1, 100, 20));
+		if (!entry.game->info.isGba) {
+			focus.add(g, GP_CHEATS, GuiRect(x + 106, y + 1, 100, 20));
+			const CheatsFor c = cheatsFor();
+			const std::string on = cheatsLabel(c);
+			cheats = on.empty() ? "Cheats" : "Cheats (" + on + ")";
+		}
 		focus.add(g, GP_CPU, GuiRect(x, y + 23, w, 16));
 		focus.add(g, GP_RENDER, GuiRect(x, y + 39, w, 16));
 		focus.add(g, GP_A3D, GuiRect(x, y + 55, w, 16));
@@ -179,6 +186,8 @@ public:
 		if (!focus.has(focus.focused()))
 			focus.setFocus(GP_PLAY, true);
 	}
+
+	void resume() { enter(); }   // (the Cheats page may have changed how many are on)
 
 	void update(const GuiInput &)
 	{
@@ -207,10 +216,7 @@ public:
 			return;
 		guiPushClip(GuiRect(b.x, b.y + 8 + DLG_HEADER_H, b.w, clipH));
 		guiButton(at(GP_PLAY), "Play", true);
-		if (!error.empty()) {
-			const GuiRect p = at(GP_PLAY);
-			guiTextBox(GUI_FONT_BODY, GuiRect(p.x + p.w + 8, p.y, b.x + b.w - 12 - p.x - p.w - 8, p.h), error.c_str(), kDlgDim);
-		}
+		if (focus.has(GP_CHEATS)) guiButton(at(GP_CHEATS), cheats.c_str(), false);
 		guiChoiceDraw(at(GP_CPU), "CPU", cpu, focus.isFocused(GP_CPU), ov.cpu != LIB_CPU_DEFAULT, GP_LABEL_W);
 		guiChoiceDraw(at(GP_RENDER), "Render mode", render, focus.isFocused(GP_RENDER),
 		              ov.render != LIB_RENDER_DEFAULT, GP_LABEL_W);
@@ -223,6 +229,8 @@ public:
 
 		const GuiRect r0 = at(GP_SKIP3D);
 		guiText(GUI_FONT_BODY, r0.x, r0.y + r0.h + 1, "Load state", GUI_COL_TEXT_LIGHT);
+		if (!error.empty())
+			guiText(GUI_FONT_BODY, r0.x + r0.w, r0.y + r0.h + 1, error.c_str(), GUI_COL_ACCENT, GUI_ALIGN_RIGHT);
 		if (!nslots)
 			guiText(GUI_FONT_BODY, r0.x + 60, r0.y + r0.h + 1, "none saved yet", kDlgDim);
 		for (int i = 0; i < nslots; i++) {
@@ -240,6 +248,10 @@ public:
 
 	bool step(int id, int dir)
 	{
+		if (isOpen() && id == GP_CHEATS && dir < 0) {   // (the wide rows below are nearer by their centres)
+			focus.setFocus(GP_PLAY);
+			return true;
+		}
 		if (!isOpen() || (id != GP_CPU && id != GP_RENDER && id != GP_A3D && id != GP_TIMING && id != GP_SKIP3D))
 			return !isOpen();   // no navigation while it moves
 		change(id, dir);
@@ -252,6 +264,10 @@ public:
 			return;
 		if (id == GP_CPU || id == GP_RENDER || id == GP_A3D || id == GP_TIMING || id == GP_SKIP3D) {
 			change(id, guiChoiceClick(focus.screenRect(id), GP_LABEL_W));
+			return;
+		}
+		if (id == GP_CHEATS) {
+			guiPush(newCheatsPage(cheatsFor()));
 			return;
 		}
 		s_pickRom = entry.game->path;
@@ -274,7 +290,17 @@ private:
 	char date[NUM_SLOTS][20];
 	LibGameSettings ov;
 	GuiChoice cpu, render, a3d, timing, skip3d;
-	std::string error;
+	std::string error, cheats;
+
+	CheatsFor cheatsFor() const
+	{
+		CheatsFor c;
+		c.info = entry.game->info;
+		c.rom = entry.game->path;
+		c.dir = entry.game->dir.empty() ? libFindGameDir(c.info.id) : entry.game->dir;
+		c.running = false;
+		return c;
+	}
 
 	bool isOpen() const { return !closing && h == DLG_OPEN_H; }
 

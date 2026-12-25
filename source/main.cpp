@@ -49,6 +49,8 @@
 #include "version.h"
 #include "log_console.h"
 #include "gba_backup.h"
+#include "cheats.h"
+#include "library/lib_cheats.h"
 #include "saves.h"
 #include "rasterize.h"
 #include "perf_zones.h"
@@ -514,6 +516,7 @@ GPU3DInterface *core3DList[] = {
 void init();
 #ifdef DIIS_USE_LIBRARY
 static void ApplyLibrary(const char *rom);
+static void launchCheats();
 #else
 bool PickDevice();
 #endif
@@ -856,6 +859,7 @@ int main(int argc, char **argv){
 		harness_frame_set_every(harness_boot_frame_every());
 #endif
 #ifdef DIIS_USE_LIBRARY
+	launchCheats();
 	if (bootStateSlot >= 0)   // "Load state" on the Game screen
 		loadstate_slot(bootStateSlot);
 #endif
@@ -2278,6 +2282,12 @@ static void harness_poll_host()
 #ifdef DIIS_MENU_TEST
 			} else if (!strncmp(_rx, "menutest", 8)) {
 				menuTestCmd(_rx + 8);
+			} else if (!strncmp(_rx, "cheats ", 7)) {
+				// "cheats <file>": everything in this cheats.txt on ("cheats -": off).
+				LibCheats _c;
+				_c.loadText(_rx + 7);
+				for (size_t i = 0; i < _c.items.size(); i++) _c.set(i, true);
+				cheatsApply(_c);
 #endif
 			} else if (!strncmp(_rx, "skip3d", 6)) {
 				// 3D-frame skipping (skip3d.h): "skip3d off|auto|force [frame period us]", applied at
@@ -2849,6 +2859,14 @@ static void applyLaunchModes()
 #endif
 }
 
+#ifdef DIIS_USE_LIBRARY
+// The cheats the player left on, once the ROM is loaded (which forgets the last game's).
+static void launchCheats()
+{
+	if (s_launchOk) cheatsStart(s_launch.info, path.path.c_str(), s_launch.dir.c_str());
+}
+#endif
+
 static bool menuApply(GameMenu &m)
 {
 	LibLaunch &L = s_launch;
@@ -2939,6 +2957,12 @@ static void gameMenu(GamePadKind pad, const char *note)
 	m.apply = menuApply;
 	m.layoutName = menuLayoutName;
 	m.layoutRects = menuLayoutRects;
+	CheatsFor cheats;
+	cheats.info = s_launch.info;
+	cheats.rom = path.path;
+	cheats.dir = s_launch.dir;
+	cheats.running = true;
+	m.cheats = s_launchOk && !m.gba ? &cheats : NULL;
 	m.picture = menuPicture;
 	m.statePath = menuStatePath;
 	m.saveState = menuSaveState;
@@ -2974,6 +2998,7 @@ static void __attribute__((cold, noinline)) changeGame()
 		ApplyLibrary(rom.c_str());
 		sdLogSetRom(rom.c_str());
 		if (NDS_LoadROM(rom.c_str(), NULL) < 0) continue;
+		launchCheats();
 		if (slot >= 0) loadstate_slot(slot);
 		break;
 	}
@@ -3067,7 +3092,7 @@ static bool menuTestDue()
 	if (!s_mtEvery) return false;
 	s_mtRng = s_mtRng * 1103515245 + 12345;
 	if ((s_mtRng >> 16) % s_mtEvery) return false;
-	// (DS root page: Resume, Save, Load, Layout, Settings, Controls, Reset, Quit)
+	// (DS root page: Resume, Save, Load, Layout, Settings, Controls, Reset, Quit; the library's build has Cheats before Controls)
 	static const char *const k[] = { "B", "H", "A", ".B", "UUDDB", "DDDDADDUBB", "DDDDDARLBB", "DAB.B", "DDDARDBB", "UUABB", "DDDDDDAB.H", "" };
 	s_mtRng = s_mtRng * 1103515245 + 12345;
 	s_mtKeys = k[(s_mtRng >> 16) % (sizeof(k) / sizeof(k[0]))];
