@@ -119,8 +119,7 @@ slot 0.
 - There is currently no in-game settings menu - control remapping, BIOS
   paths, and similar options are set at compile time; CPU and render mode are
   set from the menu before a game starts.
-- After saving in a game, wait a few seconds before you quit. Quitting while the
-  game is still writing can damage the save in this version.
+- If you quit while a game is saving, DiiS lets it finish first (up to 10 seconds).
 - Save states and battery saves are written to the game's folder,
   `DiiS/games/<id> <title>/`.
 
