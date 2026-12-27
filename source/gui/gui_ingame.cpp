@@ -11,6 +11,7 @@
 #include <time.h>
 #include <sys/stat.h>
 #include <functional>
+#include <ogc/lwp_watchdog.h>
 
 #include "gui_ingame.h"
 #include "gui_menu.h"
@@ -86,7 +87,7 @@ public:
 			const Row &r = rows[i];
 			const GuiRect q = focus.screenRect((int)i);
 			if (r.isChoice) {
-				guiChoiceDraw(q, r.label.c_str(), r.choice, focus.isFocused((int)i), r.marked, w * 2 / 5);
+				guiChoiceDraw(q, r.label.c_str(), r.choice, focus.isFocused((int)i), r.marked, w * 2 / 5, r.enabled);
 				continue;
 			}
 			guiButton(q, "", false);
@@ -145,10 +146,10 @@ protected:
 		rows.push_back(r);
 	}
 	// marked: the value is this game's own (drawn in the accent colour).
-	void choice(const char *label, const GuiChoice &c, std::function<void(int)> change, bool marked = false)
+	void choice(const char *label, const GuiChoice &c, std::function<void(int)> change, bool marked = false, bool enabled = true)
 	{
 		Row r;
-		r.label = label; r.enabled = r.isChoice = true; r.marked = marked; r.choice = c; r.change = change;
+		r.label = label; r.enabled = enabled; r.isChoice = true; r.marked = marked; r.choice = c; r.change = change;
 		rows.push_back(r);
 	}
 
@@ -190,6 +191,57 @@ private:
 	std::function<void()> act;
 };
 const GuiRect ConfirmBox::kBox(42, 72, 236, 96);
+
+//---------------------------------------------------------------------------
+// 240p was switched on (gui_menu.h).
+//---------------------------------------------------------------------------
+class Tv240Question : public GuiScreen {
+public:
+	Tv240Question(bool s, std::function<void(bool)> f, std::function<void()> y) : stay(s), done(false), t0(0), set(f), yes(y) {}
+	~Tv240Question() { if (!done) set(false); }   // (HOME, Reset, Power)
+	bool opaque() const { return false; }
+	void enter()
+	{
+		focus.clear();
+		const int g = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
+		focus.add(g, 1, GuiRect(58, 134, 96, 20));
+		focus.add(g, 0, GuiRect(166, 134, 96, 20));
+		focus.setFocus(0, true);
+		set(true);
+		t0 = gettime();
+	}
+	void update(const GuiInput &) { if (left() <= 0) answer(false); }
+	void draw()
+	{
+		const GuiRect b(42, 72, 236, 96);
+		char buf[64];
+		guiDialogBox(b);
+		guiTextBox(GUI_FONT_TITLE, GuiRect(b.x + 16, b.y + 10, b.w - 32, 20), "Can you see this?", GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
+		const int s = left();
+		snprintf(buf, sizeof(buf), "240p goes off by itself in %d second%s.", s, s == 1 ? "" : "s");
+		guiTextBox(GUI_FONT_BODY, GuiRect(b.x + 10, b.y + 36, b.w - 20, 14), buf, kDim, GUI_ALIGN_CENTER);
+		guiButton(focus.screenRect(1), "Yes, keep 240p", false);
+		guiButton(focus.screenRect(0), "No", false);
+		guiFocusFrame(focus.highlight());
+	}
+	void activate(int id) { answer(id == 1); }
+	bool back() { answer(false); return false; }
+private:
+	bool stay, done;
+	u64 t0;
+	std::function<void(bool)> set;
+	std::function<void()> yes;
+	int left() const { const int s = 10 - (int)ticks_to_secs(gettime() - t0); return s > 0 ? s : 0; }
+	void answer(bool y)
+	{
+		if (done) return;
+		done = true;
+		if (!y || !stay) set(false);
+		if (y) yes();
+		guiPop();
+	}
+};
+GuiScreen *newTv240Question(bool stay, std::function<void(bool)> set, std::function<void()> yes) { return new Tv240Question(stay, set, yes); }
 
 //---------------------------------------------------------------------------
 // Save state / Load state
@@ -328,7 +380,7 @@ public:
 	void draw()
 	{
 		guiDialogBox(box);
-		guiTextBox(GUI_FONT_BODY, GuiRect(box.x + 14, box.y + 8, 200, 12), "Screen layout", GUI_COL_TEXT_LIGHT);
+		guiTextBox(GUI_FONT_BODY, GuiRect(box.x + 14, box.y + 8, 200, 12), s_m->game->tv240 ? "Screen layout in 240p" : "Screen layout", GUI_COL_TEXT_LIGHT);
 		for (int i = 0; i < s_m->layouts; i++) {
 			const GuiRect r = focus.screenRect(i);
 			guiButton(r, "", false);
@@ -350,7 +402,7 @@ public:
 	}
 	void activate(int id)
 	{
-		s_m->layout = s_m->game->layout = id;
+		s_m->layout = (s_m->game->tv240 ? s_m->game->layout240 : s_m->game->layout) = id;
 		s_m->apply(*s_m);
 	}
 private:
@@ -363,7 +415,7 @@ private:
 //---------------------------------------------------------------------------
 class SettingsPage : public MenuPage {
 public:
-	SettingsPage() : MenuPage("Settings for this game", 292), failed(false), hiresRow(-1), borderRow(-1) {}
+	SettingsPage() : MenuPage("Settings for this game", 292), failed(false), hiresRow(-1), borderRow(-1), tvRow(-1) {}
 
 	void build()
 	{
@@ -373,10 +425,16 @@ public:
 			override("DS timing", g.timing, libTimingName(c.timing), LIB_TIMING_RELAXED, libTimingName);
 			override("3D at 30 fps", g.skip3d, libSkip3dName(c.skip3d), LIB_SKIP3D_AUTO, libSkip3dName);
 			hiresRow = (int)rows.size();
-			override("3D resolution", g.hires, libHiresName(c.hires), LIB_HIRES_DOUBLE, libHiresName);
+			override("3D resolution", g.hires, libHiresName(c.hires), LIB_HIRES_DOUBLE, libHiresName, !g.tv240);
 		}
 		borderRow = (int)rows.size();
-		override("Screen border", g.border, libBorderName(c.border), LIB_BORDER_PURPLE, libBorderName);
+		override("Screen border", g.border, libBorderName(c.border), LIB_BORDER_PURPLE, libBorderName, !g.tv240);
+		tvRow = (int)rows.size();
+		GuiChoice tv;
+		tv.add("Off");
+		tv.add("On");
+		tv.sel = g.tv240;
+		choice("240p (CRT TV)", tv, [this](int v) { if (v) askTv240(); else { setTv240(false); apply(); } }, g.tv240);
 		override("Render mode", g.render, libRenderName(c.render), LIB_RENDER_GXFAST, libRenderName);
 		if (!s_m->gba)
 			override("3D transparency", g.alpha3d, libAlpha3dName(c.alpha3d), LIB_A3D_CPU, libAlpha3dName);
@@ -399,6 +457,7 @@ public:
 	std::string sub()
 	{
 		if (failed) return "Could not write game.ini.";
+		if (focus.isFocused(tvRow)) return "For CRT TVs. Many newer TVs cannot show it.";
 		if (hiresRow >= 0 && focus.isFocused(hiresRow)) return "Double needs a layout with an enlarged screen.";
 		if (!s_m->gba && focus.isFocused(borderRow)) return "Not in the big and full layouts.";
 		return "Changes work at once and are kept for this game.";
@@ -406,18 +465,23 @@ public:
 
 private:
 	bool failed;
-	int hiresRow, borderRow;
+	int hiresRow, borderRow, tvRow;
+	static void setTv240(bool on) { s_m->tv240(*s_m, on); }
+	static void askTv240()       // (game.ini gets it with the yes)
+	{
+		guiPush(newTv240Question(true, setTv240, []() { if (!s_m->apply(*s_m)) *s_note = "Could not write game.ini."; }));
+	}
 	void apply() { failed = !s_m->apply(*s_m); enter(); }
 
 	// A setting the library has too: "Default (<global>)", then 1..last.
-	template<class T> void override(const char *label, T &v, const char *global, T last, const char *(*name)(T))
+	template<class T> void override(const char *label, T &v, const char *global, T last, const char *(*name)(T), bool enabled = true)
 	{
 		GuiChoice c;
 		c.add(std::string("Default (") + global + ")");
 		for (int i = 1; i <= last; i++)
 			c.add(name((T)i));
 		c.sel = v;
-		choice(label, c, [this, &v](int sel) { v = (T)sel; apply(); }, v != 0);
+		choice(label, c, [this, &v](int sel) { v = (T)sel; apply(); }, v != 0, enabled);
 	}
 	void onOff(const char *label, bool &live, bool &kept)
 	{

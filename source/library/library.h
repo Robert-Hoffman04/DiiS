@@ -12,7 +12,7 @@
  *   DiiS/library.cache            path, size, mtime, id, titles, icon per ROM
  *   DiiS/games/<id> <title>/      one per game, found by its id prefix:
  *       game.ini                  id=, rom= (last seen), cpu= / render= / alpha3d= / timing= / skip3d= / res3d= / border= overrides only,
- *                                 layout= / frameskip= / fps= / cursor= when not the default
+ *                                 layout= / tv240= / layout240= / frameskip= / fps= / cursor= when not the default
  *       banner.ini, icon.png      GBA only, optional, user-written (line1=..line3=, 32x32)
  *       cheats.txt, cheats_on.txt DS only: the user's own cheats, and which ones are on (lib_cheats.h)
  *       save.dsv | save.sav       backup memory
@@ -67,13 +67,15 @@ struct LibGameSettings {
 	LibSkip3d skip3d;
 	LibHires hires;
 	LibBorder border;
-	// Set in the in-game menu only, no global value: 0 / on is the default, and not written.
+	// No global value: 0 / on (240p: off) is the default, and not written. All but 240p are set in the in-game menu only.
+	bool tv240;         // 240p (CRT TV)
+	int layout240;      // its layout (main.cpp kLayouts240)
 	int layout;         // screen layout (main.cpp SCREEN_*)
 	int frameskip;      // frames left out after every drawn one
 	bool fps;           // FPS counter
 	bool cursor;        // touch cursor
 	LibGameSettings() : cpu(LIB_CPU_DEFAULT), render(LIB_RENDER_DEFAULT), alpha3d(LIB_A3D_DEFAULT),
-		timing(LIB_TIMING_DEFAULT), skip3d(LIB_SKIP3D_DEFAULT), hires(LIB_HIRES_DEFAULT), border(LIB_BORDER_DEFAULT), layout(0), frameskip(0), fps(true), cursor(true) {}
+		timing(LIB_TIMING_DEFAULT), skip3d(LIB_SKIP3D_DEFAULT), hires(LIB_HIRES_DEFAULT), border(LIB_BORDER_DEFAULT), tv240(false), layout240(0), layout(0), frameskip(0), fps(true), cursor(true) {}
 };
 
 struct LibGame {

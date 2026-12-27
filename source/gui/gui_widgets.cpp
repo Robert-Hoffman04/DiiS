@@ -150,19 +150,20 @@ static GuiRect valueArea(const GuiRect &r, int labelW)
 	return GuiRect(x, r.y, r.x + r.w - 4 - x, r.h);
 }
 
-void guiChoiceDraw(const GuiRect &r, const char *label, const GuiChoice &c, bool focused, bool marked, int labelW)
+void guiChoiceDraw(const GuiRect &r, const char *label, const GuiChoice &c, bool focused, bool marked, int labelW, bool enabled)
 {
+	const GuiColor off = guiRgba(150, 150, 150);
 	dsBox(r, focused ? GUI_COL_ROW_FOCUS : GUI_COL_PANEL);
 	const GuiRect v = valueArea(r, labelW);
 	if (labelW >= 0)
-		guiTextBox(GUI_FONT_BODY, GuiRect(r.x + 7, r.y, v.x - r.x - 10, r.h), label, GUI_COL_TEXT);
-	const bool cycles = c.values.size() > 1;
+		guiTextBox(GUI_FONT_BODY, GuiRect(r.x + 7, r.y, v.x - r.x - 10, r.h), label, enabled ? GUI_COL_TEXT : off);
+	const bool cycles = enabled && c.values.size() > 1;
 	const GuiColor arrow = cycles ? (focused ? GUI_COL_TEXT : GUI_COL_DIM) : guiRgba(200, 200, 200);
 	const int cy = v.y + v.h / 2;
 	guiTriangle(v.x + 8, cy - 4, v.x + 8, cy + 4, v.x + 4, cy, arrow);
 	guiTriangle(v.x + v.w - 8, cy - 4, v.x + v.w - 4, cy, v.x + v.w - 8, cy + 4, arrow);
 	guiTextBox(GUI_FONT_BODY, GuiRect(v.x + ARROW_W, v.y, v.w - 2 * ARROW_W, v.h), c.value(),
-	           marked ? guiRgba(200, 80, 0) : GUI_COL_TEXT, GUI_ALIGN_CENTER);
+	           !enabled ? off : marked ? guiRgba(200, 80, 0) : GUI_COL_TEXT, GUI_ALIGN_CENTER);
 }
 
 int guiChoiceClick(const GuiRect &r, int labelW)

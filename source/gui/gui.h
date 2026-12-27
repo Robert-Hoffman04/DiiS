@@ -287,7 +287,7 @@ struct GuiChoice {
 // labelW: width of the label column (0: the value area takes the right half;
 // -1: no label, the value fills the row).
 // marked: draw the value in the accent colour (e.g. a per-game override).
-void guiChoiceDraw(const GuiRect &r, const char *label, const GuiChoice &c, bool focused, bool marked = false, int labelW = 0);
+void guiChoiceDraw(const GuiRect &r, const char *label, const GuiChoice &c, bool focused, bool marked = false, int labelW = 0, bool enabled = true);   // not enabled: grey
 int guiChoiceClick(const GuiRect &r, int labelW = 0);   // A / click on r: -1 on the left arrow, else +1
 
 // On/off switch row: the label on the left, a switch on the right. A / a

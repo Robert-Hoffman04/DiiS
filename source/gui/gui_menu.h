@@ -7,6 +7,7 @@
 #ifndef DIIS_GUI_MENU_H
 #define DIIS_GUI_MENU_H
 
+#include <functional>
 #include "gui.h"
 #include "../library/library.h"
 
@@ -37,6 +38,10 @@ struct CheatsFor {
 };
 GuiScreen *newCheatsPage(const CheatsFor &g);
 std::string cheatsLabel(const CheatsFor &g);   // "3 on", or ""
+
+// gui_ingame.cpp: 240p was switched on. Goes to that mode with set(true) and asks "Can you see this?"; anything but
+// a yes within 10 seconds is set(false) again. stay: the mode stays after a yes (a game is running), else back first.
+GuiScreen *newTv240Question(bool stay, std::function<void(bool)> set, std::function<void()> yes);
 
 // gui_settings.cpp.
 GuiScreen *newSettingsScreen();

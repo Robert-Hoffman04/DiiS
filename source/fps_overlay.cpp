@@ -18,6 +18,7 @@
 #endif
 
 #include "fps_overlay.h"
+#include "xfb.h"
 #include "gx/gx_race_check.h"   // (no-op without -DGX_RACE_CHECK)
 
 // Loaded by draw_thread(); the un-scaled, un-rotated 2D model-view matrix.
@@ -130,7 +131,7 @@ void FPSOverlay_Tick() {
 //---------------------------------------------------------------------------
 static void draw_glyph(int gi, float x, float y, float w, float h) {
 	const float su = 0.5f / ATLAS_W;   // half-texel inset to stop bleed
-	const float sv = 0.5f / ATLAS_H;
+	const float sv = g_tv240 ? 0.0f : 0.5f / ATLAS_H;   // (240p: one row of the glyph on one line, sampled GX_NEAR)
 	float s0 = (float)(gi * GLYPH_W) / ATLAS_W + su;
 	float s1 = (float)(gi * GLYPH_W + GLYPH_W) / ATLAS_W - su;
 	float t0 = sv;
@@ -158,6 +159,8 @@ static void drawText(const char *buf, float ox, float oy, float scale) {
 	// Un-scaled model-view so our coordinates are raw 640x480 ortho pixels,
 	// independent of the DS screen scale/rotation the caller set up.
 	GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
+	const u8 filter = g_tv240 ? GX_NEAR : GX_LINEAR;
+	GX_InitTexObjFilterMode(&s_tex, filter, filter);
 	GX_LoadTexObj(&s_tex, GX_TEXMAP0);
 
 	const float gw = GLYPH_W * scale;
@@ -176,7 +179,8 @@ void FPSOverlay_Draw() {
 	char buf[16];
 	fpsText(buf, sizeof(buf));
 	// Clear of TV overscan: a 480p TV measured hiding ~14 lines at the top.
-	drawText(buf, 12.0f, 24.0f, 3.0f);
+	if (g_tv240) drawText(buf, 16.0f, 28.0f, 2.0f);   // above the picture, 8 lines
+	else drawText(buf, 12.0f, 24.0f, 3.0f);
 }
 
 // A dark, slightly transparent plate behind text on a light shell.

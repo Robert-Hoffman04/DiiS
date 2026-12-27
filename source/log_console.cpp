@@ -31,6 +31,7 @@ distribution.
  
 #include "log_console.h"
 #include "mem_opt.h"
+#include "xfb.h"
  
 static bool gecko = false;
 static const devoptab_t *dot_video = NULL;
@@ -48,10 +49,14 @@ static int con_x, con_y, con_w, con_h, con_stride;
 
 static void con_retrace(u32)
 {
+	const int rows = viMode.xfbHeight - 60 < con_h ? viMode.xfbHeight - 60 : con_h;   // 240p: the rows down to the cursor's
+	int col, row;
+	CON_GetPosition(&col, &row);
+	const int skip = (row + 1) * 16 > rows ? (row + 1) * 16 - rows : 0;
 	u8 *dst = (u8 *)VIDEO_GetCurrentFramebuffer();
 	if (!dst) return;
 	dst += con_y * con_stride + con_x * VI_DISPLAY_PIX_SZ;
-	for (int i = 0; i < con_h; i++, dst += con_stride)
+	for (int i = skip; i < skip + rows; i++, dst += con_stride)
 		memcpy(dst, con_buf + i * con_w * VI_DISPLAY_PIX_SZ, con_w * VI_DISPLAY_PIX_SZ);
 }
 

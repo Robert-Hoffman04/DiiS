@@ -382,6 +382,7 @@ Mtx44 perspective;
 Mtx GXmodelView2D;
 unsigned int *xfb[2]; // Double framebuffer [frameBuffer[fb]], XFB_W wide (xfb.h)
 GXRModeObj viMode;    // rmode, XFB_W wide: the VI's mode and the XFBs' (xfb.h)
+bool g_tv240;         // 240p (tvMode240())
 int currfb;           // Current framebuffer (0 or 1)
 
 static u8 gp_fifo[DEFAULT_FIFO_SIZE] __attribute__((aligned(32)));
@@ -873,6 +874,7 @@ int main(int argc, char **argv){
 	printf("Placing ROM into virtual NDS...\n");
 	if (NDS_LoadROM(rom_filename, cflash_disk_image_file) < 0) {
 		printf("Error loading ROM\n");
+		tvMode240(false);
 		exit(0);
 	}
 
@@ -903,6 +905,59 @@ int main(int argc, char **argv){
 //////////////////////////////////////////////////////////////////
 //////////////////////////// FUNCTIONS ///////////////////////////
 //////////////////////////////////////////////////////////////////
+
+void GxRestorePresentState(void);
+
+// viMode from rmode: the VI scans XFB_W-wide framebuffers across the full visible width of
+// the line (no black bars at the sides); GX keeps rendering 640 wide (rmode) into their middle (xfb.h).
+static void setViMode()
+{
+	viMode = *rmode;
+	viMode.fbWidth = XFB_W;
+	viMode.viWidth = XFB_W;
+	viMode.viXOrigin = (VI_MAX_WIDTH_NTSC - XFB_W) / 2;
+}
+
+// A new mode has no steady field yet: one frame, or until the first field is next.
+static void waitField()
+{
+	VIDEO_WaitVSync();
+	if (rmode->viTVMode & VI_NON_INTERLACE) VIDEO_WaitVSync();
+	else while (VIDEO_GetNextField()) VIDEO_WaitVSync();
+}
+
+void tvMode240(bool on)
+{
+	static GXRModeObj *normal;     // init()'s
+	if (on == g_tv240) return;
+	if (!normal) normal = rmode;
+	VIDEO_SetBlack(true);
+	VIDEO_Flush();
+	VIDEO_WaitVSync();
+	// The copies of 240 lines never clear the EFB's lower half: all of it once, here, as a 480-line copy.
+	rmode = normal;
+	GxRestorePresentState();
+	GX_CopyDisp(xfbCopyDst(0), GX_TRUE);
+	GX_DrawDone();
+	setViMode();
+	for (int i = 0; i < 2; i++) VIDEO_ClearFrameBuffer(&viMode, xfb[i], COLOR_BLACK);
+	g_tv240 = on;
+	if (on) {                      // always 60 Hz, PAL too
+		const u32 tv = normal->viTVMode >> 2;
+		rmode = tv == VI_NTSC ? &TVNtsc240Ds : tv == VI_MPAL ? &TVMpal240Ds : &TVEurgb60Hz240Ds;
+		setViMode();
+	}
+	guiRestoreGx();                // the present state, for the new number of lines
+	borderInvalidate();
+	const u8 filter = on ? GX_LINEAR : GX_NEAR;   // the cursor's: two of its rows on one line in 240p
+	GX_InitTexObjFilterMode(&CursorTex, filter, filter);
+	GX_InitTexObjFilterMode(&CursorShadowTex, filter, filter);
+	VIDEO_Configure(&viMode);
+	VIDEO_SetNextFramebuffer(xfb[currfb = 0]);
+	VIDEO_SetBlack(false);
+	VIDEO_Flush();
+	waitField();
+}
 
 void init(){
 	u32 xfbHeight;
@@ -936,13 +991,7 @@ void init(){
 			break;
 	}
 
-	// The VI scans XFB_W-wide framebuffers across the full visible width of
-	// the line (no black bars at the sides); GX keeps rendering 640 wide
-	// (rmode) into their middle (xfb.h).
-	viMode = *rmode;
-	viMode.fbWidth = XFB_W;
-	viMode.viWidth = XFB_W;
-	viMode.viXOrigin = (VI_MAX_WIDTH_NTSC - XFB_W) / 2;
+	setViMode();
 
 	WPAD_SetDataFormat(WPAD_CHAN_ALL, WPAD_FMT_BTNS_ACC_IR);
 	WPAD_SetVRes(WPAD_CHAN_ALL,viMode.viWidth,viMode.viHeight);
@@ -960,9 +1009,7 @@ void init(){
 	VIDEO_SetBlack(FALSE);
 
 	VIDEO_Flush();
-	VIDEO_WaitVSync();
-	if (rmode->viTVMode & VI_NON_INTERLACE) VIDEO_WaitVSync();
-	else while (VIDEO_GetNextField()) VIDEO_WaitVSync();
+	waitField();
 
 	memset(gp_fifo, 0, DEFAULT_FIFO_SIZE);
 	GX_Init(gp_fifo, DEFAULT_FIFO_SIZE);
@@ -1262,6 +1309,18 @@ static volatile u32 want_screen_layout = SCREEN_VERT_NORMAL;
 static void autoLayout(int l) { want_screen_layout = l; change_screen_layout = true; }
 #endif
 
+// 240p (docs/240p.md) has its own three: a screen at 512x192, or both next to each other at 320x192, every DS line on one TV line.
+static const u8 kLayouts240[] = { SCREEN_MAIN_NORMAL, SCREEN_SUB_NORMAL, SCREEN_HORI_NORMAL };
+static u32 s_otherLayout = SCREEN_MAIN_NORMAL;   // the layout of the TV mode that is not in use
+static int layoutCount() { return g_tv240 ? (int)sizeof(kLayouts240) : (int)LAYOUTS; }
+static u32 layoutAt(int i) { return i < 0 || i >= layoutCount() ? layoutAt(0) : g_tv240 ? kLayouts240[i] : (u32)i; }
+static int layoutIndex(u32 l)
+{
+	if (!g_tv240) return l;
+	for (int i = 0; i < layoutCount(); i++) if (kLayouts240[i] == l) return i;
+	return 0;
+}
+
 // The DS screens a layout shows, bit 0 top, 1 bottom. Only those are drawn (gx_ds_present.h), so a new layout waits for the
 // first frame that has its screens: with one asked for, a frame is drawn for both the old and the new layout (DSExec()).
 static u8 layoutSlots(u32 l)
@@ -1279,6 +1338,14 @@ static void do_screen_layout()
 	switch(screen_layout) 
 	{
 		case SCREEN_HORI_NORMAL:
+			if (g_tv240) {      // 320x384 of the canvas each: 192 lines
+				scalex = 1.25f;
+				scaley = 2.0f;
+				topX = 0;
+				bottomX = width;
+				topY = bottomY = (480 / 2 - height) / 2;
+				break;
+			}
 			// not scaled
 
 			topX = 	int((rmode->viWidth /2) - ((width*2) / 2));
@@ -1352,8 +1419,9 @@ static void do_screen_layout()
 	// Where the 3D picture is worth drawing at 2x (gx_hires.h).
 	const bool top = screen_layout != SCREEN_SUB_NORMAL && screen_layout != SCREEN_SUB_STRETCH;
 	const bool bottom = screen_layout != SCREEN_MAIN_NORMAL && screen_layout != SCREEN_MAIN_STRETCH;
-	gxHiSetLayout(0, top ? scalex : 0, top ? scaley : 0);
-	gxHiSetLayout(1, bottom ? scalex : 0, bottom ? scaley : 0);
+	const float hx = g_tv240 ? 1.0f : scalex, hy = g_tv240 ? 1.0f : scaley;   // (240p: no line to show it on)
+	gxHiSetLayout(0, top ? hx : 0, top ? hy : 0);
+	gxHiSetLayout(1, bottom ? hx : 0, bottom ? hy : 0);
 };
 
 // The pointing hand, its fingertip at canvas pixel (px, py), blue while over a shell button. Shadow first, offset (+1,+2).
@@ -1419,7 +1487,8 @@ static void drawPicture(bool withCursor)
 
 	// GBA mode: the 240x160 frame (the top-left of GbaTopTex or TopScreen) as one flat integer
 	// 2x nearest-neighbour image, 480x320 centred on the 640x480 canvas, which the XFB copy keeps
-	// 1:1 in every video mode (efbHeight == xfbHeight == 480, PAL included: init()). No DS screen
+	// 1:1 in every video mode (efbHeight == xfbHeight == 480, PAL included: init(); 240p has one line
+	// for two of the canvas, so one per GBA line). No DS screen
 	// layout, scale, rotation, bottom screen or touch cursor. The quad's edges sit on whole pixels
 	// and each output pixel centre samples a texel at 1/4 or 3/4, so every GBA pixel is exactly
 	// 2x2 output pixels; x = 80 (+ XFB_PAD) is even, so each YUYV pair holds one GBA pixel.
@@ -1450,6 +1519,9 @@ static void drawPicture(bool withCursor)
 	// single-screen layouts, exactly 2x (every DS pixel 2x2, or a 2x 3D picture 1:1). The
 	// stretched layouts keep bilinear (non-integer scale).
 	const u8 dsFilter = (scalex == scaley && (scalex == 1.0f || scalex == 2.0f) && rotate_angle == 0.0f) ? GX_NEAR : GX_LINEAR;
+	// 240p, both screens: bilinear for the 1.25 sideways, but no line may mix with the next one: up by that 1/12, each
+	// sample lies in the middle of its texel row.
+	const f32 t0 = g_tv240 && dsFilter == GX_LINEAR ? -1.0f / (12 * 192) : 0.0f, t1 = 1.0f + t0;
 
 	// TOP SCREEN
 	if (!gbaPresent && (screen_layout != SCREEN_SUB_NORMAL) && (screen_layout != SCREEN_SUB_STRETCH)){
@@ -1464,13 +1536,13 @@ static void drawPicture(bool withCursor)
 		GX_LoadTexObj(&tex, GX_TEXMAP0);
 		GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 			GX_Position2f32(topX, topY);
-			GX_TexCoord2f32(0, 0);
+			GX_TexCoord2f32(0, t0);
 			GX_Position2f32(topX, topY+height);
-			GX_TexCoord2f32(0, 1);
+			GX_TexCoord2f32(0, t1);
 			GX_Position2f32(topX+width, topY+height);
-			GX_TexCoord2f32(1, 1);
+			GX_TexCoord2f32(1, t1);
 			GX_Position2f32(topX+width, topY);
-			GX_TexCoord2f32(1, 0);
+			GX_TexCoord2f32(1, t0);
 		GX_End();
 		GXDBG_MAIN("draw_thread: top screen quad end");
 	}
@@ -1482,13 +1554,13 @@ static void drawPicture(bool withCursor)
 		GX_LoadTexObj(&tex, GX_TEXMAP0);
 		GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 			GX_Position2f32(bottomX, bottomY);
-			GX_TexCoord2f32(0, 0);
+			GX_TexCoord2f32(0, t0);
 			GX_Position2f32(bottomX, bottomY+height);
-			GX_TexCoord2f32(0, 1);
+			GX_TexCoord2f32(0, t1);
 			GX_Position2f32(bottomX+width, bottomY+height);
-			GX_TexCoord2f32(1, 1);
+			GX_TexCoord2f32(1, t1);
 			GX_Position2f32(bottomX+width, bottomY);
-			GX_TexCoord2f32(1, 0);
+			GX_TexCoord2f32(1, t0);
 		GX_End();
 		GXDBG_MAIN("draw_thread: bottom screen quad end");
 
@@ -1796,6 +1868,7 @@ void Execute() {
 	vidmutex = LWP_MUTEX_NULL;
 	VIDEO_SetPreRetraceCallback(NULL);
 	currfb = s_presentDispFb;   // later flips (gui_draw.cpp) draw into the other one
+	tvMode240(false);
 
 	NDS_DeInit();
 
@@ -2618,7 +2691,7 @@ void DSExec(){
 	}
 	
 	if ((wpad & WPAD_BUTTON_2) || (pad & PAD_BUTTON_UP)){
-		want_screen_layout = (screen_layout + 1) % LAYOUTS;
+		want_screen_layout = layoutAt((layoutIndex(screen_layout) + 1) % layoutCount());
 		change_screen_layout = true;
 	}
 	
@@ -3065,7 +3138,7 @@ static void applyLaunchModes()
 #endif
 #ifndef DIIS_AUTO_PLAYLIST   // (the playlist's)
 	gxHiRequest(L.hires == LIB_HIRES_DOUBLE ? HIRES_DOUBLE : HIRES_OFF);
-	borderRequest(L.border - LIB_BORDER_NONE);
+	borderRequest(L.game.tv240 ? BORDER_NONE : L.border - LIB_BORDER_NONE);   // (240p: drawn for 480 lines)
 #endif
 }
 
@@ -3096,7 +3169,7 @@ static bool menuApply(GameMenu &m)
 	if (SkipFrame != m.frameskip) { SkipFrame = m.frameskip; SkipFrameTracker = 0; }
 	drawfps = m.fps;
 	drawcursor = m.cursor;
-	if (screen_layout != (u32)m.layout) { want_screen_layout = m.layout; do_screen_layout(); }
+	if (screen_layout != layoutAt(m.layout)) { want_screen_layout = layoutAt(m.layout); do_screen_layout(); }
 	return !s_launchOk || libSaveGameSettings(L.dir, L.info, path.path.c_str(), L.game);
 }
 
@@ -3104,12 +3177,25 @@ static const char *menuLayoutName(int l)
 {
 	static const char *const n[LAYOUTS] = { "Stacked", "Stacked, gap", "Side by side", "Stacked, big", "Side, big",
 		"Top only", "Bottom only", "Top, full", "Bottom, full" };
-	return n[l];
+	static const char *const n240[] = { "Screen 1", "Screen 2", "1 next to 2" };
+	return g_tv240 ? n240[l] : n[l];
 }
 
-static void menuLayoutRects(int l, GuiRect &top, GuiRect &bottom)
+static void menuTv240(GameMenu &m, bool on)
 {
-	const u32 old = want_screen_layout;
+	m.game->tv240 = on;
+	tvMode240(on);
+	want_screen_layout = s_otherLayout;
+	s_otherLayout = screen_layout;
+	do_screen_layout();
+	m.layouts = layoutCount();
+	m.layout = layoutIndex(screen_layout);
+	applyLaunchModes();
+}
+
+static void menuLayoutRects(int i, GuiRect &top, GuiRect &bottom)
+{
+	const u32 old = want_screen_layout, l = layoutAt(i);
 	want_screen_layout = l;
 	do_screen_layout();
 	const int w = (int)(width * scalex), h = (int)(height * scaley);
@@ -3166,11 +3252,12 @@ static void gameMenu(GamePadKind pad, const char *note, GameMenuPage page)
 	m.pad = pad;
 	m.slot = -1;
 	m.game = &s_launch.game;
-	m.layout = screen_layout;
+	m.layout = layoutIndex(screen_layout);
 	m.frameskip = SkipFrame;
 	m.fps = drawfps;
 	m.cursor = drawcursor != 0;
-	m.layouts = LAYOUTS;
+	m.layouts = layoutCount();
+	m.tv240 = menuTv240;
 	m.apply = menuApply;
 	m.layoutName = menuLayoutName;
 	m.layoutRects = menuLayoutRects;
@@ -3213,6 +3300,7 @@ static void __attribute__((cold, noinline)) changeGame()
 	for (;;) {
 		std::string rom;
 		int slot = -1;
+		tvMode240(false);          // the library has 480 lines; ApplyLibrary() sets the next game's mode
 		if (guiLibraryRun(rom, slot) == GUI_EXIT) { quit_game = true; break; }
 		ApplyLibrary(rom.c_str());
 		sdLogSetRom(rom.c_str());
@@ -3350,7 +3438,9 @@ static void ApplyLibrary(const char *rom)
 	jitSetEnabled(L.cpu != LIB_CPU_INTERP);
 #endif
 	applyLaunchModes();
-	want_screen_layout = L.game.layout < LAYOUTS ? L.game.layout : 0;
+	tvMode240(L.game.tv240);
+	want_screen_layout = layoutAt(g_tv240 ? L.game.layout240 : L.game.layout);
+	s_otherLayout = !g_tv240 ? kLayouts240[L.game.layout240 < 3 ? L.game.layout240 : 0] : L.game.layout < LAYOUTS ? L.game.layout : 0;
 	change_screen_layout = true;
 	SkipFrame = L.game.frameskip;
 	SkipFrameTracker = 0;

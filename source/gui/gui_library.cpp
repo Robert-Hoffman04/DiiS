@@ -23,6 +23,7 @@
 
 #include "gui_menu.h"
 #include "../safe_file.h"
+#include "../xfb.h"
 
 #define NUM_SLOTS 10
 
@@ -109,11 +110,12 @@ static void drawGameHeader(const LibEntry &e, const GuiRect &box)
 #define GP_CHEATS 6
 #define GP_HIRES 7
 #define GP_BORDER 8
+#define GP_TV240 9
 #define GP_SLOT 100   // + slot
 #define GP_LABEL_W 100
-// 7 setting rows and one row of slots (it scrolls) fill the box; without slots the settings get the room.
-#define GP_ROW_H 15
-#define GP_ROW_H_NOSLOTS 18
+// 8 setting rows and one row of slots (it scrolls) fill the box; without slots the settings get the room.
+#define GP_ROW_H 13
+#define GP_ROW_H_NOSLOTS 16
 #define GP_SLOTS_X 5   // slots in a row
 #define GP_SLOT_H 26
 
@@ -174,6 +176,9 @@ public:
 		for (int b = LIB_BORDER_NONE; b <= LIB_BORDER_PURPLE; b++)
 			border.add(libBorderName((LibBorder)b));
 		border.sel = ov.border;   // DEFAULT, NONE, SILVER, GREY, PURPLE
+		tv240.add("Off");
+		tv240.add("On");
+		tv240.sel = ov.tv240;
 	}
 
 	bool opaque() const { return false; }
@@ -193,9 +198,9 @@ public:
 			cheats = on.empty() ? "Cheats" : "Cheats (" + on + ")";
 		}
 		const int rowH = nslots ? GP_ROW_H : GP_ROW_H_NOSLOTS;
-		static const int kRows[] = { GP_CPU, GP_RENDER, GP_A3D, GP_TIMING, GP_SKIP3D, GP_HIRES, GP_BORDER };
+		static const int kRows[] = { GP_CPU, GP_RENDER, GP_A3D, GP_TIMING, GP_SKIP3D, GP_HIRES, GP_BORDER, GP_TV240 };
 		for (int i = 0; i < (int)(sizeof(kRows) / sizeof(kRows[0])); i++)
-			focus.add(g, kRows[i], GuiRect(x, y + 23 + i * rowH, w, rowH));
+			focus.add(g, kRows[i], GuiRect(x, y + 23 + i * rowH, w, rowH), !ov.tv240 || (kRows[i] != GP_HIRES && kRows[i] != GP_BORDER));
 		slots = focus.addGroup(GuiRect(x, y + 141, w, GP_SLOT_H), GP_SLOT_H);
 		for (int i = 0; i < nslots; i++)
 			focus.add(slots, GP_SLOT + slot[i], GuiRect((i % GP_SLOTS_X) * 57, (i / GP_SLOTS_X) * GP_SLOT_H, 55, GP_SLOT_H));
@@ -243,11 +248,12 @@ public:
 		guiChoiceDraw(at(GP_SKIP3D), "3D at 30 fps", skip3d, focus.isFocused(GP_SKIP3D),
 		              ov.skip3d != LIB_SKIP3D_DEFAULT, GP_LABEL_W);
 		guiChoiceDraw(at(GP_HIRES), "3D resolution", hires, focus.isFocused(GP_HIRES),
-		              ov.hires != LIB_HIRES_DEFAULT, GP_LABEL_W);
+		              ov.hires != LIB_HIRES_DEFAULT, GP_LABEL_W, !ov.tv240);
 		guiChoiceDraw(at(GP_BORDER), "Screen border", border, focus.isFocused(GP_BORDER),
-		              ov.border != LIB_BORDER_DEFAULT, GP_LABEL_W);
+		              ov.border != LIB_BORDER_DEFAULT, GP_LABEL_W, !ov.tv240);
+		guiChoiceDraw(at(GP_TV240), "240p (CRT TV)", tv240, focus.isFocused(GP_TV240), ov.tv240, GP_LABEL_W);
 
-		const GuiRect r0 = at(GP_BORDER);
+		const GuiRect r0 = at(GP_TV240);
 		guiText(GUI_FONT_BODY, r0.x, r0.y + r0.h + 1, "Load state", GUI_COL_TEXT_LIGHT);
 		if (!error.empty())
 			guiText(GUI_FONT_BODY, r0.x + r0.w, r0.y + r0.h + 1, error.c_str(), GUI_COL_ACCENT, GUI_ALIGN_RIGHT);
@@ -282,7 +288,7 @@ public:
 			focus.setFocus(GP_PLAY);
 			return true;
 		}
-		if (!isOpen() || (id != GP_CPU && id != GP_RENDER && id != GP_A3D && id != GP_TIMING && id != GP_SKIP3D && id != GP_HIRES && id != GP_BORDER))
+		if (!isOpen() || (id != GP_CPU && id != GP_RENDER && id != GP_A3D && id != GP_TIMING && id != GP_SKIP3D && id != GP_HIRES && id != GP_BORDER && id != GP_TV240))
 			return !isOpen();   // no navigation while it moves
 		change(id, dir);
 		return true;
@@ -292,7 +298,7 @@ public:
 	{
 		if (!isOpen())
 			return;
-		if (id == GP_CPU || id == GP_RENDER || id == GP_A3D || id == GP_TIMING || id == GP_SKIP3D || id == GP_HIRES || id == GP_BORDER) {
+		if (id == GP_CPU || id == GP_RENDER || id == GP_A3D || id == GP_TIMING || id == GP_SKIP3D || id == GP_HIRES || id == GP_BORDER || id == GP_TV240) {
 			change(id, guiChoiceClick(focus.screenRect(id), GP_LABEL_W));
 			return;
 		}
@@ -320,7 +326,7 @@ private:
 	int slot[NUM_SLOTS];
 	char date[NUM_SLOTS][20];
 	LibGameSettings ov;
-	GuiChoice cpu, render, a3d, timing, skip3d, hires, border;
+	GuiChoice cpu, render, a3d, timing, skip3d, hires, border, tv240;
 	std::string error, cheats;
 
 	CheatsFor cheatsFor() const
@@ -364,11 +370,26 @@ private:
 		} else if (id == GP_BORDER) {
 			border.step(dir);
 			ov.border = (LibBorder)border.sel;
+		} else if (id == GP_TV240) {
+			if (!ov.tv240) {   // on only after the question, which is asked in 240p
+				guiPush(newTv240Question(false, tvMode240, [this]() { setTv240(true); }));
+				return;
+			}
+			setTv240(false);
+			enter();
+			return;
 		} else {
 			timing.step(dir);
 			ov.timing = (LibTiming)timing.sel;
 		}
-		error = libSaveGameOverrides(*entry.game, ov) ? "" : "Could not write game.ini.";
+		save();
+	}
+
+	void save() { error = libSaveGameOverrides(*entry.game, ov) ? "" : "Could not write game.ini."; }
+	void setTv240(bool on)   // (3D resolution and border are grey with it)
+	{
+		tv240.sel = ov.tv240 = on;
+		save();
 	}
 };
 

@@ -10,6 +10,7 @@
 #include "relaxed_timing.h"
 #include "skip3d.h"
 #include "screen_border.h"
+#include "xfb.h"
 #include "gx/gx_fence.h"
 #include "gx/gx_hires.h"
 #include "gx/gx_rendermode.h"
@@ -94,13 +95,13 @@ static void report(u32 frame)
 	s_len = 0;
 	out("DiiS stopped: frame %u has taken %u s. Please keep this file.\nbuilt " __DATE__ " " __TIME__ ", code check %08x\n", (unsigned)(frame / 2), (unsigned)kSeconds, (unsigned)(u32)&hangWatchStart);
 	out("game %s %s %s\n", gameInfo.ROMserial, gameInfo.ROMname, gameInfo.isGBA ? "GBA" : "DS");
-	out("settings: jit=%d render=%d alpha3d=%d relaxed=%u skip3d=%d double3d=%d layout=%u border=%d\n",
+	out("settings: jit=%d render=%d alpha3d=%d relaxed=%u skip3d=%d double3d=%d layout=%u border=%d 240p=%d\n",
 #ifdef DIIS_JIT
 	    (int)g_jitOn,
 #else
 	    0,
 #endif
-	    (int)gxRenderMode(), (int)gxA3dMode(), (unsigned)g_rtFlags, g_skip3dMode, g_gxHiMode, (unsigned)screen_layout, (int)borderOn(gameInfo.isGBA, (int)screen_layout));
+	    (int)gxRenderMode(), (int)gxA3dMode(), (unsigned)g_rtFlags, g_skip3dMode, g_gxHiMode, (unsigned)screen_layout, (int)borderOn(gameInfo.isGBA, (int)screen_layout), (int)g_tv240);
 	out("arm9 pc=%08x lr=%08x sp=%08x cpsr=%08x halted=%d; arm7 pc=%08x lr=%08x sp=%08x cpsr=%08x halted=%d; line %u, 3D frame %u\n",
 	    (unsigned)NDS_ARM9.instruct_adr, (unsigned)NDS_ARM9.R[14], (unsigned)NDS_ARM9.R[13], (unsigned)NDS_ARM9.CPSR.val, (int)NDS_ARM9.waitIRQ,
 	    (unsigned)NDS_ARM7.instruct_adr, (unsigned)NDS_ARM7.R[14], (unsigned)NDS_ARM7.R[13], (unsigned)NDS_ARM7.CPSR.val, (int)NDS_ARM7.waitIRQ,

@@ -257,6 +257,9 @@ void guiEndFrame()
 	}
 	GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
 	if (s_ptrShow) {
+		const u8 f = g_tv240 ? GX_LINEAR : GX_NEAR;   // (240p: two of its rows on one line)
+		GX_InitTexObjFilterMode(&s_ptrTex, f, f);
+		GX_InitTexObjFilterMode(&s_ptrShadowTex, f, f);
 		const int x = s_ptrX * 640 / GUI_W, y = s_ptrY * 480 / GUI_H;
 		for (int pass = 0; pass < 2; pass++) {
 			// Shadow first, offset (+1,+2), as the in-game cursor.

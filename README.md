@@ -27,6 +27,7 @@ Most of the games tested so far reach full speed on a real Wii; very busy scenes
 - Cheat codes for DS games (Action Replay), from your own list or a flash cart database
 - Optional double 3D resolution for DS games
 - Optional screen borders: a DS or GBA around the picture, with buttons that save and load a state
+- Optional 240p output for CRT TVs, per game
 
 ## Planned Features
 - ~~Per-Game settings~~
@@ -88,6 +89,7 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
   graphics chip time, so heavy scenes, such as crowded Mario Kart DS races, run slower with it.
 - **Screen border** (Settings and per game): **No outline** by default. **Silver**, **Dark grey** and **Purple** draw a
   console around the picture, a DS for DS games and a GBA for GBA games. See [Screen borders](#screen-borders).
+- **240p (CRT TV)** (per game only): **Off** by default. See [240p for CRT TVs](#240p-for-crt-tvs).
 - **Game settings** on a game's page overrides these settings for
   just that game; "Default" follows Settings.
 
@@ -130,12 +132,24 @@ pointer, A selects, B goes back.
 - **Save state** / **Load state** - ten slots, with their dates
 - **Screen layout** - DS games; the picture behind the menu changes at once.
   Top only and Bottom only show every DS pixel as 2x2 pixels, like GBA games
-- **Settings** - DS timing, 3D at 30 fps, 3D resolution, screen border, render mode, 3D transparency, CPU,
+- **Settings** - DS timing, 3D at 30 fps, 3D resolution, screen border, 240p, render mode, 3D transparency, CPU,
   frame skip, FPS display and touch cursor. They work at once, without a restart, and are kept for this game
 - **Cheats** - DS games; see [Cheats](#cheats)
 - **Controls** - what every button does, for each controller
 - **Reset game**, **Quit to library** and **Quit DiiS** - ask first. If the game is writing its
   save, DiiS lets it finish (up to 10 seconds)
+
+### 240p for CRT TVs
+
+**240p (CRT TV)**, on a game's page or in the menu during a game, sends 240 lines instead of 480, as old consoles did: real
+scanlines, no flicker, and every line of the game is one line on the TV. Many newer TVs and HDMI adapters show nothing in 240p. So
+DiiS asks "Can you see this?" when you turn it on, and turns it off again after 10 seconds without a "Yes".
+
+- DS games have three layouts there, and D-pad Up (Wiimote: 2) goes through them: **Screen 1** (top), **Screen 2** (bottom), and both
+  next to each other, where each screen is narrower than its right shape. GBA games have one. Your normal layout is kept for when 240p is off.
+- Double 3D resolution and screen borders do nothing in 240p. Their settings are grey, and come back when it is off.
+- It is always 60 Hz, also on European Wiis. The library stays at 480 lines, so the TV blinks when a 240p game starts or ends.
+- It has not been tested on a real CRT yet. If you have one, please report what you see.
 
 ### Screen borders
 

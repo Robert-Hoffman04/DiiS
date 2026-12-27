@@ -322,11 +322,14 @@ bool libLoadGameSettings(const std::string &dir, LibGameSettings &out)
 	out.skip3d = parse_skip3d(ini.get("skip3d"));
 	out.hires = parse_hires(ini.get("res3d"));
 	out.border = parse_border(ini.get("border"));
+	out.tv240 = strcasecmp(ini.get("tv240").c_str(), "On") == 0;
+	out.layout240 = atoi(ini.get("layout240", "0").c_str());
 	out.layout = atoi(ini.get("layout", "0").c_str());
 	out.frameskip = atoi(ini.get("frameskip", "0").c_str());
 	out.fps = strcasecmp(ini.get("fps").c_str(), "Off") != 0;
 	out.cursor = strcasecmp(ini.get("cursor").c_str(), "Off") != 0;
 	if (out.layout < 0) out.layout = 0;
+	if (out.layout240 < 0) out.layout240 = 0;
 	if (out.frameskip < 0) out.frameskip = 0;
 	return true;
 }
@@ -343,7 +346,9 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 	if (s.skip3d != LIB_SKIP3D_DEFAULT) ini.set("skip3d", skip3d_key(s.skip3d));
 	if (s.hires != LIB_HIRES_DEFAULT) ini.set("res3d", hires_key(s.hires));
 	if (s.border != LIB_BORDER_DEFAULT) ini.set("border", kBorderKeys[s.border]);
+	if (s.tv240) ini.set("tv240", "On");
 	char num[16];
+	if (s.layout240) { snprintf(num, sizeof(num), "%d", s.layout240); ini.set("layout240", num); }
 	if (s.layout) { snprintf(num, sizeof(num), "%d", s.layout); ini.set("layout", num); }
 	if (s.frameskip) { snprintf(num, sizeof(num), "%d", s.frameskip); ini.set("frameskip", num); }
 	if (!s.fps) ini.set("fps", "Off");
