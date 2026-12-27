@@ -1,0 +1,10 @@
+# rom: *Spirit Tracks*.nds
+# Title, new file, name, opening.
+300-1100 every 60 tap 128 60
+1130-1500 every 60 tap 200 182
+1500-1750 every 60 tap 192 112
+2060-2200 every 60 tap 128 50
+2300-10500 every 60 tap 128 88
+10500-14800 every 60 tap 196 98
+14800-16000 poke 3 30 40 230 170 50
+end 16000

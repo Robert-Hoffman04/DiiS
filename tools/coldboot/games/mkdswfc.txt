@@ -1,0 +1,7 @@
+# rom: Mario Kart DS*.nds
+# Title, Nintendo WFC: the connection has to fail in good order (no wireless).
+300-1000 every 60 A
+330-1000 every 60 tap 126 118 10
+1100-1700 every 60 A
+2500-4000 every 90 A
+end 4500

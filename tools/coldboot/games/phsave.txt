@@ -1,0 +1,8 @@
+# rom: *Phantom Hourglass (USA) (En*.nds
+# needs SAV: a save file with one file of which nothing was played yet. Title, first file, Start, Adventure, opening (first 3D at about 920)
+300-520 every 40 tap 128 96
+600 tap 128 50
+700 tap 205 168
+800-940 every 40 tap 128 74
+1100-3500 every 90 tap 200 80
+end 3500

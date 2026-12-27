@@ -1,0 +1,11 @@
+# rom: *Phantom Hourglass (USA) (En*.nds
+# Title, new file, name, opening.
+300-1000 every 60 tap 128 96
+1100-1400 every 60 tap 128 60
+1430 tap 200 180
+1500-1800 every 60 tap 192 104
+1960-2100 every 60 tap 128 66
+2160-13500 every 60 tap 200 80
+2190-15400 every 120 tap 232 8
+15400-17000 poke 3 30 40 230 170 50
+end 17000

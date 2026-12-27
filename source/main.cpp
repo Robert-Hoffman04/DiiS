@@ -35,6 +35,7 @@
 #include "MMU.h"
 #include "NDSSystem.h"
 #include "skip3d.h"
+#include "hang_report.h"
 #include "mic.h"
 #include "cflash.h"
 #include <math.h>
@@ -113,9 +114,10 @@ struct AutoPlaylistEntry {
 	char label[160];  // optional 10th field: text shown left of the DS screens, empty = none
 	u32  sound;       // optional 11th field, a sum: 2 = record what the
 	                  // audio DMA plays (aud_rec.h, the last 20 s), 4 = at most real speed, for listening
-	int  hires;       // optional 12th field: the 3D picture at 2x (gx_hires.h): 0 (or empty) no, 1 double, 2 without the guard
+	int  hires;       // optional 12th field: the 3D picture at 2x (gx_hires.h): 0 (or empty) no, 1 double (2: the same, older lists)
 	int  layout;      // optional 13th field: SCREEN_* layout, empty = the usual one
 	int  border;      // optional 14th field: the screen border (BORDER_*, screen_border.h): 0 (or empty) none, 1 silver, 2 dark grey, 3 purple
+	char movie[128];  // optional 15th field: buttons and stylus from power-on (a DMOV file, harness_input.cpp), empty = none
 	bool skip;        // done, or crashed, in an earlier start of the same run (autoResume)
 };
 #define AUTO_MAX 64
@@ -171,6 +173,9 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	autoLayout(e.layout);
 	borderRequest(e.border);
 	gxSetOldDraws(e.gxOld);
+	char movie[136];
+	snprintf(movie, sizeof(movie), e.movie[0] ? "play %s" : "stop", e.movie);
+	harness_input_movie_cmd(movie);
 	moRequest(e.memOpt >= 0 ? (u32)e.memOpt : DIIS_MEMOPT);
 	autoMkdir("sd:/autotest");
 	autoMkdir(DIIS_AUTO_OUTDIR);
@@ -291,6 +296,8 @@ static void autoPlaylistLoad() {
 		e.layout = p12 && p12[1] ? (int)strtol(p12 + 1, 0, 0) : 0;
 		char *p13 = p12 ? strchr(p12 + 1, '|') : 0;
 		e.border = p13 ? (int)strtol(p13 + 1, 0, 0) : 0;
+		char *p14 = p13 ? strchr(p13 + 1, '|') : 0;
+		snprintf(e.movie, sizeof(e.movie), "%s", p14 ? p14 + 1 : "");
 		snprintf(e.pass, sizeof(e.pass), "%s", p8 ? p8 + 1 : "");
 		snprintf(e.label, sizeof(e.label), "%s", p9 ? p9 + 1 : "");
 		e.skip = false;
@@ -1217,6 +1224,7 @@ static void Draw(void) {
 		LWP_ThreadSignal(s_presentQueue);
 	gxTlutCheckTick();
 	gxRaceCheckTick();
+	gxStreamCheckTick();
 
 #ifdef DIIS_GXSTATS
 	{
@@ -1376,10 +1384,13 @@ static void drawPicture(bool withCursor)
 	
 	guVector axis =(guVector){0, 0, 1};
 	guMtxRotAxisDeg (m2, &axis, rotate_angle);
-	guMtxConcat(m2, m1, m);
+	// (c_: libogc's ps_guMtxConcat takes a 0.0 constant from the wrong address in a program this size (a small-data
+	// offset cut to 12 bits): from VRAM bank A here. A texel pair that reads as NaN or infinity there made
+	// the matrix's z column NaN: the quads' depth, and the cursor's position, so it vanished.)
+	c_guMtxConcat(m2, m1, m);
 
 	guMtxTransApply(m, m, 0, 0, 0);
-	guMtxConcat (GXmodelView2D, m, mv);
+	c_guMtxConcat (GXmodelView2D, m, mv);
 
 	GX_LoadPosMtxImm (mv, GX_PNMTX0);
 
@@ -1523,6 +1534,7 @@ static void drawWithBorder()
 static void *draw_thread(void*){
 	u32 lastSeq = s_presentSeq, lastRetrace = s_presentRetraces;
 	prThreadIs("present");
+	hangWatchThread("present");
 
 	while(1){
 		// Present handshake: wait until the back XFB is free (the last finished one was taken by
@@ -1648,6 +1660,15 @@ static void *draw_thread(void*){
 }
 
 void Execute() {
+#ifdef DIIS_USE_LIBRARY
+	hangWatchStart(libRoot().c_str());
+#else
+#ifdef DIIS_AUTO_PLAYLIST
+	hangWatchStart(DIIS_AUTO_OUTDIR);
+#else
+	hangWatchStart("sd:/");
+#endif
+#endif
 	if(vidthread == LWP_THREAD_NULL) {
 		if (s_presentQueue == LWP_TQUEUE_NULL)
 			LWP_InitQueue(&s_presentQueue);
@@ -2390,10 +2411,10 @@ static void harness_poll_host()
 				snprintf(_l, sizeof(_l), "skip3d %s (applies next frame)", _m);
 				harness_send(HARNESS_PKT_LOG, _l, strlen(_l));
 			} else if (!strncmp(_rx, "hires", 5)) {
-				// The 3D picture at 2x (gx_hires.h): "hires off|double|force", the next frame.
+				// The 3D picture at 2x (gx_hires.h): "hires off|double", the next frame.
 				const char *_m = _rx + 5;
 				while (*_m == ' ') _m++;
-				gxHiRequest(!strncmp(_m, "force", 5) ? HIRES_FORCE : !strncmp(_m, "double", 6) ? HIRES_AUTO : HIRES_OFF);
+				gxHiRequest(!strncmp(_m, "force", 5) || !strncmp(_m, "double", 6) ? HIRES_DOUBLE : HIRES_OFF);
 				char _l[64];
 				snprintf(_l, sizeof(_l), "hires %s", _m);
 				harness_send(HARNESS_PKT_LOG, _l, strlen(_l));
@@ -2685,9 +2706,14 @@ void DSExec(){
 	u64 _b2 = gettime();
 	bench_tick(_b1 - _b0, _b2 - _b1);
 #else
+	hangFrameBegin();   // (hang_report.h)
+#ifdef DIIS_HANG_TEST
+	if (g_hangFrame / 2 == DIIS_HANG_TEST) while (GX_GetDrawSync() != (u16)(g_gxFenceNext + 5)) ;
+#endif
 	NDS_exec<TRUE>(0);
 
 	if (!SkipFrameTracker) { PZ_SCOPE(PZ_DRAW); Draw(); } // only update when !Frame skip tracker
+	hangFrameEnd();
 #endif
 	pzFrameTick();
 #ifdef DIIS_PERFRUN
@@ -3007,7 +3033,7 @@ static void applyLaunchModes()
 	skip3dRequest(L.skip3d == LIB_SKIP3D_AUTO ? SKIP3D_AUTO : SKIP3D_OFF);
 #endif
 #ifndef DIIS_AUTO_PLAYLIST   // (the playlist's)
-	gxHiRequest(L.hires == LIB_HIRES_DOUBLE ? HIRES_AUTO : HIRES_OFF);
+	gxHiRequest(L.hires == LIB_HIRES_DOUBLE ? HIRES_DOUBLE : HIRES_OFF);
 	borderRequest(L.border - LIB_BORDER_NONE);
 #endif
 }

@@ -1,6 +1,6 @@
 /*
     harness_input.cpp - see harness_input.h. Compiles to nothing without
-    -DDIIS_HARNESS -DHARNESS_INPUT.
+    -DDIIS_HARNESS -DHARNESS_INPUT; an autotest build has the movie part.
 
     The tap-timer / edge-detection logic here is a deliberate verbatim copy of
     geckoinput.cpp's - the two feeds (network, gecko) must behave identically.
@@ -8,11 +8,14 @@
 #include "harness.h"
 #include "harness_input.h"
 
-#if defined(DIIS_HARNESS) && defined(HARNESS_INPUT)
+#ifdef HARNESS_MOVIE
 
 #include <gccore.h>
 #include <stdio.h>
 #include <string.h>
+#include "../NDSSystem.h"
+
+#if defined(DIIS_HARNESS) && defined(HARNESS_INPUT)
 
 // ---- shared core (mirrors geckoinput.cpp) ----------------------------------
 
@@ -85,10 +88,13 @@ void harness_input_update(void)
 
 unsigned harness_input_held(void) { return hi_held; }
 unsigned harness_input_down(void) { return hi_down; }
+#endif
 
 // ---- deterministic per-frame keypad record / replay -----------------------
 //
 // File: "DMOV" | u8 ver=1 | u8 rsv[3] | { u16 BE keypad } per frame.
+// ver=2 (tools/coldboot/mkmovie.py): { u16 BE keypad, u8 x, u8 y } per frame; keypad bit 15: the stylus is down at x,y.
+// Recording writes ver 1.
 // Deterministic when paired with a fixed start point (manifest autoload_slot
 // or a power-on ROM) and playback from frame 0.
 
@@ -99,6 +105,7 @@ enum { HI_MOV_OFF = 0, HI_MOV_RECORD, HI_MOV_PLAY };
 static int   hi_mov_mode = HI_MOV_OFF;
 static FILE *hi_mov_fp   = 0;
 static unsigned hi_mov_frames = 0;
+static bool  hi_mov_pen = false;   // ver 2
 
 static void hi_movie_close(void)
 {
@@ -145,6 +152,7 @@ void harness_input_movie_cmd(const char *arg)
 			hi_movie_close();
 			return;
 		}
+		hi_mov_pen = hdr[4] == 2;
 		hi_mov_mode = HI_MOV_PLAY;
 		harness_profile_log("harness: movie playing");
 	}
@@ -157,8 +165,10 @@ void harness_input_movie_tick(u16 *keypad)
 		fwrite(b, 1, 2, hi_mov_fp);
 		hi_mov_frames++;
 	} else if (hi_mov_mode == HI_MOV_PLAY) {
-		unsigned char b[2];
-		if (fread(b, 1, 2, hi_mov_fp) != 2) {
+		unsigned char b[4];
+		const size_t len = hi_mov_pen ? 4 : 2;
+		if (fread(b, 1, len, hi_mov_fp) != len) {
+			if (hi_mov_pen) NDS_releaseTouch();
 			char msg[64];
 			snprintf(msg, sizeof msg, "harness: movie replay finished (%u frames)", hi_mov_frames);
 			harness_profile_log(msg);
@@ -166,8 +176,13 @@ void harness_input_movie_tick(u16 *keypad)
 			return;
 		}
 		*keypad = (u16)((b[0] << 8) | b[1]);
+		if (hi_mov_pen) {
+			if (*keypad & 0x8000) NDS_setTouchPos(b[2], b[3]);
+			else NDS_releaseTouch();
+			*keypad &= 0x7FFF;
+		}
 		hi_mov_frames++;
 	}
 }
 
-#endif // DIIS_HARNESS && HARNESS_INPUT
+#endif // HARNESS_MOVIE

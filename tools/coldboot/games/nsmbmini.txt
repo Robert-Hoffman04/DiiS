@@ -1,0 +1,6 @@
+# rom: New Super Mario Bros*.nds
+# Title, Minigames.
+300 A
+420-720 every 60 tap 190 118
+760-6000 poke 5 20 20 236 172 30
+end 6000

@@ -31,7 +31,8 @@
     deferred.)
 
     perf_zones.h pattern: real bodies under DIIS_HARNESS && HARNESS_INPUT,
-    static-inline no-ops otherwise, so call sites carry no #ifdef.
+    static-inline no-ops otherwise, so call sites carry no #ifdef. The movie part is
+    also in an autotest build (DIIS_AUTO_PLAYLIST, the playlist's 15th field).
 */
 #ifndef HARNESS_INPUT_H
 #define HARNESS_INPUT_H
@@ -40,6 +41,10 @@
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#if (defined(DIIS_HARNESS) && defined(HARNESS_INPUT)) || defined(DIIS_AUTO_PLAYLIST)
+#define HARNESS_MOVIE
 #endif
 
 #if defined(DIIS_HARNESS) && defined(HARNESS_INPUT)
@@ -54,6 +59,17 @@ void harness_input_update(void);
 unsigned harness_input_held(void);   // level mask, last update
 unsigned harness_input_down(void);   // edge mask, last update
 
+#else
+
+static inline void harness_input_feed_bytes(const void *b, int n) { (void)b; (void)n; }
+static inline void harness_input_update(void) {}
+static inline unsigned harness_input_held(void) { return 0; }
+static inline unsigned harness_input_down(void) { return 0; }
+
+#endif
+
+#ifdef HARNESS_MOVIE
+
 // PKT_CTRL "movie ..." dispatch: "record <path>", "play <path>", "stop".
 void harness_input_movie_cmd(const char *arg);
 
@@ -62,12 +78,8 @@ void harness_input_movie_cmd(const char *arg);
 // (and stops at end-of-file).
 void harness_input_movie_tick(u16 *keypad);
 
-#else // !(DIIS_HARNESS && HARNESS_INPUT)
+#else
 
-static inline void harness_input_feed_bytes(const void *b, int n) { (void)b; (void)n; }
-static inline void harness_input_update(void) {}
-static inline unsigned harness_input_held(void) { return 0; }
-static inline unsigned harness_input_down(void) { return 0; }
 static inline void harness_input_movie_cmd(const char *a) { (void)a; }
 static inline void harness_input_movie_tick(u16 *k) { (void)k; }
 

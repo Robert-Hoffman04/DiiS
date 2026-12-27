@@ -1,0 +1,6 @@
+# rom: *Phantom Hourglass (USA) (Demo)*.nds
+300-1000 every 60 tap 128 96
+1050-1500 every 60 tap 230 10
+1500-5600 every 40 tap 210 170
+5600-9000 poke 3 30 40 230 170 50
+end 9000

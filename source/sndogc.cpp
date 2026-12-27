@@ -26,6 +26,7 @@
 #include "sndogc.h"
 #include "lwp_entry.h"
 #include "perf_run.h"
+#include "hang_report.h"
 #include "aud_rec.h"
 #include "relaxed_timing.h"
 
@@ -64,6 +65,7 @@ static void blockStarted()
 static void *audioThread(void *)
 {
 	prThreadIs("audio");
+	hangWatchThread("audio");
 	for (;;)
 	{
 		LWP_SemWait(s_sem);

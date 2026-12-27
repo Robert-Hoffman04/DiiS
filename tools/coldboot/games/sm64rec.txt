@@ -1,0 +1,7 @@
+# rom: Super Mario 64 DS*.nds
+# Title, REC ROOM: the minigames.
+300 tap 128 120
+900-1100 every 60 tap 226 185
+1150-1500 every 50 tap 83 55
+1560-6000 poke 5 60 20 236 140 30
+end 6000

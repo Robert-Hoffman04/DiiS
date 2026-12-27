@@ -1,0 +1,14 @@
+# rom: hg.nds
+# As hg.txt up to the first room, then the menu: bag, trainer card, save, options.
+300-900 every 60 A
+930-1100 every 30 tap 134 152
+1100-5900 every 30 A
+6000 LT 50
+6070 U 30
+6120 LT 70
+6300-8850 every 20 A
+8900 X
+8950-14000 poke 5 10 10 246 182 45
+9000-14000 every 400 B 6
+9200-14000 every 300 X 6
+end 14000

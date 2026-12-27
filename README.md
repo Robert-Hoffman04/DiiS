@@ -81,7 +81,7 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
   picture of DS games with up to twice the pixels in each direction. It needs the GxFast render
   mode and a screen layout with an enlarged screen (Top only, Bottom only, Stacked big, Side big,
   Top full, Bottom full); in the others nothing changes. 2D graphics stay as they are. It costs
-  graphics chip time, so heavy scenes may go back to normal for a while or run slower.
+  graphics chip time, so heavy scenes, such as crowded Mario Kart DS races, run slower with it.
 - **Screen border** (Settings and per game): **No outline** by default. **Silver**, **Dark grey** and **Purple** draw a
   console around the picture, a DS for DS games and a GBA for GBA games. See [Screen borders](#screen-borders).
 - **Game settings** on a game's page overrides these settings for

@@ -1,0 +1,9 @@
+# rom: Mario Kart DS*.nds
+# Title, single player, versus with the default settings, race with random steering.
+300-1500 every 60 A
+1530-2300 every 45 ST
+1552-2300 every 45 A
+2350-9500 every 9999 A 7150
+2400-4150 play 3 RT,LT,R,RT+R,LT+R,L 45
+4150-9500 play 3 LT,LT,LT,LT+R,RT,L 40
+end 9500

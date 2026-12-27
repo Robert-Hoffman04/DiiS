@@ -1,0 +1,12 @@
+# rom: hg.nds
+300-900 every 60 A
+930-1100 every 30 tap 134 152
+1100-5900 every 30 A
+6000 LT 50
+6070 U 30
+6120 LT 70
+
+6300-8850 every 20 A
+8900 D 160
+9070-14000 play 9 RT,LT,U,D,A,LT,LT,B 5
+end 14000

@@ -6151,8 +6151,6 @@ static bool gxDsA3dOverlaySafe(int bandCount)
 // that captures the screen, as the DS's memory takes 256x192 pixels, and until k3dHoldAge frames later (a game with 3D on
 // both screens captures every other frame); and for one split between the two screens (it is read back).
 static bool s_hiShown;         // the last composited frame was a 2x one
-static bool s_hiLate;          // the last 3D picture was still being drawn when this frame's compositor started
-static bool s_hiEarlyDrawn;    // gxDsEngineA3dEarlyTex drew the newest 3D picture (and asked the guard)
 static void gxDsAPickScale()
 {
 	s_hx = s_hy = 1;
@@ -6161,11 +6159,6 @@ static void gxDsAPickScale()
 	const GxHiScale h = gxHiWant(GXDS_SCREEN.offset ? 1 : 0);
 	s_hx = h.x; s_hy = h.y;
 #endif
-}
-// The compositor draws a new 3D picture itself: tell the guard (gxHiPicture).
-static void gxDsAHiPicture()
-{
-	if (s_hx * s_hy > 1 && !s_hiEarlyDrawn) gxHiPicture(s_hiLate);
 }
 
 // the geometry pass drawn at the 3D layer's real priority.
@@ -6424,7 +6417,6 @@ static void gxDsA3dRenderGeomTex()
 		return;
 	}
 #endif
-	gxDsAHiPicture();
 	if (rgba6) GX_SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
 	gxDsBViewport();
 	gxDsBScissor(0, 0, kDsBScreenW, kDsBScreenH);
@@ -6940,13 +6932,10 @@ void gxDsEngineA3dEarlyTex()
 {
 #if !defined(GXDS_FORCE_CPU) && !defined(DSA_GXTEX_DIRECTCOPY) && !defined(DSA_GXGEOM_A3DDIAG) && !defined(DSA_EARLYTEX_OFF)
 	s_3dEarly.valid = false;
-	s_hiEarlyDrawn = false;
 	if (!s_3dEarlyWant || !s_initDone || !gxRenderModeIsFast() || s_inVidLock || vidmutex == LWP_MUTEX_NULL) return;
 	if (!s_3d.valid || !s_3dGx.texData || !s_3dScratch) return;
 	if (!gxDs3dGeomFrameSupported() || gxDs3dGeomFrameNeedsAlpha()) return;   // the compositor's gate (pzGate)
-	const bool late = !gxFenceReached(g_gxFence3d);
 	gxDsAPickScale();
-	if (s_hx * s_hy > 1) { gxHiPicture(late); s_hiEarlyDrawn = true; }
 	const u32 cb = (u32)k3dW * k3dH * sizeof(u16) * s_hx * s_hy;
 	if (s_3dGxDirect) {
 		if (!gxDsA3dInitGeomTexBuf(s_3dGxBack)) { s_3dEarlyWant = false; return; }
@@ -7095,7 +7084,6 @@ bool gxDsEngineA3dReadback(bool *lazy)
 		~ScaleBack() { s_hx = x; s_hy = y; }
 	} scaleBack;
 	if (!hiOk) s_hx = s_hy = 1;
-	if (hiOk) gxDsAHiPicture();
 	gxFenceWait(s_fenceTok);   // Task gpu-overlap: the pass below may re-record s_dl, which the GPU may still read
 	gxDsA3dWaitPass();
 	const bool feed = s_3dFeed && gxDsA3dFeedBegin();   // after the wait: s_3d's texels are rewritten below
@@ -7477,7 +7465,6 @@ static bool gxDsBRenderFrameImpl()
 	gxHiFrame(s_hiShown);
 	s_hiShown = false;
 	s_hx = s_hy = 1;
-	s_hiLate = g_gxHiMode && !gxFenceReached(g_gxFence3d);
 #endif
 	// Task gpu-overlap: last frame's draws of this engine may still be reading the textures the
 	// bakes below rewrite: each of those waits first (gxDsBWaitLast, gxDsA3dWaitPass). Waiting here
@@ -7750,7 +7737,7 @@ static bool gxDsBRenderFrameImpl()
 		gxDsAPickScale();
 		if (s_hx * s_hy > 1 && !gxDsAHiBufs()) s_hx = s_hy = 1;
 	}
-	// An alpha frame's textures were made with the scan, maybe at another scale (setting, layout, guard): again.
+	// An alpha frame's textures were made with the scan, maybe at another scale (setting, layout): again.
 	if (any3dBand && s_3dScanValid && !s_3dClearOnly && (s_3dAskX != s_hx || s_3dAskY != s_hy) &&
 	    gxRenderModeIsFast() && gxA3dMode() == A3dMode::Gpu && gxDs3dGeomFrameNeedsAlpha() && gfx3d_renderDeferred())
 		s_3dScanValid = false;
@@ -7990,7 +7977,6 @@ static bool gxDsBRenderFrameImpl()
 	if (geomOverlay) {
 		gxDs3dSetPassRgba6(false);   // the bands' EFB format
 		gxDs3dSetScale(s_hx, s_hy);
-		if (u32 gen; !gxDs3dFastReplayGen(&gen)) gxDsAHiPicture();
 		gxDsA3dGeomDraw();
 #if defined(DSA_GXGEOM_A3DDIAG) && !defined(DSA_GXTEX_DIRECTCOPY)
 		harness_profile_emitf("a3ddiag seq=%u ovl", (unsigned)g_gfx3dRenderSeq);

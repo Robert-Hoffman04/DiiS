@@ -38,7 +38,7 @@ enum LibAlpha3d { LIB_A3D_DEFAULT, LIB_A3D_GPU, LIB_A3D_CPU };
 enum LibTiming { LIB_TIMING_DEFAULT, LIB_TIMING_EXACT, LIB_TIMING_RELAXED };
 // "3D at 30 fps when slow" (skip3d.h): AUTO = SKIP3D_AUTO.
 enum LibSkip3d { LIB_SKIP3D_DEFAULT, LIB_SKIP3D_OFF, LIB_SKIP3D_AUTO };
-// "3D resolution" (gx/gx_hires.h): DOUBLE = HIRES_AUTO.
+// "3D resolution" (gx/gx_hires.h): DOUBLE = HIRES_DOUBLE.
 enum LibHires { LIB_HIRES_DEFAULT, LIB_HIRES_NORMAL, LIB_HIRES_DOUBLE };
 // "Screen border" (screen_border.h): BORDER_* + 1.
 enum LibBorder { LIB_BORDER_DEFAULT, LIB_BORDER_NONE, LIB_BORDER_SILVER, LIB_BORDER_GREY, LIB_BORDER_PURPLE };

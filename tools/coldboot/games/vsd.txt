@@ -1,0 +1,4 @@
+# rom: volumetric_shadow_demo.nds
+100-4000 play 4 U,D,LT,RT,A,B,X,Y,SEL+A,SEL+B,SEL+X,SEL+Y,R+U,L+D,R+LT,L+RT 10
+200-4000 every 200 drag 60 60 200 140 60
+end 4000

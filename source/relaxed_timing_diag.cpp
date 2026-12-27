@@ -19,6 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <malloc.h>
+#include <gccore.h>
 #include "armcpu.h"
 #include "FIFO.h"
 #include "gfx3d.h"
@@ -299,6 +301,7 @@ void rtdFrame()
 	    (u32)NDS_ARM9.instruct_adr, (u32)NDS_ARM7.instruct_adr, (int)NDS_ARM9.waitIRQ, (int)NDS_ARM7.waitIRQ, (int)nds.sleeping, (u32)nds.VCount, s_lostText);
 	s_loops = s_loopResched = s_disp9 = s_disp9Full = s_gxRuns = 0; s_cyc9 = 0;
 	out("A %u calls=%u want=%u short=%u\n", s_frame, s_audCalls, s_audWant, s_audShort);
+	{ const struct mallinfo mi = mallinfo(); out("M %u mem1=%u mem2=%u used=%u free=%u\n", s_frame, (u32)SYS_GetArena1Size(), (u32)SYS_GetArena2Size(), (u32)mi.uordblks, (u32)mi.fordblks); }
 	out("X %u push=%u exec=%u seg=%u ipc97=%u/%u ipc79=%u/%u clr=%u/%u entries=%u/%u withdrawn=%u/%u\n", s_frame, s_pushN, s_execN, s_seg,
 	    s_ipcPN[0], s_ipcRN[0], s_ipcPN[1], s_ipcRN[1], s_ipcClr[0], s_ipcClr[1], s_entries[0], s_entries[1], s_withdrawn[0], s_withdrawn[1]);
 	out("Y %u gxirq raised=%u skipped=%u statwrite=%u busy test=%u stack=%u\n", s_frame, s_gxIrq[0], s_gxIrq[1], s_gxIrq[2], s_gxBusy[0], s_gxBusy[1]);

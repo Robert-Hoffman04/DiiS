@@ -1,0 +1,12 @@
+# rom: LEGO Indiana Jones*.nds
+# New game, college, through door 1 (Raiders) and its door 1, story mode, film (Start skips it), first level.
+300-1150 every 60 A
+1160 U 145
+1320 LT+U 14
+1335 U 60
+1400 RT+U 20
+1420-2600 play 2 U,LT+U,RT+U,A,A 5
+2650-4000 every 120 ST
+2700-4000 every 50 A
+4000-10000 play 2 RT,RT,RT+U,RT+D,U,LT,D,B,Y,A,RT+B,Y,X 5
+end 10000

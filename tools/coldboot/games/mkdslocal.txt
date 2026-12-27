@@ -1,0 +1,9 @@
+# rom: Mario Kart DS*.nds
+# Title, multiplayer: looks for other consoles, then opens a group nobody joins (no wireless).
+300-1000 every 60 A
+330-1000 every 60 tap 126 70 10
+2000-2200 every 60 tap 128 158
+2400-2500 every 60 tap 128 40
+3200-3900 every 90 B
+4000-4900 every 90 A
+end 5000

@@ -18,6 +18,7 @@
 #include "../types.h"
 #include <gccore.h>
 #include "gx_race_check.h"   // -DGX_RACE_CHECK (no-op otherwise)
+#include "gx_stream_check.h" // -DGX_STREAM_CHECK (no-op otherwise)
 #include "../perf_run.h"      // -DDIIS_PERFRUN: GPU batch log (no-op otherwise)
 
 extern u16 g_gxFenceNext;      // next token to issue (0: not initialised yet)
@@ -39,6 +40,7 @@ static inline u16 gxFenceIssue()
 	if (!g_gxFenceNext) g_gxFenceNext = 1;
 	GX_SetDrawSync(t);
 	GX_Flush();
+	gxStreamCheckFence();
 	gxRaceCheckFence(t);
 #ifdef DIIS_PERFRUN
 	if (__builtin_expect(g_prGpuOn, 0)) prGpuBatchEnd(t);
@@ -51,7 +53,14 @@ static inline u16 gxFenceIssue()
 
 static inline bool gxFenceReached(u16 t)
 {
-	return t == 0 || (s16)(u16)(GX_GetDrawSync() - t) >= 0;
+	if (t == 0) return true;
+	// Tokens still on their way against how old t is, both counted back from the last one issued. (Comparing t with the
+	// register alone called every token 32768 to 65535 behind it pending: something last used 3 minutes ago, at three
+	// fences a frame, was waited for without end.) The register is read first: a token issued in between only makes
+	// it look later.
+	const u16 at = GX_GetDrawSync();
+	const u16 last = (u16)(*(volatile u16 *)&g_gxFenceNext - 1);
+	return (u16)(last - t) >= (u16)(last - at);
 }
 
 // Spins (PE register poll) until t is reached; time spent is zone `gxfence`.

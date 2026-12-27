@@ -90,6 +90,7 @@ enum {
 	kGxOldShadowIds = 512,  // the shadows' opaque-ID texture always from a replay of the opaque polygons (gxDs3dShadowPlan)
 	kGxOldSwap = 1024,      // a screen swap inside the visible frame falls back to the CPU (gxDsBScanlineOutOfScope)
 	kGxOldMosaic = 2048,    // a frame with a mosaicked BG falls back to the CPU (gxDsBMosaicOnGx)
+	kGxOldPosOnly = 4096,   // untextured lane runs of the tag passes as positions alone (gxDs3dLaneDraw): MAY HANG A REAL WII
 };
 u32 gxOldDraws();
 void gxSetOldDraws(u32 mask);

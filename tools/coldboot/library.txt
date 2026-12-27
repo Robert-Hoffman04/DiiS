@@ -1,0 +1,71 @@
+w 9
+s 01_library
+# Mario Kart DS: the first game of the list; its page, Play
+t A
+w 1
+s 02_page
+t A
+w 6
+rep 25 0.8 A
+s 03_mkds_menu
+rep 10 0.6 START
+rep 14 0.6 A
+s 04_mkds
+p A
+w 8
+s 05_mkds_race
+stick 0.9 0.5
+w 5
+stick 0.1 0.5
+w 5
+stick 0.5 0.5
+w 25
+s 06_mkds_race
+r A
+# menu, Quit to library ("Load state" is grey without one, the focus skips it)
+c Z START
+w 1
+s 07_menu
+rep 7 0.1 D_DOWN
+t A
+w 0.6
+t D_LEFT
+w 0.3
+s 08_leave
+t A
+w 6
+s 09_library
+# New Super Mario Bros.: the second
+t D_RIGHT
+t A
+w 1
+s 10_page
+t A
+w 6
+rep 40 0.8 A
+s 11_nsmb_map
+stick 0.9 0.5
+w 0.4
+stick 0.5 0.5
+w 1
+rep 4 0.8 A
+w 4
+stick 0.9 0.5
+p Y
+rep 25 0.7 A
+s 12_nsmb
+w 10
+r Y
+stick 0.5 0.5
+s 13_nsmb
+# menu, Quit DiiS
+c Z START
+w 1
+rep 8 0.1 D_DOWN
+t A
+w 0.6
+t D_LEFT
+w 0.3
+s 14_quit
+t A
+exit 30

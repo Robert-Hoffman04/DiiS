@@ -1,0 +1,7 @@
+# rom: Super Mario 64 DS*.nds
+# Title, ADVENTURE, new file, letter, castle grounds.
+300 tap 128 120
+900-1300 every 60 tap 128 185
+1300-7700 every 60 tap 126 90
+7700-10000 play 11 U+Y,U+Y,LT+U+Y,RT+U+Y,U+Y+B,LT+Y,RT+Y,A,D,B 5
+end 10000

@@ -1,0 +1,7 @@
+# rom: New Super Mario Bros*.nds
+# New file, intro, world map, level 1-1.
+300-2700 every 60 A
+2750-3200 every 100 RT 10
+2800-3200 every 100 A
+3300-9000 play 5 RT+Y,RT+Y+A,RT+Y,RT+Y+A,RT+A,LT+Y+A,D 5
+end 9000

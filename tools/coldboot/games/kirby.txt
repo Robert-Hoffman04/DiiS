@@ -1,0 +1,6 @@
+# rom: Kirby*.nds
+# Title, one course, rainbow lines and touches.
+300-1000 every 60 tap 60 110
+1050-2400 every 60 tap 45 100
+2400-9000 poke 7 40 40 250 170 30
+end 9000
