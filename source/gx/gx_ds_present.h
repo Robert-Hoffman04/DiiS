@@ -62,12 +62,20 @@ extern bool g_gxDsPresentHold;
 extern bool g_gxDsPresentHoldWrong;
 #endif
 
+// The DS screens a frame is drawn for, bit 0 top, 1 bottom: main.cpp gives those the layout shows before each frame.
+// In GxFast an engine leaves out its picture on any other one unless a capture needs it (gxDsHides), and the 3D pass waits
+// until something asks for it (gfx3d_VBlankEndSignal). g_gxDsHas: the screens the last drawn frame was drawn for;
+// the other one's picture is old and must not be shown (main.cpp layoutReady).
+// gxOldDraws() & kGxOldHidden: always both.
+extern u8 g_gxDsNeed, g_gxDsHas;
+void gxDsPresentNeed(u8 slots);
+
 // Engine side: record `buf` (256 sx x 192 sy tiled RGB5A3, all texels opaque) as slot's content. A reader of
 // GPU_screen gets every other texel of a 2x one.
 // fence (gx_fence.h): the token issued after that copy; readers wait for it.
 void gxDsPresentSet(int slot, const void *buf, u16 fence, int sx = 1, int sy = 1);
 // Engine side, before its GX_CopyTex overwrites `buf`: resolve any slot still pointing at it,
-// except keepSlot, which the caller rewrites whole right after (dropped unconverted; lazyfix).
+// except keepSlot, which the caller rewrites whole right after (dropped unconverted; lazyfix), and one not needed.
 // Called before EVERY copy into an engine's present buffer (also sets g_gxDsPresentHold).
 void gxDsPresentReleaseBuffer(const void *buf, int keepSlot);
 

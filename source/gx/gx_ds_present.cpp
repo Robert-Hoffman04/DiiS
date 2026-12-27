@@ -6,6 +6,8 @@
 #include "../perf_zones.h"   // Task pzones: mbright / readback zones (no-op otherwise)
 #include "gx_fence.h"
 #include "gx_tlut.h"
+#include "gx_rendermode.h"
+#include "../NDSSystem.h"   // gameInfo
 #include <ogc/lwp.h>
 #include <ogc/machine/processor.h>   // _CPU_ISR_Disable/Restore
 
@@ -14,6 +16,7 @@ u8 g_gxDsPresentSx[2] = { 1, 1 }, g_gxDsPresentSy[2] = { 1, 1 };
 static u16 s_presentFence[2];   // Task gpu-overlap: the copy that fills each pending slot's buffer
 const void *g_gxDsPresentBound[2] = { NULL, NULL };   // Task ph-swapflicker (header)
 bool g_gxDsPresentHold = false;
+u8 g_gxDsNeed = 3, g_gxDsHas = 3;
 #ifdef DSP_SWAPLOG
 bool g_gxDsPresentHoldWrong = false;
 #endif
@@ -102,6 +105,12 @@ void gxFenceWaitSleep(u16 t)
 
 static const int kW = 256, kH = 192;
 
+void gxDsPresentNeed(u8 slots)
+{
+	if (gameInfo.isGBA) g_gxDsHas = 3;
+	g_gxDsNeed = gameInfo.isGBA || !gxRenderModeIsFast() || (gxOldDraws() & kGxOldHidden) ? 3 : slots;
+}
+
 void gxDsPresentSet(int slot, const void *buf, u16 fence, int sx, int sy)
 {
 	g_gxDsPresentSx[slot] = (u8)sx; g_gxDsPresentSy[slot] = (u8)sy;
@@ -122,7 +131,7 @@ void gxDsPresentReleaseBuffer(const void *buf, int keepSlot)
 #endif
 		}
 		if (g_gxDsPresentPending[s] == buf) {
-			if (s == keepSlot) g_gxDsPresentPending[s] = NULL;
+			if (s == keepSlot || !((g_gxDsNeed >> s) & 1)) g_gxDsPresentPending[s] = NULL;
 			else gxDsPresentResolveSlotImpl(s);
 		}
 	}
@@ -132,6 +141,7 @@ void gxDsPresentDropAll()
 {
 	g_gxDsPresentPending[0] = g_gxDsPresentPending[1] = NULL;
 	g_gbaScreenPending = false;
+	g_gxDsHas = 3;
 }
 
 // Task mbright: MASTER_BRIGHT on the GPU, exact.

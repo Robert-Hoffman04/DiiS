@@ -42,6 +42,7 @@ void gxDsEngineAInvalidateAll();
 // the 3D layer is where it was. gxDsEngineARenderFrame() checks the same again on the finished
 // frame, and releases the held 3D frame (gfx3d_skipRelease) if something changed.
 bool gxDsEngineA3dHoldOk();
+bool gxDsEngineA3dHidden();   // the 3D is on the screen the layout does not show, and no capture is armed
 extern u32 g_gxDsCapAge;   // Engine A frames since DISPCAPCNT last armed a capture
 
 #endif // GX_DS_ENGINEA_RENDER_H

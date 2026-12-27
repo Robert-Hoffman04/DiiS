@@ -1915,6 +1915,30 @@ static void gxDsLzRenderLine(int l)
 	GXDS_SCREEN.offset = off;
 }
 
+// The layout does not show one of the screens (gx_ds_present.h g_gxDsNeed): may this engine's picture there be left out now?
+// Not Engine A's while a capture is armed (it reads the lines or the 3D) or in display mode 3 (its lines empty the FIFO).
+static bool gxDsHides()
+{
+#ifdef DSB_ABCMP
+	return false;
+#endif
+	if (g_gxDsNeed == 3 || !gxRenderModeIsFast() || !gxDsLzAllowed()) return false;
+#if GXDS_CORE == 0
+	const GPU *gpu = GXDS_SCREEN.gpu;
+	if (gpu->dispCapCnt.enabled || (gpu->dispCapCnt.val & 0x80000000u) || gpu->dispMode == 3) return false;
+#endif
+	return true;
+}
+// Lines [l0, l1) all lie on the screen not shown, and may be left out. A mosaic line stays: the lines below it repeat its pixels.
+static bool gxDsHiddenLines(int l0, int l1)
+{
+	if (g_gxDsNeed == 3) return false;
+	for (int l = l0; l < l1; ++l)
+		if ((g_gxDsNeed >> (s_lineBot[l] ? 1 : 0)) & 1) return false;
+	return gxDsHides();
+}
+
+static void gxDsLzDiscard();
 static void gxDsLzFlush(int why)
 {
 	if (s_lzFlushing)
@@ -1931,6 +1955,16 @@ static void gxDsLzFlush(int why)
 	if (why == 1 && !s_lzFullPend)
 		return;
 	s_lzFlushing = true;
+	if (gxDsHiddenLines(s_lzRendered, s_lzSeen) && !s_frameMosaicBg) {   // nobody sees them: only what they leave behind
+		gxDsLzDiscard();
+		s_lzRendered = s_lzSeen;
+		s_lzSegN = 0; s_lzEntN = 0;
+		s_lzSegReloadPend = 0; s_lzAffReloadHook = 0;
+		s_lzFullPend = s_lzSkipPend = s_lzLastSkip = false;
+		g_gxDsLazyPend &= ~(1u << GXDS_CORE);
+		s_lzFlushing = false;
+		return;
+	}
 	if (sw) gxDsLzSnapSwap(sw);
 	int ek = s_lzOamEvN ? gxDsLzOamRewind(s_lzRendered) : 0;   // task midframewrite-oam
 	{
@@ -2275,6 +2309,13 @@ bool GXDS_API(Scanline)(int line)
 	++s_lzStEagerLines;
 #endif
 	s_lzRendered = s_lzSeen = line + 1;   // the caller renders `line` right after this returns
+	if (s_frameSawLine0 && gxDsHiddenLines(line, line + 1) && !s_frameMosaicBg) {
+		const GPU *gpu = GXDS_SCREEN.gpu;
+		const bool sat = gpu->MasterBrightFactor >= 16 && (gpu->MasterBrightMode == 1 || gpu->MasterBrightMode == 2) &&
+		                 !(GXDS_CORE == 0 && (line == 0 || line == 191));
+		GPU_DiscardDeferredLines(&GXDS_SCREEN, line, line, !sat);
+		return true;
+	}
 #else
 	(void)line;
 #endif
@@ -7503,10 +7544,10 @@ bool gxDsEngineA3dHoldOk()
 }
 #endif
 
-static bool gxDsBRenderFrameImpl()
-{
 #if GXDS_CORE == 0
-	const auto shown = s_3dShown;
+// What every Engine A frame counts, drawn or not.
+static void gxDsAFrameAges()
+{
 	s_3dShown.valid = false;   // set again by a frame that gets to the end
 	static u8 s_lastSlot;
 	const u8 curSlot = GXDS_SCREEN.offset ? 1 : 0;
@@ -7517,6 +7558,41 @@ static bool gxDsBRenderFrameImpl()
 	gxHiFrame(s_hiShown);
 	s_hiShown = false;
 	s_hx = s_hy = 1;
+}
+
+// At VBlank end: the 3D of the coming frame is for nobody as things stand (gfx3d_VBlankEndSignal).
+bool gxDsEngineA3dHidden()
+{
+	return !((g_gxDsNeed >> (GXDS_SCREEN.offset ? 1 : 0)) & 1) && gxDsHides();
+}
+#endif
+
+// A frame that lay on the screen not shown from its first line to its last: nothing is baked or drawn. The traces of what was
+// written stay for the next drawn frame, as after a bail.
+static bool gxDsHiddenFrame()
+{
+	if (!s_frameSawLine0 || !gxDsHiddenLines(0, kDsBScreenH)) return false;
+#if GXDS_CORE == 0
+	gxDsAFrameAges();
+	if (!s_frameOutOfScope && !s_frameDispOff && !s_lzDataHit) {   // (the frames whose bands are looked at)
+		bool any3d = false;
+		const int n = GXDS_PLAN.bands.boundaryCount();
+		for (int b = 0; b <= n && b < GX_DSB_MAX_BAND_REGS; ++b) any3d |= GXDS_REGS[b].bg3d && (GXDS_REGS[b].bgEnable & 1);
+		if (!any3d) s_3dGapAge = 0; else if (s_3dGapAge < 255) ++s_3dGapAge;
+	}
+#endif
+	g_gxDsPresentPending[GXDS_SCREEN.offset ? 1 : 0] = NULL;
+	GXDS_PLAN.bands.beginFrame();
+	s_frameSawLine0 = false;
+	s_frameOutOfScope = true;
+	return true;
+}
+
+static bool gxDsBRenderFrameImpl()
+{
+#if GXDS_CORE == 0
+	const auto shown = s_3dShown;
+	gxDsAFrameAges();
 #endif
 	// Task gpu-overlap: last frame's draws of this engine may still be reading the textures the
 	// bakes below rewrite: each of those waits first (gxDsBWaitLast, gxDsA3dWaitPass). Waiting here
@@ -7752,6 +7828,7 @@ static bool gxDsBRenderFrameImpl()
 #else
 	const u32 seqReused = g_gfx3dRenderSeq;
 #endif
+	if (any3dBand) gfx3d_drawHidden();
 	if (any3dBand && gfx3d_skipHeld() &&
 	    (capArmed || !gxRenderModeIsFast() || !shown.valid || shown.seq != seqReused || shown.sig != sig3d ||
 	     shown.slot != (GXDS_SCREEN.offset ? 1 : 0))) {
@@ -8628,6 +8705,11 @@ bool GXDS_API(RenderFrame)()
 	// forced-lazy replay build (see DSLZ_FORCE_LAZY) validates the deferral itself.
 	gxDsLzFlush(2);
 #endif
+	if (gxDsHiddenFrame()) {
+		gxDsLzDiscard();
+		gxDsLzReset();
+		return true;
+	}
 	gxDsLzOamPick();
 	const bool handled = gxDsBRenderFrameImpl();
 	gxDsLzOamUnpick();

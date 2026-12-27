@@ -94,6 +94,7 @@ enum {
 	kGxOldShadowEach = 8192, // every shadow group counted by itself, in one rectangle around all of them (gxDs3dShadowRects)
 	kGxOldLateZ = 16384,    // the depth test after texturing in the whole 3D pass (gxDs3dZLoc)
 	kGxOldFogRedraw = 32768, // the fog mask always from a pass of its own (gxDs3dIdCodes)
+	kGxOldHidden = 65536,   // the DS screen the layout does not show is drawn all the same (gxDsPresentNeed)
 };
 u32 gxOldDraws();
 void gxSetOldDraws(u32 mask);

@@ -3824,6 +3824,7 @@ static bool s_skPrevOk;       // s_skPrev is the list the last flush replaced, i
 static bool s_skHold;         // a list is held
 static bool s_skTried, s_skOk;   // the third list: asked for / there (skipListsAlloc)
 static u32 s_skTick, s_skShownTick;   // VBlank ends seen; the one that published the shown list
+static bool s_hidden;         // the shown list is not prepared yet: its screen is not shown (gfx3d_VBlankEndSignal; its registers in s_skLatch)
 static int s_skBackoff;       // VBlank ends before holding is tried again
 static struct SkipLatch { u32 clearColor, clearDepth, fogColor, fogOffset; u16 toon[32]; u16 clrImageOfs; u8 alphaTestRef; u8 fogTable[32]; } s_skLatch;
 #ifdef DIIS_SKIP3D_STATS
@@ -3834,7 +3835,7 @@ static SkipLatch s_skLatchShown;   // the shown list's (g_skip3dRedraw)
 // loaded state's empty list can match all three when it is the one shown before (a list of only lane
 // runs stores no polygon): the old 3D was drawn once more, over the loaded frame. A new seq ends that.
 static void skipReset(){
-	s_skPrevOk = s_skHold = false;
+	s_skPrevOk = s_skHold = s_hidden = false;
 	s_listKeep = -1;
 	++g_gfx3dRenderSeq;
 }
@@ -3914,7 +3915,9 @@ void gfx3d_releaseGame(){
 
 // Start of a flush: a list still held is dropped (and the new one will be drawn), else the shown one is saved.
 static void skipFlush(){
-	const bool dropped = s_skHold;
+	if (s_hidden && !s_flushFromVBlank) gfx3d_drawHidden();   // (its picture stays: gfx3d_resolveDeferredRender)
+	const bool dropped = s_skHold || s_hidden;
+	s_hidden = false;
 	s_skHold = false;
 	s_skPrevOk = false;
 	s_listKeep = -1;
@@ -4195,6 +4198,7 @@ static void skipHold(){
 // Draws a held list after all, with the register values of its VBlank end, which the early texture
 // pass (gxDsEngineA3dEarlyTex) records from too.
 void gfx3d_skipRelease(int why){
+	gfx3d_drawHidden();
 	if (!s_skHold) return;
 	s_skHold = false;
 	if (why != SKIP3D_R_NOSWAP || g_skip3dMode == SKIP3D_AUTO) s_skBackoff = 8;   // (forced: a 30 Hz game releases every one)
@@ -4205,16 +4209,34 @@ void gfx3d_skipRelease(int why){
 	skipLatchSwap();
 }
 
+// Prepares a list whose screen was not shown at VBlank end, now that something reads the 3D (the callers of
+// gfx3d_skipRelease, and Engine A's compositor): the same as if it had been done then.
+void gfx3d_drawHidden(){
+	if (!s_hidden) return;
+	s_hidden = false;
+	skipLatchSwap();
+	gfx3d_renderFlushed();
+	skipLatchSwap();
+}
+
 void gfx3d_VBlankEndSignal(bool skipFrame){
 	++s_skTick;
 	if (s_skBackoff > 0) --s_skBackoff;
 	if (!drawPending) {
+		if (s_hidden && gxDsEngineA3dHidden()) return;
 		gfx3d_skipRelease(SKIP3D_R_NOSWAP);   // the held frame is still the newest one: its turn now
 		return;
 	}
 	if(skipFrame) return;
 
 	drawPending = FALSE;
+	if (gxDsEngineA3dHidden()) {
+		s_skPrevOk = false;
+		s_rasterDeferred = false;   // (of the list before)
+		skipLatchSave(s_skLatch);
+		s_hidden = true;
+		return;
+	}
 	if (s_skPrevOk) {
 		s_skPrevOk = false;
 		if (!s_skBackoff && gxDsEngineA3dHoldOk()) { skipHold(); return; }

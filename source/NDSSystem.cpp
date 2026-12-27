@@ -1714,6 +1714,7 @@ static void execHardware_hblank()
 			if (nds.VCount == 191) {
 				{ PZ_SUB_SCOPE(PZ_2DA_GX); gxDsEngineARenderFrame(); }
 				{ PZ_SUB_SCOPE(PZ_2DB_GX); gxDsEngineBRenderFrame(); }
+				if (!skip2d) g_gxDsHas = g_gxDsNeed;
 #ifdef DSHEAP_STATS
 				{ static u32 s_heapFrame; if ((++s_heapFrame % 60) == 0) dsHeapStats("frame"); }
 #endif

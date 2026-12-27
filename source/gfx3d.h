@@ -518,6 +518,7 @@ void gfx3d_VBlankEndSignal(bool skipFrame);
 // all (why: SKIP3D_R_*; no-op without one). Whatever needs the newest 3D output calls this first.
 bool gfx3d_skipHeld();
 void gfx3d_skipRelease(int why);
+void gfx3d_drawHidden();
 // The software raster of a frame the GX geometry pass can draw is deferred (see
 // gfx3d_VBlankEndSignal). Anything reading gfx3d_convertedScreen directly calls
 // gfx3d_ensureRendered() first; gfx3d_GetLineData*() already do.

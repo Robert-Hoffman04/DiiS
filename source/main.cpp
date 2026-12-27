@@ -549,6 +549,7 @@ void ShowFPS();
 void DSExec();
 static void gameMenu(GamePadKind pad, const char *note, GameMenuPage page = GM_PAGE_MENU) __attribute__((cold, noinline));
 static inline void gameActionTick();
+static inline bool gameActionDue();
 static bool s_saving;              // the game is writing its save, as of this frame, or may be about to:
 static int s_settle;               // ... frames it still gets after the menu ended it ("Saving..." is up before the first byte)
 static bool s_noGame;              // left the library without a new game: about to quit
@@ -1116,6 +1117,8 @@ void GxRestorePresentState(void)
 
 #define RGB15_REVERSE(col) ( 0x8000 | (((col) & 0x001F) << 10) | ((col) & 0x03E0)  | (((col) & 0x7C00) >> 10) )
 
+static volatile u8 s_boundHas = 3;   // g_gxDsHas of the frame the last Draw() bound
+
 static void Draw(void) {
 	// convert to 4x4 textels for GX
 	u16 *sTop = (u16*)&GPU_screen;
@@ -1152,7 +1155,7 @@ static void Draw(void) {
 	// straight from its engine's tiled RGB5A3 copy (bit-identical to what the conversion
 	// below would produce from the deferred readback); see gx_ds_present.h.
 	for (int s = 0; s < 2; ++s) {
-		DsUseDirectTex[s] = !gameInfo.isGBA && g_gxDsPresentPending[s] != NULL;
+		DsUseDirectTex[s] = !gameInfo.isGBA && g_gxDsPresentPending[s] != NULL && ((g_gxDsHas >> s) & 1);
 		if (DsUseDirectTex[s])
 			GX_InitTexObj(&DsDirectTex[s], (void *)g_gxDsPresentPending[s], 256 * g_gxDsPresentSx[s], 192 * g_gxDsPresentSy[s], GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
 		g_gxDsPresentBound[s] = DsUseDirectTex[s] ? g_gxDsPresentPending[s] : NULL;   // Task ph-swapflicker
@@ -1167,8 +1170,10 @@ static void Draw(void) {
 	g_gxDsPresentHoldWrong = false;
 #endif
 	g_gxDsPresentHold = false;   // every bound buffer holds this frame's content again
+	s_boundHas = g_gxDsHas;
+	const bool noTop = !gameInfo.isGBA && !(g_gxDsHas & 1), noBottom = !(g_gxDsHas & 2);   // (not shown and not drawn: nothing to convert)
 
-	if (!GbaUseDirectTopTex && !DsUseDirectTex[0]) {
+	if (!GbaUseDirectTopTex && !DsUseDirectTex[0] && !noTop) {
 		gxFenceWait(g_gxFencePresent);
 		u16 *dTop = TopScreen;
 		for (int y = 0; y < 48; y++) {
@@ -1186,7 +1191,7 @@ static void Draw(void) {
 		DCFlushRange(TopScreen, 256*192*2);
 	}
 
-	if (!DsUseDirectTex[1] && !gameInfo.isGBA) {   // GBA mode presents no bottom screen
+	if (!DsUseDirectTex[1] && !gameInfo.isGBA && !noBottom) {   // GBA mode presents no bottom screen
 	gxFenceWait(g_gxFencePresent);
 	for (int y = 0; y < 48; y++) {
 		for (int h = 0; h < 4; h++) {
@@ -1211,7 +1216,7 @@ static void Draw(void) {
 	// (There, too, nothing stale can be sampled: the engine invalidates TMEM right behind the EFB
 	// copy that refills a present buffer, in the same vidmutex section.)
 #ifndef DSP_MUTATE_NOINV
-	if (gameInfo.isGBA || !DsUseDirectTex[0] || !DsUseDirectTex[1])
+	if (gameInfo.isGBA || !(DsUseDirectTex[0] || noTop) || !(DsUseDirectTex[1] || noBottom))
 		GX_InvalidateTexAll();
 #endif
 	gxRaceCheckPresent(GbaUseDirectTopTex ? GbaTopScreen : DsUseDirectTex[0] ? g_gxDsPresentBound[0] : TopScreen,
@@ -1256,6 +1261,14 @@ static volatile u32 want_screen_layout = SCREEN_VERT_NORMAL;
 #ifdef DIIS_AUTO_PLAYLIST
 static void autoLayout(int l) { want_screen_layout = l; change_screen_layout = true; }
 #endif
+
+// The DS screens a layout shows, bit 0 top, 1 bottom. Only those are drawn (gx_ds_present.h), so a new layout waits for the
+// first frame that has its screens: with one asked for, a frame is drawn for both the old and the new layout (DSExec()).
+static u8 layoutSlots(u32 l)
+{
+	return l == SCREEN_MAIN_NORMAL || l == SCREEN_MAIN_STRETCH ? 1 : l == SCREEN_SUB_NORMAL || l == SCREEN_SUB_STRETCH ? 2 : 3;
+}
+static bool layoutReady(u32 l) { return !(layoutSlots(l) & ~s_boundHas); }
 
 static void do_screen_layout()
 {
@@ -1542,7 +1555,7 @@ static void *draw_thread(void*){
 		{
 			u32 level;
 			_CPU_ISR_Disable(level);   // no lost wakeup (Draw() and the retrace callback signal)
-			while (!abort_thread && (s_presentPark || !(s_presentReadyFb < 0 && (s_presentSeq != lastSeq || change_screen_layout
+			while (!abort_thread && (s_presentPark || !(s_presentReadyFb < 0 && (s_presentSeq != lastSeq || (change_screen_layout && layoutReady(want_screen_layout))
 			                                                   || s_presentRetraces - lastRetrace >= PRESENT_IDLE_RETRACES)))) {
 				s_presentAsleep = true;
 				LWP_ThreadSleep(s_presentQueue);
@@ -1553,12 +1566,11 @@ static void *draw_thread(void*){
 		if (abort_thread)
 			break;
 
-		if(change_screen_layout)	// call it only when necessary.
-			do_screen_layout();
-
 		GXDBG_MAIN("draw_thread: waiting for vidmutex");
 		LWP_MutexLock(vidmutex);
 		GXDBG_MAIN("draw_thread: vidmutex acquired");
+		if(change_screen_layout && layoutReady(want_screen_layout))	// call it only when necessary.
+			do_screen_layout();
 		const u32 seq = s_presentSeq;   // the frame the current bindings hold
 #ifdef DSP_MUTATE_DROPPRESENT
 		if (seq != lastSeq && (seq & 3) == 3) {   // test: a dropped present, whatever the host's timing
@@ -1578,7 +1590,7 @@ static void *draw_thread(void*){
 		}
 #endif
 #ifndef DSP_MUTATE_SWAPFLICKER
-		if (g_gxDsPresentHold) {
+		if (g_gxDsPresentHold || (screen_layout < SCREEN_MAX && !layoutReady(screen_layout))) {   // (or a frame begun before the layout changed)
 #ifdef DSP_SWAPLOG
 			s_swHeld += 1;
 #endif
@@ -2487,11 +2499,26 @@ static BorderAction borderTick()
 	return borderButtons(gba, screen_layout, x, y, shown, cursor.down);
 }
 
+// The menu shows the game's picture in any layout and saves it with a state: after frames without the hidden screen, one with both comes first.
+static bool s_menuDue;           // the menu opens as soon as there is one
+static int s_menuWait;           // frames; a DS that sleeps draws none
+static GamePadKind s_menuPad;
+static GameMenuPage s_menuPage;
+static void __attribute__((cold, noinline)) openMenu(GamePadKind pad, GameMenuPage page)
+{
+	if (!s_menuDue) s_menuWait = 0;
+	s_menuDue = s_boundHas != 3 && ++s_menuWait <= 60;
+	s_menuPad = pad;
+	s_menuPage = page;
+	if (s_menuDue) ctrls_block_held();   // as when the menu closes: the frames until then do not see its buttons
+	else gameMenu(pad, "", page);
+}
+
 static void borderAction(BorderAction a)
 {
 	switch (a) {
-	case BA_SAVE_STATE: gameMenu(GP_KIND_GC, "", GM_PAGE_QUICKSAVE); break;
-	case BA_LOAD_STATE: gameMenu(GP_KIND_GC, "", GM_PAGE_QUICKLOAD); break;
+	case BA_SAVE_STATE: openMenu(GP_KIND_GC, GM_PAGE_QUICKSAVE); break;
+	case BA_LOAD_STATE: openMenu(GP_KIND_GC, GM_PAGE_QUICKLOAD); break;
 	default: break;
 	}
 }
@@ -2536,13 +2563,14 @@ void DSExec(){
 		const u32 chords = PAD_BUTTON_START | PAD_TRIGGER_L | PAD_TRIGGER_R;
 		if ((held & PAD_TRIGGER_Z) && (padDown & chords)) { ctrls_chord(); borderCancel(); }
 		const bool padMenu = (held & PAD_TRIGGER_Z) && (padDown & PAD_BUTTON_START);
-		if (padMenu || (wpad & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME)) || menuTestDue()) {
+		if (s_menuDue || padMenu || (wpad & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME)) || menuTestDue()) {
 			WPADData *wd = WPAD_Data(0);
-			gameMenu(padMenu && (PAD_ButtonsHeld(0) & PAD_TRIGGER_Z) ? GP_KIND_GC : wd->exp.type == WPAD_EXP_CLASSIC ? GP_KIND_CLASSIC :
-			         wd->exp.type == WPAD_EXP_NUNCHUK || (wpad & WPAD_BUTTON_HOME) ? GP_KIND_NUNCHUK : GP_KIND_GC, "");
+			const GamePadKind kind = s_menuDue ? s_menuPad : padMenu && (PAD_ButtonsHeld(0) & PAD_TRIGGER_Z) ? GP_KIND_GC : wd->exp.type == WPAD_EXP_CLASSIC ? GP_KIND_CLASSIC :
+			         wd->exp.type == WPAD_EXP_NUNCHUK || (wpad & WPAD_BUTTON_HOME) ? GP_KIND_NUNCHUK : GP_KIND_GC;
+			openMenu(kind, s_menuDue ? s_menuPage : GM_PAGE_MENU);
 			if (!menuClosed()) return;
 		}
-		const BorderAction a = borderTick();
+		const BorderAction a = s_menuDue ? BA_NONE : borderTick();
 		if (a != BA_NONE) {
 			borderAction(a);
 			if (!menuClosed()) return;
@@ -2616,7 +2644,7 @@ void DSExec(){
 	const bool padQuit = (padHeld & quitChord) == quitChord && (pad & quitChord);
 	if ((padHeld & quitChord) == quitChord)
 		pendingQuickState = 0;
-	else if (pendingQuickState && !(padHeld & pendingQuickState)) {
+	else if (pendingQuickState && !(padHeld & pendingQuickState) && (g_gxDsHas == 3 || nds.sleeping)) {
 		if (pendingQuickState == PAD_TRIGGER_L)
 			savestate_slot(0);
 		else
@@ -2697,6 +2725,9 @@ void DSExec(){
 
 	if (padQuit)
 		quit_game = true;
+
+	// The DS screens this frame is drawn for: both before the menu opens and before a state is saved.
+	gxDsPresentNeed(s_menuDue || pendingQuickState || gameActionDue() ? 3 : layoutSlots(screen_layout) | layoutSlots(want_screen_layout));
 
 #ifdef DIIS_BENCH
 	u64 _b0 = gettime();
@@ -3202,7 +3233,8 @@ static void __attribute__((cold, noinline)) changeGame()
 // Every frame, before it runs, and when the menu closes. What throws the running game away waits until it has written its save (as
 // quitting does, Execute(); 10 s at most).
 static void gameActionDo() __attribute__((cold, noinline));
-static inline void gameActionTick() { if (s_action != GM_RESUME) gameActionDo(); }
+static inline bool gameActionDue() { return s_action != GM_RESUME; }
+static inline void gameActionTick() { if (gameActionDue()) gameActionDo(); }
 static void gameActionDo()
 {
 	static u32 held;
