@@ -55,6 +55,7 @@ DiiS is a homebrew DS emulator based on the original port of [DeSmuMEWii](https:
    DiiS/library.cache              - so the library doesn't re-read every ROM on each start
    DiiS/games/<id> <title>/        - one folder per game: battery save, save states,
                                      per-game settings
+   DiiS/crash.txt                  - written if a game freezes; attach it when you report the freeze
 ```
    Saves from older versions in `sd:/DS/SAVES/` are moved into the game's
    folder the first time you play it.
