@@ -3,7 +3,9 @@
 </p>
 
 # DiiS
-DiiS is a homebrew DS emulator based on the original port of [DeSmuMEWii](https://github.com/bd452/desmumewii) but with significant preformance gains. Preformance still is not 100% but has improved significatly to the point I think a pre-release is justified ([See breakdown](BENCHMARKS.md)). Also compatable with GBA games. 
+DiiS is a homebrew DS emulator for the Wii, based on the original port of [DeSmuMEWii](https://github.com/bd452/desmumewii) but 5 to 10 times faster. It also plays GBA games.
+
+Most of the games tested so far reach full speed on a real Wii; very busy scenes, such as crowded Mario Kart DS races, can still dip ([see the benchmarks](BENCHMARKS.md)). DiiS is still a pre-release, so expect some games to have problems.
 
 ## Requirements
  
@@ -11,14 +13,14 @@ DiiS is a homebrew DS emulator based on the original port of [DeSmuMEWii](https:
   with a Wii SD card configured
 - An SD card (or attached USB storage)
 - Your own legally-dumped DS ROM(s)
-- Your own DS BIOS and firmware dumps (optional, improved compatability) 
-- GBA BIOS dumps (optional, improved compatability) 
+- Your own DS BIOS and firmware dumps (optional, improves compatibility)
 
 ## Features
 - Nintendo DS emulation with ARM7 and ARM9 JIT recompilers
 - Hardware-accelerated 3D rendering on the Wii GPU
 - GBA games, tested in depth with The Minish Cap and Pokémon Ruby
-- Save states and battery saves
+- Save states, and battery saves that survive a power cut
+- Nine screen layouts, from both screens to one screen at twice the size
 - Wiimote, Nunchuk, Classic Controller, and GameCube controller input
 - A menu during the game: save states, screen layout, settings, reset, quit
 - A button that blows into the DS microphone
@@ -29,16 +31,17 @@ DiiS is a homebrew DS emulator based on the original port of [DeSmuMEWii](https:
 ## Planned Features
 - ~~Per-Game settings~~
 - ~~Better UI~~
-- ~~GBA Compatability~~
-- Better overall preformance
+- ~~GBA compatibility~~
+- Better overall performance
 - ~~Enhanced 3D resolution options~~
 - Prebuilt Channel WAD
 - [Advance Input Expansion Pak](#advance-input-expansion-pak)
 
 ## Installation
  
-1. Copy the built `.dol` (or `.elf`) onto your SD card, e.g.
-   `sd:/apps/diis/boot.dol`, so the Homebrew Channel can find it. If you're
+1. Download the zip from the [latest release](https://github.com/Robert-Hoffman04/DiiS/releases/latest) and
+   extract it to the root of your SD card. It puts DiiS in `apps/DiiS/`, where the Homebrew Channel
+   finds it. If you build DiiS yourself, copy the `.dol` to `sd:/apps/DiiS/boot.dol`. If you're
    running under Dolphin instead of real hardware, point Dolphin at the
    `.dol`/`.elf` directly (see `run.sh` for a scripted example using the
    Dolphin flatpak).
