@@ -437,17 +437,17 @@ static const char *const kPads[GP_KIND_N] = { "GameCube controller", "Wiimote + 
 static const ControlRow kControls[] = {
 	{ "A / B",              { "A / B",            "C / Z",                 "A / B" }, false },
 	{ "X / Y",              { "X / Y",            "-",                     "X / Y" }, true },
-	{ "Control Pad",        { "Control Stick",    "Nunchuk stick",         "D-pad" }, false },
+	{ "Control Pad",        { "Control Stick",    "Nunchuk stick",         "Left stick" }, false },
 	{ "L / R",              { "L / R",            "-",                     "L / R, fully pressed" }, false },
-	{ "Start / Select",     { "Start / D-pad Right", "-",                  "+ / -" }, false },
-	{ "Touch screen",       { "Z, C-Stick moves", "A at the pointer",      "Wiimote A at the pointer" }, true },
-	{ "Blow (microphone)",  { "Hold D-pad Down",  "Hold B",                "Hold ZR" }, true },
-	{ "This menu",          { "Z + Start",        "HOME",                  "HOME" }, false },
-	{ "Save / load slot 0", { "Z + L / Z + R",    "-",                     "-" }, false },
-	{ "Next screen layout", { "D-pad Up",         "2",                     "Wiimote 2" }, true },
+	{ "Start / Select",     { "Start / D-pad Right", "-",                  "+ / D-pad Right, or -" }, false },
+	{ "Touch screen",       { "Z, C-Stick moves", "A at the pointer",      "ZL or ZR, right stick moves" }, true },
+	{ "Blow (microphone)",  { "Hold D-pad Down",  "Hold B",                "Hold D-pad Down" }, true },
+	{ "This menu",          { "Z + Start",        "HOME",                  "HOME, or ZL and +" }, false },
+	{ "Save / load slot 0", { "Z + L / Z + R",    "-",                     "ZL + L / ZL + R" }, false },
+	{ "Next screen layout", { "D-pad Up",         "2",                     "D-pad Up" }, true },
 	{ "Frame skip",         { "-",                "+ / -",                 "Wiimote + / -" }, false },
-	{ "Debug console",      { "D-pad Left",       "1",                     "Wiimote 1" }, false },
-	{ "Quit at once",       { "Z + L + R",        "-",                     "-" }, false },
+	{ "Debug console",      { "D-pad Left",       "1",                     "D-pad Left" }, false },
+	{ "Quit at once",       { "Z + L + R",        "-",                     "ZL + L + R" }, false },
 };
 
 class ControlsPage : public GuiScreen {

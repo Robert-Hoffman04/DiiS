@@ -104,13 +104,14 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
 |---|---|---|---|
 | A / B | A / B | A / B | C / Z |
 | X / Y | X / Y | X / Y | - |
-| Control Pad | Control Stick | D-pad | Nunchuk stick |
+| Control Pad | Control Stick | Left stick | Nunchuk stick |
 | L / R | L / R | L / R (fully pressed) | - |
-| Start / Select | Start / D-pad Right | Plus / Minus | - |
-| Touch screen | Z, at the cursor (C-Stick moves it) | Wiimote A, at the pointer | A, at the pointer |
-| Blow into the microphone | Hold D-pad Down | Hold ZR | Hold B |
+| Start / Select | Start / D-pad Right | Plus / D-pad Right or Minus | - |
+| Touch screen | Z, at the cursor (C-Stick moves it) | ZL or ZR, at the cursor (right stick moves it) | A, at the pointer |
+| Blow into the microphone | Hold D-pad Down | Hold D-pad Down | Hold B |
 
-The Wiimote's D-pad also moves the touch cursor. Games that need X, Y, L, R, Start or
+The Classic Controller (also the Pro) works exactly like a GameCube controller, with ZL and ZR both as Z.
+Without one, the Wiimote's D-pad also moves the touch cursor. Games that need X, Y, L, R, Start or
 Select need a Classic or GameCube controller. In the layouts that hide the bottom screen (Top only, Top full)
 there is no touch.
 
@@ -118,9 +119,9 @@ There is no voice input: the microphone button only makes the sound of someone b
 
 ### The menu during a game
 
-| | GameCube controller | Wiimote / Classic Controller |
-|---|---|---|
-| Open or close the menu | Hold Z, press Start | HOME |
+| | GameCube controller | Classic Controller | Wiimote |
+|---|---|---|---|
+| Open or close the menu | Hold Z, press Start | HOME, or hold ZL or ZR and press Plus | HOME |
 
 The game stops while the menu is open. It is operated like the library: D-pad, stick or
 pointer, A selects, B goes back.
@@ -145,13 +146,12 @@ The game's own picture does not change. The FPS display is smaller, so that it s
 Two buttons on the console work: **SAVE** and **LOAD**. They use slot 0, like the hotkeys. Loading always asks first, and
 saving asks before it replaces a state.
 
-| | GameCube controller | Wiimote |
+| | GameCube or Classic Controller | Wiimote |
 |---|---|---|
-| Move the cursor onto the button | C-Stick | Point at it, or D-pad |
+| Move the cursor onto the button | C-Stick / right stick | Point at it, or D-pad |
 | Press it | Z | A |
 
 - The button lights up under the cursor. It works when you let go; move off it first to change your mind.
-- With a Classic Controller, use the Wiimote it is plugged into.
 - In GBA games and in Top only there is normally no cursor. It appears when you move it and hides again after 3 seconds.
 - Nothing you press on the console reaches the game as a touch.
 
@@ -206,7 +206,7 @@ CodeBreaker codes and cheats for GBA games are not supported.
 
 ### Hotkeys
 
-| Function | GameCube controller | Wiimote |
+| Function | GameCube or Classic Controller | Wiimote |
 |---|---|---|
 | Quick-save state (slot 0) | Hold Z, tap L | - |
 | Quick-load state (slot 0) | Hold Z, tap R | - |

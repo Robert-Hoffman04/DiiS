@@ -128,6 +128,9 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio);
 void ctrls_block_held();
 // Z on the GameCube pad began a chord (Z + Start / L / R): it is not a touch, if none has begun yet.
 void ctrls_chord();
+// The GameCube controller's buttons (PAD_*), a Classic Controller's among them: it is played like one.
+u32 ctrlsPadHeld();
+u32 ctrlsPadDown();
 void process_joystick_events( u16 *keypad);
 
 #endif /* CTRLSSDL_H */

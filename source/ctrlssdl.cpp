@@ -266,6 +266,41 @@ void Check_Nunchuk(WPADData *wpad, u16 *keypad)
 
 }
 
+// The Classic Controller (also Pro and Wii U Pro) as a GameCube controller: the same buttons, left stick = Control Stick,
+// right stick = C-Stick, ZL or ZR = Z. In u32 PAD_* bits. Minus is Select besides (default_wiimote_cfg).
+static bool classicOn() { return WPAD_Data(0)->exp.type == WPAD_EXP_CLASSIC; }
+static u32 classicButtons(u32 w)
+{
+	static const struct { u32 cc, pad; } kMap[] = {
+		{ WPAD_CLASSIC_BUTTON_A, PAD_BUTTON_A }, { WPAD_CLASSIC_BUTTON_B, PAD_BUTTON_B },
+		{ WPAD_CLASSIC_BUTTON_X, PAD_BUTTON_X }, { WPAD_CLASSIC_BUTTON_Y, PAD_BUTTON_Y },
+		{ WPAD_CLASSIC_BUTTON_FULL_L, PAD_TRIGGER_L }, { WPAD_CLASSIC_BUTTON_FULL_R, PAD_TRIGGER_R },
+		{ WPAD_CLASSIC_BUTTON_ZL | WPAD_CLASSIC_BUTTON_ZR, PAD_TRIGGER_Z }, { WPAD_CLASSIC_BUTTON_PLUS, PAD_BUTTON_START },
+		{ WPAD_CLASSIC_BUTTON_UP, PAD_BUTTON_UP }, { WPAD_CLASSIC_BUTTON_DOWN, PAD_BUTTON_DOWN },
+		{ WPAD_CLASSIC_BUTTON_LEFT, PAD_BUTTON_LEFT }, { WPAD_CLASSIC_BUTTON_RIGHT, PAD_BUTTON_RIGHT },
+	};
+	u32 p = 0;
+	if (classicOn())
+		for (const auto &m : kMap) if (w & m.cc) p |= m.pad;
+	return p;
+}
+u32 ctrlsPadHeld() { return PAD_ButtonsHeld(0) | classicButtons(WPAD_ButtonsHeld(0)); }
+u32 ctrlsPadDown()
+{
+	// (ZL and ZR are one button: no second press while the other is held)
+	const u32 held = WPAD_ButtonsHeld(0), down = WPAD_ButtonsDown(0);
+	return PAD_ButtonsDown(0) | (classicButtons(down) & ~classicButtons(held & ~down));
+}
+// A Classic stick on the GameCube's scale (full deflection about 80), up positive.
+static void classicStick(const joystick_t &js, s32 &x, s32 &y)
+{
+	if (!(js.mag > 0.1f)) return;   // (NaN too)
+	const float a = js.ang * (float)M_PI / 180.0f, m = (js.mag > 1.0f ? 1.0f : js.mag) * 80.0f;
+	const s32 cx = (s32)(sinf(a) * m), cy = (s32)(cosf(a) * m);
+	if (abs(cx) > abs(x)) x = cx;
+	if (abs(cy) > abs(y)) y = cy;
+}
+
 static bool blockHeld;                    // set: the next poll fills the masks
 static u32 blockW, blockP;                // WPAD / PAD buttons without effect until released
 static bool blockStickW, blockStickP;     // Nunchuk / GameCube stick, until it is back in the middle
@@ -307,11 +342,14 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 	u32 wpad_h = WPAD_ButtonsHeld(0);
 	// d-pad bits are applied through the explicit CHECK_KEY() lines below, so
 	// keep them out of pad_h (KEY_SELECT is mapped to PAD_BUTTON_RIGHT).
-	u32 pad_h = PAD_ButtonsHeld(0) |
+	const u32 padAll = ctrlsPadHeld();
+	u32 pad_h = padAll |
 		(gecko_h & ~(PAD_BUTTON_LEFT | PAD_BUTTON_RIGHT | PAD_BUTTON_UP | PAD_BUTTON_DOWN));
 
 	s32 pad_stickx = PAD_StickX(0);
 	s32 pad_sticky = PAD_StickY(0);
+	const bool classic = classicOn();
+	if (classic) classicStick(wd_one->exp.classic.ljs, pad_stickx, pad_sticky);
 
 	const bool nunchuk = wd_one->exp.type == EXP_NUNCHUK;
 	if (blockHeld) {
@@ -327,15 +365,16 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 	if (blockStickP) pad_stickx = pad_sticky = 0;
 	s32 pad_substickx = PAD_SubStickX(0);
 	s32 pad_substicky = PAD_SubStickY(0);
+	if (classic) classicStick(wd_one->exp.classic.rjs, pad_substickx, pad_substicky);
 
 	for(int i = FIRST_KEY; i <= LAST_KEY; i++) {
 		CHECK_KEY(i, wpad_h & default_wiimote_cfg[i], pad_h & default_gamecube_cfg[i]);
 	}
 
-	CHECK_KEY(KEY_RIGHT, (pad_stickx > 20)  || (gecko_h & PAD_BUTTON_RIGHT), wpad_h & WPAD_CLASSIC_BUTTON_RIGHT);
-	CHECK_KEY(KEY_LEFT,  (pad_stickx < -20) || (gecko_h & PAD_BUTTON_LEFT),  wpad_h & WPAD_CLASSIC_BUTTON_LEFT);
-	CHECK_KEY(KEY_UP,    (pad_sticky > 20)  || (gecko_h & PAD_BUTTON_UP),    wpad_h & WPAD_CLASSIC_BUTTON_UP);
-	CHECK_KEY(KEY_DOWN,  (pad_sticky < -20) || (gecko_h & PAD_BUTTON_DOWN),  wpad_h & WPAD_CLASSIC_BUTTON_DOWN);
+	CHECK_KEY(KEY_RIGHT, (pad_stickx > 20)  || (gecko_h & PAD_BUTTON_RIGHT), 0);
+	CHECK_KEY(KEY_LEFT,  (pad_stickx < -20) || (gecko_h & PAD_BUTTON_LEFT),  0);
+	CHECK_KEY(KEY_UP,    (pad_sticky > 20)  || (gecko_h & PAD_BUTTON_UP),    0);
+	CHECK_KEY(KEY_DOWN,  (pad_sticky < -20) || (gecko_h & PAD_BUTTON_DOWN),  0);
 
 	// Hack ... remove if this seems stupid ? Or remap the buttons for nunchuk.. IDC I use a CC
 	if (nunchuk)
@@ -346,9 +385,8 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 		CHECK_KEY(KEY_B, wpad_h & WPAD_NUNCHUK_BUTTON_Z , 0);
 	}
 
-	// The microphone: Wiimote B, Classic ZR, GameCube D-pad Down (not the Gecko's, which is the DS's).
-	Mic_Blow((wpad_h & WPAD_BUTTON_B) || (wd_one->exp.type == EXP_CLASSIC && (wpad_h & WPAD_CLASSIC_BUTTON_ZR)) ||
-	         (PAD_ButtonsHeld(0) & ~blockP & PAD_BUTTON_DOWN));
+	// The microphone: Wiimote B, GameCube / Classic D-pad Down (not the Gecko's, which is the DS's).
+	Mic_Blow((wpad_h & WPAD_BUTTON_B) || (padAll & ~blockP & PAD_BUTTON_DOWN));
 
 	const bool z = touchZ((pad_h & PAD_TRIGGER_Z) != 0);
 	if ((wpad_h & WPAD_BUTTON_A) || z)
@@ -380,10 +418,12 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 			return (v < 0 ? -t : t) * kCursorMaxSpeed;
 		};
 		float dx = axis(pad_substickx), dy = -axis(pad_substicky);
-		if (wpad_h & WPAD_BUTTON_LEFT)  dx = -kCursorMaxSpeed;
-		if (wpad_h & WPAD_BUTTON_RIGHT) dx =  kCursorMaxSpeed;
-		if (wpad_h & WPAD_BUTTON_UP)    dy = -kCursorMaxSpeed;
-		if (wpad_h & WPAD_BUTTON_DOWN)  dy =  kCursorMaxSpeed;
+		// Not with a Classic Controller: some adapters report its D-pad as the Wiimote's too.
+		const u32 wd = classic ? 0 : wpad_h;
+		if (wd & WPAD_BUTTON_LEFT)  dx = -kCursorMaxSpeed;
+		if (wd & WPAD_BUTTON_RIGHT) dx =  kCursorMaxSpeed;
+		if (wd & WPAD_BUTTON_UP)    dy = -kCursorMaxSpeed;
+		if (wd & WPAD_BUTTON_DOWN)  dy =  kCursorMaxSpeed;
 		if (dx == 0.0f) accX = 0.0f;
 		if (dy == 0.0f) accY = 0.0f;
 		accX += dx * dt60; accY += dy * dt60;

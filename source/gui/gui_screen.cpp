@@ -12,6 +12,7 @@
 #include <wiiuse/wpad.h>
 
 #include "gui_internal.h"
+#include "../ctrlssdl.h"
 #include "../gekko_utils/geckoinput.h"
 #include "../xfb.h"
 #include "../log_console.h"
@@ -82,9 +83,10 @@ void guiPollInput()
 	if ((wh & (WPAD_BUTTON_PLUS | WPAD_CLASSIC_BUTTON_PLUS)) || (ph & PAD_BUTTON_START)) held |= GUI_BTN_PLUS;
 	if ((wh & (WPAD_BUTTON_MINUS | WPAD_CLASSIC_BUTTON_MINUS)) || (ph & PAD_TRIGGER_Z)) held |= GUI_BTN_MINUS;
 	if (wh & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME)) held |= GUI_BTN_HOME;
-	// GC has no Home: Z + L + R quits, as in game.
-	if ((ph & (PAD_TRIGGER_Z | PAD_TRIGGER_L | PAD_TRIGGER_R)) == (PAD_TRIGGER_Z | PAD_TRIGGER_L | PAD_TRIGGER_R)) held |= GUI_BTN_QUIT;
-	if ((ph & (PAD_TRIGGER_Z | PAD_BUTTON_START)) == (PAD_TRIGGER_Z | PAD_BUTTON_START)) held |= GUI_BTN_MENU;
+	// GC has no Home: Z + L + R quits, as in game (and with a Classic Controller).
+	const u32 pc = ph | ctrlsPadHeld();
+	if ((pc & (PAD_TRIGGER_Z | PAD_TRIGGER_L | PAD_TRIGGER_R)) == (PAD_TRIGGER_Z | PAD_TRIGGER_L | PAD_TRIGGER_R)) held |= GUI_BTN_QUIT;
+	if ((pc & (PAD_TRIGGER_Z | PAD_BUTTON_START)) == (PAD_TRIGGER_Z | PAD_BUTTON_START)) held |= GUI_BTN_MENU;
 
 	u32 dirs = 0;
 	if ((wh & (WPAD_BUTTON_UP | WPAD_CLASSIC_BUTTON_UP)) || (ph & PAD_BUTTON_UP)) dirs |= GUI_BTN_UP;

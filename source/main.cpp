@@ -2520,7 +2520,7 @@ void DSExec(){
 	WPAD_ScanPads();
 	
 	wpad = WPAD_ButtonsDown(WPAD_CHAN_0);
-	pad = PAD_ButtonsDown(0);
+	pad = ctrlsPadDown();
 
 	s_saving = MMU_new.backupDevice.frame();
 	if (gbaBackupSaving()) s_saving = true;
@@ -2532,13 +2532,13 @@ void DSExec(){
 	// HOME, or Z held and Start pressed: the menu. The poll above is taken again when it closes, without
 	// what is held then (gameMenu()).
 	{
-		const u32 padDown = pad | GECKO_ButtonsDown(), held = PAD_ButtonsHeld(0) | GECKO_ButtonsHeld();
+		const u32 padDown = pad | GECKO_ButtonsDown(), held = ctrlsPadHeld() | GECKO_ButtonsHeld();
 		const u32 chords = PAD_BUTTON_START | PAD_TRIGGER_L | PAD_TRIGGER_R;
 		if ((held & PAD_TRIGGER_Z) && (padDown & chords)) { ctrls_chord(); borderCancel(); }
 		const bool padMenu = (held & PAD_TRIGGER_Z) && (padDown & PAD_BUTTON_START);
 		if (padMenu || (wpad & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME)) || menuTestDue()) {
 			WPADData *wd = WPAD_Data(0);
-			gameMenu(padMenu ? GP_KIND_GC : wd->exp.type == WPAD_EXP_CLASSIC ? GP_KIND_CLASSIC :
+			gameMenu(padMenu && (PAD_ButtonsHeld(0) & PAD_TRIGGER_Z) ? GP_KIND_GC : wd->exp.type == WPAD_EXP_CLASSIC ? GP_KIND_CLASSIC :
 			         wd->exp.type == WPAD_EXP_NUNCHUK || (wpad & WPAD_BUTTON_HOME) ? GP_KIND_NUNCHUK : GP_KIND_GC, "");
 			if (!menuClosed()) return;
 		}
@@ -2611,7 +2611,7 @@ void DSExec(){
 	// that trigger is released, and is dropped if the chord became Z+L+R meanwhile
 	// (otherwise Z, L, R in sequence would overwrite slot 0 on the way to quitting).
 	static u32 pendingQuickState = 0;	// PAD_TRIGGER_L (save) / PAD_TRIGGER_R (load) / 0
-	const u32 padHeld = PAD_ButtonsHeld(0) | GECKO_ButtonsHeld();
+	const u32 padHeld = ctrlsPadHeld() | GECKO_ButtonsHeld();
 	const u32 quitChord = PAD_TRIGGER_Z | PAD_TRIGGER_L | PAD_TRIGGER_R;
 	const bool padQuit = (padHeld & quitChord) == quitChord && (pad & quitChord);
 	if ((padHeld & quitChord) == quitChord)
