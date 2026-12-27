@@ -91,6 +91,9 @@ enum {
 	kGxOldSwap = 1024,      // a screen swap inside the visible frame falls back to the CPU (gxDsBScanlineOutOfScope)
 	kGxOldMosaic = 2048,    // a frame with a mosaicked BG falls back to the CPU (gxDsBMosaicOnGx)
 	kGxOldPosOnly = 4096,   // untextured lane runs of the tag passes as positions alone (gxDs3dLaneDraw): MAY HANG A REAL WII
+	kGxOldShadowEach = 8192, // every shadow group counted by itself, in one rectangle around all of them (gxDs3dShadowRects)
+	kGxOldLateZ = 16384,    // the depth test after texturing in the whole 3D pass (gxDs3dZLoc)
+	kGxOldFogRedraw = 32768, // the fog mask always from a pass of its own (gxDs3dIdCodes)
 };
 u32 gxOldDraws();
 void gxSetOldDraws(u32 mask);

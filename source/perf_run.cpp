@@ -9,6 +9,7 @@
  *   jitmap.bin   { host, guest pc, length | core << 30 | thumb << 31, samples taken so far } (sample)
  *   ram.bin      DS main RAM, ITCM and ARM7 WRAM after the entry         (sample)
  *   gpu.bin      PrGpuRec per batch                                      (gpu, gpum)
+ *   parts.bin    PrPartRec per part of each 3D pass                      (parts)
  ***************************************************************************/
 #include "perf_run.h"
 
@@ -131,7 +132,7 @@ static u32 prKeySet(u32 key, bool on)
 // ---- files -------------------------------------------------------------------
 
 // What the card must hold when the entry is over (s_out), see prCheckFiles().
-static const char *const k_files[] = { "entry.txt", "frames.bin", "zones.bin", "samples.bin", "jitmap.bin", "ram.bin", "gpu.bin", "gpum.bin" };
+static const char *const k_files[] = { "entry.txt", "frames.bin", "zones.bin", "samples.bin", "jitmap.bin", "ram.bin", "gpu.bin", "gpum.bin", "parts.bin" };
 static const u32 kFiles = sizeof(k_files) / sizeof(k_files[0]);
 static u32 s_out[kFiles];
 
@@ -378,6 +379,59 @@ void prGpuBatchEnd(u16 token)
 	s_gpuBegin = (u32)gettime();
 }
 
+// The parts of the 3D pass (mode parts), one record at each border.
+struct PrPartRec {
+	u32 id;             // pass number << 16 | frame's low 8 bits << 8 | part
+	u32 ticks;          // from the last border to an idle GPU, the CPU's writing included
+	u32 gp[4];          // XF waits for input, for the rasterizer, rasterizer busy, clocks
+	u32 pix[6];         // as PrGpuMetrics (steps, not totals)
+	u32 frame;
+	u32 copyPx;         // EFB copies: pixels
+};
+static PrPartRec *s_part;
+static u32 s_partN, s_partCap, s_partLost, s_partCur = kPrPartEnd, s_partPass, s_partT, s_partPix[6], s_partCopy, s_partFrames;
+static bool s_partSkip;
+u32 g_prPartsOn;
+
+static void partPix(u32 *v)
+{
+	for (int i = 0; i < 6; i++) v[i] = (u32)s_peReg[13 + 2 * i] << 16 | s_peReg[12 + 2 * i];
+}
+
+void prPartCopy(u32 px) { s_partCopy += px; }
+
+u32 prPart(u32 part)
+{
+	const u32 was = s_partCur;
+	if (part == kPrPartQuad) part |= was & 31;
+	if (was == kPrPartEnd)   // a pass begins: left out when the ones before used more than their share of the buffer
+		s_partSkip = s_partN > s_partCap / 16 && (u64)s_partN * s_partFrames > (u64)s_partCap * (s_frameN + 1);
+	if (s_partSkip) { s_partCur = part; return was; }
+	if (was == kPrPartEnd && s_metSet != 0) metricsSelect(0);
+	{ PR_WAIT(PRW_DRAWDONE); GX_DrawDone(); }
+	u32 now[6];
+	partPix(now);
+	if (was != kPrPartEnd) {
+		if (s_partN < s_partCap) {
+			PrPartRec &r = s_part[s_partN++];
+			r.id = s_partPass << 16 | (s_frameN & 0xFF) << 8 | was;
+			r.ticks = (u32)gettime() - s_partT;
+			GX_ReadXfRasMetric(&r.gp[0], &r.gp[1], &r.gp[2], &r.gp[3]);
+			for (int i = 0; i < 6; i++) r.pix[i] = now[i] - s_partPix[i];
+			r.frame = s_frameN;
+			r.copyPx = s_partCopy;
+		} else
+			s_partLost++;
+	} else
+		s_partPass++;
+	metricsClear();
+	memcpy(s_partPix, now, sizeof(now));
+	s_partCopy = 0;
+	s_partCur = part;
+	s_partT = (u32)gettime();
+	return was;
+}
+
 void prGpuDone(u16 token)
 {
 	if (!g_prGpuOn || s_mode != PR_GPU) return;
@@ -407,7 +461,7 @@ void prInit()
 bool prParseMode(const char *s, int *mode, int *arg)
 {
 	static const struct { const char *n; int m; } k[] = {
-		{ "truth", PR_TRUTH }, { "sample", PR_SAMPLE }, { "zones", PR_ZONES }, { "gpum", PR_GPUM }, { "gpu", PR_GPU },
+		{ "truth", PR_TRUTH }, { "sample", PR_SAMPLE }, { "zones", PR_ZONES }, { "gpum", PR_GPUM }, { "gpu", PR_GPU }, { "parts", PR_PARTS },
 	};
 	*mode = PR_TRUTH; *arg = 0;
 	if (!s[0]) return true;
@@ -436,7 +490,7 @@ static void layout(u32 frames)
 	if (s_frameCap > room / 4 / sizeof(PrFrame)) s_frameCap = room / 4 / sizeof(PrFrame);
 	s_frames = (PrFrame *)take(s_frameCap * sizeof(PrFrame));
 	s_zones = NULL;
-	s_smpCap = s_jitCap = s_gpuCap = 0;
+	s_smpCap = s_jitCap = s_gpuCap = s_partCap = 0;
 	if (s_mode == PR_WHY || s_mode == PR_ZONES) {
 		s_zones = (u32 (*)[PZ_COUNT][6])take(s_frameCap * sizeof(*s_zones));
 		if (p > end) { s_zones = NULL; s_writeErr++; }
@@ -450,6 +504,10 @@ static void layout(u32 frames)
 		s_gpuCap = (u32)(end - p - 64) / each;
 		s_gpu = (PrGpuRec *)take(s_gpuCap * sizeof(PrGpuRec));
 		s_gpuM = (PrGpuMetrics *)p;
+	} else if (s_mode == PR_PARTS) {
+		s_partCap = (u32)(end - p) / sizeof(PrPartRec);
+		s_part = (PrPartRec *)p;
+		s_partFrames = frames;
 	}
 }
 
@@ -463,7 +521,8 @@ void prEntryBegin(const char *tag, const char *dir, const char *modeName, int mo
 	memset(s_out, 0, sizeof(s_out));
 	s_writeErr = s_gaps = 0;
 	s_smpN = s_smpTotal = s_smpLost = s_jitN = s_jitTotal = s_jitLost = 0;
-	s_gpuN = s_gpuDone = s_gpuLost = s_frameN = 0;
+	s_gpuN = s_gpuDone = s_gpuLost = s_partN = s_partLost = s_partPass = s_frameN = 0;
+	s_partCur = kPrPartEnd;
 	// (not from malloc, which may still be in MEM1: a block this big would strand the rest of it)
 	if (!s_mem) s_mem = moMem2(DIIS_PERFRUN_MEM);
 	if (!s_mem) return;
@@ -486,6 +545,7 @@ void prEntryBegin(const char *tag, const char *dir, const char *modeName, int mo
 	s_metSet = kMetN;
 	s_metWant = 0;
 	g_prGpuOn = s_gpuCap != 0;
+	g_prPartsOn = s_partCap != 0;
 	s_jitOn = mode == PR_SAMPLE;
 	s_run = true;
 	s_lastTick = (u32)gettime();
@@ -592,6 +652,7 @@ static void prWriteAll()
 		prWrite("gpu.bin", s_gpu, s_gpuN * sizeof(PrGpuRec), false);
 		if (s_mode == PR_GPUM) prWrite("gpum.bin", s_gpuM, s_gpuN * sizeof(PrGpuMetrics), false);
 	}
+	if (s_partCap) prWrite("parts.bin", s_part, s_partN * sizeof(PrPartRec), false);
 	char path[320];
 	snprintf(path, sizeof(path), "%sentry.txt", s_dir);
 	FILE *f = fopen(path, "w");
@@ -606,13 +667,13 @@ void prEntryEnd()
 	const u64 t0 = gettime();
 	prKeySet(PRK_ZONES, false);
 	prKeySet(PRK_INSN, false);
-	if (g_prGpuOn && s_mode == PR_GPUM) {
+	if ((g_prGpuOn && s_mode == PR_GPUM) || g_prPartsOn) {
 		extern mutex_t vidmutex;
 		LWP_MutexLock(vidmutex);
 		metricsSelect(kMetN);
 		LWP_MutexUnlock(vidmutex);
 	}
-	g_prGpuOn = 0;
+	g_prGpuOn = g_prPartsOn = 0;
 	s_run = s_jitOn = false;
 
 	// (the files of an earlier try at this entry go away even if the new ones cannot be written)
@@ -634,7 +695,7 @@ void prEntryEnd()
 	}
 	if (bad) s_writeErr++;
 	snprintf(s_summary, sizeof(s_summary), "mode=%s logged=%u samples=%u lost=%u jit=%u gpu=%u write_errors=%u%s%s rewritten=%u write_ms=%u", s_modeName,
-	         (unsigned)s_frameN, (unsigned)s_smpTotal, (unsigned)(s_smpLost + s_jitLost + s_gpuLost), (unsigned)s_jitTotal, (unsigned)s_gpuN,
+	         (unsigned)s_frameN, (unsigned)s_smpTotal, (unsigned)(s_smpLost + s_jitLost + s_gpuLost + s_partLost), (unsigned)s_jitTotal, (unsigned)s_gpuN,
 	         (unsigned)s_writeErr, bad ? " missing=" : "", bad ? bad : "", (unsigned)again, (unsigned)ticks_to_millisecs(gettime() - t0));
 }
 

@@ -14,6 +14,8 @@
  *   gpu              when the CPU issued each GPU batch and when the GPU finished it
  *   gpum             GX performance counters per GPU batch; the GPU is drained at every
  *                    batch end, so its frame times mean nothing
+ *   parts            the same counters per part of the 3D pass (gx_ds_3d_render.cpp, GXDS3D_PASS),
+ *                    drained at every border of a part; the pass is drawn without its display list
  *
  * Everything goes to RAM and is written after the entry. What the hooks cost while
  * their pass is not running: the ones in per-dispatch code are static keys (one nop,
@@ -35,7 +37,7 @@ enum PrGpu { PRG_OTHER = 0, PRG_SETUP3D, PRG_3D, PRG_COPY3D, PRG_FADE3D, PRG_2DA
 #error "DIIS_PERFRUN needs DIIS_PERFZONES and DIIS_PERFZONES_PMC"
 #endif
 
-enum PrMode { PR_TRUTH, PR_SAMPLE, PR_WHY, PR_ZONES, PR_GPU, PR_GPUM };
+enum PrMode { PR_TRUTH, PR_SAMPLE, PR_WHY, PR_ZONES, PR_GPU, PR_GPUM, PR_PARTS };
 
 // ---- static keys -----------------------------------------------------------
 // One nop per site; prKeySet() patches every site of a key into a branch to its
@@ -87,6 +89,10 @@ void prGpuBatchEnd(u16 token);      // from gxFenceIssue(): everything since the
 void prGpuDone(u16 token);          // draw-sync interrupt
 void prGpuMark(u32 what);           // names and closes the batch that ends here (issues a fence)
 void prGpuBegin();                  // the GX commands start here
+extern u32 g_prPartsOn;
+u32  prPart(u32 part);              // the 3D pass goes on with this part (kPrPartEnd: it is over); the one before
+void prPartCopy(u32 px);            // an EFB copy of the pass, in EFB pixels
+enum { kPrPartQuad = 32, kPrPartEnd = 0xFF };   // kPrPartQuad: the full-screen quads of the part so far
 extern u32 g_prGpuTag;
 #define PR_GPU_TAG(what)  (g_prGpuTag = (what))
 #define PR_GPU_MARK(what) do { if (__builtin_expect(g_prGpuOn, 0)) prGpuMark(what); } while (0)
