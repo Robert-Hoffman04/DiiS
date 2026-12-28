@@ -50,6 +50,7 @@
 #include "MMU.h"
 #include "gba_ppu.h"
 #include "gba_irq.h"
+#include "gba_timing.h"
 #include "debug.h"
 #include "NDSSystem.h"
 #ifdef DIIS_JIT
@@ -57,6 +58,30 @@
 #endif
 
 #define cpu (&NDS_ARM7)
+
+// ----------------------------------------------------------------------
+// What a call costs (gba_timing.h). Each handler does its work at once and adds up here the cycles the
+// BIOS's own code takes: its accesses by where they go (from the BIOS: no prefetch, no N - S), and a constant
+// for the other instructions of each path. Counted from the BIOS and checked against mGBA running it
+// (tools/gba-refcheck/biostime.c); mGBA's own replacement for the BIOS lets half of the calls end at once.
+// The frame of a call that is not over when the PPU, a timer or an IRQ has its turn: biosEnter().
+// ----------------------------------------------------------------------
+static u32 s_cost;
+static inline u32 ldCost(u32 a, u32 size) { return gbaTiming.data[0][size >> 1][0][(a >> 24) & 15]; }
+static inline u32 stCost(u32 a, u32 size) { return gbaTiming.data[1][size >> 1][0][(a >> 24) & 15]; }
+static inline u8   rd8 (u32 a)        { s_cost += ldCost(a, 1); return _MMU_read08<ARMCPU_ARM7>(a); }
+static inline u16  rd16(u32 a)        { s_cost += ldCost(a, 2); return _MMU_read16<ARMCPU_ARM7>(a); }
+static inline u32  rd32(u32 a)        { s_cost += ldCost(a, 4); return _MMU_read32<ARMCPU_ARM7>(a); }
+static inline void wr8 (u32 a, u8  v) { s_cost += stCost(a, 1); _MMU_write08<ARMCPU_ARM7>(a, v); }
+static inline void wr16(u32 a, u16 v) { s_cost += stCost(a, 2); _MMU_write16<ARMCPU_ARM7>(a, v); }
+static inline void wr32(u32 a, u32 v) { s_cost += stCost(a, 4); _MMU_write32<ARMCPU_ARM7>(a, v); }
+
+// The SWI itself, the BIOS's dispatcher, which reads the call's number behind the return address, and the way back.
+static u32 callCost()
+{
+	const u32 r = (cpu->instruct_adr >> 24) & 15, t = cpu->CPSR.bits.T;
+	return 48 + gbaTiming.fetch[t][r] + (gbaTiming.data[0][0][0][r] - 2) + (gbaTiming.branch[t][r] - 2);
+}
 
 // ----------------------------------------------------------------------
 // Unimplemented-SWI logger. Same shape as bios.cpp's bios_nop() -- logs
@@ -170,6 +195,12 @@ static u32 gba_RegisterRamReset()
 		w16(0x200, 0); w16(0x202, 0xFFFF); w16(0x204, 0); w16(0x208, 0);
 	}
 
+	// The memories are cleared as by CpuFastSet, 8 words a round.
+	s_cost += 137;
+	static const struct { u8 region; u16 rounds; } area[5] = { { 2, 0x2000 }, { 3, 0x3F0 }, { 5, 0x20 }, { 6, 0xC00 }, { 7, 0x20 } };
+	for (int i = 0; i < 5; i++)
+		if (flags >> i & 1) s_cost += 64 + area[i].rounds * (5 + stCost(area[i].region << 24, 4) + 7 * gbaTiming.next[area[i].region]);
+	s_cost += (flags & 0x20 ? 154 : 0) + (flags & 0x40 ? 203 : 0) + (flags & 0x80 ? 370 : 0);
 	return 1;
 }
 
@@ -262,10 +293,20 @@ static u32 gba_VBlankIntrWait()
 // ----------------------------------------------------------------------
 // 0x06 Div / 0x07 DivArm / 0x08 Sqrt
 // ----------------------------------------------------------------------
+// a / b as the BIOS does it, bit by bit: b is doubled until it reaches a / 2, then taken off and halved again.
+static u32 divLoops(u32 a, u32 b)
+{
+	u32 n = 0;
+	while (b < a >> 1) { b <<= 1; n++; }
+	return 5 * (n + 1) + 8 * (n + (b == a >> 1) + 1) - 4;
+}
+static u32 divCost(s32 num, s32 dnum) { return 13 + (dnum ? divLoops(abs(num), abs(dnum)) : 0); }
+
 static u32 gba_Div()
 {
 	s32 num  = (s32)cpu->R[0];
 	s32 dnum = (s32)cpu->R[1];
+	s_cost += divCost(num, dnum);
 
 	if (dnum == 0)     // the BIOS loops for ever unless |num| < 2; mGBA's way out of it
 	{
@@ -298,11 +339,28 @@ static u32 gba_DivArm()
 	u32 t = cpu->R[1];
 	cpu->R[1] = cpu->R[0];
 	cpu->R[0] = t;
+	s_cost += 3;
 	return gba_Div();
+}
+
+// Newton's method from a power of 2.
+static u32 sqrtCost(u32 x)
+{
+	if (!x) return 52;
+	u32 c = 13, b = 1;
+	for (u32 u = x; u > b; u >>= 1, b <<= 1) c += 6;
+	for (;;)
+	{
+		c += 10 + divLoops(x, b);
+		const u32 next = (b + (b ? x / b : 1)) >> 1;
+		if (next >= b) return c;
+		b = next;
+	}
 }
 
 static u32 gba_Sqrt()
 {
+	s_cost += sqrtCost(cpu->R[0]);
 	cpu->R[0] = (u32)sqrt((double)(cpu->R[0]));
 	return 1;
 }
@@ -314,6 +372,8 @@ static u32 gba_Sqrt()
 static s32 arcTan(s32 tan)
 {
 	static const u16 k[7] = { 0x390, 0x91C, 0xFB6, 0x16AA, 0x2081, 0x3651, 0xA2F9 };
+	const u32 mag = tan < 0 ? ~tan : tan;                  // its bytes are what the first and the last multiplication take
+	s_cost += 49 + 2 * (mag < 0x100 ? 1 : mag < 0x10000 ? 2 : mag < 0x1000000 ? 3 : 4);
 	const s32 a = -((s32)((u32)tan * (u32)tan) >> 14);
 	s32 b = 0xA9;
 	for (int i = 0; i < 7; i++) b = ((s32)((u32)b * (u32)a) >> 14) + k[i];
@@ -332,12 +392,13 @@ static u32 gba_ArcTan2()
 {
 	const s32 x = (s32)cpu->R[0], y = (s32)cpu->R[1];
 	s32 r;
+	s_cost += y == 0 ? 26 : x == 0 ? 31 : 61;
 	if (y == 0)      r = x < 0 ? 0x8000 : 0;
 	else if (x == 0) r = y < 0 ? 0xC000 : 0x4000;
 	else if (y > 0 ? (x > 0 ? x >= y : -x >= y) : (x > 0 ? x >= -y : -x > -y))   // |x| is the larger: angle from the x axis
-		r = arcTan((s32)((u32)y << 14) / x) + (x < 0 ? 0x8000 : y < 0 ? 0x10000 : 0);
+		s_cost += divCost((s32)((u32)y << 14), x), r = arcTan((s32)((u32)y << 14) / x) + (x < 0 ? 0x8000 : y < 0 ? 0x10000 : 0);
 	else
-		r = (y < 0 ? 0xC000 : 0x4000) - arcTan((s32)((u32)x << 14) / y);
+		s_cost += divCost((s32)((u32)x << 14), y), r = (y < 0 ? 0xC000 : 0x4000) - arcTan((s32)((u32)x << 14) / y);
 	cpu->R[0] = (u32)r;
 	cpu->R[3] = 0x170;   // a BIOS return address
 	return 100;
@@ -370,16 +431,18 @@ static u32 gba_BgAffineSet()
 {
 	u32 src = cpu->R[0], dst = cpu->R[1];
 	const s32 n = (s32)cpu->R[2];
+	s_cost += 26;
 	for (s32 i = 0; i < n; i++, src += 20, dst += 16)
 	{
 		s32 m[4];
-		const u32 ox = _MMU_read32<ARMCPU_ARM7>(src), oy = _MMU_read32<ARMCPU_ARM7>(src + 4);
-		const s32 cx = (s16)_MMU_read16<ARMCPU_ARM7>(src + 8), cy = (s16)_MMU_read16<ARMCPU_ARM7>(src + 10);
-		affineMatrix((s16)_MMU_read16<ARMCPU_ARM7>(src + 12), (s16)_MMU_read16<ARMCPU_ARM7>(src + 14),
-		             _MMU_read16<ARMCPU_ARM7>(src + 16), m);
-		for (int k = 0; k < 4; k++) _MMU_write16<ARMCPU_ARM7>(dst + k * 2, (u16)m[k]);
-		_MMU_write32<ARMCPU_ARM7>(dst + 8,  ox - (u32)(m[0] * cx) - (u32)(m[1] * cy));
-		_MMU_write32<ARMCPU_ARM7>(dst + 12, oy - (u32)(m[2] * cx) - (u32)(m[3] * cy));
+		s_cost += 51;
+		const u32 ox = rd32(src), oy = rd32(src + 4);
+		const s32 cx = (s16)rd16(src + 8), cy = (s16)rd16(src + 10);
+		affineMatrix((s16)rd16(src + 12), (s16)rd16(src + 14),
+		             rd16(src + 16), m);
+		for (int k = 0; k < 4; k++) wr16(dst + k * 2, (u16)m[k]);
+		wr32(dst + 8,  ox - (u32)(m[0] * cx) - (u32)(m[1] * cy));
+		wr32(dst + 12, oy - (u32)(m[2] * cx) - (u32)(m[3] * cy));
 	}
 	return n > 0 ? 100 * n : 1;
 }
@@ -389,130 +452,146 @@ static u32 gba_ObjAffineSet()
 	u32 src = cpu->R[0], dst = cpu->R[1];
 	const s32 n = (s32)cpu->R[2];
 	const u32 step = cpu->R[3];
+	s_cost += 19;
 	for (s32 i = 0; i < n; i++, src += 8)
 	{
 		s32 m[4];
-		affineMatrix((s16)_MMU_read16<ARMCPU_ARM7>(src), (s16)_MMU_read16<ARMCPU_ARM7>(src + 2),
-		             _MMU_read16<ARMCPU_ARM7>(src + 4), m);
-		for (int k = 0; k < 4; k++, dst += step) _MMU_write16<ARMCPU_ARM7>(dst, (u16)m[k]);
+		s_cost += 41;
+		affineMatrix((s16)rd16(src), (s16)rd16(src + 2),
+		             rd16(src + 4), m);
+		for (int k = 0; k < 4; k++, dst += step) wr16(dst, (u16)m[k]);
 	}
 	return n > 0 ? 70 * n : 1;
 }
 
 // ----------------------------------------------------------------------
+// Calls that last. The PPU, the timers and with them the IRQs have their turn twice a line (gbaRunSegment()),
+// so a call that is not over by then has to be where an IRQ can interrupt it and return to: at an address of
+// the BIOS, in System mode with the caller's I bit, its state on the stacks as the BIOS keeps it (R11, R12,
+// LR and SPSR on the Supervisor's, R2 and LR, here for the copies R0 - R3 and LR, on the caller's). The opcode there
+// (gbaIrqInstallTrampoline()) comes back to gbaSwiHigh(). Handlers may use the BIOS themselves, and a savestate holds it all.
+// A copy goes on from where it was. Any other call has done its work already and only waits, R11 = the cycles left.
+// ----------------------------------------------------------------------
+static void biosEnter(u32 addr, bool copy)
+{
+	const u32 ret = cpu->next_instruction;
+	const Status_Reg old = cpu->CPSR;
+	auto push = [](u32 v) { cpu->R[13] -= 4; _MMU_write32<ARMCPU_ARM7>(cpu->R[13], v); };
+	armcpu_switchMode(cpu, SVC);
+	if (!cpu->R[13]) cpu->R[13] = 0x03FFFFE0;
+	cpu->R[14] = ret;
+	cpu->SPSR = old;
+	push(ret); push(cpu->R[12]); push(cpu->R[11]); push(old.val);
+	armcpu_switchMode(cpu, SYS);
+	push(cpu->R[14]);
+	if (copy) { push(cpu->R[3]); push(cpu->R[2]); push(cpu->R[1]); push(cpu->R[0]); }
+	else push(cpu->R[2]);
+	cpu->CPSR.bits.T = 0;
+	cpu->changeCPSR();
+	cpu->next_instruction = addr;
+	cpu->R[15] = addr + 8;
+}
+
+static void biosLeave(bool copy)
+{
+	auto pop = []() { const u32 v = _MMU_read32<ARMCPU_ARM7>(cpu->R[13]); cpu->R[13] += 4; return v; };
+	if (copy) { cpu->R[0] = pop(); cpu->R[1] = pop(); }
+	cpu->R[2] = pop();
+	if (copy) cpu->R[3] = pop();
+	cpu->R[14] = pop();
+	armcpu_switchMode(cpu, SVC);
+	Status_Reg old;
+	old.val = pop();
+	cpu->R[11] = pop(); cpu->R[12] = pop();
+	cpu->R[14] = pop();
+	const u32 ret = cpu->R[14];
+	cpu->SPSR = old;
+	armcpu_switchMode(cpu, old.bits.mode);
+	cpu->CPSR = old;
+	cpu->changeCPSR();
+	cpu->next_instruction = ret;
+	cpu->R[15] = ret + (old.bits.T ? 4 : 8);
+	gbaBiosLatchSet(BIOS_LATCH_SWI);
+}
+
+// A call of `c` cycles whose work is done.
+static u32 biosWait(u32 c)
+{
+	const u32 left = gbaCyclesLeft();
+	if (c <= left) return c;
+	biosEnter(GBA_BIOS_WAIT, false);
+	cpu->R[11] = c - left;
+	return left;
+}
+
+static u32 biosWaitMore()
+{
+	const u32 left = gbaCyclesLeft(), c = cpu->R[11];
+	if (c <= left) { biosLeave(false); return c; }
+	cpu->R[11] = c - left;
+	cpu->next_instruction = cpu->instruct_adr;
+	cpu->R[15] = cpu->instruct_adr + 8;
+	return left;
+}
+
+// ----------------------------------------------------------------------
 // 0x0B CpuSet / 0x0C CpuFastSet
 // ----------------------------------------------------------------------
-static u32 gba_CpuSet()
+// `n` units from src to dst; `val` is what a fill stores.
+static void copyUnits(bool fill, bool word, u32 src, u32 dst, u32 n, u32 val)
 {
-	u32 src = cpu->R[0];
-	u32 dst = cpu->R[1];
-	u32 cnt = cpu->R[2];
-	if (!(src & 0x0E000000)) return 1;     // nothing is copied out of the BIOS area
-
-	switch (BIT26(cnt))
+	if (word)
 	{
-		case 0:
-			if (src & 1)                   // LDRH from an odd address: the upper byte alone
-			{
-				for (u32 n = cnt & 0x1FFFFF; n; n--, dst += 2, src += BIT24(cnt) ? 0 : 2)
-					_MMU_write16<ARMCPU_ARM7>(dst & ~1u, _MMU_read16<ARMCPU_ARM7>(src & ~1u) >> 8);
-				break;
-			}
-			dst &= 0xFFFFFFFE;
-			switch (BIT24(cnt))
-			{
-				case 0:
-					cnt &= 0x1FFFFF;
-					while (cnt)
-					{
-						_MMU_write16<ARMCPU_ARM7>(dst, _MMU_read16<ARMCPU_ARM7>(src));
-						cnt--;
-						dst += 2;
-						src += 2;
-					}
-					break;
-				case 1:
-				{
-					u32 val = _MMU_read16<ARMCPU_ARM7>(src);
-					cnt &= 0x1FFFFF;
-					while (cnt)
-					{
-						_MMU_write16<ARMCPU_ARM7>(dst, val);
-						cnt--;
-						dst += 2;
-					}
-					break;
-				}
-			}
-			break;
-		case 1:
-			src &= 0xFFFFFFFC;
-			dst &= 0xFFFFFFFC;
-			switch (BIT24(cnt))
-			{
-				case 0:
-					cnt &= 0x1FFFFF;
-					while (cnt)
-					{
-						_MMU_write32<ARMCPU_ARM7>(dst, _MMU_read32<ARMCPU_ARM7>(src));
-						cnt--;
-						dst += 4;
-						src += 4;
-					}
-					break;
-				case 1:
-				{
-					u32 val = _MMU_read32<ARMCPU_ARM7>(src);
-					cnt &= 0x1FFFFF;
-					while (cnt)
-					{
-						_MMU_write32<ARMCPU_ARM7>(dst, val);
-						cnt--;
-						dst += 4;
-					}
-					break;
-				}
-			}
-			break;
+		if (fill) for (; n; n--, dst += 4) _MMU_write32<ARMCPU_ARM7>(dst, val);
+		else      for (; n; n--, dst += 4, src += 4) _MMU_write32<ARMCPU_ARM7>(dst, _MMU_read32<ARMCPU_ARM7>(src));
 	}
-	return 1;
+	else if (fill)    for (; n; n--, dst += 2) _MMU_write16<ARMCPU_ARM7>(dst, val);
+	else if (src & 1) for (; n; n--, dst += 2, src += 2) _MMU_write16<ARMCPU_ARM7>(dst, _MMU_read16<ARMCPU_ARM7>(src & ~1u) >> 8);   // LDRH from an odd address: the upper byte alone
+	else              for (; n; n--, dst += 2, src += 2) _MMU_write16<ARMCPU_ARM7>(dst, _MMU_read16<ARMCPU_ARM7>(src));
 }
 
-static u32 gba_CpuFastSet()
+// CpuSet and CpuFastSet from where they are: at their start, or (`resumed`) in biosEnter()'s frame with
+// R0 / R1 / R2 = source, destination and what is left, R3 = the value of a fill. Copies as much as the
+// cycles until the PPU's next turn allow, so what the call writes appears when it does on the GBA.
+static u32 copyRun(bool fast, bool resumed)
 {
-	u32 src = cpu->R[0] & 0xFFFFFFFC;
-	u32 dst = cpu->R[1] & 0xFFFFFFFC;
-	u32 cnt = cpu->R[2];
-	if (!(src & 0x0E000000)) return 1;
-	const u32 words = ((cnt & 0x1FFFFF) + 7) & ~7;   // always whole blocks of 8
+	u32 src = cpu->R[0], dst = cpu->R[1];
+	const u32 cnt = cpu->R[2];
+	const bool fill = BIT24(cnt), word = fast || BIT26(cnt);
+	u32 n = cnt & 0x1FFFFF;
+	if (fast) n = (n + 7) & ~7;                    // always whole blocks of 8
+	if (word) { src &= ~3u; dst &= ~3u; } else dst &= ~1u;
+	const u32 size = word ? 4 : 2, val = resumed ? cpu->R[3] : !fill ? 0 : word ? _MMU_read32<ARMCPU_ARM7>(src)
+	                             : src & 1 ? _MMU_read16<ARMCPU_ARM7>(src & ~1u) >> 8 : _MMU_read16<ARMCPU_ARM7>(src);
+	if (!gbaTiming.on) { copyUnits(fill, word, src, dst, n, val); if (resumed) biosLeave(true); return 1; }
 
-	switch (BIT24(cnt))
+	// A round of its loop, by the areas it is in now (a copy across two is rare); before the loop; after it.
+	const u32 end = 25, step = fast ? 8 : 1, st = stCost(dst, size), ld = ldCost(src, size);
+	const u32 round = fast ? 5 + st + 7 * gbaTiming.next[(dst >> 24) & 15] + (fill ? 0 : 1 + ld + 7 * gbaTiming.next[(src >> 24) & 15])
+	                       : (word ? 6 : 7) + st + (fill ? 0 : 1 + ld);
+	u32 c = 0;
+	if (!resumed) c = callCost() - end + (!n ? 35 : (fast ? (fill ? 51 : 43) : word ? (fill ? 46 : 47) : fill ? 48 : 49) + (fill ? ld : 0));
+	const u32 left = gbaCyclesLeft(), rounds = n / step, now = left > c ? (left - c + round - 1) / round : 0;
+	if (now >= rounds)
 	{
-		case 0:
-			cnt = words;
-			while (cnt)
-			{
-				_MMU_write32<ARMCPU_ARM7>(dst, _MMU_read32<ARMCPU_ARM7>(src));
-				cnt--;
-				dst += 4;
-				src += 4;
-			}
-			break;
-		case 1:
-		{
-			u32 val = _MMU_read32<ARMCPU_ARM7>(src);
-			cnt = words;
-			while (cnt)
-			{
-				_MMU_write32<ARMCPU_ARM7>(dst, val);
-				cnt--;
-				dst += 4;
-			}
-			break;
-		}
+		copyUnits(fill, word, src, dst, n, val);
+		if (resumed) biosLeave(true);
+		return c + rounds * round + end;
 	}
-	return 1;
+	n = now * step;
+	copyUnits(fill, word, src, dst, n, val);
+	if (!resumed) biosEnter(fast ? GBA_BIOS_FASTSET : GBA_BIOS_CPUSET, true);
+	else cpu->next_instruction = cpu->instruct_adr, cpu->R[15] = cpu->instruct_adr + 8;
+	cpu->R[0] = fill ? src : src + n * size;
+	cpu->R[1] = dst + n * size;
+	cpu->R[2] = (cnt & ~0x1FFFFFu) | ((fast ? rounds * 8 : cnt & 0x1FFFFF) - n);
+	cpu->R[3] = val;
+	return c + now * round;
 }
+
+// (nothing is copied out of the BIOS area)
+static u32 gba_CpuSet()     { return cpu->R[0] & 0x0E000000 ? copyRun(false, false) : gbaTiming.on ? callCost() : 1; }
+static u32 gba_CpuFastSet() { return cpu->R[0] & 0x0E000000 ? copyRun(true,  false) : gbaTiming.on ? callCost() : 1; }
 
 // ----------------------------------------------------------------------
 // 0x0D GetBiosChecksum
@@ -522,6 +601,7 @@ static u32 gba_GetBiosChecksum()
 	// Real, well-known GBA BIOS checksum constant -- some games sanity-
 	// check this against a known-good value before proceeding.
 	cpu->R[0] = 0xBAAE187F;
+	s_cost += 40957;
 	return 1;
 }
 
@@ -538,14 +618,14 @@ static u32 gba_BitUnPack()
 	dest = cpu->R[1];
 	header = cpu->R[2];
 
-	len = _MMU_read16<ARMCPU_ARM7>(header);
-	bits = _MMU_read08<ARMCPU_ARM7>(header + 2);
+	len = rd16(header);
+	bits = rd8(header + 2);
 	switch (bits)
 	{
 		case 1: case 2: case 4: case 8: break;
 		default: return 0;
 	}
-	dataSize = _MMU_read08<ARMCPU_ARM7>(header + 3);
+	dataSize = rd8(header + 3);
 	switch (dataSize)
 	{
 		case 1: case 2: case 4: case 8: case 16: case 32: break;
@@ -553,7 +633,8 @@ static u32 gba_BitUnPack()
 	}
 
 	revbits = 8 - bits;
-	base = _MMU_read32<ARMCPU_ARM7>(header + 4);
+	base = rd32(header + 4);
+	s_cost += 66;
 	addBase = (base & 0x80000000) ? 1 : 0;
 	base &= 0x7fffffff;
 
@@ -564,7 +645,8 @@ static u32 gba_BitUnPack()
 		len -= 1;
 		if (len < 0) break;
 		mask = 0xff >> revbits;
-		b = _MMU_read08<ARMCPU_ARM7>(source);
+		b = rd8(source);
+		s_cost += 11;
 		source++;
 		bitcount = 0;
 		while (1)
@@ -572,12 +654,14 @@ static u32 gba_BitUnPack()
 			if (bitcount >= 8) break;
 			d = b & mask;
 			temp = d >> bitcount;
+			s_cost += temp || addBase ? 24 : 22;
 			if (temp || addBase) temp += base;   // offset goes on every non-zero unit; on zero units only with bit 31
 			data |= temp << bitwritecount;
 			bitwritecount += dataSize;
 			if (bitwritecount >= 32)
 			{
-				_MMU_write32<ARMCPU_ARM7>(dest & ~3, data);
+				wr32(dest & ~3, data);
+				s_cost++;
 				dest += 4;
 				data = 0;
 				bitwritecount = 0;
@@ -600,8 +684,9 @@ static u32 gba_LZ77UnCompVram()
 	int len;
 	u32 source = cpu->R[0];
 	u32 dest = cpu->R[1];
-	u32 header = _MMU_read32<ARMCPU_ARM7>(source);
+	u32 header = rd32(source);
 	source += 4;
+	s_cost += 44;
 
 	if (((source & 0xe000000) == 0) ||
 		((source + ((header >> 8) & 0x1fffff)) & 0xe000000) == 0)
@@ -614,7 +699,8 @@ static u32 gba_LZ77UnCompVram()
 
 	while (len > 0)
 	{
-		u8 d = _MMU_read08<ARMCPU_ARM7>(source++);
+		u8 d = rd8(source++);
+		s_cost += 8;
 		if (d)
 		{
 			for (i1 = 0; i1 < 8; i1++)
@@ -623,19 +709,21 @@ static u32 gba_LZ77UnCompVram()
 				{
 					int length, offset;
 					u32 windowOffset;
-					u16 data = _MMU_read08<ARMCPU_ARM7>(source++) << 8;
-					data |= _MMU_read08<ARMCPU_ARM7>(source++);
+					u16 data = rd8(source++) << 8;
+					data |= rd8(source++);
 					length = (data >> 12) + 3;
+					s_cost += 22 + ldCost(source, 1);   // (it reads the first byte twice)
 					offset = (data & 0x0FFF);
 					windowOffset = dest + byteCount - offset - 1;
 					for (i2 = 0; i2 < length; i2++)
 					{
-						writeValue |= (_MMU_read08<ARMCPU_ARM7>(windowOffset++) << byteShift);
+						writeValue |= (rd8(windowOffset++) << byteShift);
+						s_cost += 20;
 						byteShift += 8;
 						byteCount++;
 						if (byteCount == 2)
 						{
-							_MMU_write16<ARMCPU_ARM7>(dest, writeValue);
+							wr16(dest, writeValue);
 							dest += 2;
 							byteCount = 0;
 							byteShift = 0;
@@ -647,12 +735,13 @@ static u32 gba_LZ77UnCompVram()
 				}
 				else
 				{
-					writeValue |= (_MMU_read08<ARMCPU_ARM7>(source++) << byteShift);
+					s_cost += 19;
+					writeValue |= (rd8(source++) << byteShift);
 					byteShift += 8;
 					byteCount++;
 					if (byteCount == 2)
 					{
-						_MMU_write16<ARMCPU_ARM7>(dest, writeValue);
+						wr16(dest, writeValue);
 						dest += 2;
 						byteCount = 0;
 						byteShift = 0;
@@ -668,12 +757,13 @@ static u32 gba_LZ77UnCompVram()
 		{
 			for (i1 = 0; i1 < 8; i1++)
 			{
-				writeValue |= (_MMU_read08<ARMCPU_ARM7>(source++) << byteShift);
+				s_cost += 19;
+				writeValue |= (rd8(source++) << byteShift);
 				byteShift += 8;
 				byteCount++;
 				if (byteCount == 2)
 				{
-					_MMU_write16<ARMCPU_ARM7>(dest, writeValue);
+					wr16(dest, writeValue);
 					dest += 2;
 					byteShift = 0;
 					byteCount = 0;
@@ -693,8 +783,9 @@ static u32 gba_LZ77UnCompWram()
 	int len;
 	u32 source = cpu->R[0];
 	u32 dest = cpu->R[1];
-	u32 header = _MMU_read32<ARMCPU_ARM7>(source);
+	u32 header = rd32(source);
 	source += 4;
+	s_cost += 34;
 
 	if (((source & 0xe000000) == 0) ||
 		((source + ((header >> 8) & 0x1fffff)) & 0xe000000) == 0)
@@ -704,7 +795,8 @@ static u32 gba_LZ77UnCompWram()
 
 	while (len > 0)
 	{
-		u8 d = _MMU_read08<ARMCPU_ARM7>(source++);
+		u8 d = rd8(source++);
+		s_cost += 8;
 		if (d)
 		{
 			for (i1 = 0; i1 < 8; i1++)
@@ -713,21 +805,24 @@ static u32 gba_LZ77UnCompWram()
 				{
 					int length, offset;
 					u32 windowOffset;
-					u16 data = _MMU_read08<ARMCPU_ARM7>(source++) << 8;
-					data |= _MMU_read08<ARMCPU_ARM7>(source++);
+					u16 data = rd8(source++) << 8;
+					data |= rd8(source++);
 					length = (data >> 12) + 3;
+					s_cost += 19 + ldCost(source, 1);   // (it reads the first byte twice)
 					offset = (data & 0x0FFF);
 					windowOffset = dest - offset - 1;
 					for (i2 = 0; i2 < length; i2++)
 					{
-						_MMU_write08<ARMCPU_ARM7>(dest++, _MMU_read08<ARMCPU_ARM7>(windowOffset++));
+						wr8(dest++, rd8(windowOffset++));
+						s_cost += 6;
 						len--;
 						if (len == 0) return 0;
 					}
 				}
 				else
 				{
-					_MMU_write08<ARMCPU_ARM7>(dest++, _MMU_read08<ARMCPU_ARM7>(source++));
+					s_cost += 15;
+					wr8(dest++, rd8(source++));
 					len--;
 					if (len == 0) return 0;
 				}
@@ -738,7 +833,8 @@ static u32 gba_LZ77UnCompWram()
 		{
 			for (i1 = 0; i1 < 8; i1++)
 			{
-				_MMU_write08<ARMCPU_ARM7>(dest++, _MMU_read08<ARMCPU_ARM7>(source++));
+				s_cost += 15;
+				wr8(dest++, rd8(source++));
 				len--;
 				if (len == 0) return 0;
 			}
@@ -761,24 +857,25 @@ static u32 gba_HuffUnComp()
 	source = cpu->R[0] & ~3;
 	dest = cpu->R[1];
 
-	header = _MMU_read32<ARMCPU_ARM7>(source);
+	header = rd32(source);
 	source += 4;
 
 	if (((source & 0xe000000) == 0) ||
 		((source + ((header >> 8) & 0x1fffff)) & 0xe000000) == 0)
 		return 0;
 
-	treeSize = _MMU_read08<ARMCPU_ARM7>(source++);
+	treeSize = rd8(source++);
 	treeStart = source;
 	source += ((treeSize + 1) << 1) - 1;
 
 	len = header >> 8;
 	mask = 0x80000000;
-	data = _MMU_read32<ARMCPU_ARM7>(source);
+	data = rd32(source);
 	source += 4;
 
 	pos = 0;
-	rootNode = _MMU_read08<ARMCPU_ARM7>(treeStart);
+	rootNode = rd8(treeStart);
+	s_cost += 60;
 	currentNode = rootNode;
 	writeData = 0;
 	byteShift = 0;
@@ -789,22 +886,24 @@ static u32 gba_HuffUnComp()
 	{
 		while (len > 0)
 		{
+			s_cost += 23 + ldCost(treeStart, 1);
 			if (pos == 0) pos = ((currentNode & 0x3F) << 1) + 1;   // root sits at an odd address: (addr & ~1) + off*2 + 2
 			else pos += (((currentNode & 0x3F) + 1) << 1);
 
 			if (data & mask)
 			{
 				if (currentNode & 0x40) writeData = 1;
-				currentNode = _MMU_read08<ARMCPU_ARM7>(treeStart + pos + 1);
+				currentNode = rd8(treeStart + pos + 1);
 			}
 			else
 			{
 				if (currentNode & 0x80) writeData = 1;
-				currentNode = _MMU_read08<ARMCPU_ARM7>(treeStart + pos);
+				currentNode = rd8(treeStart + pos);
 			}
 
 			if (writeData)
 			{
+				s_cost += 13 + ldCost(treeStart, 1);
 				writeValue |= (currentNode << byteShift);
 				byteCount++;
 				byteShift += 8;
@@ -815,7 +914,7 @@ static u32 gba_HuffUnComp()
 				{
 					byteCount = 0;
 					byteShift = 0;
-					_MMU_write32<ARMCPU_ARM7>(dest & ~3, writeValue);
+					wr32(dest & ~3, writeValue);
 					writeValue = 0;
 					dest += 4;
 					len -= 4;
@@ -825,7 +924,8 @@ static u32 gba_HuffUnComp()
 			if (mask == 0)
 			{
 				mask = 0x80000000;
-				data = _MMU_read32<ARMCPU_ARM7>(source);
+				s_cost += 8;
+				data = rd32(source);
 				source += 4;
 			}
 		}
@@ -836,22 +936,24 @@ static u32 gba_HuffUnComp()
 		int value = 0;
 		while (len > 0)
 		{
+			s_cost += 23 + ldCost(treeStart, 1);
 			if (pos == 0) pos = ((currentNode & 0x3F) << 1) + 1;   // root sits at an odd address: (addr & ~1) + off*2 + 2
 			else pos += (((currentNode & 0x3F) + 1) << 1);
 
 			if (data & mask)
 			{
 				if (currentNode & 0x40) writeData = 1;
-				currentNode = _MMU_read08<ARMCPU_ARM7>(treeStart + pos + 1);
+				currentNode = rd8(treeStart + pos + 1);
 			}
 			else
 			{
 				if (currentNode & 0x80) writeData = 1;
-				currentNode = _MMU_read08<ARMCPU_ARM7>(treeStart + pos);
+				currentNode = rd8(treeStart + pos);
 			}
 
 			if (writeData)
 			{
+				s_cost += 13 + ldCost(treeStart, 1);
 				if (halfLen == 0) value |= (currentNode & 0xF);
 				else value |= ((currentNode & 0xF) << 4);
 				halfLen += 4;
@@ -866,7 +968,7 @@ static u32 gba_HuffUnComp()
 					{
 						byteCount = 0;
 						byteShift = 0;
-						_MMU_write32<ARMCPU_ARM7>(dest & ~3, writeValue);
+						wr32(dest & ~3, writeValue);
 						dest += 4;
 						writeValue = 0;
 						len -= 4;
@@ -880,7 +982,8 @@ static u32 gba_HuffUnComp()
 			if (mask == 0)
 			{
 				mask = 0x80000000;
-				data = _MMU_read32<ARMCPU_ARM7>(source);
+				s_cost += 8;
+				data = rd32(source);
 				source += 4;
 			}
 		}
@@ -897,8 +1000,9 @@ static u32 gba_RLUnCompVram()
 	u32 writeValue;
 	u32 source = cpu->R[0];
 	u32 dest = cpu->R[1];
-	u32 header = _MMU_read32<ARMCPU_ARM7>(source);
+	u32 header = rd32(source);
 	source += 4;
+	s_cost += 36;
 
 	if (((source & 0xe000000) == 0) ||
 		((source + ((header >> 8) & 0x1fffff)) & 0xe000000) == 0)
@@ -911,20 +1015,23 @@ static u32 gba_RLUnCompVram()
 
 	while (len > 0)
 	{
-		u8 d = _MMU_read08<ARMCPU_ARM7>(source++);
+		u8 d = rd8(source++);
 		int l = d & 0x7F;
+		s_cost += d & 0x80 ? 25 : 19;
 		if (d & 0x80)
 		{
-			u8 data = _MMU_read08<ARMCPU_ARM7>(source++);
+			u8 data = rd8(source++);
 			l += 3;
 			for (i = 0; i < l; i++)
 			{
+				s_cost += 15;
 				writeValue |= (data << byteShift);
 				byteShift += 8;
 				byteCount++;
 				if (byteCount == 2)
 				{
-					_MMU_write16<ARMCPU_ARM7>(dest, writeValue);
+					wr16(dest, writeValue);
+					s_cost++;
 					dest += 2;
 					byteCount = 0;
 					byteShift = 0;
@@ -939,12 +1046,14 @@ static u32 gba_RLUnCompVram()
 			l++;
 			for (i = 0; i < l; i++)
 			{
-				writeValue |= (_MMU_read08<ARMCPU_ARM7>(source++) << byteShift);
+				s_cost += 14;
+				writeValue |= (rd8(source++) << byteShift);
 				byteShift += 8;
 				byteCount++;
 				if (byteCount == 2)
 				{
-					_MMU_write16<ARMCPU_ARM7>(dest, writeValue);
+					wr16(dest, writeValue);
+					s_cost++;
 					dest += 2;
 					byteCount = 0;
 					byteShift = 0;
@@ -963,8 +1072,9 @@ static u32 gba_RLUnCompWram()
 	int i, len;
 	u32 source = cpu->R[0];
 	u32 dest = cpu->R[1];
-	u32 header = _MMU_read32<ARMCPU_ARM7>(source);
+	u32 header = rd32(source);
 	source += 4;
+	s_cost += 36;
 
 	if (((source & 0xe000000) == 0) ||
 		((source + ((header >> 8) & 0x1fffff)) & 0xe000000) == 0)
@@ -974,15 +1084,17 @@ static u32 gba_RLUnCompWram()
 
 	while (len > 0)
 	{
-		u8 d = _MMU_read08<ARMCPU_ARM7>(source++);
+		u8 d = rd8(source++);
 		int l = d & 0x7F;
+		s_cost += d & 0x80 ? 15 : 11;
 		if (d & 0x80)
 		{
-			u8 data = _MMU_read08<ARMCPU_ARM7>(source++);
+			u8 data = rd8(source++);
 			l += 3;
 			for (i = 0; i < l; i++)
 			{
-				_MMU_write08<ARMCPU_ARM7>(dest++, data);
+				s_cost += 6;
+				wr8(dest++, data);
 				len--;
 				if (len == 0) return 0;
 			}
@@ -992,7 +1104,8 @@ static u32 gba_RLUnCompWram()
 			l++;
 			for (i = 0; i < l; i++)
 			{
-				_MMU_write08<ARMCPU_ARM7>(dest++, _MMU_read08<ARMCPU_ARM7>(source++));
+				s_cost += 8;
+				wr8(dest++, rd8(source++));
 				len--;
 				if (len == 0) return 0;
 			}
@@ -1009,7 +1122,7 @@ static u32 gba_RLUnCompWram()
 static bool gba_UnFilterHeader(u32 &source, int &len)
 {
 	source = cpu->R[0] & ~3;
-	u32 header = _MMU_read32<ARMCPU_ARM7>(source);
+	u32 header = rd32(source);
 	source += 4;
 
 	if (((source & 0xe000000) == 0) ||
@@ -1017,6 +1130,7 @@ static bool gba_UnFilterHeader(u32 &source, int &len)
 		return false;
 
 	len = header >> 8;
+	s_cost += 32;
 	return true;
 }
 
@@ -1031,8 +1145,9 @@ static u32 gba_Diff8bitUnFilterWram()
 
 	while (len > 0)
 	{
-		data += _MMU_read08<ARMCPU_ARM7>(source++);
-		_MMU_write08<ARMCPU_ARM7>(dest++, data);
+		s_cost += 10;
+		data += rd8(source++);
+		wr8(dest++, data);
 		len--;
 	}
 	return 1;
@@ -1050,11 +1165,13 @@ static u32 gba_Diff8bitUnFilterVram()
 
 	while (len > 0)
 	{
-		data += _MMU_read08<ARMCPU_ARM7>(source);
+		s_cost += 15;
+		data += rd8(source);
 		half = (half >> 8) | (data << 8);
 		if (source & 1)
 		{
-			_MMU_write16<ARMCPU_ARM7>(dest, half);
+			wr16(dest, half);
+			s_cost += 4;
 			dest += 2;
 			len -= 2;
 		}
@@ -1074,9 +1191,10 @@ static u32 gba_Diff16bitUnFilter()
 
 	while (len > 0)
 	{
-		data += _MMU_read16<ARMCPU_ARM7>(source);
+		s_cost += 10;
+		data += rd16(source);
 		source += 2;
-		_MMU_write16<ARMCPU_ARM7>(dest, data);
+		wr16(dest, data);
 		dest += 2;
 		len -= 2;
 	}
@@ -1091,6 +1209,7 @@ static u32 gba_SoundBias()
 	// Level 0 or 0x200, reached in steps of 2 with R1 loops each.
 	const u16 cur = _MMU_read16<ARMCPU_ARM7>(0x04000088), lvl = cur & 0x3FE, to = cpu->R[0] ? 0x200 : 0;
 	_MMU_write16<ARMCPU_ARM7>(0x04000088, (u16)((cur & ~0x3FE) | to));
+	s_cost += 18 + 62 * ((lvl > to ? lvl - to : to - lvl) / 2);        // (the BIOS waits 8 rounds a step, whatever R1)
 	return 1 + (cpu->R[1] & 0xFFFF) * (lvl > to ? lvl - to : to - lvl) / 2;
 }
 
@@ -1100,27 +1219,57 @@ static u32 gba_SoundBias()
 static u32 gba_MidiKey2Freq()
 {
 	const u32 freq = _MMU_read32<ARMCPU_ARM7>(cpu->R[0] + 4);
+	s_cost += 92 + ldCost(cpu->R[0], 4);
 	cpu->R[0] = (u32)(freq / pow(2.0, (180.0 - (double)cpu->R[1] - cpu->R[2] / 256.0) / 12.0));
 	return 60;
 }
 
 // ----------------------------------------------------------------------
-// 0x20-0x2A, behind the shared SWI handlers' 32-entry table: the sound driver's (unimplemented), MultiBoot and
-// HardReset. MultiBoot answers that nobody is on the cable.
+// Every call leaves the BIOS's own last opcode on its bus (gbaBiosLatch()).
+// The count is that of the whole call, less the 3 the SWI's own handler adds (gbaTimingInsn()).
 // ----------------------------------------------------------------------
-u32 gbaSwiHigh(u32 num)
+enum { SWI_ENDS, SWI_WAITS, SWI_HALT, SWI_INTRWAIT, SWI_COPIES };
+template<u32 (*F)(), int KIND> static u32 swi()
 {
 	gbaBiosLatchSet(BIOS_LATCH_SWI);
+	if (!gbaTiming.on) return F();
+	if (KIND == SWI_COPIES) return F() - 3;
+	const u32 call = callCost();               // (F may move the PC)
+	if (KIND == SWI_HALT || KIND == SWI_INTRWAIT)
+	{
+		// Up to where the CPU halts, or IntrWait's next look at its flags; and from there to the end.
+		const bool wait = KIND == SWI_INTRWAIT, woken = cpu->wirq;
+		F();
+		return (cpu->waitIRQ ? (woken ? 23 : wait ? 55 : 30) : call + (woken ? (wait ? 0 : -23) : wait ? 40 : 8)) - 3;
+	}
+	s_cost = 0;
+	F();
+	return (KIND == SWI_ENDS ? call + s_cost : biosWait(call + s_cost)) - 3;
+}
+
+// ----------------------------------------------------------------------
+// 0x20-0x2A, behind the shared SWI handlers' 32-entry table: the sound driver's (unimplemented), MultiBoot and
+// HardReset. MultiBoot answers that nobody is on the cable. 0xF0-0xF2 in the BIOS: the calls that last.
+// ----------------------------------------------------------------------
+static u32 swiHigh(u32 num)
+{
 	if (num == 0x25) { cpu->R[0] = 1; return 3; }
 	if (num == 0x26) { _MMU_write08<ARMCPU_ARM7>(0x03007FFA, 0); return gba_SoftReset(); }
 	return gba_nop();
 }
-
-// Every call leaves the BIOS's own last opcode on its bus (gbaBiosLatch()).
-template<u32 (*F)()> static u32 swi()
+u32 gbaSwiHigh(u32 num)
 {
 	gbaBiosLatchSet(BIOS_LATCH_SWI);
-	return F();
+	switch (cpu->instruct_adr)
+	{
+		case GBA_BIOS_WAIT:    return biosWaitMore() - 3;
+		case GBA_BIOS_CPUSET:  return copyRun(false, true) - 3;
+		case GBA_BIOS_FASTSET: return copyRun(true, true) - 3;
+	}
+	if (!gbaTiming.on) return swiHigh(num);
+	const u32 call = callCost();
+	swiHigh(num);
+	return call - 3;
 }
 
 // ----------------------------------------------------------------------
@@ -1128,36 +1277,36 @@ template<u32 (*F)()> static u32 swi()
 // 0x1F (32 entries) instead of the full 0x00-0x2A real BIOS range.
 // ----------------------------------------------------------------------
 u32 (* ARM7GBA_swi_tab[32])() = {
-	swi<gba_SoftReset>,             // 0x00
-	swi<gba_RegisterRamReset>,      // 0x01
-	swi<gba_Halt>,                  // 0x02
-	swi<gba_Stop>,                  // 0x03
-	swi<gba_IntrWait>,              // 0x04
-	swi<gba_VBlankIntrWait>,        // 0x05
-	swi<gba_Div>,                   // 0x06
-	swi<gba_DivArm>,                // 0x07
-	swi<gba_Sqrt>,                  // 0x08
-	swi<gba_ArcTan>,                // 0x09
-	swi<gba_ArcTan2>,               // 0x0A
-	swi<gba_CpuSet>,                // 0x0B
-	swi<gba_CpuFastSet>,            // 0x0C
-	swi<gba_GetBiosChecksum>,       // 0x0D
-	swi<gba_BgAffineSet>,           // 0x0E
-	swi<gba_ObjAffineSet>,          // 0x0F
-	swi<gba_BitUnPack>,             // 0x10
-	swi<gba_LZ77UnCompWram>,        // 0x11
-	swi<gba_LZ77UnCompVram>,        // 0x12
-	swi<gba_HuffUnComp>,            // 0x13
-	swi<gba_RLUnCompWram>,          // 0x14
-	swi<gba_RLUnCompVram>,          // 0x15
-	swi<gba_Diff8bitUnFilterWram>,  // 0x16
-	swi<gba_Diff8bitUnFilterVram>,  // 0x17
-	swi<gba_Diff16bitUnFilter>,     // 0x18
-	swi<gba_SoundBias>,             // 0x19
-	swi<gba_nop>,                   // 0x1A SoundDriverInit (unimplemented)
-	swi<gba_nop>,                   // 0x1B SoundDriverMode
-	swi<gba_nop>,                   // 0x1C SoundDriverMain
-	swi<gba_nop>,                   // 0x1D SoundDriverVSync
-	swi<gba_nop>,                   // 0x1E SoundChannelClear
-	swi<gba_MidiKey2Freq>,     // 0x1F MidiKey2Freq
+	swi<gba_SoftReset, SWI_ENDS>,             // 0x00
+	swi<gba_RegisterRamReset, SWI_WAITS>,      // 0x01
+	swi<gba_Halt, SWI_HALT>,                  // 0x02
+	swi<gba_Stop, SWI_HALT>,                  // 0x03
+	swi<gba_IntrWait, SWI_INTRWAIT>,              // 0x04
+	swi<gba_VBlankIntrWait, SWI_INTRWAIT>,        // 0x05
+	swi<gba_Div, SWI_WAITS>,                   // 0x06
+	swi<gba_DivArm, SWI_WAITS>,                // 0x07
+	swi<gba_Sqrt, SWI_WAITS>,                  // 0x08
+	swi<gba_ArcTan, SWI_WAITS>,                // 0x09
+	swi<gba_ArcTan2, SWI_WAITS>,               // 0x0A
+	swi<gba_CpuSet, SWI_COPIES>,                // 0x0B
+	swi<gba_CpuFastSet, SWI_COPIES>,            // 0x0C
+	swi<gba_GetBiosChecksum, SWI_WAITS>,       // 0x0D
+	swi<gba_BgAffineSet, SWI_WAITS>,           // 0x0E
+	swi<gba_ObjAffineSet, SWI_WAITS>,          // 0x0F
+	swi<gba_BitUnPack, SWI_WAITS>,             // 0x10
+	swi<gba_LZ77UnCompWram, SWI_WAITS>,        // 0x11
+	swi<gba_LZ77UnCompVram, SWI_WAITS>,        // 0x12
+	swi<gba_HuffUnComp, SWI_WAITS>,            // 0x13
+	swi<gba_RLUnCompWram, SWI_WAITS>,          // 0x14
+	swi<gba_RLUnCompVram, SWI_WAITS>,          // 0x15
+	swi<gba_Diff8bitUnFilterWram, SWI_WAITS>,  // 0x16
+	swi<gba_Diff8bitUnFilterVram, SWI_WAITS>,  // 0x17
+	swi<gba_Diff16bitUnFilter, SWI_WAITS>,     // 0x18
+	swi<gba_SoundBias, SWI_WAITS>,             // 0x19
+	swi<gba_nop, SWI_ENDS>,                   // 0x1A SoundDriverInit (unimplemented)
+	swi<gba_nop, SWI_ENDS>,                   // 0x1B SoundDriverMode
+	swi<gba_nop, SWI_ENDS>,                   // 0x1C SoundDriverMain
+	swi<gba_nop, SWI_ENDS>,                   // 0x1D SoundDriverVSync
+	swi<gba_nop, SWI_ENDS>,                   // 0x1E SoundChannelClear
+	swi<gba_MidiKey2Freq, SWI_WAITS>,     // 0x1F MidiKey2Freq
 };

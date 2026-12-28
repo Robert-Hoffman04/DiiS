@@ -57,6 +57,7 @@ struct JitCpuProfile {
 	// chain's count in the trace frame. By size >> 1; site: gbaTimingSite().
 	u32  (*timedRead[3])(u32 addr, u32 site);
 	void (*timedWrite[3])(u32 addr, u32 val, u32 site);
+	const u8* (*timedReadBlock)(u32 addr, u32 site);   // LDM: where the words are, little-endian
 	void (*smcInvalidate)(u32 addr);
 	// ARM9 geometry-engine port stores, null on the ARM7 (task jit-ioport):
 	// gxWrite32 is slowWrite for an aligned word store to 0x04000400..0x040005CF

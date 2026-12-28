@@ -39,4 +39,7 @@ extern u32 (* ARM7GBA_swi_tab[32])();
 
 u32 gbaSwiHigh(u32 num);   // 0x20 and up
 
+// Where the CPU is during a call that lasts (gbaIrqInstallTrampoline() puts an opcode there).
+enum { GBA_BIOS_WAIT = 0x200, GBA_BIOS_CPUSET = 0x204, GBA_BIOS_FASTSET = 0x208 };
+
 #endif

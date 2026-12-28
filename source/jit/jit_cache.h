@@ -141,6 +141,10 @@ enum JitMemThunk {
 	JTH_GXFIFO_N,                                                              // gxfifoWriteN call only
 	JTH_GBA_STGUARD,                                                           // SMC page test + IRQ-window test (emitGbaStoreGuard())
 	JTH_SMC_STORE,                                                             // store onto a page with code: see jitSmcStore()
+	JTH_GBA_LD,                                                                // the GBA's loads: emitGbaLoadThunks()
+	JTH_GBA_LD_PF  = JTH_GBA_LD + 6,                                           // (the same, from the cartridge with the prefetch buffer on)
+	JTH_GBA_LDM    = JTH_GBA_LD_PF + 6,
+	JTH_GBA_LDM_PF,
 	JTH_N
 };
 // Interworking exits (ARMv5 BX / LDR pc / LDM{pc}, THUMB POP{pc}): bit0 of the

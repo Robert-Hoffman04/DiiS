@@ -149,6 +149,12 @@ u32 gbaTimingBranch(u32 target, bool thumb)
 	return gbaTiming.branch[thumb][target >> 24];
 }
 
+u32 gbaTimingLiteral(u32 ea, u32 size)
+{
+	baked(ea);
+	return gbaTiming.data[0][size >> 1][gbaCodeClass(ea)][(ea >> 24) & 15];
+}
+
 s32 gbaTimingMul(u32 pc)
 {
 	baked(pc);
@@ -174,8 +180,8 @@ u32 gbaTimingInsn(u32 op, u32 pc, bool thumb, bool executed, u32 next, bool next
 	if (executed) {
 		u32 w = 0;
 		bool rom = false;
-		if (thumb ? (op >> 8) == 0xDF : ((op >> 24) & 0xF) == 0xF) total += c;                                   // SWI: the BIOS call's own count
-		else if (s_acc.any) { w = s_acc.cycles; rom = s_acc.first >= 8; }
+		if (thumb ? (op >> 8) == 0xDF : ((op >> 24) & 0xF) == 0xF) { s_acc.any = false; s_acc.branched = true; return c; }   // SWI: the BIOS call's own count
+		if (s_acc.any) { w = s_acc.cycles; rom = s_acc.first >= 8; }
 		else if (thumb ? (op & 0xFFC0) == 0x4340 : (op & 0x0F0000F0u) == 0x00000090u) w = c - 1;                 // MUL: 1..6
 		else if (shiftByReg(thumb, op)) total++;
 		if (w) {

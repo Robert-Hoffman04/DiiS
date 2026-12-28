@@ -2369,6 +2369,13 @@ static const int GBA_LINES_TOTAL  = 228;
 // s_gbaAhead: ticks the CPU is past the segment's end already: the last block ran over it, or
 // DMA held the bus (gbaDmaTakeStall()). They come off this segment.
 static s32 s_gbaAhead = 0;
+static u64 s_gbaSegEnd;
+
+u32 gbaCyclesLeft()
+{
+	const s64 left = (s64)(s_gbaSegEnd - nds_timer);
+	return left > 2 ? (u32)(left + 1) >> 1 : 1;
+}
 
 static void gbaRunSegment(bool jit, s32 ticks)
 {
@@ -2377,10 +2384,11 @@ static void gbaRunSegment(bool jit, s32 ticks)
 	const u64 base = nds_timer;   // armInnerLoop keeps nds_timer advanced as it runs
 	s32 arm7 = (s32)(nds_arm7_timer - nds_timer);
 	const s32 target = arm7 + ticks - s_gbaAhead;
+	s_gbaSegEnd = base + target;
 	do
 	{
 		if (gbaTiming.flush) gbaTimingFlush();
-		gbaIrqDispatchIfPending();   // also what the PPU / timers raised at the end of the last segment
+		if (gbaIrqDispatchIfPending() && gbaTiming.on) arm7 += 2 * 2;   // also what the PPU / timers raised at the end of the last segment
 		sequencer.reschedule = false;
 		arm7 = (jit ? armInnerLoop<false,true,true>(base, target, 0, arm7)
 		            : armInnerLoop<false,true,false>(base, target, 0, arm7)).second;

@@ -65,11 +65,17 @@ FORCEINLINE u32 gbaTimingData(u32 addr, u32 size, u32 site, bool store)
 // ---- JIT, compile time ---- (these note which cartridge timing ends up in compiled code)
 u32 gbaTimingStatic(u32 pc, bool thumb, u32 op);          // without data accesses, multiplier and branch
 u32 gbaTimingBranch(u32 target, bool thumb);
+u32 gbaTimingLiteral(u32 ea, u32 size);                   // a load from the area `ea` is in, known now: the cartridge, or work RAM by code there
 s32 gbaTimingMul(u32 pc);                                 // N - S, or -1: the prefetch buffer hides the multiplier
 
 // ---- interpreter ----
 void gbaTimingAccess(u32 addr, u32 bits, bool store);     // a data access of the running instruction
 // Cycles of the instruction that has just run; `c` is its handler's count, `executed` false when its condition failed.
+// (a BIOS call's count is that of the whole call: bios_gba.cpp)
 u32 gbaTimingInsn(u32 op, u32 pc, bool thumb, bool executed, u32 next, bool nextThumb, u32 c);
+
+// CPU cycles until the PPU, the timers and the IRQs have their next turn (gbaRunSegment()), at least 1. For
+// an instruction the interpreter runs from armInnerLoop(), as every SWI is.
+u32 gbaCyclesLeft();
 
 #endif

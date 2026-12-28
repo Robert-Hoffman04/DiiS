@@ -69,6 +69,7 @@
 // their own IE/IF bits.
 
 #include "gba_irq.h"
+#include "bios_gba.h"
 #include "MMU.h"
 #include "mem.h"
 #include "armcpu.h"
@@ -136,6 +137,10 @@ void gbaIrqInstallTrampoline()
 	// where a handler running in a state saved by an older version returns to
 	T1WriteLong(MMU.GBA_BIOS, 0x2C, s_entry[4]);
 	T1WriteLong(MMU.GBA_BIOS, 0x30, s_entry[5]);
+	// where a BIOS call that lasts can be interrupted (bios_gba.cpp)
+	T1WriteLong(MMU.GBA_BIOS, GBA_BIOS_WAIT,    0xEFF00000);
+	T1WriteLong(MMU.GBA_BIOS, GBA_BIOS_CPUSET,  0xEFF10000);
+	T1WriteLong(MMU.GBA_BIOS, GBA_BIOS_FASTSET, 0xEFF20000);
 	s_biosLatch = BIOS_LATCH_BOOT;
 }
 
@@ -155,9 +160,9 @@ bool gbaIrqTakeable()
 	return (io16(IO_IE) & io16(IO_IF)) && (io16(IO_IME) & 1) && !NDS_ARM7.CPSR.bits.I;
 }
 
-void gbaIrqDispatchIfPending()
+bool gbaIrqDispatchIfPending()
 {
-	if (!gbaIrqTakeable()) return;
+	if (!gbaIrqTakeable()) return false;
 
 	// Defensive: only take the real exception if the game has actually
 	// registered a handler pointer. On real hardware an enabled-but-
@@ -167,9 +172,10 @@ void gbaIrqDispatchIfPending()
 	// an IRQ source sets this up during init well before that source can
 	// fire, so in practice this only guards the narrow window between
 	// IE being set and the handler pointer being written.
-	if (T1ReadLong(MMU.GBA_IWRAM, 0x7FFC) == 0) return;
+	if (T1ReadLong(MMU.GBA_IWRAM, 0x7FFC) == 0) return false;
 
 	armcpu_irqException(&NDS_ARM7);
 	s_biosLatch = BIOS_LATCH_IRQ;
 	s_irqSp = NDS_ARM7.R[13];
+	return true;
 }

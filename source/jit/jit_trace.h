@@ -18,6 +18,7 @@
 #define DIIS_JIT_TRACE_H
 
 #include "jit.h"
+#include "../gba_timing.h"
 
 #if defined(DIIS_JIT)
 
@@ -447,6 +448,12 @@ struct JitTraceCtx {
 	// when this cache's thunks were built for this profile and it has no TCM
 	// regions (the GBA ARM7 profile shares the cache: its sites stay inline).
 	bool arm7Thunks() const { return cache.thunkProfile == &cpu && !cpu.arm9DtcmBase; }
+	// GBA: loads go through the cache's JTH_GBA_* thunks (work RAM without a C call). Not from
+	// the cartridge with the prefetch buffer off: there an access costs N - S more.
+	bool gbaThunks() const { const u32 cls = gbaCodeClass(currentPC); return gbaTime && (!cls || gbaTiming.prefetch[cls]); }
+	// GBA: rd = the constant at `ea`, if that is in the cartridge (value and cost are known now),
+	// or in work RAM next to the code (only the value is not). Else false, nothing emitted.
+	bool emitGbaLiteral(u8 rd, u32 ea, u32 size);
 	// EA in PPC_R12, value in valReg: `mr r11, val ; bl ST thunk ; bne` to a
 	// cold SMC bail (resume at this instruction, r12 = the EA), exactly the
 	// old prologue / page test / slowWrite / epilogue. No prologue or epilogue

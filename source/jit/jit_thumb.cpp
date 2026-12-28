@@ -355,7 +355,8 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 		ctx.ensureArena();
 		const u8 rd = (opcode >> 8) & 0x07;
 		const u32 ea = ((currentPC + 4) & ~3u) + ((opcode & 0xFF) << 2);
-		if (ctx.cpu.pageDescBase || ctx.cpu.arm9DtcmBase) {   // P14/P16 inline RAM load
+		if (ctx.emitGbaLiteral(rd, ea, 4)) break;
+		if (ctx.cpu.pageDescBase || ctx.cpu.arm9DtcmBase || ctx.gbaThunks()) {   // P14/P16 inline RAM load
 			if (ctx.cpu.arm9DtcmBase) ctx.memPredict = ctx.arm9RegionOf(ea);   // constant EA
 			*emitPtr++ = PPC_LIS(PPC_R12, ea >> 16);
 			*emitPtr++ = PPC_ORI(PPC_R12, PPC_R12, ea & 0xFFFF);
@@ -422,7 +423,7 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 		const bool wordRotate = isLoad && size == 4;
 
 		ctx.memPredict = JIT_MEMP_MAIN;                  // lo-register base: rarely the stack
-		if (isLoad && (ctx.cpu.pageDescBase || ctx.cpu.arm9DtcmBase)) {   // P14/P16 inline RAM load
+		if (isLoad && (ctx.cpu.pageDescBase || ctx.cpu.arm9DtcmBase || ctx.gbaThunks())) {   // P14/P16 inline RAM load
 			(void)ctx.emitInlineLoad(rd, PPC_R12, size, signExt, wordRotate, lockedMask);
 			break;
 		}
@@ -475,7 +476,7 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 		u8 hVal = 0;
 		if (!isLoad) hVal = ctx.readReg(rd, lockedMask);
 		*emitPtr++ = PPC_ADDI(PPC_R12, hSp, (s32)immOff);
-		if (isLoad && (ctx.cpu.pageDescBase || ctx.cpu.arm9DtcmBase)) {   // P14/P16 inline RAM load
+		if (isLoad && (ctx.cpu.pageDescBase || ctx.cpu.arm9DtcmBase || ctx.gbaThunks())) {   // P14/P16 inline RAM load
 			(void)ctx.emitInlineLoad(rd, PPC_R12, 4, false, /*wordRotate=*/false, lockedMask);
 			break;
 		}
@@ -546,7 +547,7 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 		// P15: inline POP without pc. One page guard, sequential lwbrx, register
 		// cache intact. PUSH keeps the slow path (store); POP{...,pc} keeps it
 		// (block-terminator interworking).
-		if ((ctx.cpu.pageDescBase || ctx.cpu.arm9DtcmBase) && isPop && !Rbit) {
+		if ((ctx.cpu.pageDescBase || ctx.cpu.arm9DtcmBase || ctx.gbaThunks()) && isPop && !Rbit) {
 			const u8 hSpP = ctx.readReg(13, lockedMask);
 			*emitPtr++ = PPC_STW(hSpP, 1, 104);                       // stash raw old SP
 			*emitPtr++ = PPC_RLWINM(PPC_R12, hSpP, 0, 0, 29);         // word-aligned low addr
@@ -586,7 +587,7 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 		// interworking exit. This is THUMB's standard function return, so it
 		// used to cost one slowRead C call per popped word on every return.
 		bool popPC = false;
-		if ((ctx.cpu.pageDescBase || ctx.cpu.arm9DtcmBase) && isPop && Rbit) {
+		if ((ctx.cpu.pageDescBase || ctx.cpu.arm9DtcmBase || ctx.gbaThunks()) && isPop && Rbit) {
 			const u8 hSpP = ctx.readReg(13, lockedMask);
 			*emitPtr++ = PPC_RLWINM(PPC_R12, hSpP, 0, 0, 29);         // word-aligned low addr
 			u8 regs[9]; u32 nn = 0;
@@ -691,7 +692,7 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 		// P15/P16: inline LDMIA / STMIA. One region guard for the run, then n
 		// sequential lwbrx / stwbrx; register cache intact. emitArm9BlockLoad /
 		// emitArm9BlockStore both restore the raw base to R12 on return.
-		if ((ctx.cpu.pageDescBase || ctx.cpu.arm9DtcmBase) && isLoad) {
+		if ((ctx.cpu.pageDescBase || ctx.cpu.arm9DtcmBase || ctx.gbaThunks()) && isLoad) {
 			u8 regs[8]; u32 nn = 0;
 			for (int i = 0; i < 8; i++) if (list & (1 << i)) regs[nn++] = (u8)i;
 			ctx.emitInlineBlockLoad(regs, nn, PPC_R12, lockedMask);

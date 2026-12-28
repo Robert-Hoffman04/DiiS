@@ -13,7 +13,7 @@
 #include "../perf_zones.h"
 #include "../MMU.h"           // GBA_IOREG (emitGbaStoreGuard)
 #include "../armcpu.h"
-#include "../gba_timing.h"
+#include "../gba_backup.h"
 #include "../harness/harness.h"
 
 #if defined(DIIS_JIT)
@@ -600,6 +600,34 @@ void JitTraceCtx::emitSlowLoad(u8 destReg, u8 eaReg, u32 size, bool signExtend, 
 	if (signExtend && size == 2) *emitPtr++ = PPC_EXTSH(destReg, destReg);
 }
 
+static inline void jitImm32(u32*& p, u8 r, u32 v)
+{
+	*p++ = PPC_LIS(r, v >> 16);
+	if (v & 0xFFFF) *p++ = PPC_ORI(r, r, v & 0xFFFF);
+}
+
+bool JitTraceCtx::emitGbaLiteral(u8 rd, u32 ea, u32 size)
+{
+	const u32 r = ea >> 24, off = ea & 0x01FFFFFF;
+	const bool ram = (r == 2 || r == 3) && currentPC >> 24 == r;
+	const bool rom = r >= 8 && r <= 0xC && !(off >= 0xC4 && off < 0xCC) && currentPC >> 25 == ea >> 25;   // C4-C9: the clock chip's port
+	if (!gbaTime || gbaCond || size == 2 || (!ram && !rom) || gbaEepromAddrHit(ea)) return false;
+	JIT_STAT_SCOPE(*this, JCS_MEMHIT, false);
+	const u8 h = hostRegFor(rd);
+	const u32 rot = size == 4 ? (32u - 8u * (ea & 3)) & 31 : 0;
+	if (rom) {
+		const u32 v = cpu.slowRead(ea, size);
+		jitImm32(emitPtr, h, rot ? v << rot | v >> (32 - rot) : v);
+	} else {
+		jitImm32(emitPtr, PPC_R12, (u32)(uintptr_t)(r == 3 ? MMU.GBA_IWRAM + (ea & 0x7FFF & ~(size - 1)) : MMU.GBA_EWRAM + (ea & 0x3FFFF & ~(size - 1))));
+		*emitPtr++ = size == 4 ? PPC_LWBRX(h, 0, PPC_R12) : PPC_LBZX(h, 0, PPC_R12);
+		if (rot) *emitPtr++ = PPC_RLWINM(h, h, rot, 0, 31);
+	}
+	cyclesAccum += gbaTimingLiteral(ea, size);
+	(void)gbaSite(1);
+	return true;
+}
+
 // An odd LDRH / LDRSH on the ARM7TDMI (LDRH_VALUE / LDRSH_VALUE, MMU.h): the half
 // rotated by 8, or its high byte sign-extended. Clobbers r12, cr0.
 static void emitHalfFix(u32*& p, u8 reg, bool signExtend, s32 eaSlot)
@@ -629,11 +657,6 @@ void JitTraceCtx::emitSlowStore(u8 eaReg, u8 valReg, u32 size, u32 words)
 }
 
 // ---- small shared emit helpers ----------------------------------------------
-static inline void jitImm32(u32*& p, u8 r, u32 v)
-{
-	*p++ = PPC_LIS(r, v >> 16);
-	if (v & 0xFFFF) *p++ = PPC_ORI(r, r, v & 0xFFFF);
-}
 static inline void jitCallC(u32*& p, u32 fn)                   // clobbers r12, CTR, LR
 {
 	*p++ = PPC_LIS(PPC_R12, fn >> 16);
@@ -1181,6 +1204,123 @@ static u32 jitSmcStore(u32 ea, u32 val, u32 site, u32 start, u32 len)
 	return 0;
 }
 
+// The GBA's loads, r12 = EA (kept), r4 = gbaTimingSite(): JTH_GBA_LD*: value -> r10. JTH_GBA_LDM*:
+// r9 = where the words are, little-endian. Both add the access to r3 as gbaTimingData() does. Work RAM
+// is read here (LDM: IWRAM, where the stack is); every other area by the profile's C calls. _PF: the code is
+// in the cartridge and the prefetch buffer is on, so what a stall costs depends on gbaTiming.pfEnd. Clobber r4-r11.
+static void emitGbaLoadThunks(JITCache& c, u32*& p)
+{
+	const JitCpuProfile& gba = *jitBuildArm7GBAProfile();
+	const u32 pfEnd = (u32)(uintptr_t)&gbaTiming.pfEnd, stall = (u32)(uintptr_t)gbaTiming.stall;
+	auto ha = [](u32 a) { return (a + 0x8000) >> 16; };
+	auto lo = [](u32 a) { return (s32)(s16)(a & 0xFFFF); };
+	// r3 += a stall of w cycles, + r7 / 2 if wReg. gbaTimingStall(), clobbers r5-r8.
+	auto charge = [&](bool pf, u32 w, bool wReg) {
+		if (!pf) {
+			if (wReg) { *p++ = PPC_SRWI(PPC_R7, PPC_R7, 1); *p++ = PPC_ADD(PPC_R3, PPC_R3, PPC_R7); }
+			*p++ = PPC_ADDI(PPC_R3, PPC_R3, (s32)w);
+			return;
+		}
+		const u32 tab = stall + w * sizeof(GbaStall);
+		if (wReg) *p++ = PPC_OR(PPC_R11, PPC_R7, PPC_R7);
+		*p++ = PPC_LIS(PPC_R8, ha(pfEnd));
+		*p++ = PPC_LBZ(PPC_R6, PPC_R8, lo(pfEnd));
+		*p++ = PPC_RLWINM(PPC_R5, PPC_R4, 25, 24, 31);         // the low byte of the pc
+		*p++ = PPC_SUBF(PPC_R6, PPC_R5, PPC_R6);
+		*p++ = PPC_RLWINM(PPC_R6, PPC_R6, 0, 24, 31);          // dist
+		*p++ = PPC_ANDI_(PPC_R7, PPC_R4, GBA_SITE_FIRST);
+		*p++ = PPC_OR(PPC_R6, PPC_R6, PPC_R7);
+		*p++ = PPC_CMPLI(0, PPC_R6, 16);
+		*p++ = PPC_BLT(8);
+		*p++ = PPC_LI(PPC_R6, 0);
+		*p++ = PPC_RLWINM(PPC_R6, PPC_R6, 5, 23, 25);          // stall[][dist >> 1]
+		*p++ = PPC_RLWINM(PPC_R7, PPC_R4, 5, 21, 22);          // stall[code class]
+		*p++ = PPC_ADD(PPC_R6, PPC_R6, PPC_R7);
+		if (wReg) *p++ = PPC_ADD(PPC_R6, PPC_R6, PPC_R11);
+		*p++ = PPC_ADDIS(PPC_R6, PPC_R6, ha(tab));
+		*p++ = PPC_LHZ(PPC_R6, PPC_R6, lo(tab));               // left << 8 | end
+		*p++ = PPC_RLWINM(PPC_R7, PPC_R6, 24, 24, 31);
+		*p++ = PPC_ADD(PPC_R3, PPC_R3, PPC_R7);
+		*p++ = PPC_ADD(PPC_R5, PPC_R5, PPC_R6);
+		*p++ = PPC_STB(PPC_R5, PPC_R8, lo(pfEnd));
+	};
+	auto call = [&](u32 fn) {
+		*p++ = PPC_MFLR(0);
+		*p++ = PPC_STW(0, 1, 112);
+		*p++ = PPC_LWZ(PPC_R10, 1, 80);                        // as emitMemPrologue()
+		*p++ = PPC_STW(PPC_R29, PPC_R10, 15 * 4);
+		*p++ = PPC_STW(PPC_REG_FLAGS, PPC_R10, 16 * 4);
+		*p++ = PPC_STW(PPC_R3, 1, 92);
+		*p++ = PPC_STW(PPC_R12, 1, 116);
+		*p++ = PPC_OR(PPC_R3, PPC_R12, PPC_R12);
+		jitCallC(p, fn);
+		*p++ = PPC_OR(PPC_R10, PPC_R3, PPC_R3);
+		*p++ = PPC_LWZ(PPC_R12, 1, 116);
+		*p++ = PPC_LWZ(PPC_R3, 1, 92);
+		*p++ = PPC_LWZ(0, 1, 112);
+		*p++ = PPC_MTLR(0);
+	};
+	for (int k = 0; k < 12; k++) {
+		const int  kind = JTH_LD_U8 + k % 6;
+		const bool pf = k >= 6, sx = kind == JTH_LD_S8 || kind == JTH_LD_S16, rot = kind == JTH_LD_U32ROT;
+		const u32  size = kind <= JTH_LD_S8 ? 1 : kind <= JTH_LD_S16 ? 2 : 4;
+		auto finish = [&]() {                                  // extension, rotation of an unaligned EA
+			if (sx) *p++ = size == 1 ? PPC_EXTSB(PPC_R10, PPC_R10) : PPC_EXTSH(PPC_R10, PPC_R10);
+			if (size == 2) {                                   // emitHalfFix()
+				*p++ = PPC_ANDI_(PPC_R11, PPC_R12, 1);
+				*p++ = PPC_BEQ(8);
+				*p++ = sx ? PPC_SRAWI(PPC_R10, PPC_R10, 8) : PPC_RLWINM(PPC_R10, PPC_R10, 24, 0, 31);
+			}
+			if (rot) {                                         // ROR(r10, 8 * (EA & 3))
+				*p++ = PPC_RLWINM(PPC_R11, PPC_R12, 3, 27, 28);
+				*p++ = PPC_NEG(PPC_R11, PPC_R11);
+				*p++ = PPC_RLWNM(PPC_R10, PPC_R10, PPC_R11, 0, 31);
+			}
+			*p++ = PPC_BLR();
+		};
+		c.memThunk[JTH_GBA_LD + k] = p;
+		*p++ = PPC_RLWINM(PPC_R9, PPC_R12, 8, 24, 31);
+		for (int ew = 0; ew < 2; ew++) {
+			const u32 base = (u32)(uintptr_t)(ew ? MMU.GBA_EWRAM : MMU.GBA_IWRAM);
+			*p++ = PPC_CMPLI(0, PPC_R9, ew ? 2 : 3);
+			u32* next = p++;
+			*p++ = PPC_RLWINM(PPC_R10, PPC_R12, 0, ew ? 14 : 17, jitAlignBit(size));
+			*p++ = PPC_ADDIS(PPC_R10, PPC_R10, ha(base));
+			if (size == 1) *p++ = PPC_LBZ(PPC_R10, PPC_R10, lo(base));
+			else {
+				*p++ = PPC_ADDI(PPC_R10, PPC_R10, lo(base));
+				emitLoadOp(p, PPC_R10, 0, PPC_R10, size, false);
+			}
+			charge(pf, !ew ? 2 : size == 4 ? 7 : 4, false);
+			finish();
+			*next = PPC_BNE((u32)((p - next) * 4));
+		}
+		call((u32)(uintptr_t)gba.timedRead[size >> 1]);
+		finish();
+	}
+	for (int k = 0; k < 2; k++) {
+		c.memThunk[JTH_GBA_LDM + k] = p;
+		*p++ = PPC_RLWINM(PPC_R9, PPC_R12, 8, 24, 31);
+		*p++ = PPC_CMPLI(0, PPC_R9, 3);
+		u32* out = p++;
+		*p++ = PPC_RLWINM(PPC_R9, PPC_R12, 0, 17, 29);
+		*p++ = PPC_RLWINM(PPC_R7, PPC_R4, 1, 27, 30);          // 2 * (words - 1): one cycle each
+		*p++ = PPC_ADD(PPC_R10, PPC_R9, PPC_R7);
+		*p++ = PPC_ADD(PPC_R10, PPC_R10, PPC_R7);
+		*p++ = PPC_CMPLI(0, PPC_R10, 0x8000);
+		u32* wraps = p++;
+		*p++ = PPC_ADDIS(PPC_R9, PPC_R9, ha((u32)(uintptr_t)MMU.GBA_IWRAM));
+		*p++ = PPC_ADDI(PPC_R9, PPC_R9, lo((u32)(uintptr_t)MMU.GBA_IWRAM));
+		charge(k, 2, true);
+		*p++ = PPC_BLR();
+		*out   = PPC_BNE((u32)((p - out) * 4));
+		*wraps = PPC_BGE((u32)((p - wraps) * 4));
+		call((u32)(uintptr_t)gba.timedReadBlock);
+		*p++ = PPC_OR(PPC_R9, PPC_R10, PPC_R10);
+		*p++ = PPC_BLR();
+	}
+}
+
 // The shared thunks. See JitMemThunk (jit_cache.h) for the calling contract.
 // Their C-call paths do exactly what the old inline slow paths did (guest PC
 // -> gpr[15], r3 saved at 92(r1), slowRead / slowWrite, word ROR by 8*(EA&3)),
@@ -1423,6 +1563,7 @@ void jitEmitMemThunks(JITCache& c, u32*& p)
 		}
 		c.memThunk[JTH_GBA_STGUARD] = p;
 		emitGbaStoreGuard(p, flags);
+		emitGbaLoadThunks(c, p);
 		return;
 	}
 
@@ -1755,6 +1896,16 @@ bool JitTraceCtx::emitInlineLoad(u8 rd, u8 eaReg, u32 size, bool signExt, bool w
 		emitArm9Load(rd, size, signExt, wordRotate, /*writeback=*/false, /*rn=*/0);
 		return true;
 	}
+	if (gbaThunks()) {
+		JIT_STAT_SCOPE(*this, JCS_MEMHIT, false);
+		const int t = (gbaCodeClass(currentPC) ? JTH_GBA_LD_PF : JTH_GBA_LD) + jitLoadThunk(size, signExt, wordRotate) - JTH_LD_U8;
+		gbaLoadSize = (u8)size;
+		*emitPtr++ = PPC_LI(PPC_R4, (s32)gbaSite(1));
+		*emitPtr = PPC_BL((s32)((u8*)cache.memThunk[t] - (u8*)emitPtr)); emitPtr++;
+		const u8 h = writeReg(rd, /*fullOverwrite=*/true, lockedMask);
+		*emitPtr++ = PPC_OR(h, PPC_R10, PPC_R10);
+		return true;
+	}
 	if (!cpu.pageDescBase) return false;
 	u32*& p = emitPtr;
 
@@ -1870,6 +2021,16 @@ bool JitTraceCtx::emitInlineBlockLoad(const u8* regs, u32 n, u8 eaReg, u32& lock
 	if (cpu.arm9DtcmBase) {                        // P16 ARM9 two-region path
 		(void)lockedMask;
 		emitArm9BlockLoad(regs, n);
+		return true;
+	}
+	if (gbaThunks()) {
+		JIT_STAT_SCOPE(*this, JCS_MEMHIT, false);
+		*emitPtr++ = PPC_LI(PPC_R4, (s32)gbaSite(n));
+		*emitPtr = PPC_BL((s32)((u8*)cache.memThunk[gbaCodeClass(currentPC) ? JTH_GBA_LDM_PF : JTH_GBA_LDM] - (u8*)emitPtr)); emitPtr++;
+		for (u32 i = 0; i < n; i++) {                       // r9 = the words
+			if (i) *emitPtr++ = PPC_LI(PPC_R10, (s32)(4 * i));
+			*emitPtr++ = PPC_LWBRX(hostRegFor(regs[i]), i ? PPC_R9 : 0, i ? PPC_R10 : PPC_R9);
+		}
 		return true;
 	}
 	if (!cpu.pageDescBase) return false;
@@ -3174,6 +3335,9 @@ static u32 jitCutLimit(const JitCpuProfile& cpu, u32 startPC, bool thumb)
 	u32 w = 2;
 	for (u32 i = 0; i < JIT_TRACE_MAX_INSTRUCTIONS; i++) {
 		if (w > budget) return i;
+		if (cpu.timedRead[0] && gbaTiming.on && (thumb ? (cpu.fetch16(startPC + 2 * i) & 0xFF00) == 0xDF00
+		                                               : (cpu.fetch32(startPC + 4 * i) & 0x0F000000) == 0x0F000000))
+			return i;   // a SWI goes to the interpreter by way of armInnerLoop(): gbaCyclesLeft()
 		w += thumb ? jitCutWeightThumb((u16)cpu.fetch16(startPC + 2 * i), arm9)
 		           : jitCutWeightArm(cpu.fetch32(startPC + 4 * i), arm9);
 	}

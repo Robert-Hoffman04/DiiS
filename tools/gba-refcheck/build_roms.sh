@@ -84,6 +84,7 @@ build_one haltwait      "HALTWAIT"   "AHWT"
 build_one psg           "PSG"        "APSG"
 build_c   bmpaff        "BMPAFF"     "ABAF"
 build_c   regcheck      "REGCHECK"   "ARGC"
+build_c   biostime      "BIOSTIME"   "ABTM"
 build_c   eeprom512     "EEPROM512"  "AEE5"  eeprom -DBITS=6
 build_c   eeprom8k      "EEPROM8K"   "AEE8"  eeprom -DBITS=14
 

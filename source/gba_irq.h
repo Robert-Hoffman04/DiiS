@@ -45,7 +45,7 @@ void gbaIrqInstallTrampoline();
 // gbaExecFrame() calls this at its own per-HDraw/HBlank chunk boundaries,
 // the same structural position DS mode's execHardware_interrupts() already
 // occupies relative to its own armInnerLoop calls.
-void gbaIrqDispatchIfPending();
+bool gbaIrqDispatchIfPending();   // true: an IRQ was taken
 
 // An IRQ would be delivered before the next instruction. A store that makes this
 // true (IE / IME, or an immediate DMA's completion IRQ) requests a reschedule, so

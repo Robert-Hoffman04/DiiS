@@ -824,7 +824,7 @@ void emitLoadStoreTail(JitTraceCtx& ctx, u8 hVal, u32 size, bool isLoad,
 	// are pinned for the whole trace (no register cache), so the caller's BEQ
 	// skips the inline sequence wholesale on the cond-false path.
 	(void)predicated;
-	if (isLoad && ctx.cpu.pageDescBase && !(writeback && rd == rn)) {
+	if (isLoad && (ctx.cpu.pageDescBase || ctx.gbaThunks()) && !(writeback && rd == rn)) {
 		if (writeback) *p++ = PPC_STW(PPC_R10, 1, 104);
 		(void)ctx.emitInlineLoad(rd, PPC_R12, size, signExt, wordRotate, lockedMask);
 		if (writeback) {
@@ -947,7 +947,7 @@ void emitLoadPcTail(JitTraceCtx& ctx, bool writeback, u8 rn, u32 op, bool fallth
 	// off the window. ST's 8 kHz mic IRQ ran two of these per sample through
 	// slowRead: the BIOS vector `LDR pc,[r0,#-4]` (0x03FFFFFC, ERAM mirror)
 	// and the OS handler's return `LDR pc,[sp],#4` (IRQ stack, ERAM).
-	if (ctx.arm7Thunks() && ctx.cpu.pageDescBase) {
+	if ((ctx.arm7Thunks() && ctx.cpu.pageDescBase) || ctx.gbaThunks()) {
 		u32 lockedMask = 0;
 		if (writeback) *p++ = PPC_STW(PPC_R10, 1, 104);
 		ctx.emitInlineLoad(15, PPC_R12, 4, /*signExt=*/false, /*wordRotate=*/true, lockedMask);
@@ -1101,6 +1101,7 @@ void emitSingleDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 			ctx.emitArm7ThunkStore(ctx.hostRegFor(rd), size);
 			return;
 		}
+		if (L && rd != 15 && ctx.emitGbaLiteral(rd, ea, size)) return;
 		ctx.emitMemPrologue();
 		if (L) {
 			emitLoadImm32(p, PPC_R12, ea);
@@ -1453,7 +1454,7 @@ void emitBlockDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 
 	// LDM{...,pc} takes it too: the pc word lands in
 	// guest R15's pinned host register and is handed to emitLdmPcExit().
-	if ((ctx.cpu.pageDescBase || ctx.cpu.arm9DtcmBase) && L) {
+	if ((ctx.cpu.pageDescBase || ctx.cpu.arm9DtcmBase || ctx.gbaThunks()) && L) {
 		if (lowOff) *p++ = PPC_ADDI(PPC_R12, hRn, lowOff);
 		else        *p++ = PPC_OR  (PPC_R12, hRn, hRn);
 		if (doWB) {                                        // WB value from hRn, before any spill

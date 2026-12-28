@@ -72,6 +72,18 @@ template<u32 size> static u32 arm7gba_timedRead(u32 addr, u32 site)
 	return size == 1 ? _MMU_ARM7GBA_read08(addr) : size == 2 ? _MMU_ARM7GBA_read16(addr) : _MMU_ARM7GBA_read32(addr);
 }
 
+static const u8* arm7gba_timedReadBlock(u32 addr, u32 site)
+{
+	const u32 words = (site & 15) + 1, r = addr >> 24;
+	*(u32*)(g_jitTraceFrame + 92) += gbaTimingWords(addr, site, false);
+	addr &= ~3u;
+	if (r == 2 && (addr & 0x3FFFF) + 4 * words <= 0x40000) return MMU.GBA_EWRAM + (addr & 0x3FFFF);
+	if (r == 3 && (addr & 0x7FFF)  + 4 * words <= 0x8000)  return MMU.GBA_IWRAM + (addr & 0x7FFF);
+	static u32 s_words[16];
+	for (u32 i = 0; i < words; i++) T1WriteLong((u8*)s_words, 4 * i, _MMU_ARM7GBA_read32(addr + 4 * i));
+	return (const u8*)s_words;
+}
+
 template<u32 size> static void arm7gba_timedWrite(u32 addr, u32 val, u32 site)
 {
 	*(u32*)(g_jitTraceFrame + 92) += gbaTimingData(addr, size, site, true);
@@ -216,6 +228,7 @@ JitCpuProfile* jitBuildArm7GBAProfile()
 	s_arm7GbaProfile.timedRead[0]   = arm7gba_timedRead<1>;
 	s_arm7GbaProfile.timedRead[1]   = arm7gba_timedRead<2>;
 	s_arm7GbaProfile.timedRead[2]   = arm7gba_timedRead<4>;
+	s_arm7GbaProfile.timedReadBlock = arm7gba_timedReadBlock;
 	s_arm7GbaProfile.timedWrite[0]  = arm7gba_timedWrite<1>;
 	s_arm7GbaProfile.timedWrite[1]  = arm7gba_timedWrite<2>;
 	s_arm7GbaProfile.timedWrite[2]  = arm7gba_timedWrite<4>;
