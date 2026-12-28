@@ -264,6 +264,7 @@ class JITCache {
 		// jitInterpFallback{Arm9,Arm7}{Arm,Thumb}: index (arm7 ? 2 : 0) + thumb.
 		// Emitted in every cache; see jitEmitFallbackThunks().
 		u32* fbThunk[4];
+		u32  stubBytes;        // the stubs and thunks at the arena's start
 		u32  thunkWords;       // words of SMC tail + memory thunks, for reports
 
 		void initialize(u32* arenaPtr, size_t arenaBytes, BasicBlock* blockPtr,
@@ -274,7 +275,9 @@ class JITCache {
 		void rewindJITMemory(size_t numBytes);
 		BasicBlock* registerBlock(u32 pc, u32 length, JITBlockFunc execute, bool thumb = true);
 		inline size_t getArenaOffset() const { return arenaOffset; }
-		void flushCache();
+		// keepStore: only the arena is full; what the code was compiled for has not
+		// changed, so jit_store.h may give it back.
+		void flushCache(bool keepStore = false);
 		void invalidateSMCTarget(u32 targetEA);
 		// True if a write of `bytes` at ea touches the block [start, start + len).
 		inline bool smcOverlap(u32 ea, u32 bytes, u32 start, u32 len) const {
@@ -311,6 +314,7 @@ class JITCache {
 			u64 evictions;         // live executable block displaced by a collision
 			u64 evictLifetimeSum;  // sum of install-seq deltas over those evictions
 			u64 flushes;
+			u64 restored;          // blocks taken back from jit_store.h
 		};
 		CacheStats profStats;
 		u32* installFrame;         // BLOCK_TABLE_SLOTS entries (one per physical

@@ -10,6 +10,7 @@
  ***************************************************************************/
 
 #include "jit_trace.h"
+#include "jit_store.h"
 #include "../perf_zones.h"
 #include "../MMU.h"           // GBA_IOREG (emitGbaStoreGuard)
 #include "../armcpu.h"
@@ -250,6 +251,7 @@ void jitShutdown()
 	jitCacheArm9.destroy();
 	jitFreeSlot(JIT_ARM7);
 	jitFreeSlot(JIT_ARM9);
+	jitStoreClose();
 	jitProfile[JIT_ARM7] = jitProfile[JIT_ARM9] = nullptr;
 	s_arm7DsProfile = s_arm7GbaProfile = nullptr;
 	s_arm7AllocFailed = false;
@@ -3353,6 +3355,11 @@ BasicBlock* jitCompileTrace(u32 startPC, JITCache& cache, const JitCpuProfile& c
 	// enclosing ARM9_JIT / ARM7_JIT dispatch interval.
 	PZ_SCOPE(cpu.isaLevel >= 5 ? PZ_ARM9_BUILD : PZ_ARM7_BUILD);
 
+#if JIT_STORE
+	if (&cache == &jitCacheArm9)
+		if (BasicBlock* const b = jitStoreLoad(cache, startPC, thumb)) return b;
+#endif
+
 	JitTraceCtx ctx{ cpu, cache };
 	ctx.startPC = ctx.currentPC = startPC;
 	ctx.thumbMode = thumb;
@@ -3605,6 +3612,9 @@ BasicBlock* jitCompileTrace(u32 startPC, JITCache& cache, const JitCpuProfile& c
 #endif
 	DCStoreRange(ctx.blockStart, actualBytes);
 	ICInvalidateRange(ctx.blockStart, actualBytes);
+#if JIT_STORE
+	if (&cache == &jitCacheArm9) jitStoreSave(cache, startPC, thumb, ctx.instrCount, ctx.blockStart, emittedWords);
+#endif
 
 #ifdef JIT_HEAP_WATCH
 	// §16: check the buffer canaries on every compile, not just the 1K-dispatch

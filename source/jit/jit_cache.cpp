@@ -39,6 +39,7 @@
 // DiiS port: vendored from VBA-GX (jit/upstream/PROVENANCE.md).
 // P0: retargeted includes + build guard. Body unchanged.
 #include "jit.h"
+#include "jit_store.h"
 
 #if defined(DIIS_JIT)
 
@@ -94,6 +95,7 @@ JITCache::JITCache() {
 	thunkProfile = nullptr;
 	memset(memThunk, 0, sizeof memThunk);
 	thunkWords = 0;
+	stubBytes = 0;
 	arenaOffset = 0;
 	arenaSize = 0;
 	isInitialized = false;
@@ -169,7 +171,10 @@ u32* JITCache::allocateJITMemory(size_t numBytes) {
 
 	// If this allocation exceeds this cache's arena, flush it
 	if (arenaOffset + numBytes > arenaSize) {
-		flushCache();
+#if JIT_STORE
+		if (this == &jitCacheArm9) jitStoreOpen();
+#endif
+		flushCache(true);
 	}
 
 	// Grab the current pointer and bump the offset
@@ -376,7 +381,7 @@ void jitCodeStatsOnFlush(const JITCache* cache);   // jit_trace.cpp
 void jitIlineOnFlush(const JITCache* cache);       // jit_trace.cpp
 #endif
 
-void JITCache::flushCache() {
+void JITCache::flushCache(bool keepStore) {
 	PROFILER_CACHE_FLUSH_START();
 #ifdef JIT_CODE_STATS
 	jitCodeStatsOnFlush(this);
@@ -535,12 +540,17 @@ void JITCache::flushCache() {
 		thunkWords = (u32)(emitPtr - thunkStart);
 
 		arenaOffset = ((emitPtr - jitArena) * sizeof(u32) + 31) & ~31;
+		if (arenaOffset != stubBytes) keepStore = false;   // the stored code branches into these
+		stubBytes = arenaOffset;
 
 		// Flush the newly generated Linker Stub from D-Cache to I-Cache
 		u32 stubSize = (u8*)emitPtr - (u8*)jitArena;
 		DCStoreRange((void*)jitArena, stubSize);
 		ICInvalidateRange((void*)jitArena, stubSize);
 	}
+#if JIT_STORE
+	if (this == &jitCacheArm9 && !keepStore) jitStoreEmpty();
+#endif
 	PROFILER_CACHE_FLUSH_END();
 }
 
@@ -765,11 +775,11 @@ void JITCache::profEmitReport(const char* tag) {
 
 	harness_profile_emitf(
 		"jit cache=%s lookups=%llu hit=%llu%% coldmiss=%llu collmiss=%llu "
-		"reg=%llu evict=%llu evictlife_avg=%llu flush=%llu "
+		"reg=%llu restored=%llu evict=%llu evictlife_avg=%llu flush=%llu "
 		"arena=%u/%u(%u%%) arenapeak=%u(%u%%)",
 		tag, (unsigned long long)lookups, (unsigned long long)hitPct,
 		(unsigned long long)s.coldMisses, (unsigned long long)s.collisionMisses,
-		(unsigned long long)s.registrations, (unsigned long long)s.evictions,
+		(unsigned long long)s.registrations, (unsigned long long)s.restored, (unsigned long long)s.evictions,
 		(unsigned long long)lifeAvg, (unsigned long long)s.flushes,
 		(unsigned)arenaOffset, (unsigned)cap, (unsigned)fillPct,
 		(unsigned)arenaPeakEver, (unsigned)peakPct);
