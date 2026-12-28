@@ -586,8 +586,9 @@ void gxDsEngineBLazyBarrier(int data);
 void gxDsEngineALazyDataWrite(u32 adr);
 void gxDsEngineBLazyDataWrite(u32 adr);
 // Task census: BG / OBJ VRAM write the engine can see; GxFast lets one burst per frame land without a flush.
-void gxDsEngineALazyVramWrite();
-void gxDsEngineBLazyVramWrite();
+// A write that none of the lines recorded so far reads never flushes. cls: what the page backs (s_lzVisCls).
+void gxDsEngineALazyVramWrite(u32 off, u32 size, u32 cls);
+void gxDsEngineBLazyVramWrite(u32 off, u32 size, u32 cls);
 // Task 2d-bails-1/-2: BGxCNT / scroll / affine / window / colour-effect register write (`reload` = BGxX/BGxY
 // latches it reloads; `compact`: the write only touches the scroll / affine registers 0x10-0x3F); true = absorbed
 // as a pending-line segment (no flush).

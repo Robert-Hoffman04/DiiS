@@ -122,6 +122,11 @@
 //      (bails: the pending lines render with their own registers);  2 as 1, X only, with a BLDCNT write after it at lines
 //      40 / 80 (a compact entry turned into a full one) and one before it at 100;  3 X / Y only on lines 0..90;
 //      4 BG0HOFS on every line, X / PB on every 5th, X poked 8-bit (no reload, flushes) at 60;  5 X by two 16-bit writes, BG3 too.
+//  39  A+B: random mid-frame VRAM writes (a 32-byte tile, sometimes a map entry) at 1-3 random lines a frame, under 12 random
+//      sprites an engine (all sizes, flips, 16 / 256 colours, rot/scale, 1D and 2D mapping, bitmap), BGs scrolled at random. GX
+//      keeps the frames whose writes no line above reads and must bail on the others. (The scenes also hit GX / CPU differences that have nothing to do with the writes: see 40.)
+//  40  as 39 with the same writes in vblank, so every frame is GX's: GxAccurate may differ from
+//      Software in a frame of 39 only where it does in 40.
 
 #include <nds.h>
 #include <stdio.h>
@@ -312,6 +317,38 @@ static u16 *gfxBz;   // all-zero (transparent) 32x32 16-colour tiles for the emp
 static int vc(void) { return REG_VCOUNT; }
 // direct hardware OAM write (libnds' oamMemory is only a RAM shadow copied at vblank): entry attr1.X
 static void hwOamX(u32 base, int idx, int x) { volatile u16 *a = (volatile u16 *)(base + idx * 8 + 2); *a = (u16)((*a & 0xFE00) | (x & 0x1FF)); }
+
+#if LZ_CASE == 39 || LZ_CASE == 40
+static u32 rnd(u32 a, u32 b) { u32 x = a * 0x9E3779B1u ^ b * 0x85EBCA77u; x ^= x >> 15; x *= 0x2C1B3C6Du; x ^= x >> 12; x *= 0x297A2D39u; return x ^ (x >> 15); }
+static void randomWrite(int ff, int k)
+{
+	const u32 w = rnd(ff, k * 8 + 1), sub = (w & 1) ? 0x200000 : 0;
+	volatile u16 *d;
+	if (w & 2) d = (volatile u16 *)(0x06400000 + sub + (rnd(ff, k * 8 + 2) % (sub ? 512 : 1024)) * 32);
+	else if (w & 0x1C) d = (volatile u16 *)(0x06000000 + sub + (rnd(ff, k * 8 + 2) % 3) * 0x4000 + (rnd(ff, k * 8 + 3) % 64) * 32);
+	else { ((volatile u16 *)(0x0600C000 + sub))[rnd(ff, k * 8 + 2) % 0x800] = (u16)(w >> 8 & 0x3F); return; }
+	for (int i = 0; i < 16; i++) d[i] = (u16)rnd(ff, 100 + i);
+}
+static void randomScene(int ff)   // in vblank
+{
+	for (int e = 0; e < 2; e++) {
+		volatile u16 *o = (volatile u16 *)(0x07000000 + e * 0x400);
+		const u32 m = rnd(ff, 40 + e);
+		for (int i = 0; i < 128; i++) {
+			if (i >= 12) { o[i * 4] = 0x200; continue; }
+			const u32 a = rnd(ff, 1000 + e * 500 + i), b = rnd(ff, 2000 + e * 500 + i);
+			const u32 bmp = (a & 0xF0000) == 0 ? 3u << 10 : 0, rs = bmp ? 0 : (a >> 20 & 7) == 0 ? 1u << 8 : (a >> 20 & 7) == 1 ? 3u << 8 : 0;
+			const u32 shape = (a >> 24) % 3;
+			o[i * 4] = (u16)((a & 0xFF) | rs | bmp | (!bmp && (a & 0x800000) ? 1u << 13 : 0) | shape << 14);
+			o[i * 4 + 1] = (u16)((b & 0xFF) | (rs ? 0 : (b >> 8 & 3) << 12) | (b >> 10 & 3) << 14);
+			o[i * 4 + 2] = (u16)((b >> 12 & (e ? 0xFF : 0x1FF)) | (b >> 21 & 3) << 10 | (b >> 23 & 15) << 12);
+		}
+		o[3] = (u16)(180 + (m & 127)); o[7] = (u16)(m >> 7 & 63); o[11] = (u16)-(m >> 13 & 63); o[15] = (u16)(180 + (m >> 19 & 127));
+		R32(0x04000000 + e * 0x1000) = (R32(0x04000000 + e * 0x1000) & ~0x70u) | ((m >> 26 & 7) << 4);
+		for (int i = 0; i < 4; i++) R32(0x04000010 + e * 0x1000 + i * 4) = rnd(ff, 60 + e * 4 + i) & 0x01FF01FF;
+	}
+}
+#endif
 
 static void hb(void)
 {
@@ -547,6 +584,9 @@ static void hb(void)
 		}
 		if (v != 0 && L == 129) for (int i = 1; i < 16; i++) { BG_PALETTE[i] = RGB15((i * 2 + ff) & 31, (i * 3) & 31, 31 - i); BG_PALETTE_SUB[i] = RGB15((i * 2 + ff) & 31, 31 - i, (i * 3) & 31); }
 	}
+#elif LZ_CASE == 39
+	for (int k = 0; k < 1 + ff % 3; k++)
+		if (L == 2 + (int)(rnd(ff, k * 8) % 185)) randomWrite(ff, k);
 #elif LZ_CASE == 22
 	if ((ff % 3) == 0) { if (L == 49) A_BG0HOFS = 33; else if (L == 149) A_BG0HOFS = 0; if (L == 59) B_BG0VOFS = 17; else if (L == 159) B_BG0VOFS = 0; }
 #endif
@@ -600,6 +640,10 @@ int main(void)
 	B_BG1CNT = BG_32x32 | BG_COLOR_16 | BG_MAP_BASE(25) | BG_TILE_BASE(1) | BG_PRIORITY(2);
 	for (int i = 0; i < 4; i++) oamMain.oamMemory[i].priority = OBJPRIORITY_3;
 	for (int i = 0; i < 2; i++) oamSub.oamMemory[i].priority = OBJPRIORITY_2;
+#endif
+#if LZ_CASE == 39 || LZ_CASE == 40
+	for (int i = 0; i < 0x4000; i++) ((volatile u16 *)0x06400000)[i] = (u16)rnd(i, 7);
+	for (int i = 0; i < 0x2000; i++) ((volatile u16 *)0x06600000)[i] = (u16)rnd(i, 8);
 #endif
 #if LZ_CASE == 35
 	R8(0x04000243) = 0x83;   // D = texture slot 0
@@ -769,6 +813,12 @@ int main(void)
 #endif
 		oamUpdate(&oamMain);
 		oamUpdate(&oamSub);
+#if LZ_CASE == 39 || LZ_CASE == 40
+		randomScene(f);   // (over libnds' OAM)
+#endif
+#if LZ_CASE == 40
+		for (int k = 0; k < 1 + f % 3; k++) randomWrite(f, k);
+#endif
 	}
 	return 0;
 }

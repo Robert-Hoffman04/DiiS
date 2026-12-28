@@ -371,6 +371,18 @@ static int s_lzOamPickN = 0;
 static int s_lzVramBurst = -1;        // the burst's s_lzSeen this frame, -1 none
 static u32 s_lzFrameNo = 0;           // line-0 hooks of lazy frames
 static u32 s_lzVramHitFrame = 0xFFFFFF00u;   // s_lzFrameNo of the last frame with a mid-frame VRAM write
+// Which VRAM the lines already recorded this frame read, in 32-byte granules of MMU.ARM9_LCD. A mid-frame write that
+// misses it is no barrier in either render mode: the lines above it look the same with the new data, the lines below
+// it see the new data anyway, so the frame-final bake is exact (The Sims 2 unpacks the next frame's sprites into tiles
+// no sprite shows yet, and is a line or two late with BG tiles shown further down). Filled only when such a write
+// comes, for the lines since the last one, from the band registers and the OAM those lines saw; always a superset
+// (whole tiles, whole affine sprites, sprites left or right of the screen, every BG page for an affine / bitmap BG).
+static u32 s_lzRead[0xA4000 / 32 / 32];
+static u8 s_lzReadBg = 0, s_lzReadObj = 0;   // lines whose BGs / sprites are in it
+static bool s_lzReadBad = false;             // not known for this frame
+static u32 s_lzReadDc = 0;                   // DISPCNT bits a band does not record, as of line 0
+static u64 s_lzReadRows[4];                  // tile rows of each text BG in it, at first column s_lzReadCol
+static u16 s_lzReadCol[4];
 // Task 2d-bails-1: a write to BGxCNT (IO 0x08-0x0F) or to the colour-effect registers (BLDCNT /
 // BLDALPHA / BLDY, 0x50-0x57) does NOT flush. SM64DS's stage sub screen rewrites BLDCNT+BLDALPHA
 // and BG2CNT once per game frame around line 55-65, which used to render ~60 deferred lines on the
@@ -461,6 +473,8 @@ static u32 s_lzStSnap, s_lzStSnapSame;
 static u32 s_lzStOamEv, s_lzStOamPick;
 // Task census: frames whose mid-frame VRAM burst GxFast drew from frame-final VRAM (s_lzVramBurst).
 static u32 s_lzStVramBurst;
+// Mid-frame VRAM writes no recorded line reads (gxDsLzVramUnseen).
+static u32 s_lzStVramUnseen;
 // Task 2d-bails-2: register barriers with pending lines by IO offset (0x7C = POWCNT1), and segment-cap hits.
 static u32 s_lzStIoOff[0x80], s_lzStIoOffLines[0x80], s_lzStSegCap;
 // Task 2d-bails-3: DISPCNT writes with lines pending: count, same-value count, OR of the changed bits.
@@ -2069,10 +2083,148 @@ void GXDS_API(LazyDataWrite)(u32 adr)
 #endif
 }
 
+// The bits of DISPCNT that choose the VRAM a layer reads and that a band does not record: BG mode and BG0 3D, OBJ
+// mapping, 1D boundaries, base blocks.
+static inline u32 gxDsLzReadDc()
+{
+	return T1ReadLong(MMU.ARM9_REG + GXDS_CORE * 0x1000, 0) & 0x3F70007Fu;
+}
+
+static void gxDsLzReadLcd(u32 off, u32 len)
+{
+	if (off >= sizeof(s_lzRead) * 8 * 32) return;   // unmapped: the blank page
+	u32 g1 = (off + len - 1) >> 5;
+	if (g1 >= sizeof(s_lzRead) * 8) g1 = sizeof(s_lzRead) * 8 - 1;
+	for (u32 g = off >> 5; g <= g1; ++g) s_lzRead[g >> 5] |= 1u << (g & 31);
+}
+
+// [va, va + len), len <= 16 KB: the renderers run on past the end of a 16 KB page in LCDC space or look the next page
+// up, depending on where they are in a row, so both.
+static void gxDsLzReadVa(u32 va, u32 len)
+{
+	gxDsLzReadLcd((u32)((const u8 *)MMU_gpu_map(va) - MMU.ARM9_LCD), len);
+	const u32 in = 0x4000u - (va & 0x3FFFu);
+	if (len > in) gxDsLzReadLcd((u32)((const u8 *)MMU_gpu_map(va + in) - MMU.ARM9_LCD), len - in);
+}
+
+// What lines [lo, hi) read of OAM entry attr0-2 `e` (GPU.cpp _spriteRender).
+static void gxDsLzReadObj(const u8 *e, int lo, int hi)
+{
+	const u16 a0 = T1ReadWord((u8 *)e, 0);
+	const int rs = (a0 >> 8) & 3, y0 = a0 & 0xFF;
+	if (rs == 2 || lo >= hi) return;
+	const u16 a1 = T1ReadWord((u8 *)e, 2);
+	const size &ss = sprSizeTab[(a1 >> 14) & 3][(a0 >> 14) & 3];
+	const int h = rs == 3 ? ss.y * 2 : ss.y;
+	if (((lo - y0) & 255) >= h && ((y0 - lo) & 255) >= hi - lo) return;
+	const GPU *gpu = GXDS_SCREEN.gpu;
+	const _DISPCNT &d = gpu->dispx_st->dispx_DISPCNT.bits;
+	const u32 tile = T1ReadWord((u8 *)e, 4) & 0x3FF;
+	const bool bmp = ((a0 >> 10) & 3) == 3, oneDim = gpu->spriteRenderMode == GPU::SPRITE_1D;
+	if (bmp && (rs & 1)) { s_lzReadBad = true; return; }
+	const u32 base = gpu->sprMem + (tile << (oneDim ? gpu->sprBoundary : 5)), rowLen = (u32)ss.x * ((a0 & 0x2000) ? 8 : 4);
+	const u32 pitch = oneDim ? rowLen : 0x400;
+	if (rs & 1) {
+		for (int r = 0; r < ss.y / 8; ++r) gxDsLzReadVa(base + r * pitch, rowLen);
+		// (the whole sprite hangs on one MMU_gpu_map)
+		gxDsLzReadLcd((u32)((const u8 *)MMU_gpu_map(base) - MMU.ARM9_LCD), (ss.y / 8 - 1) * pitch + rowLen);
+		return;
+	}
+	for (int l = lo, last = -1; l < hi; ++l) {
+		int y = (l - y0) & 255;
+		if (y >= h) continue;
+		if (a1 & 0x2000) y = h - 1 - y;   // V flip
+		if (bmp) {
+			const u32 a = d.OBJ_BMP_mapping ? (tile << gpu->sprBMPBoundary) + y * ss.x * 2 :
+			              d.OBJ_BMP_2D_dim  ? ((tile & 0x3E0) * 64 + (tile & 0x1F) * 8 + (y << 8)) * 2 :
+			                                  ((tile & 0x3F0) * 64 + (tile & 0x0F) * 8 + (y << 7)) * 2;
+			gxDsLzReadVa(gpu->sprMem + a, ss.x * 2);
+		} else if (y >> 3 != last) {
+			last = y >> 3;
+			gxDsLzReadVa(base + last * pitch, rowLen);
+		}
+	}
+}
+
+// Adds what the BGs (cls bit 0) / sprites (bit 1) of the lines up to the last hook read. false = not known.
+static bool gxDsLzReadUpdate(u32 cls)
+{
+	const GPU *gpu = GXDS_SCREEN.gpu;
+	const int n = s_lzSeen, bc = GXDS_PLAN.bands.boundaryCount();
+	if (s_lzReadBad || !s_frameSawLine0 || s_frameOutOfScope || bc >= GxBandTracker::kMaxBoundaries || gxDsLzReadDc() != s_lzReadDc)
+		return false;
+	const bool bg = (cls & 1) && s_lzReadBg < n, obj = (cls & 2) && s_lzReadObj < n;
+	if (!bg && !obj) return true;
+	if (!s_lzReadBg && !s_lzReadObj) {
+		memset(s_lzRead, 0, sizeof(s_lzRead));
+		memset(s_lzReadRows, 0, sizeof(s_lzReadRows));
+	}
+	int st[GxBandTracker::kMaxBands], en[GxBandTracker::kMaxBands];
+	const int nb = GXDS_PLAN.bands.finalize(n, st, en);
+	for (int b = 0; b < nb; ++b) {
+		const GxDsBBandRegs &r = GXDS_REGS[b];
+		if (bg && en[b] > s_lzReadBg)
+			for (int i = 0; i < 4; ++i) {
+				if (!((r.bgEnable >> i) & 1) || (i == 0 && r.bg3d)) continue;
+				const u16 cnt = T1ReadWord((u8 *)&gpu->dispx_st->dispx_BGxCNT[i].val, 0);
+				if (r.bgType[i] != (u8)gpu->BGTypes[i] || (cnt & 0xFFBC) != s_frameBgCnt[i]) return false;
+				if (r.bgType[i] != (u8)BGType_Text) {
+					if (s_lzReadRows[i]) continue;
+					s_lzReadRows[i] = 1;
+					for (int p = 0; p < 128; ++p) gxDsLzReadLcd((u32)vram_arm9_map[GXDS_PG_BG + p] << 14, 0x4000);
+					continue;
+				}
+				// renderline_textBG's addressing
+				const u16 wm = gpu->BGSize[i][0] - 1, hm = gpu->BGSize[i][1] - 1, col = r.hofs[i] >> 3;
+				const u32 tb = (cnt & 0x80) ? 0x40 : 0x20;
+				if (s_lzReadCol[i] != col) { s_lzReadRows[i] = 0; s_lzReadCol[i] = col; }
+				for (int l = st[b] > s_lzReadBg ? st[b] : s_lzReadBg; l < en[b]; ++l) {
+					const u32 row = ((l + r.vofs[i]) & hm) >> 3;
+					if ((s_lzReadRows[i] >> row) & 1) continue;
+					s_lzReadRows[i] |= 1ull << row;
+					u32 map = gpu->BG_map_ram[i] + (row & 31) * 64;
+					if (row > 31) map += (u32)ADDRESS_STEP_512B << (cnt >> 14);
+					for (u32 c = 0; c < 33; ++c) {
+						const u32 t = ((col + c) & (wm >> 3)), va = map + (t & 31) * 2 + (t > 31 ? 32 * 32 * 2 : 0);
+						const u8 *const m = (const u8 *)MMU_gpu_map(va);
+						gxDsLzReadLcd((u32)(m - MMU.ARM9_LCD), 2);
+						gxDsLzReadVa(gpu->BG_tile_ram[i] + (T1ReadWord((u8 *)m, 0) & 0x3FF) * tb, tb);
+					}
+				}
+			}
+		if (obj && en[b] > s_lzReadObj && r.objEnable) {
+			const int lo = st[b] > s_lzReadObj ? st[b] : s_lzReadObj;
+			const u8 *const oam = (s_lzSnapPend & 2) ? s_lzSnap[1] : gxDsLzSnapBase(1);
+			for (int i = 0; i < 128; ++i) gxDsLzReadObj(oam + i * 8, lo, en[b]);
+			for (int k = 0; k < s_lzOamEvN; ++k)   // the values entries had before they changed
+				gxDsLzReadObj(s_lzOamEv[k].old, lo, en[b] < s_lzOamEv[k].line ? en[b] : s_lzOamEv[k].line);
+			if (s_lzReadBad) return false;
+		}
+	}
+	if (bg) s_lzReadBg = (u8)n;
+	if (obj) s_lzReadObj = (u8)n;
+	return true;
+}
+
+// Does no line recorded so far read [off, off + size) of LCDC space? cls: the page backs this engine's BGs (bit 0) /
+// sprites (bit 1) / extended palettes (bit 2, always taken as read).
+static bool gxDsLzVramUnseen(u32 off, u32 size, u32 cls)
+{
+#ifdef DSLZ_MUTATE_UNSEENOFF   // the old barrier for every write (A-B)
+	return false;
+#endif
+	if ((cls & 4) || !gxDsLzReadUpdate(cls)) return false;
+#ifndef DSLZ_MUTATE_UNSEEN   // mutation: every write is unseen (the VRAM fixtures must FAIL)
+	for (u32 g = off >> 5; g <= (off + size - 1) >> 5; ++g)
+		if (g >= sizeof(s_lzRead) * 8 || ((s_lzRead[g >> 5] >> (g & 31)) & 1)) return false;
+#endif
+	return true;
+}
+
 // Task census: a write to VRAM this engine can see (gxDsLazyVramWrite, before it lands). See
 // s_lzVramBurst: GxFast lets one burst per frame land without a flush; anything else is the data
 // barrier.
-void GXDS_API(LazyVramWrite)()
+void GXDS_API(LazyVramWrite)(u32 off, u32 size, u32 cls)
 {
 #if GXDS_LAZY_COMPILED && !defined(DSLZ_MUTATE_NOBARRIER)
 	if (s_lzFlushing)
@@ -2080,16 +2232,23 @@ void GXDS_API(LazyVramWrite)()
 	if (s_lzOn && s_lzSeen < kDsBScreenH && !s_lzDataHit) {
 		if (s_lzVramBurst == s_lzSeen)
 			return;   // the same burst
+		const GPU *gpu = GXDS_SCREEN.gpu;
+		const bool plain = gpu && (GXDS_CORE != 0 || (gpu->dispMode == 1 && !gpu->dispCapCnt.enabled &&
+		                                              !(gpu->dispCapCnt.val & 0x80000000u)));
+		if (plain && s_lzVramBurst < 0 && gxDsLzVramUnseen(off, size, cls)) {
+#ifdef DSLZ_STATS
+			++s_lzStVramUnseen;
+#endif
+			return;
+		}
 #ifndef DSLZ_MUTATE_VRAMBURST   // mutation: GxAccurate too (lz_c7 / lz_c15 GxAccurate must then FAIL)
 		const bool fast = gxRenderModeIsFast();
 #else
 		const bool fast = true;
 #endif
-		const GPU *gpu = GXDS_SCREEN.gpu;
 		const bool first = s_lzVramBurst < 0 && s_lzFrameNo - s_lzVramHitFrame >= 3u;
 		s_lzVramHitFrame = s_lzFrameNo;
-		if (fast && first && gpu && (GXDS_CORE != 0 || (gpu->dispMode == 1 && !gpu->dispCapCnt.enabled &&
-		                                                !(gpu->dispCapCnt.val & 0x80000000u)))) {
+		if (fast && first && plain) {
 			s_lzVramBurst = s_lzSeen;
 #ifdef DSLZ_STATS
 			++s_lzStVramBurst;
@@ -2098,6 +2257,8 @@ void GXDS_API(LazyVramWrite)()
 		}
 	}
 	GXDS_API(LazyBarrier)(1);
+#else
+	(void)off; (void)size; (void)cls;
 #endif
 }
 
@@ -2205,6 +2366,7 @@ static void gxDsLzReset()
 {
 	s_lzOn = false; s_lzRendered = 0; s_lzSeen = 0; s_lzFlushing = false; s_lzDataHit = false; s_lzSegN = 0; s_lzEntN = 0;
 	s_lzSnapPend = 0; s_lzOamEvN = 0; s_lzVramBurst = -1;
+	s_lzReadBg = s_lzReadObj = 0; s_lzReadBad = false;
 	s_lzSegReloadPend = 0; s_lzAffReloadHook = 0;
 	s_lzFullPend = s_lzSkipPend = s_lzLastSkip = false;
 	g_gxDsLazyPend &= ~(1u << GXDS_CORE);
@@ -2258,7 +2420,9 @@ bool GXDS_API(Scanline)(int line)
 	if (line == 0) {
 		s_lzOn = gxDsLzAllowed();
 		if (s_lzOn) { g_gxDsLazyOn |= (1u << GXDS_CORE); ++s_lzFrameNo; }
-	}
+		s_lzReadDc = gxDsLzReadDc();
+	} else if (gxDsLzReadDc() != s_lzReadDc)
+		s_lzReadBad = true;
 	if (s_lzOn && line != s_lzSeen) {
 		// Lost sync (a hook was skipped): never defer again this frame; whatever is pending stays exact.
 		gxDsLzFlush(3);
@@ -8924,11 +9088,11 @@ bool GXDS_API(RenderFrame)()
 	++s_lzStFrames;
 	if ((s_lzStFrames % 30) == 0) {
 #ifdef HARNESS_PROFILE_SINK
-		harness_profile_emitf(GXDS_TAG "lz n=%u defer=%u eager=%u disc=%u flushreg=%u flushdata=%u flushbail=%u flushoos=%u barrio=%u barrdata=%u databail=%u regseg=%u snap=%u snapsame=%u oamev=%u oampick=%u vburst=%u",
+		harness_profile_emitf(GXDS_TAG "lz n=%u defer=%u eager=%u disc=%u flushreg=%u flushdata=%u flushbail=%u flushoos=%u barrio=%u barrdata=%u databail=%u regseg=%u snap=%u snapsame=%u oamev=%u oampick=%u vburst=%u vunseen=%u",
 		                      (unsigned)s_lzStFrames, (unsigned)s_lzStDeferredLines, (unsigned)s_lzStEagerLines, (unsigned)s_lzStDiscardFrames,
 		                      (unsigned)s_lzStFlushRegLines, (unsigned)s_lzStFlushDataLines, (unsigned)s_lzStFlushBailLines, (unsigned)s_lzStFlushOosLines,
 		                      (unsigned)s_lzStBarrierIo, (unsigned)s_lzStBarrierData, (unsigned)s_lzStDataBail, (unsigned)s_lzStRegSeg,
-		                      (unsigned)s_lzStSnap, (unsigned)s_lzStSnapSame, (unsigned)s_lzStOamEv, (unsigned)s_lzStOamPick, (unsigned)s_lzStVramBurst);
+		                      (unsigned)s_lzStSnap, (unsigned)s_lzStSnapSame, (unsigned)s_lzStOamEv, (unsigned)s_lzStOamPick, (unsigned)s_lzStVramBurst, (unsigned)s_lzStVramUnseen);
 		// Task 2d-bails-2: top register-barrier offsets (offset:barriers/lines) and segment-cap hits.
 		char buf[160]; int len = 0;
 		u8 used[0x80] = {0};

@@ -27,6 +27,7 @@ u32 g_gxDsLazyOn = 0;
 // real read set, so a write that misses this map cannot change a deferred line. Recomputed
 // lazily after a VRAMCNT write (which is itself a barrier), before the next VRAM query.
 static u8 s_lzVis[48];        // bit 0 = Engine A, bit 1 = Engine B
+static u8 s_lzVisCls[2][48];  // per engine: bit 0 = backs a BG, bit 1 = sprites, bit 2 = an extended palette
 static bool s_lzVisDirty = true;
 
 static void gxDsLzVisMark(int e, const u8 *p, u32 len)
@@ -34,19 +35,20 @@ static void gxDsLzVisMark(int e, const u8 *p, u32 len)
 	const s32 off = (s32)(p - MMU.ARM9_LCD);
 	if (p < MMU.ARM9_LCD || off >= 0xA4000) return;
 	for (u32 pg = (u32)off >> 14; pg <= ((u32)off + len - 1) >> 14 && pg < 41; ++pg)
-		s_lzVis[pg] |= (u8)(1u << e);
+		{ s_lzVis[pg] |= (u8)(1u << e); s_lzVisCls[e][pg] |= 4; }
 }
 
 static void gxDsLzVisRecompute()
 {
 	memset(s_lzVis, 0, sizeof(s_lzVis));
+	memset(s_lzVisCls, 0, sizeof(s_lzVisCls));
 	for (int e = 0; e < 2; ++e) {
 		const int bg = e ? VRAM_PAGE_BBG : VRAM_PAGE_ABG, obj = e ? VRAM_PAGE_BOBJ : VRAM_PAGE_AOBJ;
 		for (int i = 0; i < 128; ++i) {
 			u32 lp = vram_arm9_map[bg + i];
-			if (lp < 41) s_lzVis[lp] |= (u8)(1u << e);
+			if (lp < 41) { s_lzVis[lp] |= (u8)(1u << e); s_lzVisCls[e][lp] |= 1; }
 			lp = vram_arm9_map[obj + i];
-			if (lp < 41) s_lzVis[lp] |= (u8)(1u << e);
+			if (lp < 41) { s_lzVis[lp] |= (u8)(1u << e); s_lzVisCls[e][lp] |= 2; }
 		}
 		for (int i = 0; i < 4; ++i)
 			if (MMU.ExtPal[e][i]) gxDsLzVisMark(e, MMU.ExtPal[e][i], 8192);
@@ -162,16 +164,16 @@ static void gxDsLazyDataWrite(u32 adr)
 }
 
 // VRAM, by LCDC byte offset (post MMU_LCDmap).
-static void gxDsLazyVramWrite(u32 off)
+static void gxDsLazyVramWrite(u32 off, u32 size)
 {
 	if (s_lzVisDirty) gxDsLzVisRecompute();
 	const u32 pg = off >> 14;
 	if (pg >= 41) return;
 	const u8 m = s_lzVis[pg];
-	if (m & 1) gxDsEngineALazyVramWrite();
-	if (m & 2) gxDsEngineBLazyVramWrite();
+	if (m & 1) gxDsEngineALazyVramWrite(off, size, s_lzVisCls[0][pg]);
+	if (m & 2) gxDsEngineBLazyVramWrite(off, size, s_lzVisCls[1][pg]);
 }
 
 void gxDsMarkWrite(u32 adr, u32 size)     { if (g_gxDsLazyOn) gxDsLazyDataWrite(adr); gxDsEngineAMarkWrite(adr, size); gxDsEngineBMarkWrite(adr, size); }
-void gxDsMarkVram(u32 lcdcOffset, u32 size) { gxDsCapTouch(lcdcOffset, size, kGxDsCapWhyMark); if (g_gxDsHiCapN) gxDsHiCapWrote(lcdcOffset, size); if (g_gxDsLazyOn) gxDsLazyVramWrite(lcdcOffset); gxDsEngineAMarkVram(lcdcOffset, size); gxDsEngineBMarkVram(lcdcOffset, size); }
+void gxDsMarkVram(u32 lcdcOffset, u32 size) { gxDsCapTouch(lcdcOffset, size, kGxDsCapWhyMark); if (g_gxDsHiCapN) gxDsHiCapWrote(lcdcOffset, size); if (g_gxDsLazyOn) gxDsLazyVramWrite(lcdcOffset, size); gxDsEngineAMarkVram(lcdcOffset, size); gxDsEngineBMarkVram(lcdcOffset, size); }
 void gxDsInvalidateAll()                  { gxDsCapDropAll(); gxDsEngineAInvalidateAll(); gxDsEngineBInvalidateAll(); s_lzVisDirty = true; }
