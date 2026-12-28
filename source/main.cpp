@@ -67,6 +67,7 @@
 #include "gx/gx_rendermode.h"
 #include "mem_opt.h"
 #include "gx/gx_hires.h"
+#include "gx/gx_fallback_log.h"
 #include "gx/gx_ds_present.h"
 #include "gx/gx_fence.h"      // Task gpu-overlap
 #include "perf_run.h"
@@ -118,13 +119,17 @@ struct AutoPlaylistEntry {
 	int  layout;      // optional 13th field: SCREEN_* layout, empty = the usual one
 	int  border;      // optional 14th field: the screen border (BORDER_*, screen_border.h): 0 (or empty) none, 1 silver, 2 dark grey, 3 purple
 	char movie[128];  // optional 15th field: buttons and stylus from power-on (a DMOV file, harness_input.cpp), empty = none
+	char save[128];   // optional 16th field: the .sav the game starts with, empty = none (each entry has its saves in its own folder)
+	char cheats[128]; // optional 17th field: a cheats.txt (library/lib_cheats.h), all of it on from power-on, empty = none
+	u32  tv;          // optional 18th field, a sum: 1 = 240p (layouts 5, 6 and 2 only), 2 = no game but the overscan ruler, for so many frames
 	bool skip;        // done, or crashed, in an earlier start of the same run (autoResume)
 };
 #define AUTO_MAX 64
-static AutoPlaylistEntry s_autoList[AUTO_MAX];
+static AutoPlaylistEntry *s_autoList;   // AUTO_MAX, in MEM2
 static int s_autoCount = 0;
 static int s_autoIdx = 0;
 
+static void autoRuler(const AutoPlaylistEntry &e);
 static void autoLogStatus(const char *fmt, ...) {
 	char path[256];
 	snprintf(path, sizeof(path), "%sstatus.log", DIIS_AUTO_OUTDIR);
@@ -156,6 +161,7 @@ static void autoLogMem(int when) {
 }
 static void frameLimiterTick();
 static void autoLayout(int l);
+static void autoTvMode(bool on);
 static void autoReleasedHook() { autoLogMem(1); }
 
 static void autoMkdir(const char *p) {
@@ -166,10 +172,44 @@ static void autoMkdir(const char *p) {
 	mkdir(tmp, 0777);
 }
 
+// The game's saves: in the entry's folder, fresh in every run, never in the player's.
+static void autoPrepSave(const AutoPlaylistEntry &e, const char *dir) {
+	static const char *const old[] = { "save.dsv", "save.dsv.bak", "save.dsv.chk", "save.sav", "save.sav.bak", "save.sav.chk" };
+	char to[300];
+	for (u32 i = 0; i < sizeof(old) / sizeof(old[0]); i++) {
+		snprintf(to, sizeof(to), "%s%s", dir, old[i]);
+		remove(to);
+	}
+	path.setGameDir(dir);
+	if (!e.save[0]) return;
+	snprintf(to, sizeof(to), "%ssave.sav", dir);
+	FILE *in = fopen(e.save, "rb"), *out = in ? fopen(to, "wb") : NULL;
+	size_t n, all = 0;
+	enum { PART = 16384 };
+	char *const buf = (char *)malloc(PART);
+	bool ok = out != NULL && buf;
+	while (ok && (n = fread(buf, 1, PART, in)) > 0) { ok = fwrite(buf, 1, n, out) == n; all += n; }
+	if (out && fclose(out)) ok = false;
+	if (in) fclose(in);
+	free(buf);
+	autoLogStatus("SAVE %s ok=%d bytes=%u path=%s", e.tag, ok && all ? 1 : 0, (unsigned)all, e.save);
+}
+
+// Once the ROM is loaded (which forgets the last game's).
+static void autoCheats(const AutoPlaylistEntry &e) {
+	if (!e.cheats[0]) return;
+	LibCheats list;
+	list.loadText(e.cheats);
+	for (size_t i = 0; i < list.items.size(); i++) list.set(i, true);
+	cheatsApply(list);
+	autoLogStatus("CHEATS %s ok=%d on=%d path=%s", e.tag, list.countOn() > 0 ? 1 : 0, list.countOn(), e.cheats);
+}
+
 static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	rtRequest(e.relaxed >= 0 ? (u32)e.relaxed : DIIS_RELAXED);
 	skip3dRequest(e.skip3d >= 0 ? e.skip3d : DIIS_SKIP3D);
 	gxHiRequest(e.hires);
+	autoTvMode(e.tv & 1);
 	autoLayout(e.layout);
 	borderRequest(e.border);
 	gxSetOldDraws(e.gxOld);
@@ -183,6 +223,7 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	snprintf(dir, sizeof(dir), "%s%s/", DIIS_AUTO_OUTDIR, e.tag);
 	autoMkdir(dir);
 	sdLogSetDir(dir);
+	autoPrepSave(e, dir);
 	const size_t romLen = strlen(e.rom);
 	FPSOverlay_Label(e.label, e.layout >= 2 || (romLen > 4 && !strcasecmp(e.rom + romLen - 4, ".gba")));   // (0 and 1, the stacked layouts, have room at the left)
 #ifdef DIIS_PERFRUN
@@ -256,7 +297,9 @@ static void autoPlaylistLoad() {
 		autoLogStatus("ERROR: cannot open sd:/autotest/playlist.txt");
 		return;
 	}
-	char line[600];
+	s_autoList = (AutoPlaylistEntry *)moMem2(AUTO_MAX * sizeof(AutoPlaylistEntry));
+	if (!s_autoList) { fclose(f); return; }
+	char line[1200];
 	while (s_autoCount < AUTO_MAX && fgets(line, sizeof(line), f)) {
 		char *nl = strpbrk(line, "\r\n");
 		if (nl) *nl = 0;
@@ -297,7 +340,16 @@ static void autoPlaylistLoad() {
 		char *p13 = p12 ? strchr(p12 + 1, '|') : 0;
 		e.border = p13 ? (int)strtol(p13 + 1, 0, 0) : 0;
 		char *p14 = p13 ? strchr(p13 + 1, '|') : 0;
+		char *p15 = p14 ? strchr(p14 + 1, '|') : 0;
+		char *p16 = p15 ? strchr(p15 + 1, '|') : 0;
+		char *p17 = p16 ? strchr(p16 + 1, '|') : 0;
+		if (p15) *p15 = 0;
+		if (p16) *p16 = 0;
+		if (p17) *p17 = 0;
 		snprintf(e.movie, sizeof(e.movie), "%s", p14 ? p14 + 1 : "");
+		snprintf(e.save, sizeof(e.save), "%s", p15 ? p15 + 1 : "");
+		snprintf(e.cheats, sizeof(e.cheats), "%s", p16 ? p16 + 1 : "");
+		e.tv = p17 ? (u32)strtoul(p17 + 1, 0, 0) : 0;
 		snprintf(e.pass, sizeof(e.pass), "%s", p8 ? p8 + 1 : "");
 		snprintf(e.label, sizeof(e.label), "%s", p9 ? p9 + 1 : "");
 		e.skip = false;
@@ -1305,10 +1357,6 @@ static void Draw(void) {
 static volatile bool change_screen_layout = true;
 enum { LAYOUTS = SCREEN_VERT_SEPARATED_ROT_90 };   // (the 90 degree one never turned anything)
 static volatile u32 want_screen_layout = SCREEN_VERT_NORMAL;
-#ifdef DIIS_AUTO_PLAYLIST
-static void autoLayout(int l) { want_screen_layout = l; change_screen_layout = true; }
-#endif
-
 // 240p (docs/240p.md) has its own three: a screen at 512x192, or both next to each other at 320x192, every DS line on one TV line.
 static const u8 kLayouts240[] = { SCREEN_MAIN_NORMAL, SCREEN_SUB_NORMAL, SCREEN_HORI_NORMAL };
 static u32 s_otherLayout = SCREEN_MAIN_NORMAL;   // the layout of the TV mode that is not in use
@@ -1320,6 +1368,9 @@ static int layoutIndex(u32 l)
 	for (int i = 0; i < layoutCount(); i++) if (kLayouts240[i] == l) return i;
 	return 0;
 }
+#ifdef DIIS_AUTO_PLAYLIST
+static void autoLayout(int l) { want_screen_layout = layoutAt(layoutIndex(l)); change_screen_layout = true; }
+#endif
 
 // The DS screens a layout shows, bit 0 top, 1 bottom. Only those are drawn (gx_ds_present.h), so a new layout waits for the
 // first frame that has its screens: with one asked for, a frame is drawn for both the old and the new layout (DSExec()).
@@ -1787,6 +1838,9 @@ void Execute() {
 		const AutoPlaylistEntry &e = s_autoList[s_autoIdx];
 		u32 romFrame = 0;
 		bool stateLoaded = false;
+		autoCheats(e);
+		gxFallbackSum(NULL, 0);
+		if (e.tv & 2) { autoRuler(e); romFrame = e.frames; }
 		while (!quit_game && romFrame < e.frames) {
 			if (SkipFrameTracker) NDS_SkipNextFrame();
 			DSExec();
@@ -1799,6 +1853,7 @@ void Execute() {
 				stateLoaded = true;
 				bool ok = savestate_load(e.state);
 				autoLogStatus("STATE %s ok=%d path=%s", e.tag, ok ? 1 : 0, e.state);
+				gxFallbackSum(NULL, 0);
 			}
 		}
 		if (e.sound & 2)
@@ -1812,6 +1867,14 @@ void Execute() {
 		prEntryEnd();
 		autoLogStatus("LOG %s %s", e.tag, prEntrySummary());
 #endif
+		{	// what was really on, and why frames left GX or 2x (from the state on)
+			char why[400];
+			autoLogStatus("SET %s layout=%u border=%d hires=%d relaxed=%u skip3d=%d gxold=%u tv240=%d cheats=%d movie=%u label=%d", e.tag, (unsigned)screen_layout,
+			              borderOn(gameInfo.isGBA, (int)screen_layout) ? e.border : 0, g_gxHiMode, (unsigned)g_rtFlags, g_skip3dMode, (unsigned)gxOldDraws(), (int)g_tv240,
+			              (int)g_cheatsOn, harness_input_movie_frames(), e.label[0] != 0);
+			gxFallbackSum(why, sizeof(why));
+			autoLogStatus("FALLBACK %s %s", e.tag, why);
+		}
 		if (quit_game && romFrame < e.frames) {
 			autoLogStatus("QUIT %s frames=%u", e.tag, (unsigned)romFrame);
 			break;
@@ -3116,6 +3179,71 @@ static void presentUnpark()
 	s_presentPark = false;
 	LWP_ThreadBroadcast(s_presentQueue);
 }
+
+#ifdef DIIS_AUTO_PLAYLIST
+static void autoTvMode(bool on)
+{
+	if (on == g_tv240) return;
+	const bool drawing = vidthread != LWP_THREAD_NULL;
+	if (drawing) presentPark();
+	tvMode240(on);
+	if (drawing) presentUnpark();
+}
+
+// How much of the picture the TV hides: at each edge a staircase of lines, every 4 rows or columns of the XFB, each with its
+// distance from that edge. The smallest number whose line can be seen is what the TV cuts off there.
+extern "C" const u8 console_font_8x16[];
+static u8 *s_ruler;                // brightness, XFB_W wide
+static void rulerBox(int x, int y, int w, int h)
+{
+	for (int j = y; j < y + h; j++) memset(s_ruler + j * XFB_W + x, 235, w);
+}
+static void rulerText(int x, int y, const char *s)
+{
+	for (; *s; s++, x += 8)
+		for (int j = 0; j < 16; j++)
+			for (int i = 0; i < 8; i++)
+				if (console_font_8x16[(u8)*s * 16 + j] & (0x80 >> i)) s_ruler[(y + j) * XFB_W + x + i] = 235;
+}
+static void autoRuler(const AutoPlaylistEntry &e)
+{
+	const int H = viMode.xfbHeight, N = 16, X = (XFB_W - N * 34) / 2, SIDE = H < 480 ? (H - 176) / 18 : N, Y = (H - SIDE * 18) / 2;
+	s_ruler = (u8 *)malloc(XFB_W * H);
+	if (!s_ruler) { autoLogStatus("ERROR %s: no memory for the ruler", e.tag); return; }
+	memset(s_ruler, 16, XFB_W * H);
+	char n[8];
+	for (int i = 0; i < N; i++) {      // top and bottom
+		const int d = i * 4, x = X + i * 34;
+		snprintf(n, sizeof(n), "%d", d);
+		rulerBox(x, d, 30, 2);
+		rulerText(x + 6, d + 4, n);
+		rulerBox(x, H - 2 - d, 30, 2);
+		rulerText(x + 6, H - 20 - d, n);
+	}
+	for (int i = 0; i < SIDE; i++) {   // left and right
+		const int d = i * 4, y = Y + i * 18;
+		snprintf(n, sizeof(n), "%d", d);
+		rulerBox(d, y, 2, 16);
+		rulerText(d + 6, y, n);
+		rulerBox(XFB_W - 2 - d, y, 2, 16);
+		rulerText(XFB_W - 6 - d - 8 * strlen(n), y, n);
+	}
+	static const char *const text[] = { "OVERSCAN RULER", "", "What does your TV cut off?", "At each of the four edges:", "which is the SMALLEST number", "whose line you can see?", "", "Please take a photo." };
+	const int rows = H < 480 ? 1 : sizeof(text) / sizeof(text[0]);
+	for (int i = 0; i < rows; i++) rulerText((XFB_W - 8 * strlen(text[i])) / 2, H / 2 - rows * 10 + i * 20, text[i]);
+
+	presentPark();
+	for (int f = 0; f < 2; f++)
+		for (int i = 0; i < XFB_W * H / 2; i++)
+			((vu32 *)xfb[f])[i] = s_ruler[i * 2] << 24 | 128 << 16 | s_ruler[i * 2 + 1] << 8 | 128;
+	free(s_ruler);
+	const u64 t0 = gettime();
+	u32 held = 0;
+	for (; held < e.frames && !quit_game; held++) VIDEO_WaitVSync();
+	autoLogStatus("RULER %s columns=%d rows=%d step=4 fields=%u ms=%u", e.tag, XFB_W, H, (unsigned)held, (unsigned)ticks_to_millisecs(gettime() - t0));
+	presentUnpark();
+}
+#endif
 
 // The render, 3D transparency, timing, 3D-skip and 3D-resolution modes of s_launch: the core takes them over at its next frame.
 static void applyLaunchModes()

@@ -1492,7 +1492,7 @@ static void gxDs3dPlanStore(int i, const VERT *const *cv, int nv, bool clipped, 
 // budget, carried range with 3 a depth-writing (bit 11) polygon, 4 a shadow draw, 5 an
 // alpha-31 polygon over an earlier one (only with -DDSA_GXGEOM_MUTATE_R5BAIL, Task transid-r5); 6 a run polygon over the run's
 // alpha-31 one (only with -DDSA_GXGEOM_MUTATE_A31RUNBAIL, Task tidwhy-a31), 7 RGB565.
-#if defined(DSA_GXGEOM_TEXSTATS) || defined(DIIS_RTDIAG)
+#if defined(DSA_GXGEOM_TEXSTATS) || defined(GX_FALLBACK_LOG)
 static int s_tidWhy;
 #define GXDS3D_TIDWHY(k) do { s_tidWhy = (k); return -1; } while (0)
 #else
@@ -1802,7 +1802,7 @@ static int gxDs3dTransIdPlan()
 // group inside a tagged run's span (was `shwhy` 1: the prepass overwrote the run's tags in
 // s_tagLoBuf) keeps s in s_shSBuf; nothing it draws reaches the screen, a3_c81.
 // ---------------------------------------------------------------------------------
-#if defined(DSA_GXGEOM_SHADOWDBG) || defined(DSA_GXGEOM_TEXSTATS) || defined(DIIS_RTDIAG)
+#if defined(DSA_GXGEOM_SHADOWDBG) || defined(DSA_GXGEOM_TEXSTATS) || defined(GX_FALLBACK_LOG)
 // TEXSTATS `shwhy=`: 1-7 gxDs3dShadowPlan (1 only with -DDSA_GXGEOM_MUTATE_SHRUNBAIL), 8 opaque-list draw without fog bit in a
 // fog-redraw frame (any opaque-list mode-3 polygon with -DDSA_GXGEOM_MUTATE_SHOPAQUE), 9 GxAccurate, 10 RGB565 EFB, 11 draw in a
 // tagged run (4: draw alpha 31), 12 a draw meeting an earlier group's marks outside their run (-DDSA_GXGEOM_MUTATE_SHMARK12: the old rule)
@@ -3054,7 +3054,7 @@ static int gxDs3dFrameGate(bool requireTex)
 	if (anyShadow && !gxDs3dShadowPlan(anyTrans)) return kGateShadow;   // (anyTrans: the plan ran, nt >= 0)
 	s_shKeepCount = 0;
 	if (s_tagCarrySh && !gxDs3dCarryShadowKeep()) {
-#if defined(DSA_GXGEOM_TEXSTATS) || defined(DIIS_RTDIAG)
+#if defined(DSA_GXGEOM_TEXSTATS) || defined(GX_FALLBACK_LOG)
 		s_tidWhy = 4;
 #endif
 		return kGateTransId;
@@ -3181,14 +3181,53 @@ bool gxDs3dGeomFrameSupported()
 
 static void gxDs3dReplayDrop();
 
-#ifdef DIIS_RTDIAG
+#ifdef GX_FALLBACK_LOG
 GxFallbackLog g_gxFb;
+static struct {
+	u32 frames, cpu, first, last, x2, x1, lane, rb, others;
+	struct { const char *kind, *what; int n; u32 count; } why[16];
+} s_fbSum;
+static void gxFbWhy(const char *kind, const char *what, int n)
+{
+	for (u32 i = 0; i < sizeof(s_fbSum.why) / sizeof(s_fbSum.why[0]); i++) {
+		if (s_fbSum.why[i].count && (s_fbSum.why[i].kind != kind || strcmp(s_fbSum.why[i].what, what) || s_fbSum.why[i].n != n)) continue;
+		s_fbSum.why[i].kind = kind; s_fbSum.why[i].what = what; s_fbSum.why[i].n = n;
+		s_fbSum.why[i].count++;
+		return;
+	}
+	s_fbSum.others++;
+}
+void gxFallbackSum(char *buf, u32 size)
+{
+	if (buf) {
+		u32 l = snprintf(buf, size, "frames=%u cpu3d=%u(%u-%u) 2x=%u 1x=%u lane=%u rb=%u", (unsigned)s_fbSum.frames, (unsigned)s_fbSum.cpu, (unsigned)s_fbSum.first,
+		                 (unsigned)s_fbSum.last, (unsigned)s_fbSum.x2, (unsigned)s_fbSum.x1, (unsigned)s_fbSum.lane, (unsigned)s_fbSum.rb);
+		for (u32 i = 0; i < sizeof(s_fbSum.why) / sizeof(s_fbSum.why[0]) && s_fbSum.why[i].count && l < size; i++)
+			l += snprintf(buf + l, size - l, " %s%s/%d:%u", s_fbSum.why[i].kind, s_fbSum.why[i].what, s_fbSum.why[i].n, (unsigned)s_fbSum.why[i].count);
+		if (s_fbSum.others && l < size) snprintf(buf + l, size - l, " others:%u", (unsigned)s_fbSum.others);
+	}
+	memset(&s_fbSum, 0, sizeof(s_fbSum));
+}
 void gxFallbackLogFrame(bool aOnGx)
 {
 	static u32 n;
 	GxFallbackLog &l = g_gxFb;
+	const u32 f = s_fbSum.frames++;
+	if (l.cpu) {
+		if (!s_fbSum.cpu++) s_fbSum.first = f;
+		s_fbSum.last = f;
+		gxFbWhy("cpu:", l.gate ? l.gate : "-", l.gateN);
+	}
+	if (!aOnGx) gxFbWhy("2d:", l.why2d[0] ? l.why2d[0] : "-", 0);
+	else if (l.px) {
+		if (l.px > 1) s_fbSum.x2++; else s_fbSum.x1++;
+		if (l.px == 1 && l.why1x && strcmp(l.why1x, "off")) gxFbWhy("1x:", l.why1x, 0);
+	}
+	s_fbSum.lane += l.lane; s_fbSum.rb += l.rb;
+#ifdef DIIS_RTDIAG
 	harness_profile_emitf("r3d %u seq=%u gate=%s/%d lane=%d cpu=%d rb=%d a=%s px=%d 1x=%s", (unsigned)n++, (unsigned)g_gfx3dRenderSeq, l.gate ? l.gate : "-",
 	                      l.gateN, l.lane, l.cpu, l.rb, aOnGx ? "GX" : l.why2d[0] ? l.why2d[0] : "-", aOnGx ? l.px : 0, l.why1x ? l.why1x : "-");
+#endif
 	l.lane = l.cpu = l.rb = l.px = 0;
 	l.why2d[0] = l.why2d[1] = l.why1x = NULL;
 }
@@ -3216,7 +3255,7 @@ bool gxDs3dGeomFramePrepare()
 	GXDS3D_TP_BEGIN(tp0);
 	const int g = gxDs3dFrameGate(false);
 	GXDS3D_TP_END(kTpPrep, tp0);
-#ifdef DIIS_RTDIAG
+#ifdef GX_FALLBACK_LOG
 	g_gxFb.gate = kGateNames[g];
 	g_gxFb.gateN = g == kGateTransId ? s_tidWhy : g == kGateShadow ? s_shWhy : 0;
 #endif

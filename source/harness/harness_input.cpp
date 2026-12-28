@@ -158,6 +158,8 @@ void harness_input_movie_cmd(const char *arg)
 	}
 }
 
+unsigned harness_input_movie_frames(void) { return hi_mov_frames; }
+
 void harness_input_movie_tick(u16 *keypad)
 {
 	if (hi_mov_mode == HI_MOV_RECORD) {

@@ -77,6 +77,7 @@ void harness_input_movie_cmd(const char *arg);
 // appends *keypad to the open movie; in play mode overwrites *keypad from it
 // (and stops at end-of-file).
 void harness_input_movie_tick(u16 *keypad);
+unsigned harness_input_movie_frames(void);   // played or recorded so far
 
 #else
 

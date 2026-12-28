@@ -1713,7 +1713,7 @@ static void execHardware_hblank()
 			// vidmutex, ending with the EFB clear + GxRestorePresentState()), then
 			// Engine B's; the two never overlap in the FIFO.
 			if (nds.VCount == 191) {
-#ifdef DIIS_RTDIAG
+#ifdef GX_FALLBACK_LOG
 				bool aOnGx;
 				{ PZ_SUB_SCOPE(PZ_2DA_GX); aOnGx = gxDsEngineARenderFrame(); }
 				{ PZ_SUB_SCOPE(PZ_2DB_GX); gxDsEngineBRenderFrame(); }

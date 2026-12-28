@@ -16,6 +16,7 @@
 #include "gui_internal.h"
 #include "../cursor_tex.h"   // Wii pointer + shadow (same art as the in-game cursor)
 #include "../xfb.h"
+#include "../mem_opt.h"
 
 // main.cpp's video setup.
 extern GXRModeObj *rmode;
@@ -37,7 +38,7 @@ static GXTexObj s_ptrTex, s_ptrShadowTex;
 // to this texture and drawn back over the whole 640x480 screen with a
 // nearest filter: every canvas pixel is exactly a 2x2 block. The pointer is
 // drawn after, at full resolution.
-static u16 s_canvas[GUI_W * GUI_H] __attribute__((aligned(32)));   // RGB565
+static u16 *s_canvas;                 // RGB565, GUI_W x GUI_H, only GX touches it; in MEM2: MEM1 is needed for the game (mem_opt.h)
 static GXTexObj s_canvasTex;
 static Mtx44 s_canvasProj;
 static bool s_ptrShow;
@@ -134,6 +135,7 @@ static void initOnce()
 	GX_InitTexObj(&s_ptrShadowTex, CursorShadowData, CURSOR_TEX_W, CURSOR_TEX_H, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObjLOD(&s_ptrShadowTex, GX_NEAR, GX_NEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);
 
+	if (!s_canvas) s_canvas = (u16 *)moMem2(GUI_W * GUI_H * 2);
 	GX_InitTexObj(&s_canvasTex, s_canvas, GUI_W, GUI_H, GX_TF_RGB565, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObjLOD(&s_canvasTex, GX_NEAR, GX_NEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);
 	guOrtho(s_canvasProj, 0, GUI_H, 0, GUI_W, 0, 300);
