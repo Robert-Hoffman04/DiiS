@@ -42,6 +42,7 @@
 #include "gba_timers.h"
 #include "gba_keypad.h"
 #include "gba_io.h"
+#include "gba_timing.h"
 #include "gba_dma.h"
 #include "gba_irq.h"
 #include "gba_backup.h"
@@ -60,6 +61,7 @@
 #include "gx/gx_fence.h"
 #include "texcache.h"
 #include "gx/gx_gba_render.h"
+#include "gx/gx_rendermode.h"
 #include "firmware.h"
 #include "path.h"
 #ifdef DIIS_JIT
@@ -2377,6 +2379,7 @@ static void gbaRunSegment(bool jit, s32 ticks)
 	const s32 target = arm7 + ticks - s_gbaAhead;
 	do
 	{
+		if (gbaTiming.flush) gbaTimingFlush();
 		gbaIrqDispatchIfPending();   // also what the PPU / timers raised at the end of the last segment
 		sequencer.reschedule = false;
 		arm7 = (jit ? armInnerLoop<false,true,true>(base, target, 0, arm7)
@@ -2427,6 +2430,7 @@ bool gbaTimelineLoadState(EMUFILE* is, bool have)
 // see armInnerLoop's comment.
 static void gbaExecFrame(bool jit)
 {
+	gbaTimingSelect(!(gxOldDraws() & kGxOldGbaWait));
 	gbaPpuBeginFrame();
 	gbaKeypadCheckIrq();
 	for (int line = 0; line < GBA_LINES_TOTAL; line++)

@@ -13,6 +13,7 @@
 #include "../perf_zones.h"
 #include "../MMU.h"           // GBA_IOREG (emitGbaStoreGuard)
 #include "../armcpu.h"
+#include "../gba_timing.h"
 #include "../harness/harness.h"
 
 #if defined(DIIS_JIT)
@@ -575,12 +576,21 @@ void JitTraceCtx::emitMemEpilogue()
 	*emitPtr++ = PPC_LWZ(PPC_R3, 1, 92);
 }
 
-void JitTraceCtx::emitSlowLoad(u8 destReg, u8 eaReg, u32 size, bool signExtend)
+u32 JitTraceCtx::gbaSite(u32 words)
+{
+	const u32 site = gbaTimingSite(currentPC, !gbaPfSeen, words);
+	if (!gbaCond) gbaPfSeen = true;
+	return site;
+}
+
+void JitTraceCtx::emitSlowLoad(u8 destReg, u8 eaReg, u32 size, bool signExtend, u32 words)
 {
 	JIT_STAT_SCOPE(*this, JCS_MEMSLOW, false);
-	u32 fn = (u32)cpu.slowRead;
+	const bool timed = gbaTime && words;
+	u32 fn = timed ? (u32)cpu.timedRead[size >> 1] : (u32)cpu.slowRead;
+	gbaLoadSize = (u8)size;
 	*emitPtr++ = PPC_OR(PPC_R3, eaReg, eaReg);            // arg1 = addr
-	*emitPtr++ = PPC_LI(PPC_R4, (s32)size);               // arg2 = size
+	*emitPtr++ = PPC_LI(PPC_R4, timed ? (s32)gbaSite(words) : (s32)size);   // arg2 = size, or site
 	*emitPtr++ = PPC_LIS(PPC_R12, fn >> 16);
 	*emitPtr++ = PPC_ORI(PPC_R12, PPC_R12, fn & 0xFFFF);
 	*emitPtr++ = PPC_MTCTR(PPC_R12);
@@ -604,13 +614,14 @@ void JitTraceCtx::emitUnalignedHalf(u8 destReg, bool signExtend, s32 eaSlot)
 	if (cpu.isaLevel < 5) emitHalfFix(emitPtr, destReg, signExtend, eaSlot);
 }
 
-void JitTraceCtx::emitSlowStore(u8 eaReg, u8 valReg, u32 size)
+void JitTraceCtx::emitSlowStore(u8 eaReg, u8 valReg, u32 size, u32 words)
 {
 	JIT_STAT_SCOPE(*this, JCS_MEMSLOW, false);
-	u32 fn = (u32)cpu.slowWrite;
+	const bool timed = gbaTime && words;
+	u32 fn = timed ? (u32)cpu.timedWrite[size >> 1] : (u32)cpu.slowWrite;
 	*emitPtr++ = PPC_OR(PPC_R3, eaReg, eaReg);            // arg1 = addr
 	*emitPtr++ = PPC_OR(PPC_R4, valReg, valReg);          // arg2 = value
-	*emitPtr++ = PPC_LI(PPC_R5, (s32)size);               // arg3 = size
+	*emitPtr++ = PPC_LI(PPC_R5, timed ? (s32)gbaSite(words) : (s32)size);   // arg3 = size, or site
 	*emitPtr++ = PPC_LIS(PPC_R12, fn >> 16);
 	*emitPtr++ = PPC_ORI(PPC_R12, PPC_R12, fn & 0xFFFF);
 	*emitPtr++ = PPC_MTCTR(PPC_R12);
@@ -2384,6 +2395,43 @@ void JitTraceCtx::emitAddCycles(u32 n)
 	if (n) *emitPtr++ = PPC_ADDI(PPC_R3, PPC_R3, (s32)n);
 }
 
+u32 JitTraceCtx::insnCycles(u32 op) const
+{
+	if (gbaTime) return gbaTimingStatic(currentPC, thumbMode, op);
+	return thumbMode ? cpu.cyclesForThumb((u16)op) : cpu.cyclesForArm(op);
+}
+u32 JitTraceCtx::failCycles() const { return gbaTime ? gbaTimingStatic(currentPC, thumbMode, 0) : 1; }
+u32 JitTraceCtx::takenCycles(u32 op, u32 ds, u32 target) const
+{
+	return gbaTime ? insnCycles(op) + gbaTimingBranch(target, thumbMode) : ds;
+}
+
+// The multiplier takes a cycle for each byte of Rs up to its last significant one.
+void JitTraceCtx::emitMulCycles(u8 hRs, bool sign, u32 extra)
+{
+	const s32 ns = gbaTime ? gbaTimingMul(currentPC) : -1;
+	if (ns < 0) return;
+	if (sign) {
+		*emitPtr++ = PPC_SRAWI(PPC_R11, hRs, 31);
+		*emitPtr++ = PPC_XOR(PPC_R11, PPC_R11, hRs);
+		*emitPtr++ = PPC_ORI(PPC_R11, PPC_R11, 1);
+	} else *emitPtr++ = PPC_ORI(PPC_R11, hRs, 1);
+	*emitPtr++ = PPC_CNTLZW(PPC_R11, PPC_R11);
+	*emitPtr++ = PPC_SRWI(PPC_R11, PPC_R11, 3);
+	*emitPtr++ = PPC_SUBF(PPC_R3, PPC_R11, PPC_R3);
+	*emitPtr++ = PPC_ADDI(PPC_R3, PPC_R3, (s32)(4 + extra) + ns);
+}
+
+void JitTraceCtx::emitGbaBranch(u8 targetReg, int mode)
+{
+	if (!gbaTime) return;
+	const u32 tab = (u32)(uintptr_t)gbaTiming.branch[mode == 1];
+	*emitPtr++ = PPC_RLWINM(PPC_R11, targetReg, 8, mode == 2 ? 23 : 24, 31);
+	*emitPtr++ = PPC_ADDIS(PPC_R11, PPC_R11, (tab + 0x8000) >> 16);
+	*emitPtr++ = PPC_LBZ(PPC_R11, PPC_R11, (s32)(s16)(tab & 0xFFFF));
+	*emitPtr++ = PPC_ADD(PPC_R3, PPC_R3, PPC_R11);
+}
+
 void JitTraceCtx::registerBailout(u32* branchPtr, JitBailoutCond cond)
 {
 	if (bailoutCount >= JIT_MAX_BAILOUTS) {
@@ -2419,7 +2467,7 @@ void JitTraceCtx::emitChainTail(u32 targetPC)
 void JitTraceCtx::emitStaticExit(u32 targetPC, u32 metaCount, u32 termCycles)
 {
 	JIT_STAT_SCOPE(*this, JCS_EXIT, false);
-	emitAddCycles(cyclesAccum + termCycles);
+	emitAddCycles(cyclesAccum + termCycles + (gbaTime ? gbaTimingBranch(targetPC, thumbMode) : 0));
 	emitResultMetadata(metaCount, 0);
 	emitChainTail(targetPC);
 }
@@ -2429,6 +2477,7 @@ void JitTraceCtx::emitDynamicExit(u8 pcReg, u32 metaCount, u32 termCycles, bool 
 	JIT_STAT_SCOPE(*this, JCS_EXIT, false);
 	u32*& p = emitPtr;
 	emitAddCycles(cyclesAccum + termCycles);
+	emitGbaBranch(pcReg, targetThumb);
 	emitResultMetadata(metaCount, 0);
 	// r29 (guest R15 / pipeline PC) needs the *pipeline* value, not the bare
 	// target -- the interpreter-pipeline convention emitStaticExit also follows
@@ -2498,6 +2547,7 @@ void JitTraceCtx::emitInterworkExit(int kind, u32 metaCount, u32 termCycles)
 {
 	JIT_STAT_SCOPE(*this, JCS_EXIT, false);
 	emitAddCycles(cyclesAccum + termCycles);
+	emitGbaBranch(PPC_R12, 2);
 	emitResultMetadata(metaCount, 0);
 	*emitPtr = PPC_B((s32)((u8*)cache.interworkStub[kind] - (u8*)emitPtr)); emitPtr++;
 	// The inline form's compile-time flag bookkeeping (emits nothing).
@@ -3016,12 +3066,11 @@ static u8 jitArmSpinLoop(const JitCpuProfile& cpu, u32 startPC, u8& base, s32& o
 // (the loop runs normally) when r3 is already at the quota or the load hits a
 // port whose read has side effects (0x041xxxxx IPC FIFO / card data) or
 // anything at/above 0x08000000 (slot 2).
-void JitTraceCtx::emitSpinSkip(u32 targetPC)
+void JitTraceCtx::emitSpinSkip(u32 targetPC, u32 c)
 {
 	if (!spinLoopLen || instrCount + 1 != spinLoopLen || targetPC != startPC) return;
 	JIT_STAT_SCOPE(*this, JCS_SPIN, false);
 	u32*& p = emitPtr;
-	const u32 c = cyclesAccum + 3;                                    // + the taken branch
 	*p++ = PPC_ADDI(PPC_R12, hostRegFor(spinBase), spinOff);
 	*p++ = PPC_SRWI(PPC_R12, PPC_R12, 20);
 	*p++ = PPC_CMPLI(0, PPC_R12, 0x041);
@@ -3032,6 +3081,14 @@ void JitTraceCtx::emitSpinSkip(u32 targetPC)
 	u32* skipC = p++;                                                 // BGE: already at quota
 	*p++ = PPC_LI(PPC_R12, JIT_YIELD_NUMBER - 1);
 	*p++ = PPC_SUBF(PPC_R12, PPC_R3, PPC_R12);                       // Y - 1 - r3 (>= 0)
+	if (gbaTime) {                                                    // + the load, by where it reads
+		const u32 tab = (u32)(uintptr_t)gbaTiming.spin[gbaCodeClass(startPC)][gbaLoadSize >> 1];
+		*p++ = PPC_ADDI(PPC_R11, hostRegFor(spinBase), spinOff);
+		*p++ = PPC_RLWINM(PPC_R11, PPC_R11, 8, 28, 31);
+		*p++ = PPC_ADDIS(PPC_R11, PPC_R11, (tab + 0x8000) >> 16);
+		*p++ = PPC_LBZ(PPC_R11, PPC_R11, (s32)(s16)(tab & 0xFFFF));
+		*p++ = PPC_ADDI(PPC_R11, PPC_R11, (s32)c);
+	} else
 	*p++ = PPC_LI(PPC_R11, (s32)c);
 	*p++ = PPC_DIVWU(PPC_R12, PPC_R12, PPC_R11);                     // n - 1
 	*p++ = PPC_ADDI(PPC_R12, PPC_R12, 1);                            // n
@@ -3135,6 +3192,7 @@ BasicBlock* jitCompileTrace(u32 startPC, JITCache& cache, const JitCpuProfile& c
 	JitTraceCtx ctx{ cpu, cache };
 	ctx.startPC = ctx.currentPC = startPC;
 	ctx.thumbMode = thumb;
+	ctx.gbaTime = cpu.timedRead[0] && gbaTiming.on;
 
 #if JIT_SPIN_SKIP
 	ctx.spinLoopLen = thumb ? jitThumbSpinLoop(cpu, startPC, ctx.spinBase, ctx.spinOff)
@@ -3188,18 +3246,19 @@ BasicBlock* jitCompileTrace(u32 startPC, JITCache& cache, const JitCpuProfile& c
 			opcode = (u16)cpu.fetch16(ctx.currentPC);
 			jitThumbEmitOne(ctx, (u16)opcode);
 			if (!ctx.endBlock) {
+				ctx.cyclesAccum += ctx.insnCycles(opcode);
 				ctx.instrCount++;
 				ctx.currentPC   += 2;
-				ctx.cyclesAccum += cpu.cyclesForThumb((u16)opcode);
 			}
 		} else {
 			opcode = cpu.fetch32(ctx.currentPC);
+			ctx.gbaCond = (opcode >> 28) != 0xE;
 			jitArmEmitOne(ctx, opcode);
 			ctx.condRunOk = jitArmCondRunSafe(opcode);
 			if (!ctx.endBlock) {
+				ctx.cyclesAccum += ctx.insnCycles(opcode);
 				ctx.instrCount++;
 				ctx.currentPC   += 4;
-				ctx.cyclesAccum += cpu.cyclesForArm(opcode);
 			}
 		}
 

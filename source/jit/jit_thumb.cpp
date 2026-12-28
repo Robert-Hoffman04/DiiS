@@ -175,14 +175,14 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 				*emitPtr++ = PPC_CMPWI(0, PPC_R11, 0);
 				u32* toArm = emitPtr++;                                 // BEQ -> ARM
 				*emitPtr++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 0, 30);   // & ~1
-				ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, ctx.cpu.cyclesForThumb(opcode), /*targetThumb=*/true);
+				ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, ctx.insnCycles(opcode), /*targetThumb=*/true);
 				// bit0 == 0: ARM, T cleared; the target as OP_BX_THUMB / OP_BLX_THUMB
 				// leave it, at their cost.
 				*toArm = PPC_BEQ((u32)((emitPtr - toArm) * 4));
 				*emitPtr++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 0, isBlx ? 30 : 29);
 				*emitPtr++ = PPC_LI(PPC_R10, 0x20);
 				*emitPtr++ = PPC_ANDC(PPC_REG_FLAGS, PPC_REG_FLAGS, PPC_R10);
-				ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, isBlx ? 4 : 3, /*targetThumb=*/false);
+				ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, ctx.exitCycles(opcode, isBlx ? 4 : 3), /*targetThumb=*/false);
 				ctx.instrCount++; ctx.currentPC += 2;
 				ctx.endBlock = true; ctx.blockTerminatedEarly = true;
 				break;
@@ -209,7 +209,7 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 					if (rs != 15) *emitPtr++ = PPC_ADD(PPC_R12, PPC_R12, ctx.readReg(rs, lockedMask));
 				}
 				*emitPtr++ = PPC_RLWINM(PPC_R12, PPC_R12, 0, 0, 30);
-				ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, 3, /*targetThumb=*/true);
+				ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, ctx.exitCycles(opcode, 3), /*targetThumb=*/true);
 				ctx.instrCount++; ctx.currentPC += 2;
 				ctx.endBlock = true; ctx.blockTerminatedEarly = true;
 				break;
@@ -311,6 +311,7 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 		else if (op == 13) {
 			const u8 hRs = ctx.readReg(rs, lockedMask);
 			const u8 hRd = ctx.writeReg(rd, false, lockedMask);
+			ctx.emitMulCycles(hRd, /*sign=*/true, 0);              // (GBA; the old Rd is the multiplier)
 			*emitPtr++ = PPC_MULLW(hRd, hRd, hRs);
 			ctx.emitNZ(hRd);
 		}
@@ -636,13 +637,14 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 			*emitPtr++ = PPC_LWZ(PPC_R12, 1, 96);
 			if (slot) *emitPtr++ = PPC_ADDI(PPC_R12, PPC_R12, (s32)(slot * 4));
 			if (isPop) {
-				if (isLR) { ctx.emitSlowLoad(PPC_R10, PPC_R12, 4, false);
+				const u32 words = slot ? 0 : (u32)nregs;
+				if (isLR) { ctx.emitSlowLoad(PPC_R10, PPC_R12, 4, false, words);
 				            *emitPtr++ = PPC_STW(PPC_R10, 1, 100); popPC = true; }
-				else      { ctx.emitSlowLoad(ctx.hostRegFor(i), PPC_R12, 4, false); }
+				else      { ctx.emitSlowLoad(ctx.hostRegFor(i), PPC_R12, 4, false, words); }
 			} else if (thk) {
 				ctx.emitArm7ThunkStoreWord(ctx.hostRegFor(isLR ? 14 : i));
 			} else {
-				ctx.emitSlowStore(PPC_R12, ctx.hostRegFor(isLR ? 14 : i), 4);
+				ctx.emitSlowStore(PPC_R12, ctx.hostRegFor(isLR ? 14 : i), 4, slot ? 0 : (u32)nregs);
 			}
 			slot++;
 		}
@@ -666,7 +668,7 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 			// bit0==1: stay THUMB (& ~1); bit0==0: switch to ARM (& ~3) with
 			// CPSR.T cleared so the C++ resume path (jit_exec.cpp /
 			// jit_differential.cpp) uses ARM-mode fetch/pipeline math.
-			ctx.emitInterworkExit(JIW_THUMB, ctx.instrCount + 1, ctx.cpu.cyclesForThumb(opcode));
+			ctx.emitInterworkExit(JIW_THUMB, ctx.instrCount + 1, ctx.insnCycles(opcode));
 
 			ctx.instrCount++; ctx.currentPC += 2;
 			ctx.endBlock = true; ctx.blockTerminatedEarly = true;
@@ -723,9 +725,10 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 			if (!(list & (1 << i))) continue;
 			*emitPtr++ = PPC_LWZ(PPC_R12, 1, 96);
 			if (slot) *emitPtr++ = PPC_ADDI(PPC_R12, PPC_R12, (s32)(slot * 4));
-			if (isLoad)   ctx.emitSlowLoad(ctx.hostRegFor(i), PPC_R12, 4, false);
+			const u32 words = slot ? 0 : (u32)__builtin_popcount(list);
+			if (isLoad)   ctx.emitSlowLoad(ctx.hostRegFor(i), PPC_R12, 4, false, words);
 			else if (thk) ctx.emitArm7ThunkStoreWord(ctx.hostRegFor(i));
-			else          ctx.emitSlowStore(PPC_R12, ctx.hostRegFor(i), 4);
+			else          ctx.emitSlowStore(PPC_R12, ctx.hostRegFor(i), 4, words);
 			slot++;
 		}
 
@@ -793,10 +796,11 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 		// range -- see the comment on jit_arm7_profile.cpp's case 0xD.
 		{
 		JIT_STAT_SCOPE(ctx, JCS_EXIT, false);
-		ctx.emitAddCycles(ctx.cyclesAccum + 3);
+		const u32 taken = ctx.cyclesAccum + ctx.takenCycles(opcode, 3, targetPC);
+		ctx.emitAddCycles(taken);
 		ctx.emitResultMetadata(ctx.instrCount + 1, 0);
 #if JIT_SPIN_SKIP
-		ctx.emitSpinSkip(targetPC);                                  // jit_trace.cpp
+		ctx.emitSpinSkip(targetPC, taken);                              // jit_trace.cpp
 #endif
 		ctx.emitChainTail(targetPC);
 		}
@@ -811,7 +815,7 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 		s32 sOff = (s32)((opcode & 0x07FF) << 21);
 		sOff >>= 20;
 		const u32 targetPC = currentPC + 4 + sOff;
-		ctx.emitStaticExit(targetPC, ctx.instrCount + 1, ctx.cpu.cyclesForThumb(opcode));
+		ctx.emitStaticExit(targetPC, ctx.instrCount + 1, ctx.insnCycles(opcode));
 		ctx.instrCount++; ctx.currentPC += 2;
 		ctx.endBlock = true; ctx.blockTerminatedEarly = true;
 		break;
@@ -836,7 +840,7 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 			const u8 hLR = ctx.writeReg(14, true, lockedMask);
 			*emitPtr++ = PPC_LIS(hLR, retLR >> 16);
 			*emitPtr++ = PPC_ORI(hLR, hLR, retLR & 0xFFFF);
-			ctx.emitStaticExit(targetPC, ctx.instrCount + 2, ctx.cpu.cyclesForThumb(opcode));
+			ctx.emitStaticExit(targetPC, ctx.instrCount + 2, ctx.insnCycles(opcode));
 		} else {
 			// BLX (imm): word-align the target, switch to ARM. The next block is
 			// ARM mode -- until A5's ARM front-end lands the block just exits and
@@ -854,7 +858,7 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 			*emitPtr++ = PPC_ANDC(PPC_REG_FLAGS, PPC_REG_FLAGS, PPC_R10);
 			ctx.flagsDirty = true;
 			ctx.flushDirtyFlags();
-			ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 2, ctx.cpu.cyclesForThumb(opcode), /*targetThumb=*/false);
+			ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 2, ctx.insnCycles(opcode), /*targetThumb=*/false);
 		}
 
 		ctx.instrCount += 2; ctx.currentPC += 4;

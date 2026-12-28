@@ -337,6 +337,10 @@ struct JitTraceCtx {
 	u32  currentPC;
 	u32  instrCount;
 	u32  cyclesAccum;          // running compile-time cycle sum for this block
+	bool gbaTime;              // GBA: costs from gba_timing.h, not the profile's tables
+	bool gbaPfSeen;            // an access of this block that always runs has been emitted (GBA_SITE_FIRST)
+	bool gbaCond;              // the instruction is conditional
+	u8   gbaLoadSize;          // bytes of the last load (emitSpinSkip())
 	bool thumbMode;            // true: THUMB front-end (jit_thumb.cpp, 16-bit,
 	                           //   PC+=2). false: ARM front-end (jit_arm.cpp,
 	                           //   32-bit, PC+=4). Set by jitCompileTrace().
@@ -364,7 +368,8 @@ struct JitTraceCtx {
 	s32  spinOff;
 	// At a taken back-edge to startPC: emit the fast-forward when this block is
 	// a detected spin loop and this is its closing branch (no-op otherwise).
-	void emitSpinSkip(u32 targetPC);
+	// c: the cycles of one iteration, on the GBA without its load's.
+	void emitSpinSkip(u32 targetPC, u32 c);
 
 	// THUMB CMP+Bcc fusion. fuseCmp is set by jitCompileTrace() for a CMP (imm8
 	// or lo-reg) directly followed by a fusable Bcc whose fall-through needs no
@@ -429,8 +434,11 @@ struct JitTraceCtx {
 	// and the packed flags are spilled/reloaded around the call.
 	void emitMemPrologue();                       // flush state, save r3, drop r6
 	void emitMemEpilogue();                       // restore r3
-	void emitSlowLoad(u8 destReg, u8 eaReg, u32 size, bool signExtend);
-	void emitSlowStore(u8 eaReg, u8 valReg, u32 size);
+	// words: what the access costs on the GBA (gbaTime): the words of the whole
+	// block transfer at its first one, 0 at the others.
+	void emitSlowLoad(u8 destReg, u8 eaReg, u32 size, bool signExtend, u32 words = 1);
+	void emitSlowStore(u8 eaReg, u8 valReg, u32 size, u32 words = 1);
+	u32  gbaSite(u32 words);
 	void emitUnalignedHalf(u8 destReg, bool signExtend, s32 eaSlot);   // ARM7: after a half load, EA at eaSlot(r1)
 	void emitSmcCheckAndBail(u32 bytes);          // store paths, EA in r12: page-flag guard
 
@@ -573,6 +581,19 @@ struct JitTraceCtx {
 	// an unaligned base (matches OP_L_IA). Returns false without emitting when
 	// disabled. Clobbers r10, r11.
 	bool emitInlineBlockLoad(const u8* regs, u32 n, u8 eaReg, u32& lockedMask);
+
+	// ---- cycles of the instruction at currentPC ----
+	// insnCycles: the profile's count; on the GBA without its data accesses,
+	// multiplier (emitMulCycles) and taken branch: these are added where they happen.
+	u32  insnCycles(u32 op) const;
+	u32  failCycles() const;                      // its condition fails
+	// The termCycles of an exit whose cost on the DS is not the table's.
+	u32  exitCycles(u32 op, u32 ds) const { return gbaTime ? insnCycles(op) : ds; }
+	u32  takenCycles(u32 op, u32 ds, u32 target) const;   // with the branch
+	void emitMulCycles(u8 hRs, bool sign, u32 extra);     // clobbers r11
+	// GBA: r3 += the branch to the address in targetReg. mode: 0 ARM, 1 THUMB,
+	// 2 by its bit 0. Clobbers r11.
+	void emitGbaBranch(u8 targetReg, int mode);
 
 	// ---- exits (shared by jit_thumb.cpp and jit_arm.cpp) ----
 	void emitAddCycles(u32 n);   // r3 += n  (compile-time-known)

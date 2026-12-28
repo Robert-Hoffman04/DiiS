@@ -636,6 +636,7 @@ TEMPLATE static  u32 FASTCALL OP_MUL_REG(const u32 i)
 	//------ cpu->R[REG_NUM(i, 0)] = (u32)(res  & 0xFFFFFFFF);
 	//------ 
 	
+	const u32 rd = cpu->R[REG_NUM(i, 0)];
 	cpu->R[REG_NUM(i, 0)] *= v;
 	cpu->CPSR.bits.N = BIT31(cpu->R[REG_NUM(i, 0)]);
 	cpu->CPSR.bits.Z = cpu->R[REG_NUM(i, 0)] == 0;
@@ -644,7 +645,10 @@ TEMPLATE static  u32 FASTCALL OP_MUL_REG(const u32 i)
 	//after a MUL instruction.
 	
 	if (!cpu->LDTBit)	// ARM4T 1S + mI, m = 3
-		return 4;
+	{
+		if (!MMU.isGBA || !gbaTiming.on) return 4;
+		v = rd;	// Rd is the multiplier
+	}
 
 	MUL_Mxx_END_THUMB(1);
 }
@@ -763,11 +767,12 @@ TEMPLATE static  u32 FASTCALL OP_LDR_IMM_OFF(const u32 i)
 {
 	u32 adr = cpu->R[REG_NUM(i, 3)] + ((i>>4)&0x7C);
 	u32 tempValue = READ32(cpu->mem_if->data, adr);
+	const u32 ea = adr;
 	adr = (adr&3)*8;
 	tempValue = (tempValue>>adr) | (tempValue<<(32-adr));
 	cpu->R[REG_NUM(i, 0)] = tempValue;
 		
-	return MMU_aluMemAccessCycles<PROCNUM,32,MMU_AD_READ>(3, adr);
+	return MMU_aluMemAccessCycles<PROCNUM,32,MMU_AD_READ>(3, MMU.isGBA ? ea : adr);
 }
 
 
@@ -784,11 +789,12 @@ TEMPLATE static  u32 FASTCALL OP_LDR_REG_OFF(const u32 i)
 	u32 adr = (cpu->R[REG_NUM(i, 3)] + cpu->R[REG_NUM(i, 6)]);
 	u32 tempValue = READ32(cpu->mem_if->data, adr);
 
+	const u32 ea = adr;
 	adr = (adr&3)*8;
 	tempValue = (tempValue>>adr) | (tempValue<<(32-adr));
 	cpu->R[REG_NUM(i, 0)] = tempValue;
 			
-	return MMU_aluMemAccessCycles<PROCNUM,32,MMU_AD_READ>(3, adr);
+	return MMU_aluMemAccessCycles<PROCNUM,32,MMU_AD_READ>(3, MMU.isGBA ? ea : adr);
 }
 
 TEMPLATE static  u32 FASTCALL OP_STR_SPREL(const u32 i)

@@ -30,6 +30,7 @@
 #include "../MMU.h"
 #include "../armcpu.h"
 #include "../gba_irq.h"
+#include "../gba_timing.h"
 #include "jit_trace.h"      // jitYieldChain
 
 // --- compile-time guest fetch (trace scanning / literal folding) ------------
@@ -56,7 +57,28 @@ static void arm7gba_slowWrite(u32 addr, u32 val, u32 size)
 		case 2:  _MMU_write16<ARMCPU_ARM7>(addr, (u16)val); break;
 		default: _MMU_write32<ARMCPU_ARM7>(addr, val);      break;
 	}
-	if ((addr >> 24) == 4 && gbaIrqTakeable()) jitYieldChain();   // see arm9_slowWrite()
+	if ((addr >> 24) == 4 && (gbaIrqTakeable() || gbaTiming.flush)) jitYieldChain();   // see arm9_slowWrite(); a new WAITCNT
+}
+
+// r3, the chain's cycles, waits in the frame during the call (emitMemPrologue()).
+template<u32 size> static u32 arm7gba_timedRead(u32 addr, u32 site)
+{
+	*(u32*)(g_jitTraceFrame + 92) += gbaTimingData(addr, size, site, false);
+	const u32 r = addr >> 24;
+	if (r == 2 || r == 3) {   // work RAM, most of the accesses
+		const u8* p = r == 3 ? MMU.GBA_IWRAM + (addr & 0x7FFF & ~(size - 1)) : MMU.GBA_EWRAM + (addr & 0x3FFFF & ~(size - 1));
+		return size == 1 ? *p : size == 2 ? T1ReadWord_guaranteedAligned((void*)p, 0) : T1ReadLong_guaranteedAligned((u8*)p, 0);
+	}
+	return size == 1 ? _MMU_ARM7GBA_read08(addr) : size == 2 ? _MMU_ARM7GBA_read16(addr) : _MMU_ARM7GBA_read32(addr);
+}
+
+template<u32 size> static void arm7gba_timedWrite(u32 addr, u32 val, u32 site)
+{
+	*(u32*)(g_jitTraceFrame + 92) += gbaTimingData(addr, size, site, true);
+	if ((addr >> 24) == 4) { arm7gba_slowWrite(addr, val, size); return; }
+	if (size == 1) _MMU_ARM7GBA_write08(addr, (u8)val);
+	else if (size == 2) _MMU_ARM7GBA_write16(addr, (u16)val);
+	else _MMU_ARM7GBA_write32(addr, val);
 }
 
 // Same cache as the DS ARM7 profile -- both boot modes share jitCacheArm7.
@@ -77,36 +99,9 @@ static u32  arm7gba_swiHandler(u32 comment) { (void)comment; return 0; }
 static bool arm7gba_canEnterThumb(u32 pc) { (void)pc; return true; }
 static bool arm7gba_canEnterArm(u32 pc)   { (void)pc; return true; }
 
-// Verbatim duplicates of jit_arm7_profile.cpp's arm7_cyclesForThumb/
-// arm7_cyclesForArm. Not shared via extern on purpose, matching the
-// established one-file-per-profile convention (jit_arm9_profile.cpp already
-// duplicates rather than shares its own, genuinely different ARMv5TE cost
-// tables) -- but unlike that ARM9/ARM7 split, this content is presently
-// *identical*: armcpu_exec<ARMCPU_ARM7>() (arm_instructions.cpp /
-// thumb_instructions.cpp via MMU_aluMemCycles<PROCNUM>) is one template,
-// not specialized per gameInfo.isGBA, so these are exactly what the
-// interpreter also computes for GBA-mode ARM7 as of today.
-//
-// §4.3 item 4 update: WAITCNT-driven cartridge ROM/SRAM wait-state cost IS
-// now modeled by the interpreter (MMU_timing.h's isGBA branch in
-// _MMU_accesstime/Fetch<>/MMU_fetchExecuteCycles, gated on MMU.isGBA &&
-// PROCNUM==ARMCPU_ARM7) -- but *not* here: this file's cost tables are a
-// static per-opcode-class estimate baked in at JIT compile time, with no
-// per-access runtime address lookup at all (unlike the interpreter's
-// dynamic per-memory-access accounting), so a compiled block has no way to
-// react to the cartridge ROM address it's actually touching, let alone to
-// a WAITCNT rewrite happening after the block was compiled. Per §4.1's
-// reference-first methodology ("implement and validate in the DeSmuME
-// interpreter first... only then bring in the ARM7 JIT"), that's out of
-// scope for this item -- teaching the JIT wait-state timing would need
-// either a runtime cost callout per cart-ROM access (undoing much of the
-// point of compiling the cost in) or WAITCNT-keyed block invalidation, and
-// is left as a documented follow-up, not silently approximated as already
-// done. Real GBA wait-state timing for regions outside cart ROM/SRAM
-// (EWRAM 2-3 wait / IWRAM 0 wait, unlike DS's own numbers) still isn't
-// modeled anywhere yet -- that's a separate, smaller gap. If either
-// interpreter or JIT copy's cost model changes, keep this one in sync (or
-// extract both to one shared file) rather than let them silently drift.
+// The DS ARM7's cost tables (jit_arm7_profile.cpp), used only for an A/B
+// against the old costs (kGxOldGbaWait): the GBA's own, with the wait states of
+// its buses and of the cartridge, are in gba_timing.h.
 static u8 arm7gba_cyclesForThumb(u16 op)
 {
 	switch (op >> 12) {
@@ -218,6 +213,12 @@ JitCpuProfile* jitBuildArm7GBAProfile()
 	s_arm7GbaProfile.fetch32        = arm7gba_fetch32;
 	s_arm7GbaProfile.slowRead       = arm7gba_slowRead;
 	s_arm7GbaProfile.slowWrite      = arm7gba_slowWrite;
+	s_arm7GbaProfile.timedRead[0]   = arm7gba_timedRead<1>;
+	s_arm7GbaProfile.timedRead[1]   = arm7gba_timedRead<2>;
+	s_arm7GbaProfile.timedRead[2]   = arm7gba_timedRead<4>;
+	s_arm7GbaProfile.timedWrite[0]  = arm7gba_timedWrite<1>;
+	s_arm7GbaProfile.timedWrite[1]  = arm7gba_timedWrite<2>;
+	s_arm7GbaProfile.timedWrite[2]  = arm7gba_timedWrite<4>;
 	s_arm7GbaProfile.smcInvalidate  = arm7gba_smcInvalidate;
 
 	s_arm7GbaProfile.swiHandler     = arm7gba_swiHandler;

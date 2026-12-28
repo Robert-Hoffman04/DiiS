@@ -32,6 +32,7 @@
 #include "Disassembler.h"
 #include "NDSSystem.h"
 #include "MMU_timing.h"
+#include "gba_timing.h"
 #ifdef HAVE_LUA
 #include "lua-engine.h"
 #endif
@@ -391,6 +392,14 @@ u32 TRAPUNDEF(armcpu_t* cpu){
 	return 4;
 }
 
+// The GBA's cycles of the instruction that has just run: gba_timing.h. 0: not the GBA, or its old costs.
+template<int PROCNUM>
+static FORCEINLINE u32 gbaInsnCycles(bool thumb, bool executed, u32 c)
+{
+	if (PROCNUM != ARMCPU_ARM7 || !MMU.isGBA || !gbaTiming.on) return 0;
+	return gbaTimingInsn(ARMPROC.instruction, ARMPROC.instruct_adr, thumb, executed, ARMPROC.next_instruction, ARMPROC.CPSR.bits.T, c);
+}
+
 template<int PROCNUM>
 u32 armcpu_exec()
 {
@@ -399,6 +408,7 @@ u32 armcpu_exec()
 	// the variables below, and returns appropriate cycle count.
 	u32 cFetch = 0;
 	u32 cExecute = 0;
+	bool executed = true;
 
 	//this assert is annoying. but sometimes it is handy.
 	//assert(ARMPROC.instruct_adr!=0x00000000);
@@ -427,9 +437,11 @@ u32 armcpu_exec()
 			}
 		}
 		else
-			cExecute = 1; // If condition=false: 1S cycle
+			cExecute = 1, executed = false; // If condition=false: 1S cycle
 
+		const u32 cGba = gbaInsnCycles<PROCNUM>(false, executed, cExecute);
 		cFetch = armcpu_prefetch<PROCNUM>();
+		if (cGba) return cGba;
 		return MMU_fetchExecuteCycles<PROCNUM>(cExecute, cFetch);
 	}
 
@@ -450,7 +462,9 @@ u32 armcpu_exec()
 		cExecute = thumb_instructions_set_1[ARMPROC.instruction>>6](ARMPROC.instruction);
 	}
 
+	const u32 cGba = gbaInsnCycles<PROCNUM>(true, true, cExecute);
 	cFetch = armcpu_prefetch<PROCNUM>();
+	if (cGba) return cGba;
 	return MMU_fetchExecuteCycles<PROCNUM>(cExecute, cFetch);
 }
 

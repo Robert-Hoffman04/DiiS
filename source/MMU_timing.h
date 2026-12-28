@@ -28,6 +28,7 @@
 #include <algorithm>
 #include "MMU.h"
 #include "cp15.h"
+#include "gba_timing.h"
 #include "readwrite.h"
 #include "gba_io.h"
 
@@ -194,12 +195,8 @@ public:
 		// below (a DS-era approximation that discards fetch cost entirely
 		// -- see MMU_fetchExecuteCycles), since WAITCNT cost is
 		// overwhelmingly a code-fetch cost for real GBA content.
-		if (PROCNUM == ARMCPU_ARM7 && MMU.isGBA)
-		{
-			bool sequential = (address == m_lastAddress + (READSIZE >> 3));
-			m_lastAddress = address;
-			return _MMU_accesstime<PROCNUM, AT, READSIZE, DIRECTION>(address, sequential);
-		}
+		// (All of this only for the old costs; else gba_timing.h.)
+		if (PROCNUM == ARMCPU_ARM7 && MMU.isGBA) return FetchGba<READSIZE, DIRECTION>(address);
 
 #ifndef ACCOUNT_FOR_CODE_FETCH_CYCLES
 		if(AT == MMU_AT_CODE)
@@ -219,6 +216,16 @@ public:
 #endif
 
 		return time;
+	}
+
+	// Out of line: Fetch() is in every load and store handler.
+	template<int READSIZE, MMU_ACCESS_DIRECTION DIRECTION>
+	u32 __attribute__((noinline)) FetchGba(u32 address)
+	{
+		if (AT == MMU_AT_DATA && gbaTiming.on) { gbaTimingAccess(address, READSIZE, DIRECTION == MMU_AD_WRITE); return 1; }
+		bool sequential = (address == m_lastAddress + (READSIZE >> 3));
+		m_lastAddress = address;
+		return _MMU_accesstime<PROCNUM, AT, READSIZE, DIRECTION>(address, sequential);
 	}
 
 	void Reset()

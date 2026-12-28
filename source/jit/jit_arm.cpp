@@ -125,7 +125,7 @@ void emitBranch(JitTraceCtx& ctx, u32 op, u8 cond)
 			const u8 hLR = ctx.writeReg(14, true, lockedMask);
 			emitLoadImm32(p, hLR, retLR);
 		}
-		ctx.emitStaticExit(target, ctx.instrCount + 1, 3);   // OP_B/OP_BL return 3
+		ctx.emitStaticExit(target, ctx.instrCount + 1, ctx.exitCycles(op, 3));   // OP_B/OP_BL return 3
 		ctx.instrCount++;
 		ctx.currentPC += 4;
 		ctx.endBlock = true;
@@ -163,12 +163,13 @@ void emitBranch(JitTraceCtx& ctx, u32 op, u8 cond)
 	// --- taken path: exit the block at `target` (byte-for-byte the THUMB F16 shape) ---
 	{
 	JIT_STAT_SCOPE(ctx, JCS_EXIT, false);
-	ctx.emitAddCycles(ctx.cyclesAccum + 3);             // OP_B_COND / OP_BL taken cost
+	const u32 taken = ctx.cyclesAccum + ctx.takenCycles(op, 3, target);   // OP_B_COND / OP_BL taken cost
+	ctx.emitAddCycles(taken);
 	if (isBL)                                            // guest R14 = return address
 		emitLoadImm32(p, ctx.hostRegFor(14), retLR);    // pinned reg; only the taken path runs this
 	ctx.emitResultMetadata(ctx.instrCount + 1, 0);
 #if JIT_SPIN_SKIP
-	if (!isBL) ctx.emitSpinSkip(target);                // ARM poll loop back-edge (jit_trace.cpp)
+	if (!isBL) ctx.emitSpinSkip(target, taken);               // ARM poll loop back-edge (jit_trace.cpp)
 #endif
 	ctx.emitChainTail(target);
 	}
@@ -469,7 +470,7 @@ static const u32 s_jitModeBank[32] = {
 static void emitExceptionReturn(JitTraceCtx& ctx, u32 op)
 {
 	u32*& p = ctx.emitPtr;
-	const u32 cyc = ctx.cpu.cyclesForArm(op);
+	const u32 cyc = ctx.insnCycles(op);
 	u32* toSlow[2]; int nSlow = 0;
 
 	*p++ = PPC_OR(0, PPC_R12, PPC_R12);                     // r0 = target
@@ -538,6 +539,11 @@ static void emitExceptionReturn(JitTraceCtx& ctx, u32 op)
 	*toC1 = PPC_BNE((u32)((p - toC1) * 4));
 	*toC2 = PPC_BEQ((u32)((p - toC2) * 4));
 	ctx.emitAddCycles(ctx.cyclesAccum + cyc);
+	if (ctx.gbaTime) {
+		*p++ = PPC_OR(PPC_R4, PPC_R12, PPC_R12);
+		*p++ = PPC_RLWIMI(PPC_R4, PPC_REG_FLAGS, 27, 31, 31);   // T -> bit 0
+		ctx.emitGbaBranch(PPC_R4, 2);
+	}
 	ctx.emitResultMetadata(ctx.instrCount + 1, 0);
 	*p++ = PPC_OR(PPC_R4, PPC_R12, PPC_R12);
 	{ s32 o = (s32)((u8*)ctx.cache.linkerReturnAddress - (u8*)p); *p++ = PPC_B(o); }
@@ -559,7 +565,7 @@ static void endDataProcToPc(JitTraceCtx& ctx, u32 op, u32* guard)
 {
 	if (guard) {
 		ctx.patchCondSkip(guard);
-		ctx.cyclesAccum += 1u - ctx.cpu.cyclesForArm(op);
+		ctx.cyclesAccum += ctx.failCycles() - ctx.insnCycles(op);
 		return;
 	}
 	ctx.instrCount++;
@@ -634,7 +640,7 @@ void emitDataProcToPc(JitTraceCtx& ctx, u32 op, bool S, u8 cond = COND_AL)
 		else if (aluOp == 15) val = ~k;
 		else if (aluOp == 4)  val = ctx.currentPC + 8 + k;
 		else                  val = ctx.currentPC + 8 - k;
-		ctx.emitStaticExit(val, ctx.instrCount + 1, 3);         // OP_xxx(_,3)
+		ctx.emitStaticExit(val, ctx.instrCount + 1, ctx.exitCycles(op, 3));        // OP_xxx(_,3)
 		endDataProcToPc(ctx, op, guard);
 		return;
 	}
@@ -664,7 +670,7 @@ void emitDataProcToPc(JitTraceCtx& ctx, u32 op, bool S, u8 cond = COND_AL)
 	// result in PPC_R12 -> exception return (CPSR = SPSR), or a dynamic exit
 	// (no mask, no T change: stays ARM)
 	if (S) emitExceptionReturn(ctx, op);
-	else ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, ctx.cpu.cyclesForArm(op), /*targetThumb=*/false);
+	else ctx.emitDynamicExit(PPC_R12, ctx.instrCount + 1, ctx.insnCycles(op), /*targetThumb=*/false);
 	endDataProcToPc(ctx, op, guard);
 }
 
@@ -898,7 +904,7 @@ void emitLoadStoreTail(JitTraceCtx& ctx, u8 hVal, u32 size, bool isLoad,
 void emitLdrPcExit(JitTraceCtx& ctx, u8 valReg, u32 op, bool fallthrough = false)
 {
 	u32*& p = ctx.emitPtr;
-	const u32 term = ctx.cpu.cyclesForArm(op);
+	const u32 term = ctx.insnCycles(op);
 
 	// ARMv4 (ARM7, LDTBit == 0): LDR/LDM to pc is `MOV pc,(value)` -- R15 = value
 	// & 0xFFFFFFFC, no interworking, T unchanged (OP_LDR's else branch).
@@ -1243,7 +1249,7 @@ void emitExtraDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 static void emitLdmPcExit(JitTraceCtx& ctx, u32 op, bool fallthrough = false)
 {
 	u32*& p = ctx.emitPtr;
-	const u32 term = ctx.cpu.cyclesForArm(op);
+	const u32 term = ctx.insnCycles(op);
 
 	// ARMv4 (ARM7, LDTBit == 0): `LDM {..,pc}` is MOV pc,(loaded) -- R15 = word &
 	// 0xFFFFFFFC, no interworking, T unchanged (OP_LDMIA's else branch).
@@ -1308,7 +1314,7 @@ static bool emitBlockTransferUser(JitTraceCtx& ctx, u32 op, u8 cond)
 	ctx.ensureArena();
 	u32*& p = ctx.emitPtr;
 	u32 lockedMask = 0;
-	const u32 cyc = ctx.cpu.cyclesForArm(op);
+	const u32 cyc = ctx.insnCycles(op);
 	u32* toSlow[12]; int nSlow = 0;
 
 	ctx.ensureFlagsLoaded();
@@ -1532,8 +1538,8 @@ void emitBlockDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 		if (!(list & (1u << i))) continue;
 		*p++ = PPC_LWZ(PPC_R12, 1, 96);
 		if (slot) *p++ = PPC_ADDI(PPC_R12, PPC_R12, (s32)(slot * 4));
-		if (L) ctx.emitSlowLoad(ctx.hostRegFor(i), PPC_R12, 4, false);
-		else   ctx.emitSlowStore(PPC_R12, ctx.hostRegFor(i), 4);
+		if (L) ctx.emitSlowLoad(ctx.hostRegFor(i), PPC_R12, 4, false, slot ? 0 : n);
+		else   ctx.emitSlowStore(PPC_R12, ctx.hostRegFor(i), 4, slot ? 0 : n);
 		slot++;
 	}
 
@@ -1547,7 +1553,7 @@ void emitBlockDataTransfer(JitTraceCtx& ctx, u32 op, u8 cond)
 	// ---- LDM{...,pc}: load the top word and interwork (ARMv5 LDTBit) ----
 	*p++ = PPC_LWZ(PPC_R12, 1, 96);
 	if (slot) *p++ = PPC_ADDI(PPC_R12, PPC_R12, (s32)(slot * 4));   // pc slot == n-1
-	ctx.emitSlowLoad(PPC_R10, PPC_R12, 4, false);
+	ctx.emitSlowLoad(PPC_R10, PPC_R12, 4, false, slot ? 0 : n);
 	*p++ = PPC_STW(PPC_R10, 1, 100);                                // stash raw popped pc
 	ctx.emitMemEpilogue();
 	if (doWB) *p++ = PPC_LWZ(ctx.hostRegFor(rn), 1, 104);
@@ -1599,6 +1605,7 @@ void emitMultiply(JitTraceCtx& ctx, u32 op, u8 cond)
 		if (S) ctx.ensureFlagsLoaded();
 
 		u32* skip = predicated ? ctx.emitCondSkip(cond) : nullptr;
+		ctx.emitMulCycles(hRs, /*sign=*/true, accum);
 		*p++ = PPC_MULLW(PPC_R12, hRm, hRs);
 		if (accum) *p++ = PPC_ADD(hRd, PPC_R12, hRn);
 		else       *p++ = PPC_OR (hRd, PPC_R12, PPC_R12);
@@ -1624,6 +1631,7 @@ void emitMultiply(JitTraceCtx& ctx, u32 op, u8 cond)
 	if (S) ctx.ensureFlagsLoaded();
 
 	u32* skip = predicated ? ctx.emitCondSkip(cond) : nullptr;
+	ctx.emitMulCycles(hRs, sign, 1u + accum);
 	*p++ = PPC_MULLW(PPC_R11, hRm, hRs);                        // low 32
 	*p++ = sign ? PPC_MULHW(PPC_R12, hRm, hRs)
 	            : PPC_MULHWU(PPC_R12, hRm, hRs);                // high 32
@@ -1711,7 +1719,7 @@ void emitBranchExchange(JitTraceCtx& ctx, u32 op, bool isBlx, u8 cond)
 
 	// bit0 == 1: switch to THUMB (CPSR.T set so the C++ resume path uses 16-bit
 	// fetch/pipeline math -- the ARM7 POP{pc} bug otherwise); else ARM, & ~3.
-	ctx.emitInterworkExit(JIW_ARM, ctx.instrCount + 1, ctx.cpu.cyclesForArm(op));
+	ctx.emitInterworkExit(JIW_ARM, ctx.instrCount + 1, ctx.insnCycles(op));
 
 	if (predicated) {
 		ctx.patchCondSkip(guard);            // cond-false: keep compiling
@@ -1873,7 +1881,7 @@ static void emitMsrSpsr(JitTraceCtx& ctx, u32 op, bool immForm)
 	*p++ = PPC_STB(PPC_R11, PPC_R10, lo);
 	u32* cont = p++;                                         // BNE: already pending
 	const u32 next = ctx.currentPC + 4;
-	ctx.emitAddCycles(ctx.cyclesAccum + ctx.cpu.cyclesForArm(op));
+	ctx.emitAddCycles(ctx.cyclesAccum + ctx.insnCycles(op));
 	ctx.emitResultMetadata(ctx.instrCount + 1, 0);
 	*p++ = PPC_LIS(PPC_R4, next >> 16);
 	*p++ = PPC_ORI(PPC_R4, PPC_R4, next & 0xFFFF);
@@ -1904,7 +1912,7 @@ static void emitMsrCpsrCtl(JitTraceCtx& ctx, u32 op, bool immForm, u8 rm)
 	u32*& p = ctx.emitPtr;
 	u32 lockedMask = 0;
 	const u32 fields = (op >> 16) & 0xF;
-	const u32 cyc    = ctx.cpu.cyclesForArm(op);
+	const u32 cyc    = ctx.insnCycles(op);
 
 	ctx.ensureFlagsLoaded();
 	// The swap path clobbers r8..r12 and the pinned R13/R14, so the operand

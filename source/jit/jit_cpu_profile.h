@@ -53,6 +53,10 @@ struct JitCpuProfile {
 	// inline main-RAM/WRAM fast path is emitted in P6. size is 1, 2 or 4.
 	u32  (*slowRead)(u32 addr, u32 size);
 	void (*slowWrite)(u32 addr, u32 val, u32 size);
+	// GBA only: the same, and the cycles of the access (gba_timing.h) go onto the
+	// chain's count in the trace frame. By size >> 1; site: gbaTimingSite().
+	u32  (*timedRead[3])(u32 addr, u32 site);
+	void (*timedWrite[3])(u32 addr, u32 val, u32 site);
 	void (*smcInvalidate)(u32 addr);
 	// ARM9 geometry-engine port stores, null on the ARM7 (task jit-ioport):
 	// gxWrite32 is slowWrite for an aligned word store to 0x04000400..0x040005CF
@@ -87,8 +91,8 @@ struct JitCpuProfile {
 	bool (*canEnterThumb)(u32 pc);
 	bool (*canEnterArm)(u32 pc);
 
-	// Timing -- must reproduce the interpreter's own per-instruction cost,
-	// not VBA's GBA wait-state model (see the plan, risk "audio pitch drift").
+	// Timing -- must reproduce the interpreter's own per-instruction cost.
+	// The GBA ARM7 uses these only with its old costs (gbaTiming.on == false).
 	u8   (*cyclesForThumb)(u16 opcode);
 	u8   (*cyclesForArm)(u32 opcode);
 	// Task ph-arm7: exact interpreter cost of an immediate-offset LDR / LDRB

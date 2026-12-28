@@ -24,6 +24,7 @@
 #include "gba_dma.h"
 #include "gba_apu.h"
 #include "gba_irq.h"
+#include "gba_timing.h"
 #include "NDSSystem.h"
 #include "MMU.h"
 #include "readwrite.h"
@@ -161,10 +162,7 @@ void gbaWaitcntRecompute(u16 waitcnt)
 	//   7     WS1 Second (S) Access      (0..1 = 4,1 cycles)
 	//   8-9   WS2 First (N) Access       (0..3 = 4,3,2,8 cycles)
 	//   10    WS2 Second (S) Access      (0..1 = 8,1 cycles)
-	//   11-15 PHI clock / prefetch / GBA-CGB flag -- not cycle-cost-related,
-	//         not modeled (prefetch buffer affects timing on real hardware,
-	//         but is a documented, flagged simplification, same class as
-	//         this codebase's other GBA peripheral gaps).
+	//   14    prefetch buffer (gba_timing.h); 11-13, 15: PHI clock, GBA-CGB flag
 	static const u8 firstAccessTable[4] = { 4, 3, 2, 8 };
 	static const u8 ws0SecondTable[2]   = { 2, 1 };
 	static const u8 ws1SecondTable[2]   = { 4, 1 };
@@ -177,6 +175,7 @@ void gbaWaitcntRecompute(u16 waitcnt)
 	gbaCartTiming.romS[1] = ws1SecondTable[(waitcnt >> 7) & 0x1];
 	gbaCartTiming.romN[2] = firstAccessTable[(waitcnt >> 8) & 0x3];
 	gbaCartTiming.romS[2] = ws2SecondTable[(waitcnt >> 10) & 0x1];
+	gbaTimingRecompute(waitcnt);
 }
 
 void gbaWaitcntReset()
@@ -211,6 +210,7 @@ static void gbaWaitcntWrite16(u16 val)
 {
 	T1WriteWord(MMU.GBA_IOREG, IO_WAITCNT, val);
 	gbaWaitcntRecompute(val);
+	if (gbaTiming.flush) NDS_Reschedule();   // gbaRunSegment() drops the code with the old costs
 }
 
 void gbaIoWrite8(u32 offset, u8 val)

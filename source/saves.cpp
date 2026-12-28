@@ -1364,6 +1364,7 @@ static void loadstate()
 	// perf), so just drop the whole cache -- both cores'.
 	jitFlushAllCaches();
 #endif
+	if (MMU.isGBA) gbaWaitcntRecompute(T1ReadWord(MMU.GBA_IOREG, 0x204));
 
 	execute = 1;//!driver->EMU_IsEmulationPaused();
 }

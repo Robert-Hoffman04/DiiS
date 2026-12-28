@@ -32,6 +32,7 @@
 #include "../armcpu.h"
 #include "../arm_instructions.h"
 #include "../thumb_instructions.h"
+#include "../gba_timing.h"
 #include "../NDSSystem.h"
 #include "../perf_zones.h"
 #include "jit_arm7_prof.h"
@@ -246,8 +247,7 @@ static void jit9ProfileReport()
 // from here -- and with ACCOUNT_FOR_CODE_FETCH_CYCLES off (MMU_timing.h)
 // MMU_fetchExecuteCycles() is the handler's own execute count in DS mode, so
 // the returned cycles are exactly what the interpreter would have charged.
-// (GBA mode also adds a cartridge-fetch waitstate term there; the JIT's
-// compile-time GBA cycle model already ignores it everywhere else too.)
+// GBA mode: gbaTimingInsn(), as armcpu_exec().
 //
 // The emitted code reloads every register afterwards, so anything the handler
 // did to cpu.R[], the banked registers or CPSR is picked up as-is. What it
@@ -315,13 +315,16 @@ static FORCEINLINE u32 jitInterpFallback(u32 opcode, u32 pc)
 	cpu.next_instruction = pc + step;
 	cpu.R[15]            = pc + 2 * step;
 
-	u32 c;
+	u32 c = 1;
+	bool executed = true;
 	if (THUMB)
 		c = (PROCNUM == ARMCPU_ARM9 ? thumb_instructions_set_0 : thumb_instructions_set_1)[opcode >> 6](opcode);
 	else if (CONDITION(opcode) == 0x0E || TEST_COND(CONDITION(opcode), CODE(opcode), cpu.CPSR))
 		c = (PROCNUM == ARMCPU_ARM9 ? arm_instructions_set_0 : arm_instructions_set_1)[INSTRUCTION_INDEX(opcode)](opcode);
 	else
-		c = 1;   // condition false: 1S, as armcpu_exec
+		executed = false;   // condition false: 1S, as armcpu_exec
+	if (PROCNUM == ARMCPU_ARM7 && MMU.isGBA && gbaTiming.on)
+		c = gbaTimingInsn(opcode, pc, THUMB, executed, cpu.next_instruction, cpu.CPSR.bits.T, c);
 	c &= ~(JIT_FALLBACK_EXIT_CHAIN | JIT_FALLBACK_EXIT_TO_C);
 
 	const u32 newCPSR = cpu.CPSR.val;
