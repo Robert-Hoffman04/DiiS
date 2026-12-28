@@ -27,8 +27,8 @@ static inline void menuHeader(const char *title)
 		guiTextBox(GUI_FONT_BODY, GuiRect(bar.x + w + 8, bar.y, bar.w - w - 8, bar.h), title, guiRgba(210, 222, 230));
 }
 
-// The scroll bar right of a focus group (gui_ingame.cpp).
-void menuScrollBar(const GuiFocus &f, int group, int contentH);
+// The scroll bar right of a focus group whose rows do not all fit (gui_ingame.cpp). dy: the page is drawn that much lower.
+void menuScrollBar(const GuiFocus &f, int group, GuiColor track = guiRgba(90, 90, 90), int dy = 0);
 
 // gui_cheats.cpp: a DS game's cheats.
 struct CheatsFor {

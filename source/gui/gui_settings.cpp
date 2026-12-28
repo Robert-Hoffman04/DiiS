@@ -78,7 +78,7 @@ class SettingsScreen;
 static void settingsAddFolder(SettingsScreen *s, const std::string &path);
 
 #define PICK_ROWS 6
-#define PICK_ROW_H 21
+#define PICK_ROW_H 18
 #define PICK_USE 1000
 #define PICK_UP 1001
 #define PICK_CANCEL 1002
@@ -116,12 +116,12 @@ public:
 	void enter()
 	{
 		focus.clear();
-		list = focus.addGroup(GuiRect(20, 54, 280, PICK_ROWS * PICK_ROW_H), PICK_ROW_H);
+		list = focus.addGroup(GuiRect(20, 54, 280, guiRowsH(PICK_ROWS, PICK_ROW_H)), PICK_ROW_H + GUI_GAP);
 		for (size_t i = 0; i < dirs.size(); i++)
-			focus.add(list, (int)i, GuiRect(0, (int)i * PICK_ROW_H, 280, PICK_ROW_H - 2));
+			focus.add(list, (int)i, guiRow((int)i, 280, PICK_ROW_H));
 		const int bar = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
 		focus.add(bar, PICK_USE, GuiRect(20, 206, 100, 22), !cur.empty());
-		focus.add(bar, PICK_UP, GuiRect(128, 206, 60, 22), !cur.empty());
+		focus.add(bar, PICK_UP, GuiRect(120 + GUI_GAP, 206, 60, 22), !cur.empty());
 		focus.add(bar, PICK_CANCEL, GuiRect(240, 206, 60, 22));
 		if (pendingFocus != -2) {
 			focus.setFocus(pendingFocus, true);
@@ -149,12 +149,7 @@ public:
 			guiTextBox(GUI_FONT_BODY, GuiRect(r.x + 7, r.y, r.w - 14, r.h), dirs[i].c_str(), GUI_COL_TEXT);
 		}
 		guiPopClip();
-		if (dirs.size() > PICK_ROWS) {
-			const int rows = (int)dirs.size(), thumb = view.h * PICK_ROWS / rows;
-			const int y = view.y + (view.h - thumb) * focus.scroll(list) / ((rows - PICK_ROWS) * PICK_ROW_H);
-			guiRect(GuiRect(view.x + view.w + 4, view.y, 3, view.h), guiRgba(200, 200, 200));
-			guiRect(GuiRect(view.x + view.w + 4, y, 3, thumb), GUI_COL_ACCENT);
-		}
+		menuScrollBar(focus, list, guiRgba(200, 200, 200));
 
 		// What's in the current folder, to tell the right one.
 		if (!cur.empty()) {
@@ -276,8 +271,10 @@ private:
 #define SET_SUB 100   // + folder: include-subfolders toggle
 #define SET_DEL 200   // + folder: Remove
 
-#define FOLDER_ROWS 2
-#define FOLDER_ROW_H 22
+// One list: the choices, the line "ROM folders", a row for each folder.
+#define SET_ROWS 8   // that fit
+static const int kChoices[] = { SET_CPU, SET_RENDER, SET_A3D, SET_TIMING, SET_SKIP3D, SET_HIRES, SET_BORDER };
+#define NUM_CHOICES (int)(sizeof(kChoices) / sizeof(kChoices[0]))
 
 // Same folder: case-insensitive (FAT), trailing '/' ignored except on a root.
 static std::string folderKey(const std::string &p)
@@ -324,29 +321,27 @@ public:
 	void enter()
 	{
 		focus.clear();
-		const int top = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
-		focus.add(top, SET_CPU, GuiRect(20, 29, 280, 14));
-		focus.add(top, SET_RENDER, GuiRect(20, 43, 280, 14));
-		focus.add(top, SET_A3D, GuiRect(20, 57, 280, 14));
-		focus.add(top, SET_TIMING, GuiRect(20, 71, 280, 14));
-		focus.add(top, SET_SKIP3D, GuiRect(20, 85, 280, 14));
-		focus.add(top, SET_HIRES, GuiRect(20, 99, 280, 14));
-		focus.add(top, SET_BORDER, GuiRect(20, 113, 280, 14));
-		list = focus.addGroup(GuiRect(20, 142, 280, FOLDER_ROWS * FOLDER_ROW_H), FOLDER_ROW_H);
+		list = focus.addGroup(GuiRect(20, 30, 280, guiRowsH(SET_ROWS)), GUI_ROW_H + GUI_GAP);
+		for (int i = 0; i < NUM_CHOICES; i++)
+			focus.add(list, kChoices[i], guiRow(i, 280));
 		nfolders = (int)libConfig().folders.size();
 		for (int i = 0; i < nfolders; i++) {
-			const int y = i * FOLDER_ROW_H;
-			focus.add(list, SET_SUB + i, GuiRect(130, y, 96, FOLDER_ROW_H - 2));
-			focus.add(list, SET_DEL + i, GuiRect(230, y, 50, FOLDER_ROW_H - 2));
+			const GuiRect r = guiRow(NUM_CHOICES + 1 + i, 280);
+			focus.add(list, SET_SUB + i, GuiRect(230 - GUI_GAP - 96, r.y, 96, r.h));
+			focus.add(list, SET_DEL + i, GuiRect(230, r.y, 50, r.h));
 		}
 		const int bar = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
-		focus.add(bar, SET_ADD, GuiRect(20, 206, 64, 22));
-		focus.add(bar, SET_RESCAN, GuiRect(88, 206, 48, 22));
-		focus.add(bar, SET_CONTROLS, GuiRect(140, 206, 58, 22));
-		focus.add(bar, SET_ABOUT, GuiRect(202, 206, 44, 22));
-		focus.add(bar, SET_BACK, GuiRect(256, 206, 44, 22));
+		static const struct { int id, w; } kBar[] = {   // (they fill the width of the list)
+			{ SET_ADD, 66 }, { SET_RESCAN, 50 }, { SET_CONTROLS, 60 }, { SET_ABOUT, 44 }, { SET_BACK, 44 },
+		};
+		int x = 20;
+		for (size_t i = 0; i < sizeof(kBar) / sizeof(kBar[0]); i++) {
+			focus.add(bar, kBar[i].id, GuiRect(x, 206, kBar[i].w, 22));
+			x += kBar[i].w + GUI_GAP;
+		}
 		if (!focus.has(focus.focused()))
 			focus.setFocus(SET_CPU, true);
+		focus.keepScroll(list);
 	}
 
 	void update(const GuiInput &)
@@ -367,6 +362,9 @@ public:
 	{
 		menuBackground();
 		menuHeader("Settings");
+		const LibConfig &c = libConfig();
+		const GuiRect view = focus.view(list);
+		guiPushClip(view);
 		guiChoiceDraw(focus.screenRect(SET_CPU), "CPU", cpu, focus.isFocused(SET_CPU), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_RENDER), "Render mode", render, focus.isFocused(SET_RENDER), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_A3D), "3D transparency", a3d, focus.isFocused(SET_A3D), false, LABEL_W);
@@ -375,16 +373,13 @@ public:
 		guiChoiceDraw(focus.screenRect(SET_HIRES), "3D resolution", hires, focus.isFocused(SET_HIRES), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_BORDER), "Screen border", border, focus.isFocused(SET_BORDER), false, LABEL_W);
 
-		guiText(GUI_FONT_BODY, 20, 128, "ROM folders", GUI_COL_TEXT);
-		const LibConfig &c = libConfig();
-		const GuiRect view = focus.view(list);
-		if (c.folders.empty())
-			guiTextBox(GUI_FONT_BODY, GuiRect(view.x, view.y, view.w, FOLDER_ROW_H),
-			           "No ROM folders yet: Add folder picks one.", GUI_COL_DIM, GUI_ALIGN_CENTER);
-		guiPushClip(view);
+		GuiRect head = guiRow(NUM_CHOICES, view.w);
+		head.x += view.x;
+		head.y += view.y - focus.scroll(list);
+		guiTextBox(GUI_FONT_BODY, head, c.folders.empty() ? "No ROM folders yet: Add folder picks one." : "ROM folders", GUI_COL_TEXT);
 		for (int i = 0; i < (int)c.folders.size() && i < nfolders; i++) {
 			const GuiRect s = focus.screenRect(SET_SUB + i);
-			const GuiRect pathR(view.x, s.y, s.x - view.x - 4, s.h);
+			const GuiRect pathR(view.x, s.y, s.x - view.x - GUI_GAP, s.h);
 			if (s.y + s.h < view.y || s.y > view.y + view.h)
 				continue;
 			guiButton(pathR, "", false);
@@ -395,12 +390,7 @@ public:
 			guiTextBox(GUI_FONT_BODY, d, "Remove", GUI_COL_TEXT, GUI_ALIGN_CENTER);
 		}
 		guiPopClip();
-		if (nfolders > FOLDER_ROWS) {
-			const int thumb = view.h * FOLDER_ROWS / nfolders;
-			const int y = view.y + (view.h - thumb) * focus.scroll(list) / ((nfolders - FOLDER_ROWS) * FOLDER_ROW_H);
-			guiRect(GuiRect(view.x + view.w + 4, view.y, 3, view.h), guiRgba(200, 200, 200));
-			guiRect(GuiRect(view.x + view.w + 4, y, 3, thumb), GUI_COL_ACCENT);
-		}
+		menuScrollBar(focus, list, guiRgba(200, 200, 200));
 
 		guiText(GUI_FONT_BODY, 20, 187, scanPending ? "Scanning..." :
 		        focus.isFocused(SET_HIRES) ? "Double needs a screen layout with an enlarged screen." :
@@ -413,8 +403,7 @@ public:
 		guiButton(focus.screenRect(SET_CONTROLS), "Controls", false);
 		guiButton(focus.screenRect(SET_ABOUT), "About", false);
 		guiButton(focus.screenRect(SET_BACK), "Back", true);
-		const int f = focus.focused();
-		if (f < SET_SUB || focus.visible(f))
+		if (focus.visible(focus.focused()))
 			guiFocusFrame(focus.highlight());
 	}
 

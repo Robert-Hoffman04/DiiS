@@ -40,13 +40,15 @@ static bool stateDate(int slot, char *out, size_t n)
 	return true;
 }
 
-void menuScrollBar(const GuiFocus &f, int group, int contentH)
+void menuScrollBar(const GuiFocus &f, int group, GuiColor track, int dy)
 {
-	const GuiRect v = f.view(group);
+	GuiRect v = f.view(group);
+	v.y += dy;
+	const int contentH = f.contentH(group);
 	if (contentH <= v.h)
 		return;
 	const int thumb = v.h * v.h / contentH;
-	guiRect(GuiRect(v.x + v.w + 3, v.y, 3, v.h), guiRgba(90, 90, 90));
+	guiRect(GuiRect(v.x + v.w + 3, v.y, 3, v.h), track);
 	guiRect(GuiRect(v.x + v.w + 3, v.y + (v.h - thumb) * f.scroll(group) / (contentH - v.h), 3, thumb), GUI_COL_ACCENT);
 }
 
@@ -63,15 +65,16 @@ public:
 		rows.clear();
 		build();
 		const int n = (int)rows.size(), shown = n < MAX_ROWS ? n : MAX_ROWS;
-		const int h = HEAD + shown * ROW_H + FOOT;
+		const int h = HEAD + guiRowsH(shown, ROW_H) + FOOT;
 		box = GuiRect((GUI_W - w) / 2, (GUI_H - h) / 2 & ~1, w, h);
 		focus.clear();
-		list = focus.addGroup(GuiRect(box.x + 12, box.y + HEAD, w - 24, shown * ROW_H), ROW_H);
+		list = focus.addGroup(GuiRect(box.x + 12, box.y + HEAD, w - 24, guiRowsH(shown, ROW_H)), ROW_H + GUI_GAP);
 		for (int i = 0; i < n; i++)
-			focus.add(list, i, GuiRect(0, i * ROW_H, w - 24, ROW_H - 1), rows[i].enabled);
+			focus.add(list, i, guiRow(i, w - 24, ROW_H), rows[i].enabled);
 		if (!focus.has(focus.focused()) || !rows[focus.focused()].enabled)
 			for (int i = 0; i < n; i++)
 				if (rows[i].enabled) { focus.setFocus(i, true); break; }
+		focus.keepScroll(list);
 	}
 	void resume() { enter(); }                   // (what a page above it did may show here)
 
@@ -97,7 +100,7 @@ public:
 			guiTextBox(GUI_FONT_BODY, t, r.value.c_str(), r.enabled ? GUI_COL_DIM : kOff, GUI_ALIGN_RIGHT);
 		}
 		guiPopClip();
-		menuScrollBar(focus, list, (int)rows.size() * ROW_H);
+		menuScrollBar(focus, list);
 		if (focus.focused() >= 0)
 			guiFocusFrame(focus.highlight());
 	}
@@ -126,7 +129,7 @@ public:
 	}
 
 protected:
-	enum { MAX_ROWS = 10, ROW_H = 18, HEAD = 34, FOOT = 10 };
+	enum { MAX_ROWS = 10, ROW_H = 14, HEAD = 34, FOOT = 10 };   // (14: ten of them fill the picture)
 	struct Row {
 		std::string label, value;                // value: right-hand text of a button
 		bool enabled, isChoice, marked;
@@ -375,7 +378,7 @@ public:
 		box = GuiRect(20, (GUI_H - (32 + rows * CELL_H)) / 2 & ~1, 280, 32 + rows * CELL_H + 6);
 		const int g = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
 		for (int i = 0; i < s_m->layouts; i++)
-			focus.add(g, i, GuiRect(box.x + 14 + (i % COLS) * CELL_W, box.y + 24 + (i / COLS) * CELL_H, CELL_W - 6, CELL_H - 4));
+			focus.add(g, i, GuiRect(box.x + 14 + (i % COLS) * CELL_W, box.y + 24 + (i / COLS) * CELL_H, CELL_W - GUI_GAP, CELL_H - GUI_GAP));
 		focus.setFocus(s_m->layout, true);
 	}
 	void draw()
@@ -407,7 +410,7 @@ public:
 		s_m->apply(*s_m);
 	}
 private:
-	enum { COLS = 3, CELL_W = 86, CELL_H = 57 };
+	enum { COLS = 3, CELL_W = 81 + GUI_GAP, CELL_H = 53 + GUI_GAP };
 	GuiRect box;
 };
 

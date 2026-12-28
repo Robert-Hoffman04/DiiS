@@ -113,15 +113,17 @@ static void drawGameHeader(const LibEntry &e, const GuiRect &box)
 #define GP_TV240 9
 #define GP_SLOT 100   // + slot
 #define GP_LABEL_W 100
-// 8 setting rows and one row of slots (it scrolls) fill the box; without slots the settings get the room.
-#define GP_ROW_H 13
-#define GP_ROW_H_NOSLOTS 16
-#define GP_SLOTS_X 5   // slots in a row
+#define GP_PLAY_H 18
+// The settings (they scroll) and one row of slots (it scrolls) fill the box; without slots the settings get the room.
+#define GP_ROWS 5
+#define GP_ROWS_NOSLOTS 7
+#define GP_SLOTS_X 4   // slots in a row
 #define GP_SLOT_H 26
+#define GP_SLOT_W 68
 
 class GamePanel : public GuiScreen {
 public:
-	GamePanel(const LibEntry &e) : entry(e), h(DLG_CLOSED_H), closing(false), nslots(0), slots(0)
+	GamePanel(const LibEntry &e) : entry(e), h(DLG_CLOSED_H), closing(false), nslots(0), list(0), slots(0)
 	{
 		// Slots that exist in the game's folder (none until it has one).
 		const std::string &dir = e.game->dir;
@@ -190,22 +192,24 @@ public:
 		const int x = b.x + 12, w = b.w - 24, y = b.y + 8 + DLG_HEADER_H;
 		focus.clear();
 		const int g = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
-		focus.add(g, GP_PLAY, GuiRect(x, y + 1, 100, 20));
+		focus.add(g, GP_PLAY, GuiRect(x, y + GUI_FOCUS_OUT, 100, GP_PLAY_H));
 		if (!entry.game->info.isGba) {
-			focus.add(g, GP_CHEATS, GuiRect(x + 106, y + 1, 100, 20));
+			focus.add(g, GP_CHEATS, GuiRect(x + 100 + GUI_GAP, y + GUI_FOCUS_OUT, 100, GP_PLAY_H));
 			const CheatsFor c = cheatsFor();
 			const std::string on = cheatsLabel(c);
 			cheats = on.empty() ? "Cheats" : "Cheats (" + on + ")";
 		}
-		const int rowH = nslots ? GP_ROW_H : GP_ROW_H_NOSLOTS;
+		list = focus.addGroup(GuiRect(x, y + GUI_FOCUS_OUT + GP_PLAY_H + GUI_GAP, w, guiRowsH(nslots ? GP_ROWS : GP_ROWS_NOSLOTS)), GUI_ROW_H + GUI_GAP);
 		static const int kRows[] = { GP_CPU, GP_RENDER, GP_A3D, GP_TIMING, GP_SKIP3D, GP_HIRES, GP_BORDER, GP_TV240 };
 		for (int i = 0; i < (int)(sizeof(kRows) / sizeof(kRows[0])); i++)
-			focus.add(g, kRows[i], GuiRect(x, y + 23 + i * rowH, w, rowH), !ov.tv240 || (kRows[i] != GP_HIRES && kRows[i] != GP_BORDER));
-		slots = focus.addGroup(GuiRect(x, y + 141, w, GP_SLOT_H), GP_SLOT_H);
+			focus.add(list, kRows[i], guiRow(i, w), !ov.tv240 || (kRows[i] != GP_HIRES && kRows[i] != GP_BORDER));
+		slots = focus.addGroup(GuiRect(x, y + 140, w, GP_SLOT_H), GP_SLOT_H + GUI_GAP);
 		for (int i = 0; i < nslots; i++)
-			focus.add(slots, GP_SLOT + slot[i], GuiRect((i % GP_SLOTS_X) * 57, (i / GP_SLOTS_X) * GP_SLOT_H, 55, GP_SLOT_H));
+			focus.add(slots, GP_SLOT + slot[i], GuiRect((i % GP_SLOTS_X) * (GP_SLOT_W + GUI_GAP), guiRow(i / GP_SLOTS_X, 0, GP_SLOT_H).y, GP_SLOT_W, GP_SLOT_H));
 		if (!focus.has(focus.focused()))
 			focus.setFocus(GP_PLAY, true);
+		focus.keepScroll(list);
+		focus.keepScroll(slots);
 	}
 
 	void resume() { enter(); }   // (the Cheats page may have changed how many are on)
@@ -238,6 +242,9 @@ public:
 		guiPushClip(GuiRect(b.x, b.y + 8 + DLG_HEADER_H, b.w, clipH));
 		guiButton(at(GP_PLAY), "Play", true);
 		if (focus.has(GP_CHEATS)) guiButton(at(GP_CHEATS), cheats.c_str(), false);
+		GuiRect rowsV = focus.view(list);
+		rowsV.y += dy;
+		guiPushClip(rowsV);
 		guiChoiceDraw(at(GP_CPU), "CPU", cpu, focus.isFocused(GP_CPU), ov.cpu != LIB_CPU_DEFAULT, GP_LABEL_W);
 		guiChoiceDraw(at(GP_RENDER), "Render mode", render, focus.isFocused(GP_RENDER),
 		              ov.render != LIB_RENDER_DEFAULT, GP_LABEL_W);
@@ -252,13 +259,15 @@ public:
 		guiChoiceDraw(at(GP_BORDER), "Screen border", border, focus.isFocused(GP_BORDER),
 		              ov.border != LIB_BORDER_DEFAULT, GP_LABEL_W, !ov.tv240);
 		guiChoiceDraw(at(GP_TV240), "240p (CRT TV)", tv240, focus.isFocused(GP_TV240), ov.tv240, GP_LABEL_W);
+		guiPopClip();
+		menuScrollBar(focus, list, guiRgba(90, 90, 90), dy);
 
-		const GuiRect r0 = at(GP_TV240);
-		guiText(GUI_FONT_BODY, r0.x, r0.y + r0.h + 1, "Load state", GUI_COL_TEXT_LIGHT);
+		const int ty = rowsV.y + rowsV.h + (nslots ? 5 : 3);
+		guiText(GUI_FONT_BODY, rowsV.x, ty, "Load state", GUI_COL_TEXT_LIGHT);
 		if (!error.empty())
-			guiText(GUI_FONT_BODY, r0.x + r0.w, r0.y + r0.h + 1, error.c_str(), GUI_COL_ACCENT, GUI_ALIGN_RIGHT);
+			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, error.c_str(), GUI_COL_ACCENT, GUI_ALIGN_RIGHT);
 		if (!nslots)
-			guiText(GUI_FONT_BODY, r0.x + 60, r0.y + r0.h + 1, "none saved yet", kDlgDim);
+			guiText(GUI_FONT_BODY, rowsV.x + 60, ty, "none saved yet", kDlgDim);
 		GuiRect view = focus.view(slots);
 		view.y += dy;
 		guiPushClip(view);
@@ -271,12 +280,7 @@ public:
 			guiTextBox(GUI_FONT_BODY, GuiRect(r.x, r.y + 13, r.w, 11), date[i], GUI_COL_DIM, GUI_ALIGN_CENTER);
 		}
 		guiPopClip();
-		const int rows = (nslots + GP_SLOTS_X - 1) / GP_SLOTS_X;
-		if (rows > 1) {
-			const int thumb = view.h / rows, sy = view.y + (view.h - thumb) * focus.scroll(slots) / ((rows - 1) * GP_SLOT_H);
-			guiRect(GuiRect(view.x + view.w + 2, view.y, 3, view.h), guiRgba(200, 200, 200));
-			guiRect(GuiRect(view.x + view.w + 2, sy, 3, thumb), GUI_COL_ACCENT);
-		}
+		menuScrollBar(focus, slots, guiRgba(90, 90, 90), dy);
 		const GuiRect hl = focus.highlight();
 		guiFocusFrame(GuiRect(hl.x, hl.y + dy, hl.w, hl.h));
 		guiPopClip();
@@ -284,10 +288,6 @@ public:
 
 	bool step(int id, int dir)
 	{
-		if (isOpen() && id == GP_CHEATS && dir < 0) {   // (the wide rows below are nearer by their centres)
-			focus.setFocus(GP_PLAY);
-			return true;
-		}
 		if (!isOpen() || (id != GP_CPU && id != GP_RENDER && id != GP_A3D && id != GP_TIMING && id != GP_SKIP3D && id != GP_HIRES && id != GP_BORDER && id != GP_TV240))
 			return !isOpen();   // no navigation while it moves
 		change(id, dir);
@@ -322,7 +322,7 @@ private:
 	int h;          // the box's current height
 	bool closing;
 	int nslots;
-	int slots;      // their focus group
+	int list, slots;   // focus groups: the settings, the slots
 	int slot[NUM_SLOTS];
 	char date[NUM_SLOTS][20];
 	LibGameSettings ov;

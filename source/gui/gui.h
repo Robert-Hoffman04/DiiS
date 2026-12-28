@@ -194,15 +194,18 @@ public:
 
 	int focused() const;                           // id, -1 = none
 	bool isFocused(int id) const { return focused() == id; }
-	void setFocus(int id, bool snap = false);      // snap: no highlight/scroll animation
+	void setFocus(int id, bool snap = false, bool peek = true);   // snap: no highlight/scroll animation; peek: scrolls so that the next row shows too
+	void keepScroll(int group);                    // after clear() and the same items again: scrolled as before
 	bool move(int dx, int dy);                     // -1/0/+1; false if nothing that way
-	int hitTest(int x, int y) const;               // id under a canvas point, -1 = none
+	int hitTest(int x, int y) const;               // id under a canvas point, -1 = none; the gap between two items belongs to
+	                                               // the focused one of them, else to the nearer
 
 	bool has(int id) const { return find(id) >= 0; }
 	GuiRect screenRect(int id) const;              // after scrolling
 	bool visible(int id) const;                    // any part inside its group's view
 	const GuiRect &view(int group) const { return groups[group].view; }
 	int scroll(int group) const { return (int)groups[group].scrollCur; }
+	int contentH(int group) const { return groups[group].contentH; }
 	void scrollBy(int group, int steps);           // e.g. Plus/Minus page; keeps the focus in view
 	GuiRect highlight() const;                     // animated rect of the focused item
 	void tick();                                   // per frame: animations
@@ -212,13 +215,14 @@ private:
 	struct Group { GuiRect view; int step; int scroll; float scrollCur; int contentH; };
 	std::vector<Item> items;
 	std::vector<Group> groups;
+	std::vector<int> kept;                         // the groups' scroll at clear()
 	int focusId;
 	float hl[4];
 	bool hlValid;
 
 	int find(int id) const;
 	GuiRect screenOf(const Item &it, bool target) const;
-	void ensureVisible(const Item &it);
+	void ensureVisible(const Item &it, bool peek = false);
 	int clampScroll(const Group &g, int s) const;
 };
 
@@ -254,6 +258,14 @@ static const GuiColor GUI_COL_ROW_FOCUS = guiRgba(255, 228, 204);   // focused c
 static const GuiColor GUI_COL_TEXT_LIGHT = guiRgba(248, 248, 248);   // on the top bar / dialog box
 
 #define GUI_DS_SCALE 1       // DS pixels -> canvas pixels for the menu's art
+// The space between neighbouring rows and buttons, on every page: the focus corners reach
+// GUI_FOCUS_OUT past their item, and 2 px stay clear between them and the next one.
+#define GUI_FOCUS_OUT (2 * GUI_DS_SCALE)
+#define GUI_GAP (GUI_FOCUS_OUT + 2)
+#define GUI_ROW_H 15   // a row of a list
+// Row i of a list (content coordinates), and the height of n rows, for the group's view.
+static inline GuiRect guiRow(int i, int w, int h = GUI_ROW_H) { return GuiRect(0, i * (h + GUI_GAP), w, h); }
+static inline int guiRowsH(int n, int h = GUI_ROW_H) { return n > 0 ? n * (h + GUI_GAP) - GUI_GAP : 0; }
 // Canvas rows kept clear of text and boxes at the top and bottom: TVs hide
 // the picture's edges (overscan; a 480p component TV measured ~14 lines at
 // the top, ~11 at the bottom of 480). Backgrounds still run to the edge.

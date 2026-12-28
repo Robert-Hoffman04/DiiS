@@ -48,9 +48,9 @@ public:
 			for (size_t i = 0; i < it.size(); i++)
 				if (!(it[i].flags & CHEAT_IN_FOLDER)) rows.push_back(i);
 		}
-		group = focus.addGroup(GuiRect(kBox.x + 12, kBox.y + 34, kBox.w - 24, ROWS * ROW_H), ROW_H);
+		group = focus.addGroup(GuiRect(kBox.x + 12, kBox.y + 34, kBox.w - 24, guiRowsH(ROWS)), STEP);
 		for (size_t i = 0; i < rows.size(); i++)
-			focus.add(group, i, GuiRect(0, i * ROW_H, kBox.w - 24, ROW_H - 1));
+			focus.add(group, i, guiRow(i, kBox.w - 24));
 		if (!focus.has(focus.focused()))
 			focus.setFocus(folder < 0 && rows.size() > 1 ? 1 : 0, true);
 	}
@@ -109,20 +109,20 @@ public:
 		guiTextBox(GUI_FONT_BODY, head, at, kDim, GUI_ALIGN_RIGHT);
 
 		guiPushClip(focus.view(group));
-		const int top = focus.scroll(group) / ROW_H;
+		const int top = focus.scroll(group) / STEP;
 		for (int r = top; r <= top + ROWS && r < (int)rows.size(); r++)
 			drawRow(r, focus.screenRect(r));
 		guiPopClip();
-		menuScrollBar(focus, group, rows.size() * ROW_H);
+		menuScrollBar(focus, group);
 		if (f >= 0) {
 			guiFocusFrame(focus.highlight());
-			const int y = kBox.y + 34 + ROWS * ROW_H + 4;
+			const int y = kBox.y + 34 + guiRowsH(ROWS) + GUI_GAP;
 			guiTextWrap(GUI_FONT_BODY, GuiRect(head.x, y, head.w, kBox.y + kBox.h - 8 - y), info(rows[f]).c_str(), kDim);
 		}
 	}
 
 private:
-	enum { ALL_OFF = -1, ROWS = 8, ROW_H = 17 };
+	enum { ALL_OFF = -1, ROWS = 7, STEP = GUI_ROW_H + GUI_GAP };
 	static const GuiRect kBox;
 	CheatsState *s;
 	int folder, group;

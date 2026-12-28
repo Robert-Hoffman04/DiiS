@@ -599,7 +599,7 @@ void guiFocusFrame(const GuiRect &r)
 	// The DS menu's cursor: four corner brackets (GUI_GFX_CURSOR frames TL,
 	// TR, BL, BR, 11x11 art in the frame's top-left), each sitting 2 px
 	// outside r, as the DS menu frames its boxes.
-	const int s = GUI_DS_SCALE, k = 11 * s, o = 2 * s;
+	const int s = GUI_DS_SCALE, k = 11 * s, o = GUI_FOCUS_OUT;
 	const int x0 = r.x - o, y0 = r.y - o, x1 = r.x + r.w + o - k, y1 = r.y + r.h + o - k;
 	guiImagePart(guiGfx(GUI_GFX_CURSOR, 0), 0, 0, 11, 11, x0, y0, s);
 	guiImagePart(guiGfx(GUI_GFX_CURSOR, 1), 0, 0, 11, 11, x1, y0, s);

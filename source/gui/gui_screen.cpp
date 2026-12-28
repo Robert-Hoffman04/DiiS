@@ -185,6 +185,9 @@ GuiFocus::GuiFocus() : focusId(-1), hlValid(false) {}
 
 void GuiFocus::clear()
 {
+	kept.clear();
+	for (size_t i = 0; i < groups.size(); i++)
+		kept.push_back(groups[i].scroll);
 	items.clear();
 	groups.clear();
 }
@@ -215,6 +218,16 @@ void GuiFocus::add(int group, int id, const GuiRect &r, bool enabled)
 	}
 }
 
+void GuiFocus::keepScroll(int group)
+{
+	Group &g = groups[group];
+	g.scroll = clampScroll(g, group < (int)kept.size() ? kept[group] : 0);
+	const int i = find(focusId);
+	if (i >= 0 && items[i].group == group)
+		ensureVisible(items[i]);
+	g.scrollCur = (float)g.scroll;
+}
+
 int GuiFocus::find(int id) const
 {
 	if ((size_t)id < items.size() && items[id].id == id)   // (a list: ids count up; the Cheats page can have thousands)
@@ -238,16 +251,26 @@ int GuiFocus::clampScroll(const Group &g, int s) const
 	return s < 0 ? 0 : s > max ? max : s;
 }
 
-void GuiFocus::ensureVisible(const Item &it)
+void GuiFocus::ensureVisible(const Item &it, bool peek)
 {
 	Group &g = groups[it.group];
 	if (!g.step)
 		return;
 	int s = g.scroll;
-	if (it.r.y < s)
-		s = it.r.y / g.step * g.step;
-	else if (it.r.y + it.r.h > s + g.view.h)
-		s = (it.r.y + it.r.h - g.view.h + g.step - 1) / g.step * g.step;
+	// (peek: in a list of three rows or more, the row before and after it as well)
+	const int more = peek && g.view.h > 2 * g.step ? g.step : 0, y0 = it.r.y - more;
+	int y1 = it.r.y + it.r.h + more;
+	if (more) {              // after the last one that can be focused: what is left
+		bool last = true;
+		for (size_t i = &it - &items[0] + 1; i < items.size() && last; i++)
+			last = items[i].group != it.group || !items[i].enabled;
+		if (last)
+			y1 = g.contentH < y0 + g.view.h ? g.contentH : y0 + g.view.h;
+	}
+	if (y0 < s)
+		s = y0 / g.step * g.step;
+	else if (y1 > s + g.view.h)
+		s = (y1 - g.view.h + g.step - 1) / g.step * g.step;
 	g.scroll = clampScroll(g, s);
 }
 
@@ -270,13 +293,13 @@ bool GuiFocus::visible(int id) const
 	return i >= 0 && !screenOf(items[i], false).intersect(groups[items[i].group].view).empty();
 }
 
-void GuiFocus::setFocus(int id, bool snap)
+void GuiFocus::setFocus(int id, bool snap, bool peek)
 {
 	const int i = find(id);
 	if (i < 0)
 		return;
 	focusId = id;
-	ensureVisible(items[i]);
+	ensureVisible(items[i], peek);
 	if (snap) {
 		Group &g = groups[items[i].group];
 		g.scrollCur = (float)g.scroll;
@@ -380,12 +403,25 @@ bool GuiFocus::move(int dx, int dy)
 
 int GuiFocus::hitTest(int x, int y) const
 {
+	int best = -1, bestD = GUI_GAP;   // (d: how far outside the item)
 	for (size_t i = 0; i < items.size(); i++) {
 		const Item &it = items[i];
-		if (it.enabled && groups[it.group].view.contains(x, y) && screenOf(it, false).contains(x, y))
+		if (!it.enabled || !groups[it.group].view.contains(x, y))
+			continue;
+		const GuiRect r = screenOf(it, false);
+		const int dx = x < r.x ? r.x - x : x - (r.x + r.w - 1), dy = y < r.y ? r.y - y : y - (r.y + r.h - 1);
+		const int d = dx > dy ? dx : dy;
+		if (d <= 0)
 			return it.id;
+		if (d <= GUI_GAP && it.id == focusId) {
+			best = it.id;
+			bestD = 0;
+		} else if (d < bestD) {
+			best = it.id;
+			bestD = d;
+		}
 	}
-	return -1;
+	return best;
 }
 
 GuiRect GuiFocus::highlight() const
@@ -507,7 +543,7 @@ static int run(GuiScreen *root, bool overlay)
 		if (in.pointerOn && in.pointerMoved) {
 			const int id = top->focus.hitTest(in.px, in.py);
 			if (id >= 0)
-				top->focus.setFocus(id);
+				top->focus.setFocus(id, false, false);   // (no peek: the list would run away under the pointer)
 		}
 		if (in.down & GUI_BTN_UP) top->focus.move(0, -1);
 		if (in.down & GUI_BTN_DOWN) top->focus.move(0, 1);
