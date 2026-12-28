@@ -6468,7 +6468,8 @@ static bool s_hiLatch;         // this scene's screens would go back and forth
 static int s_hiCapMem;         // the GxDsHiCap buffers: 0 not looked at, 1 there, -1 no room
 static inline bool gxDsADual() { return g_gxDsCapAge < k3dHoldAge && (s_3dSwapAge < k3dHoldAge || s_3dGapAge < k3dHoldAge); }
 // Once per frame, with what the last one presented: a screen that fell from 2x to 1x three times within 32 frames of a scene
-// with 3D on both screens is not to go on with it. Until such a scene has been over for 64 frames.
+// with 3D on both screens is not to go on with it. Until such a scene has been over for 64 frames. A picture that would be the
+// same at 2x (kGxDsHiNone: a blank screen between two scenes, a fade's end) is neither: it goes on as the one before.
 static void gxDsHiWatch()
 {
 	static u32 hist[2], gen;
@@ -6478,8 +6479,8 @@ static void gxDsHiWatch()
 	if (!dual && quiet < 64) ++quiet; else if (dual) quiet = 0;
 	if (quiet >= 64) s_hiLatch = false;
 	for (int q = 0; q < 2; ++q) {
-		hist[q] = (g_gxDsHas >> q) & 1 ? hist[q] << 1 | g_gxDsHiSet[q] : 0;
-		g_gxDsHiSet[q] = 0;
+		hist[q] = (g_gxDsHas >> q) & 1 ? hist[q] << 1 | (g_gxDsHiSet[q] == kGxDsHiNone ? hist[q] & 1 : g_gxDsHiSet[q]) : 0;
+		g_gxDsHiSet[q] = kGxDsHi1x;
 		if (dual && !s_hiLatch && gxDsBPopcount(~hist[q] & hist[q] >> 1) >= 3) {
 			s_hiLatch = true;
 			harness_profile_emitf("hires cap latch slot=%d hist=%08x", q, (unsigned)hist[q]);
@@ -7777,6 +7778,7 @@ static bool gxDsBConstFrame(const u8 *lineV, u16 off)
 #endif
 	LWP_MutexUnlock(vidmutex);
 	gxDsPresentSet(slot, s_copyBackBuf, s_fenceTok);
+	g_gxDsHiSet[slot] = kGxDsHiNone;
 	return true;
 }
 
@@ -8554,6 +8556,12 @@ static bool gxDsBRenderFrameImpl()
 #ifndef DSB_ABCMP
 	if (!s_frameSplit && (!anyMb || mbOnGpu || s_hx * s_hy > 1)) {   // (a 2x frame has no CPU fade: unfaded without the buffers)
 		gxDsPresentSet(slot, s_copyBackBuf, s_fenceTok, s_hx, s_hy);
+		if (s_hx * s_hy == 1) {   // without the 3D and without a direct-colour bitmap, which may be a captured picture: the same at 2x
+			bool detail = any3dBand;
+			for (int bg = 0; bg < 4; ++bg) detail |= bgEnabledAnyBand[bg] && gpu->BGTypes[bg] == BGType_AffineExt_Direct;
+			for (int i = 0; i < s_objDrawCount; ++i) detail |= s_objDraws[i].bmp;
+			if (!detail) g_gxDsHiSet[slot] = kGxDsHiNone;
+		}
 #if GXDS_CORE == 0
 		s_hiShown = s_hx * s_hy > 1;
 		GXFB(px = s_hx * s_hy);

@@ -115,7 +115,7 @@ void gxDsPresentNeed(u8 slots)
 void gxDsPresentSet(int slot, const void *buf, u16 fence, int sx, int sy)
 {
 	g_gxDsPresentSx[slot] = (u8)sx; g_gxDsPresentSy[slot] = (u8)sy;
-	g_gxDsHiSet[slot] = sx * sy > 1;
+	g_gxDsHiSet[slot] = sx * sy > 1 ? kGxDsHi2x : kGxDsHi1x;
 	g_gxDsPresentPending[slot] = buf;
 	s_presentFence[slot] = fence;
 }

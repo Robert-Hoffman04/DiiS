@@ -41,7 +41,8 @@
 
 // Pending tiled-RGB5A3 copy buffer per GPU_screen slot, NULL when GPU_screen is current.
 extern const void *g_gxDsPresentPending[2];
-extern u8 g_gxDsHiSet[2];   // the slot got a 2x picture this frame (cleared by gxDsHiWatch)
+enum { kGxDsHi1x = 0, kGxDsHi2x = 1, kGxDsHiNone = 2 };   // None: 1x, with nothing in it that 2x would show finer
+extern u8 g_gxDsHiSet[2];   // the picture the slot got this frame (1x again after gxDsHiWatch)
 extern u8 g_gxDsPresentSx[2], g_gxDsPresentSy[2];   // its size: 256 Sx x 192 Sy (gx_hires.h)
 
 // Task ph-swapflicker: the copy buffer draw_thread binds for each physical screen (set by
