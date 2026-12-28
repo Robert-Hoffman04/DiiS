@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+. "$(dirname "${BASH_SOURCE[0]}")/../benchmark/dolphin_modes.sh"   # test runs never get the graphics chip
 #-----------------------------------------------------------------------------
 # tools/harness-control/common.sh
 #
