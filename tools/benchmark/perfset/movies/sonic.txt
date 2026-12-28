@@ -1,0 +1,4 @@
+# Running and boosting to the right through Leaf Storm, past the first loops, collecting rings all the way
+100 RT 2900
+150-3000 every 90 X 60
+end 3000

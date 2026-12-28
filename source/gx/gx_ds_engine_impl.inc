@@ -3238,7 +3238,9 @@ static void gxDsBBakeAffineBgPlane(int bg, GxDsBBgPlaneCache &pc)
 	const int bufH = wrap ? ht : gxDsBPow2Ge(ht + 2);
 	if (bufW > 1024 || bufH > 1024)
 		return; // scope check bails these frames; defensive
-	if (!gxDsBEnsureBgScratch((u32)bufW * bufH))
+	// (a tiled plane's map entries, kept behind the texels for gxDsBBakeAffineBgPlanePartial)
+	const u32 entries = (type == BGType_Affine || type == BGType_AffineExt_256x16) ? (u32)(lg >> 3) * (ht >> 3) : 0;
+	if (!gxDsBEnsureBgScratch((u32)bufW * bufH + entries))
 		return;
 
 	gxDsBRecBegin(&pc.deps);   // task 10: read-set (see gxDsBDeps)
@@ -3268,6 +3270,7 @@ static void gxDsBBakeAffineBgPlane(int bg, GxDsBBgPlaneCache &pc)
 	// direct-colour bitmap writes RGB5A3 texels straight away and stays RGB5A3.)
 	if (type == BGType_Affine || type == BGType_AffineExt_256x16) {
 		const int tw = lg >> 3, th = ht >> 3;
+		u16 *ent = buf + (u32)bufW * bufH;
 		for (int ty = 0; ty < th; ++ty) {
 			for (int tx = 0; tx < tw; ++tx) {
 				int tileNum, palNum = 0;
@@ -3276,10 +3279,12 @@ static void gxDsBBakeAffineBgPlane(int bg, GxDsBBgPlaneCache &pc)
 					const void *const mh = MMU_gpu_map(mapBase + (u32)(tx + ty * tw));
 					gxDsBRecVram(mh, 1);
 					tileNum = *(const u8 *)mh;
+					*ent++ = (u16)tileNum;
 				} else {
 					const void *const mh = MMU_gpu_map(mapBase + (((u32)(tx + ty * tw)) << 1));
 					gxDsBRecVram(mh, 2);
 					u16 e = T1ReadWord((void *)mh, 0);
+					*ent++ = e;
 					tileNum = e & 0x3FF;
 					hflip = ((e >> 10) & 1) != 0;
 					vflip = ((e >> 11) & 1) != 0;
@@ -3336,6 +3341,8 @@ static void gxDsBBakeAffineBgPlane(int bg, GxDsBBgPlaneCache &pc)
 #endif
 	const u32 texels = (u32)bufW * bufH;
 	const u8 wm = wrap ? GX_REPEAT : GX_CLAMP;
+	if (entries && !gxDsBEnsureCap(&pc.texData, &pc.texDataCap, texels * (ci ? 1 : 2) + entries * 2))
+		return;
 	if (ci) {
 		if (!gxDsBEnsureTlut(&pc.tlutData))
 			return;
@@ -3380,18 +3387,24 @@ static void gxDsBBakeAffineBgPlane(int bg, GxDsBBgPlaneCache &pc)
 	pc.cfgFx = (u16)((s_bakeFadeMode << 8) | s_bakeFadeLvl);
 	pc.usedPal = usedPal;   // task 23: see gxDsBBakeBgPlane's identical field for the rationale
 	pc.cfgBorderless = 0;
+	if (entries) {
+		memcpy((u8 *)pc.texData + pc.texBytes, buf + texels, entries * 2);
+		pc.entriesOk = true;
+	}
 	pc.valid = true;
 }
 
-// Task kn-perf: PARTIAL re-bake of an extended-palette 256x16 plane in its RGB5A3 form (several
-// palette slices: no CI8). `pc` holds the bake of the same configuration (the caller's fingerprint
-// check passed) and only VRAM it read was written since; then only the tiles whose map entry, tile
-// data or palette slice had a byte written (64-byte chunks, gxDsBHostBytesDirty) are decoded again and written into the swizzled
-// texture in place, with the full bake's texel rule (index 0 transparent, else the slice colour
-// through gxDsBOpaqueTexel). NSMB animates a few background tiles every other frame, which used to
-// re-bake its two 512x512 planes (~22 ms each on the Wii). The read-set and usedPal gain what the
-// decoded tiles read, as in gxDsBBakeBgPlaneCI's partial form. Returns false (nothing written)
-// when the cached texture does not have the layout the bake would produce.
+// Task kn-perf: PARTIAL re-bake of a tiled affine plane (8-bit map, or 256x16 with or without extended
+// palettes), CI8 or RGB5A3. `pc` holds the bake of the same configuration (the caller's fingerprint
+// check passed) and only memory it read was written since; then only the tiles whose map entry is another
+// one than at the last bake, or whose tile data (or, in RGB5A3, palette slice) had a byte written
+// (64-byte chunks, s_vramChunk), are decoded again and written into the swizzled texture in place, with
+// the full bake's texel rule (index 0 transparent). A CI8 plane also gets its TLUT again. NSMB animates a
+// few background tiles every other frame, which used to re-bake its two 512x512 planes (~22 ms each on the
+// Wii); Sonic Rush scrolls by writing a map row or column into both planes nearly every frame. The
+// read-set and usedPal gain what the decoded tiles read, as in gxDsBBakeBgPlaneCI's partial form. Returns
+// false when the cached texture does not have the layout the bake would produce (a CI8 plane that now
+// uses a second palette slice): the caller then bakes all of it.
 static bool gxDsBBakeAffineBgPlanePartial(int bg, GxDsBBgPlaneCache &pc)
 {
 	GPU *gpu = GXDS_SCREEN.gpu;
@@ -3399,68 +3412,102 @@ static bool gxDsBBakeAffineBgPlanePartial(int bg, GxDsBBgPlaneCache &pc)
 	const int border = pc.cfgWrap ? 0 : 1;
 	const u32 bufW = pc.bufW;
 	const u8 *const extPal = pc.cfgExtPal;
-	if (pc.ci || !pc.valid || !extPal || pc.cfgType != (u8)BGType_AffineExt_256x16 ||
-	    pc.texBytes != bufW * pc.bufH * sizeof(u16) || (bufW & 3) || (lg & 7) || (ht & 7))
+	const bool e16 = pc.cfgType == (u8)BGType_AffineExt_256x16, ci = pc.ci;
+	const u32 tileBase = gpu->BG_tile_ram[bg];
+	const u32 mapBase = gpu->BG_map_ram[bg];
+	if (!pc.valid || !pc.entriesOk || !(e16 || pc.cfgType == (u8)BGType_Affine) || (!ci && !extPal) ||
+	    pc.texBytes != bufW * pc.bufH * (ci ? 1 : 2) || (bufW & 7) || (lg & 7) || (ht & 7) || (tileBase & 0x3FFF))
 		return false;
 	s_rec = &pc.deps;
 	s_recLastPage = ~0u;
 	GxDsBRecGuard recGuard;
+	u8 *const dst8 = (u8 *)pc.texData;
 	u16 *const dst = (u16 *)pc.texData;
-	const u32 tileBase = gpu->BG_tile_ram[bg];
-	const u32 mapBase = gpu->BG_map_ram[bg];
+	u16 *const ent = (u16 *)(dst8 + pc.texBytes);   // map entries as of the last bake
 	const int tw = lg >> 3, th = ht >> 3;
+	const u32 rowLen = (u32)tw << (e16 ? 1 : 0);
 	u32 usedPal = pc.usedPal;
-	u32 wLo = ~0u, wHi = 0;   // u16 index range of the texture written
-	// Which tile numbers / palette slices had a byte written (the per-entry test below, hoisted:
-	// MMU_gpu_map once per tile number and slice instead of once per map entry).
+	// Which tile numbers / palette slices had a byte written. A tile is one chunk and VRAM is mapped in
+	// 16KB pages of 256 tiles, so the tiles' bits are the chunk bitmap's own words.
 	u32 tileDirty[32] = { 0 };
-	u32 sliceDirty = 0;
-	for (int tn = 0; tn < 1024; ++tn)
-		if (gxDsBHostBytesDirty(MMU_gpu_map(tileBase + ((u32)tn << 6)), 64)) tileDirty[tn >> 5] |= 1u << (tn & 31);
-	for (int pn = 0; pn < 16; ++pn)
-		if (gxDsBHostBytesDirty(extPal + (u32)pn * 512, 512)) sliceDirty |= 1u << pn;
+	u32 sliceDirty = 0, anyDirty = 0;
+	for (u32 pg = 0; pg < (e16 ? 4u : 1u); ++pg) {
+		const u32 off = (u32)((const u8 *)MMU_gpu_map(tileBase + (pg << 14)) - (const u8 *)MMU.ARM9_LCD);
+		if (off < kDsBLcdcBytes) memcpy(tileDirty + pg * 8, s_vramChunk + (off >> 11), 32);
+	}
+	if (!ci)
+		for (int pn = 0; pn < 16; ++pn)
+			if (gxDsBHostBytesDirty(extPal + (u32)pn * 512, 512)) sliceDirty |= 1u << pn;
 #ifdef DSB_MUTATE_AFFPARTIAL   // mutation: only a written map entry re-decodes a tile (missed tile/palette writes)
 	memset(tileDirty, 0, sizeof(tileDirty)); sliceDirty = 0;
 #endif
+	for (u32 w : tileDirty) anyDirty |= w;
+	anyDirty |= sliceDirty;
 	for (int ty = 0; ty < th; ++ty) {
 		// One map row (tw entries, <= 256 bytes) never crosses a 16KB VRAM page: the map base is
 		// 2KB-aligned and the row offset a multiple of the row size, so MMU_gpu_map once per row.
-		const u8 *const mrow = (const u8 *)MMU_gpu_map(mapBase + (u32)(ty * tw) * 2);
-		const bool rowDirty = gxDsBHostBytesDirty(mrow, (u32)tw * 2);
+		const u8 *const mrow = (const u8 *)MMU_gpu_map(mapBase + (u32)ty * rowLen);
+		if (!anyDirty && !gxDsBHostBytesDirty(mrow, rowLen))
+			continue;
+		u16 *const erow = ent + (u32)ty * tw;
+		u32 wLo = ~0u, wHi = 0;   // byte range of the texture written
 		for (int tx = 0; tx < tw; ++tx) {
-			const u8 *const mh = mrow + tx * 2;
-			const u16 e = T1ReadWord((void *)mh, 0);
+			const u16 e = e16 ? T1ReadWord((void *)mrow, (u32)tx * 2) : mrow[tx];
 			const int tileNum = e & 0x3FF;
 			const int palNum = (e >> 12) & 0xF;
-			if (!((tileDirty[tileNum >> 5] >> (tileNum & 31)) & 1) && !((sliceDirty >> palNum) & 1) &&
-			    !(rowDirty && gxDsBHostBytesDirty(mh, 2)))
+			if (e == erow[tx] && !((tileDirty[tileNum >> 5] >> (tileNum & 31)) & 1) && !((sliceDirty >> palNum) & 1))
 				continue;
+			erow[tx] = e;
 			const u8 *const tile = (const u8 *)MMU_gpu_map(tileBase + ((u32)tileNum << 6));
-			const u8 *const slice = extPal + (u32)palNum * 512;
-			gxDsBRecVram(mh, 2);
+			const u8 *const slice = extPal ? extPal + (u32)palNum * 512 : NULL;
+			gxDsBRecVram(mrow + (e16 ? tx * 2 : tx), e16 ? 2 : 1);
 			gxDsBRecVram(tile, 64);
-			gxDsBRecVram(slice, 512);
+			if (slice) gxDsBRecVram(slice, 512);
 			const bool hflip = ((e >> 10) & 1) != 0;
 			const bool vflip = ((e >> 11) & 1) != 0;
-			bool anyOpaque = false;
+			const u32 x0 = (u32)(tx * 8 + border);
+			u32 acc = 0;   // OR of the tile's texels: nonzero == some opaque texel
 			for (int sy = 0; sy < 8; ++sy) {
 				const u8 *row = tile + (vflip ? 7 - sy : sy) * 8;
 				const u32 y = (u32)(ty * 8 + sy + border);
-				for (int sx = 0; sx < 8; ++sx) {
-					const int idx = row[hflip ? 7 - sx : sx];
-					const u32 x = (u32)(tx * 8 + sx + border);
-					const u32 o = (((y >> 2) * (bufW >> 2) + (x >> 2)) << 4) + ((y & 3) << 2) + (x & 3);
-					dst[o] = idx ? gxDsBOpaqueTexel(T1ReadWord((void *)slice, (u32)idx * 2)) : kDsBTransparentTexel;
-					if (o < wLo) wLo = o;
-					if (o + 1 > wHi) wHi = o + 1;
-					anyOpaque |= (idx != 0);
+				u32 lo, hi;
+				if (ci) {   // 8x4 blocks
+					const u32 rb = (((y >> 2) * (bufW >> 3)) << 5) + ((y & 3) << 3);
+					lo = rb + ((x0 >> 3) << 5) + (x0 & 7);
+					hi = rb + (((x0 + 7) >> 3) << 5) + ((x0 + 7) & 7) + 1;
+					if (!border && !hflip) {
+						const u32 a = ((const u32 *)row)[0], b = ((const u32 *)row)[1];
+						((u32 *)(dst8 + lo))[0] = a; ((u32 *)(dst8 + lo))[1] = b;
+						acc |= a | b;
+					} else for (u32 sx = 0; sx < 8; ++sx) {
+						const u32 x = x0 + sx;
+						const u8 idx = row[hflip ? 7 - sx : sx];
+						dst8[rb + ((x >> 3) << 5) + (x & 7)] = idx;
+						acc |= idx;
+					}
+				} else {    // 4x4 blocks
+					const u32 rb = (((y >> 2) * (bufW >> 2)) << 4) + ((y & 3) << 2);
+					lo = (rb + ((x0 >> 2) << 4) + (x0 & 3)) * 2;
+					hi = (rb + (((x0 + 7) >> 2) << 4) + ((x0 + 7) & 3) + 1) * 2;
+					for (u32 sx = 0; sx < 8; ++sx) {
+						const u32 x = x0 + sx;
+						const int idx = row[hflip ? 7 - sx : sx];
+						dst[rb + ((x >> 2) << 4) + (x & 3)] = idx ? gxDsBOpaqueTexel(T1ReadWord((void *)slice, (u32)idx * 2)) : kDsBTransparentTexel;
+						acc |= idx;
+					}
 				}
+				if (lo < wLo) wLo = lo;
+				if (hi > wHi) wHi = hi;
 			}
-			if (anyOpaque) usedPal |= 1u << palNum;
+			if (acc && extPal) {
+				if (ci && (usedPal & ~(1u << palNum))) return false;   // a second slice: no longer one TLUT
+				usedPal |= 1u << palNum;
+			}
 		}
+		if (wLo < wHi) DCFlushRange(dst8 + wLo, wHi - wLo);
 	}
-	if (wLo < wHi) DCFlushRange(dst + wLo, (wHi - wLo) * sizeof(u16));
 	pc.usedPal = usedPal;
+	if (ci) gxDsBRebuildBgTlut(pc, gxDsBBgSlotFor(bg));
 	return true;
 }
 
@@ -3685,6 +3732,8 @@ static int s_owRow0 = 0, s_owRow1 = 0;  // 8-line tile rows the mask has set tex
 // the GPU by gxDsBBuildBlendUnderMask and applied by the same split as the OBJ window's.
 static GXMaskTarget s_buMask;
 static bool s_buMaskInit = false;
+static GXMaskTarget s_hideMask;    // hideObj (gxDsBPlanBand): the texels of the band's nearer blended sprites
+static bool s_hideMaskInit = false;
 static bool s_dsbMaskOn = false;   // gxDsBObjWinMaskOn .. Off
 static int s_dsbTexGens = 1;   // texgens the current draw wiring needs besides an OBJ-window mask (gxDsBTevAlphaExact: 3)
 enum { kOwTileRowBytes = (kDsBScreenW / 8) * 32 };   // I4: 8x8-texel tiles of 32 bytes
@@ -4780,7 +4829,7 @@ static void gxDsA3dEnsureAlphaTex()
 // region is a 2nd target (then "blend with dst" == the CPU's rule everywhere),
 // or NONE is (then the CPU never blends it and it is an ordinary draw). Mixed
 // cases bail the frame, except a BG at EVA 0 / EVB 16 over 2nd targets + the
-// backdrop (sinkBg) and a BG over a mixed 2D set (maskBg: drawn twice through a
+// backdrop (sinkBg) and a BG over a mixed set (maskBg: drawn twice through a
 // per-pixel "beneath is a 2nd target" mask, gxDsBBuildBlendUnderMask).
 struct GxDsBCfg { u8 mask; u8 effect; };            // window region: layers drawn, effect allowed
 struct GxDsBRun { s16 x0, x1; u8 cfg; };
@@ -4803,9 +4852,11 @@ struct GxDsBBandPlan {
 	u8 blend3d[4];         // per cfg, as blendLive: ... over a layer set that includes the 3D layer as a 2nd target
 	                       // (exact all the same: GPU.cpp blends a BG or sprite over it on the 5-bit line; only -DDSB_MUTATE_BLEND3D reads this)
 	u8 sinkBg[4];          // per cfg, bit b: BG b is drawn right after the backdrop instead of in its slot (EVA 0 / EVB 16 over a mixed set)
-	u8 maskBg[4];          // per cfg, bit b: BG b blends over a mixed 2D set -> blended where the mask says the pixel
+	u8 maskBg[4];          // per cfg, bit b: BG b blends over a mixed set -> blended where the mask says the pixel
 	                       // beneath is a 2nd target, plain elsewhere (gxDsBBuildBlendUnderMask)
 	u8 maskObj[4];         // per cfg, bit p: the same for the blended sprites of tier p
+	u8 hideObj;            // bit p (one at most): tier p's sprites are left out where a nearer blended sprite has a
+	                       // texel, a BG lying between the two (s_hideMask)
 	u8 tierHas, tierSemi;  // bit p: a sprite / a semi-transparent sprite of priority p touches this band
 	u8 tierOrd, tierBmpA;  // item 44: bit p: ... a non-bitmap sprite / a bitmap sprite with alpha 1..14
 	bool backdropFade;
@@ -4987,7 +5038,9 @@ static bool gxDsBObjBeneathExact(const GxDsBBandRegs &r, const GxDsBBandPlan &p,
 #ifdef DSB_MUTATE_OBJOVERLAPBAIL   // mutation: the old bail on every such pair
 	return false;
 #endif
+#ifdef DSB_MUTATE_OBJABBAIL   // mutation: the old bail with EVA+EVB != 16
 	if (!a.bmp && gxDsBAlphaNeedsAB(p)) return false;
+#endif
 	if (o.priority != a.priority && gxDsBObjBgBetween(r, a.priority, o.priority)) return false;
 	const int eva = a.bmp ? a.palIndex + 1 : p.eva;
 	if (eva >= 16) return true;   // (the plain draw)
@@ -5015,6 +5068,7 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 	p.sinkBg[0] = p.sinkBg[1] = p.sinkBg[2] = p.sinkBg[3] = 0;
 	p.maskBg[0] = p.maskBg[1] = p.maskBg[2] = p.maskBg[3] = 0;
 	p.maskObj[0] = p.maskObj[1] = p.maskObj[2] = p.maskObj[3] = 0;
+	p.hideObj = 0;
 	p.tierHas = p.tierSemi = p.tierOrd = p.tierBmpA = 0;
 	for (int i = 0; i < s_objDrawCount; ++i) {
 		const GxDsBObjDraw &d = s_objDraws[i];
@@ -5160,9 +5214,8 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 					// mask multiplies by exactly 0 or 255, so the plain pixels are exact and the blended
 					// ones are the unmasked draw's (gxDsBTevAlphaExact; the inexact premultiplied form for
 					// EVA+EVB != 16). GxFast only: it was the +-1 LSB SRCALPHA draw (fx_c6/fxa_c6).
-					// Not with the 3D layer beneath (its blend rule is per texel) nor with the OBJ window
-					// split (same mask stage).
-					if ((under & ~p.t2) && gxRenderModeIsFast() && !(r.bg3d && (under & 1)) && !p.objWin) {
+					// The 3D layer counts like any other. Not with the OBJ window split (same mask stage).
+					if ((under & ~p.t2) && gxRenderModeIsFast() && !p.objWin) {
 						p.maskBg[c] |= (u8)(1 << bg);
 						p.blendLive[c] |= (u8)(1 << bg);
 						anyLive = true;
@@ -5197,7 +5250,7 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 #else
 					// a mixed set: per pixel, as maskBg above (sprites themselves never count: GPU.cpp's
 					// sprite-vs-sprite winner is the only sprite its pixel sees)
-					const bool canMask = gxRenderModeIsFast() && !(r.bg3d && (u & 1)) && !p.objWin;
+					const bool canMask = gxRenderModeIsFast() && !p.objWin;
 #endif
 					if (u & ~p.t2) {
 						if (!canMask) {
@@ -5230,7 +5283,7 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 	// Item 44: the two-pass 3D draw has no OBJ-window split (it uses the mask stage itself).
 	if (p.objWin && (p.mask3dCfg & 9)) { DSB_WHY("objwin3d"); return false; }
 	// Task gxfast-perf: EVA+EVB != 16 has no SRCALPHA/INVSRCALPHA form; GxFast draws it
-	// with the two-stage premultiplied blend (gxDsBTevAlphaAB), GxAccurate bails.
+	// with the two-stage premultiplied blend (gxDsBTevAlphaAB; sprites: gxDsBTevAlphaABCopy), GxAccurate bails.
 	if (anyLive && (int)p.eva + (int)p.evb != 16 && !gxRenderModeIsFast()) {
 		DSB_WHY("blendcoef");
 #ifdef DSB_STATS
@@ -5262,6 +5315,16 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 				if (gxRenderModeIsFast() && (o.priority < a.priority || (o.priority == a.priority && o.oamIndex < a.oamIndex))) continue;
 				if (gxDsBObjBeneathExact(r, p, a, o)) continue;
 				if (gxDsBBoxOverlap(a, o) && (!gxRenderModeIsFast() || gxDsBObjOpaqueOverlap(a, o, y0, y1))) {
+#ifndef DSB_MUTATE_OBJHIDE   // mutation: the old bail
+					// A BG lies between them: the copy is taken after `o` was drawn, so `o` is drawn without
+					// the pixels it loses. Not where its draw needs the mask stage for something else.
+					const u8 ob = (u8)(1 << o.priority);
+					if (gxRenderModeIsFast() && o.priority > a.priority && !p.objWin && !(p.hideObj & ~ob) &&
+					    !((p.maskObj[0] | p.maskObj[1] | p.maskObj[2] | p.maskObj[3]) & ob)) {
+						p.hideObj = ob;
+						continue;
+					}
+#endif
 					DSB_WHY("blendobjoverlap");
 #ifdef DSB_STATS
 					snprintf(s_dsbNote, sizeof(s_dsbNote), "bo a=%d(%d,%d %dx%d s%d p%d) o=%d(%d,%d %dx%d s%d p%d) mode=%d t1=%02x t2=%02x eva=%d evb=%d", a.oamIndex, a.x, a.y, a.boxW, a.boxH, a.semi, a.priority, o.oamIndex, o.x, o.y, o.boxW, o.boxH, o.semi, o.priority, p.mode, p.t1, p.t2, p.eva, p.evb);
@@ -5457,7 +5520,67 @@ static void gxDsBTevAlphaExact(int eva)
 	}
 	s_tevK = -2;   // stage 0 no longer holds either cached wiring
 }
-static void gxDsBTevAlphaExactEnd()
+// The same for a sprite with EVA+EVB != 16 (GxFast): c0 and c1 as above (a = b = 0), then
+//   S2, S3  T = c * EV / 2   scale 4: D = c (for EV >= 8) + B = c times C' = 32 * (EV & 7)
+//   S4      T0 + T1, clamped: r = min(31, (c0*EVA + c1*EVB) >> 4) in the upper 5 bits
+//   S5-S7   r, 8r, 8r + r * 56/256: the lower 3 bits as in a texel (within 1), for copies that round
+// C' one less makes an odd EV's half round down. Exact in the integer formula unless EVA and EVB are both odd:
+// then at most 3 % of the colour pairs are one 5-bit step off (checked for every EVA, EVB, c0, c1; the
+// premultiplied form, gxDsBTevAlphaAB, is off for 38 %, by up to two steps).
+enum { kABCopyStages = 8 };
+static inline u8 gxDsBHalfEvK(int ev, bool down)
+{
+	const int c = ev >= 16 ? 256 : 32 * (ev & 7) - (down && (ev & 1) ? 1 : 0);
+	return (u8)(c >= 128 ? c - 1 + (c == 128) : c);   // (the TEV adds bit 7 to it; 128 becomes 129, still exact)
+}
+static void gxDsBTevAlphaABCopy(int eva, int evb)
+{
+	GX_LoadTexObj(&s_blTexObj, GX_TEXMAP5);
+	GX_SetNumTexGens(3);
+	GX_SetTexCoordGen(GX_TEXCOORD2, GX_TG_MTX2x4, GX_TG_POS, GX_TEXMTX8);
+	s_dsbTexGens = 3;
+	GX_SetTevColor(GX_TEVREG0, (GXColor){ 4, 4, 4, 255 });
+	GX_SetTevColorS10(GX_TEVREG2, (GXColorS10){ -4, -4, -4, 0 });
+	const u8 ka = gxDsBHalfEvK(eva, !(evb & 1)), kb = gxDsBHalfEvK(evb, true);
+	GX_SetTevKColor(GX_KCOLOR1, (GXColor){ ka, ka, ka, 255 });
+	GX_SetTevKColor(GX_KCOLOR2, (GXColor){ kb, kb, kb, 255 });
+	GX_SetTevKColor(GX_KCOLOR3, (GXColor){ 56, 56, 56, 255 });
+	GX_SetNumTevStages(kABCopyStages);
+	GX_SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLORNULL);
+	GX_SetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD2, GX_TEXMAP5, GX_COLORNULL);
+	for (int st = GX_TEVSTAGE2; st < GX_TEVSTAGE0 + kABCopyStages; ++st)
+		GX_SetTevOrder(st, GX_TEXCOORDNULL, GX_TEXMAP_NULL, GX_COLORNULL);
+	GX_SetTevKColorSel(GX_TEVSTAGE0, GX_TEV_KCSEL_1_8);
+	GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_C0, GX_CC_TEXC, GX_CC_KONST, GX_CC_C2);
+	GX_SetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVREG1);
+	GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_TEXA, GX_CA_ZERO, GX_CA_A0, GX_CA_ZERO);
+	GX_SetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_COMP_A8_GT, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	GX_SetTevKColorSel(GX_TEVSTAGE1, GX_TEV_KCSEL_1_8);
+	GX_SetTevColorIn(GX_TEVSTAGE1, GX_CC_C0, GX_CC_TEXC, GX_CC_KONST, GX_CC_C2);
+	GX_SetTevColorOp(GX_TEVSTAGE1, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	GX_SetTevKColorSel(GX_TEVSTAGE2, GX_TEV_KCSEL_K1);
+	GX_SetTevColorIn(GX_TEVSTAGE2, GX_CC_ZERO, GX_CC_C1, GX_CC_KONST, eva >= 8 ? GX_CC_C1 : GX_CC_ZERO);
+	GX_SetTevColorOp(GX_TEVSTAGE2, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_4, GX_TRUE, GX_TEVREG1);
+	GX_SetTevKColorSel(GX_TEVSTAGE3, GX_TEV_KCSEL_K2);
+	GX_SetTevColorIn(GX_TEVSTAGE3, GX_CC_ZERO, GX_CC_CPREV, GX_CC_KONST, evb >= 8 ? GX_CC_CPREV : GX_CC_ZERO);
+	GX_SetTevColorOp(GX_TEVSTAGE3, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_4, GX_TRUE, GX_TEVPREV);
+	GX_SetTevColorIn(GX_TEVSTAGE4, GX_CC_C1, GX_CC_ZERO, GX_CC_ZERO, GX_CC_CPREV);
+	GX_SetTevColorOp(GX_TEVSTAGE4, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVREG1);
+	GX_SetTevKColorSel(GX_TEVSTAGE5, GX_TEV_KCSEL_1_8);
+	GX_SetTevColorIn(GX_TEVSTAGE5, GX_CC_C0, GX_CC_C1, GX_CC_KONST, GX_CC_C2);
+	GX_SetTevColorOp(GX_TEVSTAGE5, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVREG1);
+	GX_SetTevColorIn(GX_TEVSTAGE6, GX_CC_C1, GX_CC_ZERO, GX_CC_ZERO, GX_CC_C1);
+	GX_SetTevColorOp(GX_TEVSTAGE6, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_4, GX_TRUE, GX_TEVPREV);
+	GX_SetTevKColorSel(GX_TEVSTAGE7, GX_TEV_KCSEL_K3);
+	GX_SetTevColorIn(GX_TEVSTAGE7, GX_CC_ZERO, GX_CC_C1, GX_CC_KONST, GX_CC_CPREV);
+	GX_SetTevColorOp(GX_TEVSTAGE7, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	for (int st = GX_TEVSTAGE1; st < GX_TEVSTAGE0 + kABCopyStages; ++st) {
+		GX_SetTevAlphaIn(st, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV);
+		GX_SetTevAlphaOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	}
+	s_tevK = -2;   // stage 0 no longer holds either cached wiring
+}
+static void gxDsBTevAlphaExactEnd()   // (of both)
 {
 	GX_SetNumTevStages(1);
 	GX_SetNumTexGens(1);
@@ -5798,6 +5921,17 @@ static void gxDsBDrawBackdropWinFade(int b, const GxDsBBandPlan &p)
 	}
 }
 
+// One sprite's quad with whatever TEV wiring and scissor are set.
+static void gxDsBDrawObjPlain(const GxDsBObjDraw &d, const GxDsBObjTexSlot &slot)
+{
+	if (d.affine) { gxDsBDrawAffineObj(d, slot); return; }
+	f32 s0 = d.hflip ? 1.0f : 0.0f, s1 = d.hflip ? 0.0f : 1.0f;
+	f32 t0 = d.vflip ? 1.0f : 0.0f, t1 = d.vflip ? 0.0f : 1.0f;
+	gxDsBObjUv(slot, d, s0, t0, s1, t1);
+	gxDsBDrawQuad(const_cast<GXTexObj *>(&slot.texObj), (f32)d.x, (f32)d.y,
+	              (f32)(d.x + d.w), (f32)(d.y + d.h), s0, t0, s1, t1);
+}
+
 static bool s_blObjCopied;   // gxDsBDrawObjLayer's copy is still good: no BG drawn since (the band loop clears it)
 
 // Does a blended sprite follow at tier `prio`, or at a nearer one with no BG between?
@@ -5810,7 +5944,7 @@ static bool gxDsBObjCopyTier(int prio, const GxDsBBandRegs &r, const GxDsBBandPl
 		if (!live) continue;
 		for (int i = 0; i < s_objDrawCount; ++i) {
 			const GxDsBObjDraw &d = s_objDraws[i];
-			if (d.priority == q && d.y < y1 && d.y + d.boxH > y0 && gxDsBObjBlends(d, p) && (d.bmp || !gxDsBAlphaNeedsAB(p))) return true;
+			if (d.priority == q && d.y < y1 && d.y + d.boxH > y0 && gxDsBObjBlends(d, p)) return true;
 		}
 	}
 	return false;
@@ -5867,34 +6001,30 @@ static void gxDsBDrawObjLayer(int b, int prio, const GxDsBBandRegs &r, const GxD
 					const int eva = d.bmp ? d.palIndex + 1 : p.eva;
 #endif
 					const bool ab = alpha && !d.bmp && gxDsBAlphaNeedsAB(p);
-					const bool ex = alpha && !ab && gxDsBAlphaExact(p, cv[v], 4 + prio, eva) && (copied || (copied = gxDsBCopyBeneath(y0, y1)));
-					const int ns = ab ? 2 : ex ? (int)kExactStages : 1;
-					const auto draw = [&]() {
-						if (d.affine) { gxDsBDrawAffineObj(d, slot); return; }
-						f32 s0 = d.hflip ? 1.0f : 0.0f, s1 = d.hflip ? 0.0f : 1.0f;
-						f32 t0 = d.vflip ? 1.0f : 0.0f, t1 = d.vflip ? 0.0f : 1.0f;
-						gxDsBObjUv(slot, d, s0, t0, s1, t1);
-						gxDsBDrawQuad(const_cast<GXTexObj *>(&slot.texObj), (f32)d.x, (f32)d.y,
-						              (f32)(d.x + d.w), (f32)(d.y + d.h), s0, t0, s1, t1);
-					};
+					const bool ex = alpha && (ab || gxDsBAlphaExact(p, cv[v], 4 + prio, eva)) && (copied || (copied = gxDsBCopyBeneath(y0, y1)));
+					const int ns = ex ? (int)(ab ? kABCopyStages : kExactStages) : ab ? 2 : 1;
+					const auto draw = [&]() { gxDsBDrawObjPlain(d, slot); };
 					if (slot.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&slot.tlutObj), gxDsBObjSlotFor());
 					gxDsBScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0);
 					const bool um = alpha && ((p.maskObj[cv[v]] >> prio) & 1);   // (never with the OBJ window split)
+					const bool hide = (p.hideObj >> prio) & 1;                   // (never with either)
 					if (um) {   // plain where the pixel beneath is not a 2nd target, then blended where it is
 						gxDsBTevReplace();
 						gxDsBObjWinMaskOn(2, 1, &s_buMask);
 						draw();
 						gxDsBObjWinMaskOff(1);
 					}
-					if (ab) gxDsBTevAlphaAB(p.eva, p.evb);
+					if (ab && ex) gxDsBTevAlphaABCopy(p.eva, p.evb);
+					else if (ab) gxDsBTevAlphaAB(p.eva, p.evb);   // (no memory for the copy)
 					else if (ex) gxDsBTevAlphaExact(eva);
 					else if (alpha) gxDsBTevAlpha(gxDsBAlphaK(eva)); else gxDsBTevReplace();
 					if (um) gxDsBObjWinMaskOn(1, ns, &s_buMask);
+					if (hide) gxDsBObjWinMaskOn(2, ns, &s_hideMask);
 					if (mm) gxDsBObjWinMaskOn(mm, ns);
 					draw();
-					if (um) gxDsBObjWinMaskOff(ns);
+					if (um || hide) gxDsBObjWinMaskOff(ns);
 					if (mm) gxDsBObjWinMaskOff(ns);
-					if (ab) gxDsBTevAlphaABEnd();
+					if (ab && !ex) gxDsBTevAlphaABEnd();
 					if (ex) gxDsBTevAlphaExactEnd();
 				}
 			}
@@ -5908,7 +6038,7 @@ static void gxDsBDrawObjLayer(int b, int prio, const GxDsBBandRegs &r, const GxD
 // is a per-pixel mix (or a pure 2nd-target set with a genuinely translucent 3D
 // texel) -- see the bg==0+r.bg3d branch of gxDsBPlanBand above for the rule
 // this reproduces and why a single draw mode can't do it -- and the same mask
-// for a 2D BG alpha-blending over a mixed set (maskBg, both engines).
+// for a 2D BG or sprite alpha-blending over a mixed set (maskBg, both engines).
 // ---------------------------------------------------------------------
 
 // Paints a layer's real shape (holes and all) into the mask scratch corner as
@@ -5945,9 +6075,19 @@ static void gxDsBDrawBgLayerForMask(int bg, const GxDsBBandRegs &r, const GxDsBB
 	const GxDsBCfg &cf = p.cfg[cfgIdx];
 	if (!((cf.mask >> bg) & 1)) return;
 	const GxDsBBgPlaneCache &pc = s_bgPlane[bg];
-	if (!pc.valid) return;
+#if GXDS_CORE == 0
+	// The 3D layer (beneath a sprite or BG, s_buMask): GPU.cpp notes BG0 for every texel it draws, translucent or not.
+	const bool is3d = bg == 0 && r.bg3d;
+	const GxDsA3dTex &t3 = s_3dTexMode ? s_3dGx : s_3d;
+#else
+	const bool is3d = false;
+#endif
+	if (!is3d && !pc.valid) return;
+#if GXDS_CORE == 0
+	if (is3d && !t3.valid) return;
+#endif
 	gxDsBTevMaskConst((bool)((p.t2 >> bg) & 1));
-	if (pc.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&pc.tlutObj), gxDsBBgSlotFor(bg));
+	if (!is3d && pc.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&pc.tlutObj), gxDsBBgSlotFor(bg));
 	for (int si = 0; si < p.nslab; ++si) {
 		const GxDsBSlab &sl = p.slab[si];
 		if (sl.y1 <= y0 || sl.y0 >= y1) continue;
@@ -5955,6 +6095,9 @@ static void gxDsBDrawBgLayerForMask(int bg, const GxDsBBandRegs &r, const GxDsBB
 			const GxDsBRun &ru = sl.run[ri];
 			if (ru.cfg != cfgIdx) continue;
 			if (!gxDsBMaskScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0)) continue;
+#if GXDS_CORE == 0
+			if (is3d) { gxDsA3dDrawBand(t3, (int)r.hofs[0] & 0x1FF, y0, y1); continue; }
+#endif
 			if (r.bgType[bg] == (u8)BGType_Text) gxDsBDrawBgQuad(pc, r, bg, y0, y1);
 			else gxDsBDrawAffineBgQuad(pc, r, bg, y0, y1);
 		}
@@ -5984,6 +6127,8 @@ static void gxDsBDrawObjLayerForMask(int prio, const GxDsBBandPlan &p, int cfgId
 		const GxDsBObjTexSlot &slot = s_objTex[d.oamIndex];
 		if (!slot.valid) continue;
 		gxDsBTevMaskConst((bool)((p.t2 >> 4) & 1));
+		const bool hide = (p.hideObj >> prio) & 1;
+		if (hide) gxDsBObjWinMaskOn(2, 1, &s_hideMask);
 		if (slot.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&slot.tlutObj), gxDsBObjSlotFor());
 		for (int si = 0; si < p.nslab; ++si) {
 			const GxDsBSlab &sl = p.slab[si];
@@ -5993,15 +6138,36 @@ static void gxDsBDrawObjLayerForMask(int prio, const GxDsBBandPlan &p, int cfgId
 				if (ru.cfg != cfgIdx) continue;
 				if (d.x >= ru.x1 || d.x + d.boxW <= ru.x0) continue;
 				if (!gxDsBMaskScissor(ru.x0, sl.y0, ru.x1 - ru.x0, sl.y1 - sl.y0)) continue;
-				if (d.affine) { gxDsBDrawAffineObj(d, slot); continue; }
-				f32 s0 = d.hflip ? 1.0f : 0.0f, s1 = d.hflip ? 0.0f : 1.0f;
-				f32 t0 = d.vflip ? 1.0f : 0.0f, t1 = d.vflip ? 0.0f : 1.0f;
-				gxDsBObjUv(slot, d, s0, t0, s1, t1);
-				gxDsBDrawQuad(const_cast<GXTexObj *>(&slot.texObj), (f32)d.x, (f32)d.y,
-				              (f32)(d.x + d.w), (f32)(d.y + d.h), s0, t0, s1, t1);
+				gxDsBDrawObjPlain(d, slot);
 			}
 		}
+		if (hide) gxDsBObjWinMaskOff(1);
 	}
+}
+
+// Builds s_hideMask for band `b` (hideObj): 255 where a blended sprite nearer than the hidden tier has a texel. GPU.cpp
+// picks one sprite per pixel before anything is drawn, whatever BGs lie between them. Viewport and scissor as above.
+static void gxDsBBuildObjHideMask(int b, const GxDsBBandPlan &p, int y0, int y1)
+{
+	if (!s_hideMaskInit) {
+		s_hideMaskInit = gxMaskTarget_Init(&s_hideMask, kDsBScreenW, kDsBScreenH, GX_CTF_R8);
+		if (!s_hideMaskInit) return;
+	}
+	const int tier = __builtin_ctz(p.hideObj);
+	gxDsBMaskPass(&s_hideMask, y0, y1, [&]() {
+	gxDsBMaskScissor(0, y0, kDsBScreenW, y1 - y0);
+	gxDsBTevMaskConst(false);
+	gxDsBDrawQuad(&s_backdropTexObj[b], 0, (f32)y0, (f32)kDsBScreenW, (f32)y1, 0, 0, 1, 1);
+	gxDsBTevMaskConst(true);
+	for (int i = 0; i < s_objDrawCount; ++i) {
+		const GxDsBObjDraw &d = s_objDraws[i];
+		const GxDsBObjTexSlot &slot = s_objTex[d.oamIndex];
+		if (d.priority >= tier || d.y >= y1 || d.y + d.boxH <= y0 || !slot.valid || !gxDsBObjBlends(d, p)) continue;
+		if (slot.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&slot.tlutObj), gxDsBObjSlotFor());
+		gxDsBDrawObjPlain(d, slot);
+	}
+	});
+	s_tevK = -2;   // gxDsBTevMaskConst() left stage 0 in its own wiring
 }
 
 // Builds (into s_buMask) the per-pixel "the topmost layer beneath BG `bg` is a 2nd target" mask
@@ -6009,7 +6175,7 @@ static void gxDsBDrawObjLayerForMask(int prio, const GxDsBBandPlan &p, int cfgId
 // backdrop, then priority 3 up to bg's own tier (BGs and that tier's OBJ), and in bg's tier only
 // the BGs drawn before it (BG3..bg+1) -- exactly the layers gxDsBPlanBand's `under` held when it
 // reached `bg`. bg < 0: beneath the sprites of tier myPrio (maskObj), i.e. every BG up to that tier and
-// no sprite. No 3D layer and no sunk BG among them (the plan bails both). Leaves the viewport
+// no sprite. No sunk BG among them (the plan bails it). Leaves the viewport
 // and scissor on the scratch corner; the caller restores them.
 static void gxDsBBuildBlendUnderMask(int b, int bg, int myPrio, const GxDsBBandRegs &r, const GxDsBBandPlan &p, int y0, int y1)
 {
@@ -6260,6 +6426,34 @@ static void gxDsA3dStampOpaqueAlpha()
 }
 #endif // GXDS_CORE == 0
 
+#ifdef DSB_VERIFY
+// Test hook: a plane the gate says is still fresh, or one brought up to date in part, is re-baked into a scratch
+// copy and compared byte-for-byte; any difference is a missed dependency.
+static void gxDsBVerifyBgPlane(int bg, const GxDsBBgPlaneCache &pc, int fadeMode, int fadeLvl, bool affine, int rowLo)
+{
+	GxDsBBgPlaneCache tmp; memset(&tmp, 0, sizeof(tmp));
+	s_bakeFadeMode = fadeMode; s_bakeFadeLvl = fadeLvl;
+	if (rowLo >= 0) gxDsBBakeDirectBitmapRows(bg, tmp, pc.bakeRow0, pc.bakeRow1);
+	else if (affine) gxDsBBakeAffineBgPlane(bg, tmp); else gxDsBBakeBgPlane(bg, tmp);
+	s_bakeFadeMode = 0; s_bakeFadeLvl = 0;
+	// (a borderless bitmap only holds its baked rows; partial bakes keep the palette slices the plane no longer
+	// uses, so theirs may be RGB5A3 where a new one is CI8, and have more in the TLUT)
+	const u32 vOff = (rowLo >= 0) ? (u32)pc.bakeRow0 * pc.bufW * 2 : 0;
+	const u32 vLen = (rowLo >= 0) ? (u32)(pc.bakeRow1 - pc.bakeRow0) * pc.bufW * 2 : tmp.texBytes;
+	const bool kept = (tmp.usedPal | pc.usedPal) == pc.usedPal && tmp.usedPal != pc.usedPal;
+	const bool form = tmp.bufW != pc.bufW || tmp.bufH != pc.bufH || tmp.ci != pc.ci || tmp.texBytes != pc.texBytes;
+	const bool texels = !form && memcmp((u8 *)tmp.texData + vOff, (u8 *)pc.texData + vOff, vLen) != 0;
+	const bool tlut = !form && tmp.ci && !kept && memcmp(tmp.tlutData, pc.tlutData, 256 * sizeof(u16)) != 0;
+	if (tmp.valid && ((form && !(kept && tmp.ci && !pc.ci)) || texels || tlut)) {
+		++s_dsbStale;
+#ifdef HARNESS_PROFILE_SINK
+		harness_profile_emitf(GXDS_TAG " staleplane bg=%d type=%d form=%d texels=%d tlut=%d ci=%d/%d usedPal=%x/%x", bg, pc.cfgType, form, texels, tlut, pc.ci, tmp.ci, (unsigned)pc.usedPal, (unsigned)tmp.usedPal);
+#endif
+	}
+	free(tmp.texData); free(tmp.tlutData);
+}
+#endif
+
 // Bake-if-stale for one BG plane variant (plain, or the brighten/darken one).
 // Stale = never baked / VRAMCNT remap / config fingerprint mismatch / any byte of the
 // recorded read-set written since (task 10; replaces the coarse whole-region flags).
@@ -6301,7 +6495,7 @@ static void gxDsBEnsureBgPlane(int bg, GxDsBBgPlaneCache &pc, int fadeMode, int 
 		if (vramDirty) {
 			needBake = true;
 			// (task kn-perf: an affine plane takes gxDsBBakeAffineBgPlanePartial where it applies)
-			partialBake = affine ? (!palDirty && rowLo < 0) : pc.ci;
+			partialBake = affine ? ((!palDirty || pc.ci) && rowLo < 0) : pc.ci;
 		} else if (palDirty) {
 			if (pc.ci) {
 #ifdef DSB_STATS
@@ -6327,23 +6521,7 @@ static void gxDsBEnsureBgPlane(int bg, GxDsBBgPlaneCache &pc, int fadeMode, int 
 		}
 	}
 #ifdef DSB_VERIFY
-	// Test hook: a plane the gate says is still fresh is re-baked into a scratch copy
-	// and compared byte-for-byte; any difference is a missed dependency.
-	if (!needBake && pc.valid) {
-		GxDsBBgPlaneCache tmp; memset(&tmp, 0, sizeof(tmp));
-		s_bakeFadeMode = fadeMode; s_bakeFadeLvl = fadeLvl;
-		if (rowLo >= 0) gxDsBBakeDirectBitmapRows(bg, tmp, pc.bakeRow0, pc.bakeRow1);
-		else if (affine) gxDsBBakeAffineBgPlane(bg, tmp); else gxDsBBakeBgPlane(bg, tmp);
-		s_bakeFadeMode = 0; s_bakeFadeLvl = 0;
-		// (a borderless bitmap only holds its baked rows)
-		const u32 vOff = (rowLo >= 0) ? (u32)pc.bakeRow0 * pc.bufW * 2 : 0;
-		const u32 vLen = (rowLo >= 0) ? (u32)(pc.bakeRow1 - pc.bakeRow0) * pc.bufW * 2 : tmp.texBytes;
-		if (tmp.valid && (tmp.bufW != pc.bufW || tmp.bufH != pc.bufH || tmp.ci != pc.ci || tmp.texBytes != pc.texBytes ||
-		                  memcmp((u8 *)tmp.texData + vOff, (u8 *)pc.texData + vOff, vLen) != 0 ||
-		                  (tmp.ci && memcmp(tmp.tlutData, pc.tlutData, 256 * sizeof(u16)) != 0)))
-			++s_dsbStale;
-		free(tmp.texData); free(tmp.tlutData);
-	}
+	if (!needBake && pc.valid) gxDsBVerifyBgPlane(bg, pc, fadeMode, fadeLvl, affine, rowLo);
 #endif
 	if (!needBake) return;
 	gxDsBWaitLast();
@@ -6359,6 +6537,9 @@ static void gxDsBEnsureBgPlane(int bg, GxDsBBgPlaneCache &pc, int fadeMode, int 
 	if (rowLo >= 0) gxDsBBakeDirectBitmapRows(bg, pc, rowLo, rowHi);
 	else if (affine) { if (!partialBake || !gxDsBBakeAffineBgPlanePartial(bg, pc)) gxDsBBakeAffineBgPlane(bg, pc); }
 	else gxDsBBakeBgPlane(bg, pc, partialBake);
+#ifdef DSB_VERIFY
+	if (partialBake && pc.valid) gxDsBVerifyBgPlane(bg, pc, fadeMode, fadeLvl, affine, rowLo);
+#endif
 #ifdef DSB_STATS
 	s_dsbBakeTicks += gettime() - t0;
 #endif
@@ -8378,6 +8559,7 @@ static bool gxDsBRenderFrameImpl()
 		const GxDsBBandRegs &r = GXDS_REGS[b];
 		const GxDsBBandPlan &pl = s_bandPlan[b];
 		const int y0 = bandStarts[b], y1 = bandEnds[b];
+		if (pl.hideObj) { gxDsBBuildObjHideMask(b, pl, y0, y1); gxDsBViewport(); }
 		gxDsBScissor(0, y0, kDsBScreenW, y1 - y0);
 		gxDsBTevReplace();
 
@@ -9191,6 +9373,7 @@ void GXDS_API(RenderShutdown)()
 	free(s_mosTex); s_mosTex = NULL; s_mosTexSize = -1;
 	gxMaskTarget_Free(&s_owMask); s_owMaskInit = false; s_owRow0 = s_owRow1 = 0;
 	gxMaskTarget_Free(&s_buMask); s_buMaskInit = false;
+	gxMaskTarget_Free(&s_hideMask); s_hideMaskInit = false;
 #if GXDS_CORE == 0
 	gxDsCapDropAll();   // (the VRAM they stand for belongs to the game that is gone)
 	for (int i = 0; i < kGxDsCapSlots; ++i) { free(g_gxDsCapSlot[i].buf); g_gxDsCapSlot[i].buf = NULL; }
