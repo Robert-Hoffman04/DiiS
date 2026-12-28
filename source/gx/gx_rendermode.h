@@ -96,6 +96,7 @@ enum {
 	kGxOldHiCap = 131072,   // "3D resolution: Double" keeps no 2x display captures: 3D on both screens at 1x (gxDsAPickScale)
 	kGxOldShadowMarks = 262144, // a frame where a shadow crosses overlapping ones of another polygon ID falls back to the CPU (gxDs3dShadowPlan)
 	kGxOldGbaWait = 524288, // not a draw: the GBA's CPU without the wait states of its buses and cartridge (gba_timing.h)
+	kGxOldCap3d = 1048576,  // a capture of the 3D alone is always read back from a 3D pass of its own (gxDsACaptureOnGx)
 };
 u32 gxOldDraws();
 void gxSetOldDraws(u32 mask);

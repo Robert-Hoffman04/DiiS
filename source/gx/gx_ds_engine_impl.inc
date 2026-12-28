@@ -1346,12 +1346,14 @@ static inline bool gxDsACaptureOnGx(GPU *gpu)
 #endif
 }
 // The armed capture reads the composited screen.
+// One exception: 3D only where the composite is nothing but an opaque 3D layer (gxDsA3dAlone; LEGO Indiana Jones, every
+// second frame of its opening) takes the composite, so no second 3D pass is drawn and read back.
 static inline bool gxDsACapScreen(GPU *gpu) { return gpu->dispCapCnt.capSrc != 1 && gpu->dispCapCnt.srcA == 0; }
 static bool s_capReady;    // this frame's copy (pre-MASTER_BRIGHT) is readable for the capture
 static bool s_capTiled;    // ... still in s_capSrc's RGB5A3 blocks (else s_copyBackLinear)
 static const void *s_capSrc;   // s_copyBackBuf, or s_capHalfBuf after a 2x frame (gxDsACapHalf)
 static int s_capCopySlot = -1;   // task ph-capgpu: GxDsCapSlot this frame's composite was copied into (-1: eager capture)
-static int gxDsCapCopySlot();
+static int gxDsCapCopySlot();   // (for a capture that takes the composite, before MASTER_BRIGHT)
 static int s_hiCapNew = -1;      // GxDsHiCap this frame's 2x composite was copied into
 static int gxDsHiCapNew();
 static bool gxDsA3dAlone(int bandCount);
@@ -8474,18 +8476,19 @@ static bool gxDsBRenderFrameImpl()
 	bool mbOnGpu = false;
 #if GXDS_CORE == 0
 	const int slot = GXDS_SCREEN.offset ? 1 : 0;
-	const bool capHalf = capScreen && s_hx * s_hy > 1;   // the capture of a 2x frame
+	const bool capAlone = capArmed && !capScreen && gxDsA3dAlone(bandCount);   // a capture of the 3D alone where the composite is nothing else
+	s_capCopySlot = capAlone && !(gxOldDraws() & kGxOldCap3d) ? gxDsCapCopySlot() : -1;   // (-1: its bytes come from the raster, line by line)
+	const bool capHalf = (capScreen || s_capCopySlot >= 0) && s_hx * s_hy > 1;   // the capture of a 2x frame
 	if (capHalf) {
 		gxDsBPickCopyBuf();
 		gxDsPresentReleaseBuffer(s_copyBackBuf, slot);
-		s_capCopySlot = gxDsCapCopySlot();
+		if (capScreen) s_capCopySlot = gxDsCapCopySlot();
 		s_hiCapNew = gxDsHiCapNew();
 		gxDsACapHalf(s_capCopySlot >= 0 ? g_gxDsCapSlot[s_capCopySlot].buf : s_capHalfBuf, s_hiCapNew >= 0 ? g_gxDsHiCap[s_hiCapNew].buf : s_copyBackBuf);
-	} else if (capArmed && s_hx * s_hy > 1 && gxDsA3dAlone(bandCount) && (s_hiCapNew = gxDsHiCapNew()) >= 0) {
-		// A capture of the 3D alone where the composite is nothing else (its 1x bytes come from the raster, line by line).
+	} else if (s_capCopySlot >= 0 || (capAlone && s_hx * s_hy > 1 && (s_hiCapNew = gxDsHiCapNew()) >= 0)) {
 		gxDsBCopySrc();
 		gxDsBCopyDst(GX_TF_RGB5A3);
-		GX_CopyTex(g_gxDsHiCap[s_hiCapNew].buf, GX_FALSE);
+		GX_CopyTex(s_capCopySlot >= 0 ? g_gxDsCapSlot[s_capCopySlot].buf : g_gxDsHiCap[s_hiCapNew].buf, GX_FALSE);
 	}
 	const bool mbKeepPre = capScreen && !capHalf;   // the capture reads the composite before MASTER_BRIGHT: CPU fade below
 #else
@@ -8513,8 +8516,8 @@ static bool gxDsBRenderFrameImpl()
 #if GXDS_CORE == 0
 	// Task ph-capgpu: a capture that can stay on the GPU gets its own copy of the (pre-MASTER_BRIGHT)
 	// composite, which outlives the present buffers (gxDsCapRegister).
-	if (!capHalf) {
-		s_capCopySlot = capScreen ? gxDsCapCopySlot() : -1;
+	if (capScreen && !capHalf) {
+		s_capCopySlot = gxDsCapCopySlot();
 		if (s_capCopySlot >= 0) GX_CopyTex(g_gxDsCapSlot[s_capCopySlot].buf, GX_FALSE);
 	}
 	s_capSrc = capHalf ? s_capHalfBuf : s_copyBackBuf;
@@ -8645,7 +8648,7 @@ static bool gxDsBRenderFrameImpl()
 	// Task gxfast-capture: the capture source is this copy (the present path above only hands it
 	// on, so it is waited for here); the capture itself runs once the CPU lines are known to be
 	// discarded, reading the 4x4 blocks directly (or the readback's linear image).
-	if (capArmed && !capScreen) {
+	if (capArmed && !capScreen && s_capCopySlot < 0) {
 		s_capReady = true;   // nothing of the composite to read
 	} else if (capArmed && s_capCopySlot >= 0) {
 		s_capTiled = true;   // task ph-capgpu: the slot's copy; nothing waits for it here
@@ -8954,7 +8957,7 @@ static int gxDsCapCopySlot()
 	return -1;
 #endif
 	const GPU *gpu = MainScreen.gpu;
-	if (GPU_DispCaptureScreenAWidth() != kDsBScreenW || gpu->dispCapCnt.capy != kDsBScreenH) return -1;
+	if (GPU_DispCaptureSourceAWidth() != kDsBScreenW || gpu->dispCapCnt.capy != kDsBScreenH) return -1;
 	if (s_lzRendered != 0 || s_lzSeen != kDsBScreenH) return -1;
 	if (gpu->dispCapCnt.writeBlock > 3 || vramConfiguration.banks[gpu->dispCapCnt.writeBlock].purpose != VramConfiguration::LCDC) return -1;
 	if (((u32)gpu->dispCapCnt.writeOffset * 0x8000u & 0x1FFFFu) + kCapBytes > 0x20000u) return -1;
@@ -9034,7 +9037,7 @@ static void gxDsACaptureDiscarded()
 	if (!s_capReady) return;
 	s_capReady = false;
 	s_lzFlushing = true;   // the pending lines are being replaced, never flushed (no own-engine barrier can hit an LCDC bank anyway)
-	if (cs >= 0 && s_lzRendered == 0 && s_lzSeen == kDsBScreenH && GPU_DispCaptureScreenAWidth() == kDsBScreenW) {
+	if (cs >= 0 && s_lzRendered == 0 && s_lzSeen == kDsBScreenH && GPU_DispCaptureSourceAWidth() == kDsBScreenW) {
 		gxDsCapRegister(cs);
 		s_lzFlushing = false;
 #ifdef DSB_STATS
@@ -9061,7 +9064,7 @@ static void gxDsACaptureDiscarded()
 	u16 line[256];
 #ifndef DSA_CAP_PERLINE   // A/B: the old per-line path
 	// Task ph-perf: Source A screen (the common case; DISPCAPCNT cannot change during this loop).
-	const int capW = s_capTiled ? GPU_DispCaptureScreenAWidth() : 0;
+	const int capW = s_capTiled ? GPU_DispCaptureSourceAWidth() : 0;
 	if (capW) {
 		for (int br = s_lzRendered >> 2; br * 4 < s_lzSeen; ++br)
 			gxDsACapBlockRow(src, br, s_lzRendered, s_lzSeen, capW);

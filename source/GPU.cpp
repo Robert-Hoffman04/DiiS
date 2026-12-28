@@ -2326,7 +2326,7 @@ static void GPU_RenderLine_layer(NDS_Screen * screen, u16 l)
 // srcALine: Source A "screen" line to capture instead of gpu->tempScanline, for a line the GX
 // compositor drew (GPU_DispCaptureLine): already in the captured form (guest little-endian,
 // bit 15 set, before MASTER_BRIGHT). NULL = the CPU line.
-// dstOut (Task ph-perf): a Source A screen capture is not written; its destination is returned
+// dstOut (Task ph-perf): a Source A capture (screen or 3D) is not written; its destination is returned
 // there instead (after the VRAM tagging, so lazy barriers run first) and the caller writes it.
 template<bool SKIP> static void GPU_RenderLine_DispCapture(u16 l, u8 *srcALine = NULL, u8 **dstOut = NULL)
 {
@@ -2439,6 +2439,11 @@ template<bool SKIP> static void GPU_RenderLine_DispCapture(u16 l, u8 *srcALine =
 							case 1:			// Capture 3D
 								{
 									//INFO("Capture 3D\n");
+									if (dstOut)
+									{
+										*dstOut = cap_dst;
+										break;
+									}
 									u16* colorLine;
 									gfx3d_GetLineData15bpp(l, &colorLine);
 									CAPCOPY(((u8*)colorLine),cap_dst,false,HostReadWord);
@@ -2908,10 +2913,10 @@ void GPU_DispCaptureLine(u16 l, const u8 *srcA)
 	GPU_RenderLine_DispCapture<false>(l, (u8 *)srcA);
 }
 
-int GPU_DispCaptureScreenAWidth()
+int GPU_DispCaptureSourceAWidth()
 {
 	const GPU *gpu = MainScreen.gpu;
-	if (gpu->dispCapCnt.capSrc != 0 || gpu->dispCapCnt.srcA != 0) return 0;
+	if (gpu->dispCapCnt.capSrc != 0) return 0;
 	return gpu->dispCapCnt.capx == DISPCAPCNT::_128 ? 128 : 256;
 }
 
