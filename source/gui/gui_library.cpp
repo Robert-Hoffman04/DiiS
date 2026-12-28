@@ -202,7 +202,7 @@ public:
 		list = focus.addGroup(GuiRect(x, y + GUI_FOCUS_OUT + GP_PLAY_H + GUI_GAP, w, guiRowsH(nslots ? GP_ROWS : GP_ROWS_NOSLOTS)), GUI_ROW_H + GUI_GAP);
 		static const int kRows[] = { GP_CPU, GP_RENDER, GP_A3D, GP_TIMING, GP_SKIP3D, GP_HIRES, GP_BORDER, GP_TV240 };
 		for (int i = 0; i < (int)(sizeof(kRows) / sizeof(kRows[0])); i++)
-			focus.add(list, kRows[i], guiRow(i, w), !ov.tv240 || (kRows[i] != GP_HIRES && kRows[i] != GP_BORDER));
+			focus.add(list, kRows[i], guiRow(i, w), !ov.tv240 || kRows[i] != GP_HIRES);
 		slots = focus.addGroup(GuiRect(x, y + 140, w, GP_SLOT_H), GP_SLOT_H + GUI_GAP);
 		for (int i = 0; i < nslots; i++)
 			focus.add(slots, GP_SLOT + slot[i], GuiRect((i % GP_SLOTS_X) * (GP_SLOT_W + GUI_GAP), guiRow(i / GP_SLOTS_X, 0, GP_SLOT_H).y, GP_SLOT_W, GP_SLOT_H));
@@ -257,7 +257,7 @@ public:
 		guiChoiceDraw(at(GP_HIRES), "3D resolution", hires, focus.isFocused(GP_HIRES),
 		              ov.hires != LIB_HIRES_DEFAULT, GP_LABEL_W, !ov.tv240);
 		guiChoiceDraw(at(GP_BORDER), "Screen border", border, focus.isFocused(GP_BORDER),
-		              ov.border != LIB_BORDER_DEFAULT, GP_LABEL_W, !ov.tv240);
+		              ov.border != LIB_BORDER_DEFAULT, GP_LABEL_W);
 		guiChoiceDraw(at(GP_TV240), "240p (CRT TV)", tv240, focus.isFocused(GP_TV240), ov.tv240, GP_LABEL_W);
 		guiPopClip();
 		menuScrollBar(focus, list, guiRgba(90, 90, 90), dy);
@@ -266,6 +266,8 @@ public:
 		guiText(GUI_FONT_BODY, rowsV.x, ty, "Load state", GUI_COL_TEXT_LIGHT);
 		if (!error.empty())
 			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, error.c_str(), GUI_COL_ACCENT, GUI_ALIGN_RIGHT);
+		else if (focus.isFocused(GP_BORDER) && ov.tv240 && ov.layout240 == 2 && !entry.game->info.isGba)
+			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, "None in \"1 next to 2\"", kDlgDim, GUI_ALIGN_RIGHT);
 		if (!nslots)
 			guiText(GUI_FONT_BODY, rowsV.x + 60, ty, "none saved yet", kDlgDim);
 		GuiRect view = focus.view(slots);
@@ -386,7 +388,7 @@ private:
 	}
 
 	void save() { error = libSaveGameOverrides(*entry.game, ov) ? "" : "Could not write game.ini."; }
-	void setTv240(bool on)   // (3D resolution and border are grey with it)
+	void setTv240(bool on)   // (3D resolution is grey with it)
 	{
 		tv240.sel = ov.tv240 = on;
 		save();

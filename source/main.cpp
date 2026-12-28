@@ -3134,7 +3134,7 @@ static void applyLaunchModes()
 #endif
 #ifndef DIIS_AUTO_PLAYLIST   // (the playlist's)
 	gxHiRequest(L.hires == LIB_HIRES_DOUBLE ? HIRES_DOUBLE : HIRES_OFF);
-	borderRequest(L.game.tv240 ? BORDER_NONE : L.border - LIB_BORDER_NONE);   // (240p: drawn for 480 lines)
+	borderRequest(L.border - LIB_BORDER_NONE);
 #endif
 }
 

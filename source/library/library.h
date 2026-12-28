@@ -73,7 +73,7 @@ struct LibGameSettings {
 	LibBorder border;
 	// No global value: 0 / on (240p: off) is the default, and not written. All but 240p are set in the in-game menu only.
 	bool tv240;         // 240p (CRT TV)
-	int layout240;      // its layout (main.cpp kLayouts240)
+	int layout240;      // its layout (main.cpp kLayouts240), 2: both screens, which leaves no room for a border
 	int layout;         // screen layout (main.cpp SCREEN_*)
 	int frameskip;      // frames left out after every drawn one
 	bool fps;           // FPS counter

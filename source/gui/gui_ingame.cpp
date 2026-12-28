@@ -432,7 +432,7 @@ public:
 			override("3D resolution", g.hires, libHiresName(c.hires), LIB_HIRES_DOUBLE, libHiresName, !g.tv240);
 		}
 		borderRow = (int)rows.size();
-		override("Screen border", g.border, libBorderName(c.border), LIB_BORDER_PURPLE, libBorderName, !g.tv240);
+		override("Screen border", g.border, libBorderName(c.border), LIB_BORDER_PURPLE, libBorderName);
 		tvRow = (int)rows.size();
 		GuiChoice tv;
 		tv.add("Off");
@@ -463,7 +463,9 @@ public:
 		if (failed) return "Could not write game.ini.";
 		if (focus.isFocused(tvRow)) return "For CRT TVs. Many newer TVs cannot show it.";
 		if (hiresRow >= 0 && focus.isFocused(hiresRow)) return "Double needs a layout with an enlarged screen.";
-		if (!s_m->gba && focus.isFocused(borderRow)) return "Not in the big and full layouts.";
+		if (!s_m->gba && focus.isFocused(borderRow))
+			return !s_m->game->tv240 ? "Not in the big and full layouts." :
+			       s_m->layout == 2 ? "None now: \"1 next to 2\" fills the whole picture." : "Not in \"1 next to 2\", which fills the picture.";
 		return "Changes work at once and are kept for this game.";
 	}
 

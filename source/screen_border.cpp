@@ -77,6 +77,7 @@ static const BorderLayout kLayouts[] = {
 
 static const BorderLayout *layoutFor(bool gba, int layout)
 {
+	if (g_tv240 && !gba && layout == SCREEN_HORI_NORMAL) return NULL;   // there the two screens fill the canvas
 	const int id = gba ? -1 : layout;
 	for (size_t i = 0; i < sizeof(kLayouts) / sizeof(kLayouts[0]); i++)
 		if (kLayouts[i].id == id)
@@ -90,6 +91,9 @@ static bool same(const BorderRect &a, const BorderRect &b) { return a.x == b.x &
 //---------------------------------------------------------------------------
 // The picture in memory: CI8, at its own pixel size, the buttons' strip below it.
 //---------------------------------------------------------------------------
+// 240p has one line for two rows of the canvas. Its layouts have art of 2x2 canvas pixels: one row of it on each line.
+static inline int lineRows() { return g_tv240 ? 2 : 1; }
+
 enum { CANVAS_W = 640, CANVAS_H = 480, SHEET_BYTES = XFB_W * (CANVAS_H + 44), HEAD_BYTES = 18 };
 
 static u8 *s_sheet;                      // in MEM2, for good: taken once, it cannot split the games' memory
@@ -285,10 +289,12 @@ void borderDrawAll()
 static BorderRect s_copy[MAX_BUTTONS + 8];
 static int s_copies;                     // -1: the whole screen
 
-// r grown to what the copy can do (its target is written in units of 16 pixels), unless the game's copy covers it.
+// r grown to what the copy can do (its target is written in units of 16 pixels, its source in pairs of lines), unless the
+// game's copy covers it.
 static void addCopy(BorderRect r)
 {
-	int x0 = r.x & ~15, y0 = r.y & ~1, x1 = (r.x + r.w + 15) & ~15, y1 = (r.y + r.h + 1) & ~1;
+	const int ym = 2 * lineRows() - 1;
+	int x0 = r.x & ~15, y0 = r.y & ~ym, x1 = (r.x + r.w + 15) & ~15, y1 = (r.y + r.h + ym) & ~ym;
 	if (x0 < 0) x0 = 0;
 	if (y0 < 0) y0 = 0;
 	if (x1 > CANVAS_W) x1 = CANVAS_W;
@@ -338,17 +344,18 @@ void borderPresentBegin(int fb, const BorderOver *over, int n)
 	begin();
 	if (s_copies < 0) drawShell(b);
 	for (int i = 0; i < s_copies; i++) {
-		GX_SetScissor(s_copy[i].x, s_copy[i].y, s_copy[i].w, s_copy[i].h);
+		GX_SetScissor(s_copy[i].x, s_copy[i].y / lineRows(), s_copy[i].w, s_copy[i].h / lineRows());
 		drawShell(b);
 	}
-	if (s_copies > 0) GX_SetScissor(0, 0, CANVAS_W, CANVAS_H);
+	if (s_copies > 0) GX_SetScissor(0, 0, CANVAS_W, CANVAS_H / lineRows());
 	end();
 }
 
 static void copyRect(int fb, const BorderRect &r, u8 clear)
 {
-	GX_SetDispCopySrc(r.x, r.y, r.w, r.h);
-	GX_CopyDisp((u8 *)xfbCopyDst(fb) + (r.y * XFB_W + r.x) * 2, clear);
+	const int y = r.y / lineRows(), h = r.h / lineRows();
+	GX_SetDispCopySrc(r.x, y, r.w, h);
+	GX_CopyDisp((u8 *)xfbCopyDst(fb) + (y * XFB_W + r.x) * 2, clear);
 }
 
 void borderPresentCopy(int fb)
@@ -362,7 +369,7 @@ void borderPresentCopy(int fb)
 		copyRect(fb, s_copy[i], GX_FALSE);
 	for (int i = 0; i < 2; i++)
 		if (s_cur->game[i].w) copyRect(fb, s_cur->game[i], GX_TRUE);
-	GX_SetDispCopySrc(0, 0, CANVAS_W, CANVAS_H);
+	GX_SetDispCopySrc(0, 0, CANVAS_W, CANVAS_H / lineRows());
 }
 
 // Two pixels as the XFB copy converts them (BT.601): each its own Y, U and V of their mean.
@@ -390,8 +397,9 @@ void borderEdges(int fb, int keep)
 		xfbFillEdges(fb, XFB_YUYV_BLACK);
 		return;
 	}
-	for (int y = 0; y < CANVAS_H; y++) {
-		u32 *row = (u32 *)xfb[fb] + y * (XFB_W / 2);
+	for (int line = 0; line < CANVAS_H / lineRows(); line++) {
+		u32 *row = (u32 *)xfb[fb] + line * (XFB_W / 2);
+		const int y = line * lineRows();
 		for (int x = 0; x < XFB_W; x += x == XFB_PAD - 2 ? XFB_W - 2 * XFB_PAD + 2 : 2)
 			row[x / 2] = yuyv(s_rgb[texel(x / s_scale, y / s_scale)], s_rgb[texel((x + 1) / s_scale, y / s_scale)], keep);
 	}

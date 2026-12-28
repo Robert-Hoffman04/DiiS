@@ -219,7 +219,7 @@ void FPSOverlay_DrawPlate() {
 	if (!s_ready)
 		return;
 	drawPlate(s_plate.r);
-	drawText(s_plateText, s_plate.r.x + 8, s_plate.r.y + 5, 2.0f);
+	drawText(s_plateText, s_plate.r.x + 8, s_plate.r.y + (g_tv240 ? 4 : 5), 2.0f);   // (240p: from a whole line on)
 }
 
 #ifdef DIIS_AUTO_PLAYLIST

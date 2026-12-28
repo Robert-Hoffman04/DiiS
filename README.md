@@ -167,14 +167,17 @@ DiiS asks "Can you see this?" when you turn it on, and turns it off again after 
 
 - DS games have three layouts there, and D-pad Up (Wiimote: 2) goes through them: **Screen 1** (top), **Screen 2** (bottom), and both
   next to each other, where each screen is narrower than its right shape. GBA games have one. Your normal layout is kept for when 240p is off.
-- Double 3D resolution and screen borders do nothing in 240p. Their settings are grey, and come back when it is off.
+- [Screen borders](#screen-borders) work with Screen 1, Screen 2 and GBA games. Both screens next to each other fill the whole
+  width, so there is no room for one.
+- Double 3D resolution does nothing in 240p. Its setting is grey, and comes back when 240p is off.
 - It is always 60 Hz, also on European Wiis. The library stays at 480 lines, so the TV blinks when a 240p game starts or ends.
 - It has not been tested on a real CRT yet. If you have one, please report what you see.
 
 ### Screen borders
 
 With **Screen border** set to a colour, the black area around the game shows a console. DS games have one in the layouts
-Stacked, Stacked gap, Side by side, Top only and Bottom only. The big and full layouts leave no room for one.
+Stacked, Stacked gap, Side by side, Top only and Bottom only, and in Screen 1 and Screen 2 of [240p](#240p-for-crt-tvs).
+The big and full layouts leave no room for one.
 The game's own picture does not change. The FPS display is smaller, so that it stays off the picture.
 
 Two buttons on the console work: **SAVE** and **LOAD**. They use slot 0, like the hotkeys. Loading always asks first, and
@@ -186,7 +189,7 @@ saving asks before it replaces a state.
 | Press it | Z | A |
 
 - The button lights up under the cursor. It works when you let go; move off it first to change your mind.
-- In GBA games and in Top only there is normally no cursor. It appears when you move it and hides again after 3 seconds.
+- In GBA games, in Top only and in Screen 1 there is normally no cursor. It appears when you move it and hides again after 3 seconds.
 - Nothing you press on the console reaches the game as a touch.
 
 ### Cheats
