@@ -3944,6 +3944,21 @@ static s8 s_capBindObj[128];
 static u8 s_capBindObjX[128], s_capBindObjY[128];
 static s8 s_hiBindObj[128];   // GxDsHiCap index likewise, in a 2x frame
 
+// Is sprite `k` nowhere to be seen because an opaque bitmap sprite bound to capture `cap` lies over it? (A captured
+// pixel is never transparent. Of two sprites the lower priority value wins, then the lower OAM index.)
+static bool gxDsCapHidesObj(int cap, int k)
+{
+	const GxDsBObjDraw &d = s_objDraws[k];
+	const int x0 = d.x > 0 ? d.x : 0, x1 = d.x + d.boxW < kDsBScreenW ? d.x + d.boxW : kDsBScreenW;
+	const int y0 = d.y > 0 ? d.y : 0, y1 = d.y + d.boxH < kDsBScreenH ? d.y + d.boxH : kDsBScreenH;
+	for (int i = 0; i < k; ++i) {
+		const GxDsBObjDraw &c = s_objDraws[i];
+		if (s_capBindObj[c.oamIndex] == cap && c.palIndex == 15 && c.priority <= d.priority &&
+		    c.x <= x0 && c.y <= y0 && c.x + c.w >= x1 && c.y + c.h >= y1) return true;
+	}
+	return false;
+}
+
 // Task ph-capgpu: before this GX frame reads any VRAM (OBJ window mask, the plan's sprite overlap
 // test, bakes; OAM is collected already). A pending capture this engine's windows can see stays
 // pending only if every reader of its pages this frame takes it from the copy: one enabled
@@ -3953,7 +3968,9 @@ static s8 s_hiBindObj[128];   // GxDsHiCap index likewise, in a 2x frame
 // alternates the two every frame), each binding the copy (gxDsBBakeDirectBitmapRows,
 // gxDsBBakeObjBitmap). Any other enabled BG / sprite / extended palette that can reach its pages
 // (conservatively: a BG's 32 KB map and 64 KB tile windows and its bitmap, a tile sprite's 32 KB
-// from its first tile) converts it.
+// from its first tile) converts it, unless it is a sprite wholly behind one of those bitmap sprites: that one is
+// taken out of the frame (the games that show a capture as 12 bitmap sprites leave the other 116 OAM entries
+// zero, 8x8 sprites at (0,0) whose tile 0 is the capture's first pixels).
 static void gxDsCapPrepareFrame(const bool *bgEn, int bandCount, const int *bandStarts, const int *bandEnds)
 {
 	for (int bg = 0; bg < 4; ++bg) s_capBind[bg] = -1;
@@ -3961,6 +3978,9 @@ static void gxDsCapPrepareFrame(const bool *bgEn, int bandCount, const int *band
 	if (!g_gxDsCapPend) return;
 	GPU *gpu = GXDS_SCREEN.gpu;
 	const u8 bmode = gxDsBObjBmpMode(gpu);
+	bool hidden[128];
+	int nHidden = 0;
+	memset(hidden, 0, sizeof(hidden));
 	for (int i = 0; i < kGxDsCapSlots; ++i) {
 		const GxDsCapSlot &cap = g_gxDsCapSlot[i];
 		if (!cap.pend || !gxDsCapEngineSees(GXDS_CORE, cap)) continue;
@@ -3984,6 +4004,7 @@ static void gxDsCapPrepareFrame(const bool *bgEn, int bandCount, const int *band
 		int nObj = 0;
 		for (int k = 0; k < s_objDrawCount && !other; ++k) {
 			const GxDsBObjDraw &d = s_objDraws[k];
+			if (hidden[k]) continue;
 			if (d.bmp && bmode == 1 && !d.affine) {
 				const u32 x0 = (u32)(d.tileIndex & 0x1F) * 8, y0 = (u32)((d.tileIndex >> 5) & 0x1F) * 8;
 				const u32 base = gpu->sprMem + y0 * 512 + x0 * 2;
@@ -4005,6 +4026,7 @@ static void gxDsCapPrepareFrame(const bool *bgEn, int bandCount, const int *band
 			} else {
 				other = gxDsCapVaTouches(gpu->sprMem + ((u32)d.tileIndex << (gpu->spriteRenderMode == GPU::SPRITE_1D ? gpu->sprBoundary : 5)), 0x8000u, p0, p1, true);
 			}
+			if (other && nObj && gxDsCapHidesObj(i, k)) { hidden[k] = true; ++nHidden; other = false; }
 		}
 		for (int k = 0; k < s_owSprN && !other; ++k)
 			other = gxDsCapVaTouches(gpu->sprMem + ((u32)s_owSpr[k].tileIndex << (gpu->spriteRenderMode == GPU::SPRITE_1D ? gpu->sprBoundary : 5)), 0x8000u, p0, p1, true);
@@ -4027,6 +4049,12 @@ static void gxDsCapPrepareFrame(const bool *bgEn, int bandCount, const int *band
 			s_capBindLo[bind] = (s16)lo;
 			s_capBindHi[bind] = (s16)hi;
 		}
+	}
+	if (nHidden) {
+		int n = 0;
+		for (int k = 0; k < s_objDrawCount; ++k)
+			if (!hidden[k]) s_objDraws[n++] = s_objDraws[k];
+		s_objDrawCount = n;
 	}
 }
 
