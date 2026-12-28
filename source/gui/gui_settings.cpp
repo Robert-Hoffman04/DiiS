@@ -57,7 +57,7 @@ public:
 		guiText(GUI_FONT_TITLE, a.x + 7, a.y + 4, "About DiiS", GUI_COL_TEXT);
 		// Same wording as the homebrew channel's meta.xml.
 		const int h = guiTextWrap(GUI_FONT_BODY, GuiRect(a.x + 7, a.y + 24, a.w - 14, a.h - 28),
-		            "DiiS \xE2\x80\x94 Nintendo DS and GBA emulator for Wii.\n"
+		            "DiiS: Nintendo DS and GBA emulator for Wii.\n"
 		            "Built by: Robert Hoffman\n"
 		            "Based on the original DeSmuME Wii port by: Arikado, scanff, firnis, and baby.lueshi\n"
 		            "Based on DeSmuME.", GUI_COL_TEXT);
