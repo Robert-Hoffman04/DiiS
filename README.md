@@ -87,8 +87,9 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
   mode and a screen layout with an enlarged screen (Top only, Bottom only, Stacked big, Side big,
   Top full, Bottom full); in the others nothing changes. 2D graphics stay as they are. It costs
   graphics chip time, so heavy scenes, such as crowded Mario Kart DS races, run slower with it.
-- **Screen border** (Settings and per game): **No outline** by default. **Silver**, **Dark grey** and **Purple** draw a
-  console around the picture, a DS for DS games and a GBA for GBA games. See [Screen borders](#screen-borders).
+- **Screen border** (Settings and per game): **Silver** (light grey) by default. It draws a console around the
+  picture, a DS for DS games and a GBA for GBA games. **Dark grey** and **Purple** are other colours, **No outline** turns it
+  off. See [Screen borders](#screen-borders).
 - **240p (CRT TV)** (per game only): **Off** by default. See [240p for CRT TVs](#240p-for-crt-tvs).
 - **Game settings** on a game's page overrides these settings for
   just that game; "Default" follows Settings.

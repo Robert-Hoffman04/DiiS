@@ -182,7 +182,7 @@ static void default_config(LibConfig &c)
 	c.timing = LIB_TIMING_EXACT;
 	c.skip3d = LIB_SKIP3D_OFF;
 	c.hires = LIB_HIRES_NORMAL;
-	c.border = LIB_BORDER_NONE;
+	c.border = LIB_BORDER_SILVER;
 	c.folders.clear();
 	LibFolder f;
 	f.subfolders = false;
