@@ -640,6 +640,21 @@ static inline void gxDsCapTouch(u32 lcdcOff, u32 len, int why)
 	if (g_gxDsCapPend) gxDsCapResolveRange(lcdcOff, len, why);
 }
 static inline void gxDsCapResolveAll(int why) { gxDsCapTouch(0, 0xA4000u, why); }
+// gx_hires.h: the 2x picture a display capture was taken from, kept beside the DS's own 256x192 bytes (which are in VRAM or
+// in a GxDsCapSlot as without it). It stands for the LCDC bytes [lo, hi) until something else is written there or the bank
+// goes to the ARM7, a texture slot or an extended palette; a direct-colour bitmap BG or bitmap sprites that show those bytes 1:1
+// take it instead, in a 2x frame of either engine (gxDsHiCapBind).
+struct GxDsHiCap {
+	u32 lo, hi;
+	void *buf;         // 256 sx x 192 sy RGB5A3 (384 KB, memalign 32)
+	u8 sx, sy;
+	bool ok;
+	u32 seq;           // creation order
+};
+enum { kGxDsHiCaps = 3 };   // (two on show and the next one)
+extern GxDsHiCap g_gxDsHiCap[kGxDsHiCaps];
+extern u32 g_gxDsHiCapN;           // how many are ok; always 0 with "3D resolution: Normal"
+void gxDsHiCapWrote(u32 lcdcOff, u32 len);
 bool gxDsCapEngineSees(int e, const GxDsCapSlot &s);   // engine e's 2D windows / ext palettes / display mode 2 can read the slot
 void gxDsCapCpuLineSlow(int core);
 static inline void gxDsCapCpuLine(int core) { if (g_gxDsCapPend) gxDsCapCpuLineSlow(core); }   // GPU_RenderLine

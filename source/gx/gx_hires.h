@@ -19,10 +19,12 @@ enum {
 struct GxHiScale { int x, y; };   // 1 or 2 each
 
 extern int g_gxHiMode;
+extern u32 g_gxHiGen;                          // counts changes of the setting and the layout
 void gxHiRequest(int mode);                    // any time; the next frame follows
 void gxHiSetLayout(int slot, float zx, float zy);   // main.cpp's do_screen_layout: slot 0 top, 1 bottom; 0 = not shown
 GxHiScale gxHiWant(int slot);                  // for the engine shown there
 void gxHiFrame(bool doubled);                  // once per Engine A frame, with what the last one was (log line "hires" every 300)
+bool gxHiCapMem();                             // memory for the 2x captures (1.2 MB) and Engine B's 2x picture (0.8 MB)?
 void gxHiReset();                              // ROM change: the buffers are freed
 
 #endif // GX_HIRES_H

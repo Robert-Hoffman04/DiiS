@@ -771,7 +771,7 @@ static inline void MMU_VRAMmapControl(u8 block, u8 VRAMBankCnt)
 
 	// task ph-capgpu: a bank holding a capture still in its GX copy that is now mapped where no GX
 	// frame check sees it (ARM7, texture, ext palette) is converted into VRAM now.
-	if(g_gxDsCapPend) gxDsCapBanksRemapped();
+	if(g_gxDsCapPend | g_gxDsHiCapN) gxDsCapBanksRemapped();
 
 	//printf(vramConfiguration.describe().c_str());
 	//printf("vram remapped at vcount=%d\n",nds.VCount);

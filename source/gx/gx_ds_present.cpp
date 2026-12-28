@@ -13,6 +13,7 @@
 
 const void *g_gxDsPresentPending[2] = { NULL, NULL };
 u8 g_gxDsPresentSx[2] = { 1, 1 }, g_gxDsPresentSy[2] = { 1, 1 };
+u8 g_gxDsHiSet[2];
 static u16 s_presentFence[2];   // Task gpu-overlap: the copy that fills each pending slot's buffer
 const void *g_gxDsPresentBound[2] = { NULL, NULL };   // Task ph-swapflicker (header)
 bool g_gxDsPresentHold = false;
@@ -114,6 +115,7 @@ void gxDsPresentNeed(u8 slots)
 void gxDsPresentSet(int slot, const void *buf, u16 fence, int sx, int sy)
 {
 	g_gxDsPresentSx[slot] = (u8)sx; g_gxDsPresentSy[slot] = (u8)sy;
+	g_gxDsHiSet[slot] = sx * sy > 1;
 	g_gxDsPresentPending[slot] = buf;
 	s_presentFence[slot] = fence;
 }
