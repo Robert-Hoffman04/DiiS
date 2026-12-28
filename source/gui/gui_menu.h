@@ -43,6 +43,9 @@ std::string cheatsLabel(const CheatsFor &g);   // "3 on", or ""
 // a yes within 10 seconds is set(false) again. stay: the mode stays after a yes (a game is running), else back first.
 GuiScreen *newTv240Question(bool stay, std::function<void(bool)> set, std::function<void()> yes);
 
+// gui_ingame.cpp: what the buttons do, and changing it. For all games; opened from the in-game menu also for that game only.
+GuiScreen *newControlsPage();
+
 // gui_settings.cpp.
 GuiScreen *newSettingsScreen();
 // The CPU choices (JIT if built in, Interpreter), for a GuiChoice.

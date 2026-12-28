@@ -8,11 +8,13 @@
  *
  * On the app's device (sd: or usb:, whichever boot.dol was started from):
  *
- *   DiiS/config.ini               cpu=, render=, alpha3d=, timing=, skip3d=, res3d=, border=, folderN= / folderN_subfolders=
+ *   DiiS/config.ini               cpu=, render=, alpha3d=, timing=, skip3d=, res3d=, border=, folderN= / folderN_subfolders=,
+ *                                 buttons_<controller>= when not the default (lib_buttons.h)
  *   DiiS/library.cache            path, size, mtime, id, titles, icon per ROM
  *   DiiS/games/<id> <title>/      one per game, found by its id prefix:
  *       game.ini                  id=, rom= (last seen), cpu= / render= / alpha3d= / timing= / skip3d= / res3d= / border= overrides only,
- *                                 layout= / tv240= / layout240= / frameskip= / fps= / cursor= when not the default
+ *                                 layout= / tv240= / layout240= / frameskip= / fps= / cursor= when not the default,
+ *                                 buttons_<controller>= when the game has its own ("Default": which are the default ones)
  *       banner.ini, icon.png      GBA only, optional, user-written (line1=..line3=, 32x32)
  *       cheats.txt, cheats_on.txt DS only: the user's own cheats, and which ones are on (lib_cheats.h)
  *       save.dsv | save.sav       backup memory
@@ -29,6 +31,7 @@
 #include <string>
 #include <vector>
 #include "lib_rom.h"
+#include "lib_buttons.h"
 
 enum LibCpu    { LIB_CPU_DEFAULT, LIB_CPU_JIT, LIB_CPU_INTERP };
 enum LibRender { LIB_RENDER_DEFAULT, LIB_RENDER_SOFTWARE, LIB_RENDER_GXACCURATE, LIB_RENDER_GXFAST };
@@ -56,6 +59,7 @@ struct LibConfig {
 	LibSkip3d skip3d;   // never DEFAULT
 	LibHires hires;     // never DEFAULT
 	LibBorder border;   // never DEFAULT
+	BtnMap buttons;     // the default when not in the file
 	std::vector<LibFolder> folders;
 };
 
@@ -74,8 +78,10 @@ struct LibGameSettings {
 	int frameskip;      // frames left out after every drawn one
 	bool fps;           // FPS counter
 	bool cursor;        // touch cursor
+	BtnMap buttons;     // for the controllers in ownButtons; the others follow LibConfig
+	bool ownButtons[BK_N];
 	LibGameSettings() : cpu(LIB_CPU_DEFAULT), render(LIB_RENDER_DEFAULT), alpha3d(LIB_A3D_DEFAULT),
-		timing(LIB_TIMING_DEFAULT), skip3d(LIB_SKIP3D_DEFAULT), hires(LIB_HIRES_DEFAULT), border(LIB_BORDER_DEFAULT), tv240(false), layout240(0), layout(0), frameskip(0), fps(true), cursor(true) {}
+		timing(LIB_TIMING_DEFAULT), skip3d(LIB_SKIP3D_DEFAULT), hires(LIB_HIRES_DEFAULT), border(LIB_BORDER_DEFAULT), tv240(false), layout240(0), layout(0), frameskip(0), fps(true), cursor(true), ownButtons() {}
 };
 
 struct LibGame {
@@ -128,6 +134,9 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 // A library game's overrides -> its game.ini, creating its folder (and
 // setting its LibGame::dir) when it has none yet.
 bool libSaveGameOverrides(const LibGame &g, const LibGameSettings &s);
+
+// The buttons of a game: its own, else those for all games.
+BtnMap libButtons(const LibGameSettings &g);
 
 // Move old saves for `romPath` into `dir`. Returns the number moved; notes
 // (moves, and files left behind because the destination already exists or

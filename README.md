@@ -103,6 +103,8 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
 
 ### In-game controls
 
+These are the default buttons. To change them see [Changing the buttons](#changing-the-buttons).
+
 | DS | GameCube controller | Classic Controller | Wiimote + Nunchuk |
 |---|---|---|---|
 | A / B | A / B | A / B | C / Z |
@@ -120,6 +122,23 @@ there is no touch.
 
 There is no voice input: the microphone button only makes the sound of someone blowing.
 
+### Changing the buttons
+
+Open **Controls** in **Settings**, or in the menu during a game. It shows what every button does.
+
+1. Choose the controller: GameCube, Classic, Wiimote alone, or Wiimote + Nunchuk. The one in your hand is shown first.
+2. Go to a line, press A, then press the new button. Without a press nothing changes after 5 seconds.
+3. If that button was already used, the two swap. The second line says what moved.
+
+- X (Wiimote: 1) takes the button away from a line, so that it has none.
+- **Buttons for**, during a game: **All games**, or **This game only**. A game's own buttons win over those for all games.
+- **Back to default** is at the end of the list, and is for the controller shown.
+- The sticks and the pointer cannot be changed. You can put the Control Pad on buttons as well.
+- The menu stays reachable: HOME always opens it. With a GameCube or Classic Controller the hold button and Start do. If one
+  of these two has no button, Z (ZL or ZR) and Start open it.
+- With a Classic Controller plugged in, the buttons on the Wiimote itself follow **Wiimote alone**.
+- The buttons in DiiS's own menus never change.
+
 ### The menu during a game
 
 | | GameCube controller | Classic Controller | Wiimote |
@@ -136,7 +155,7 @@ pointer, A selects, B goes back.
 - **Settings** - DS timing, 3D at 30 fps, 3D resolution, screen border, 240p, render mode, 3D transparency, CPU,
   frame skip, FPS display and touch cursor. They work at once, without a restart, and are kept for this game
 - **Cheats** - DS games; see [Cheats](#cheats)
-- **Controls** - what every button does, for each controller
+- **Controls** - what every button does, and [changing it](#changing-the-buttons)
 - **Reset game**, **Quit to library** and **Quit DiiS** - ask first. If the game is writing its
   save, DiiS lets it finish (up to 10 seconds)
 
@@ -221,6 +240,8 @@ CodeBreaker codes and cheats for GBA games are not supported.
 
 ### Hotkeys
 
+These move with the buttons you choose: "Hold Z, tap L" is the button for "Hold for the hotkeys" with the one for L.
+
 | Function | GameCube or Classic Controller | Wiimote |
 |---|---|---|
 | Quick-save state (slot 0) | Hold Z, tap L | - |
@@ -237,7 +258,7 @@ slot 0. What the hotkeys change is not kept; what the menu changes is.
 
 ### Notes
 
-- Controls cannot be remapped, and the BIOS paths are fixed.
+- The BIOS paths are fixed.
 - If you quit while a game is saving, DiiS lets it finish first (up to 10 seconds).
 - Save states and battery saves are written to the game's folder,
   `DiiS/games/<id> <title>/`.

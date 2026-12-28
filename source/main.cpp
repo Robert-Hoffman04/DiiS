@@ -516,7 +516,7 @@ volatile bool execute = false;
 static bool show_console = false;
 static int SkipFrame = 0;
 static int SkipFrameTracker = 0;
-static u32 pad, wpad;
+static u32 acts;   // what the buttons pressed this frame do (ACT_BIT, library/lib_buttons.h)
 
 // Which rendering core we are using (index into core3DList)
 u8 current3Dcore = 1;
@@ -548,7 +548,7 @@ bool PickDevice();
 static void Draw(void);
 void ShowFPS();
 void DSExec();
-static void gameMenu(GamePadKind pad, const char *note, GameMenuPage page = GM_PAGE_MENU) __attribute__((cold, noinline));
+static void gameMenu(const char *note, GameMenuPage page = GM_PAGE_MENU) __attribute__((cold, noinline));
 static inline void gameActionTick();
 static inline bool gameActionDue();
 static bool s_saving;              // the game is writing its save, as of this frame, or may be about to:
@@ -2575,23 +2575,21 @@ static BorderAction borderTick()
 // The menu shows the game's picture in any layout and saves it with a state: after frames without the hidden screen, one with both comes first.
 static bool s_menuDue;           // the menu opens as soon as there is one
 static int s_menuWait;           // frames; a DS that sleeps draws none
-static GamePadKind s_menuPad;
 static GameMenuPage s_menuPage;
-static void __attribute__((cold, noinline)) openMenu(GamePadKind pad, GameMenuPage page)
+static void __attribute__((cold, noinline)) openMenu(GameMenuPage page)
 {
 	if (!s_menuDue) s_menuWait = 0;
 	s_menuDue = s_boundHas != 3 && ++s_menuWait <= 60;
-	s_menuPad = pad;
 	s_menuPage = page;
 	if (s_menuDue) ctrls_block_held();   // as when the menu closes: the frames until then do not see its buttons
-	else gameMenu(pad, "", page);
+	else gameMenu("", page);
 }
 
 static void borderAction(BorderAction a)
 {
 	switch (a) {
-	case BA_SAVE_STATE: openMenu(GP_KIND_GC, GM_PAGE_QUICKSAVE); break;
-	case BA_LOAD_STATE: openMenu(GP_KIND_GC, GM_PAGE_QUICKLOAD); break;
+	case BA_SAVE_STATE: openMenu(GM_PAGE_QUICKSAVE); break;
+	case BA_LOAD_STATE: openMenu(GM_PAGE_QUICKLOAD); break;
 	default: break;
 	}
 }
@@ -2603,7 +2601,7 @@ static bool __attribute__((cold, noinline)) menuClosed()
 	if (s_noGame) return false;
 	PAD_ScanPads();
 	WPAD_ScanPads();
-	wpad = pad = 0;
+	acts = 0;
 	process_ctrls_event(&keypad, nds_screen_size_ratio);
 	return true;
 }
@@ -2619,8 +2617,8 @@ void DSExec(){
 	PAD_ScanPads();
 	WPAD_ScanPads();
 	
-	wpad = WPAD_ButtonsDown(WPAD_CHAN_0);
-	pad = ctrlsPadDown();
+	const bool home = (WPAD_ButtonsDown(WPAD_CHAN_0) & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME)) != 0;
+	acts = ctrlsDown();
 
 	s_saving = MMU_new.backupDevice.frame();
 	if (gbaBackupSaving()) s_saving = true;
@@ -2629,18 +2627,15 @@ void DSExec(){
 	if (s_noGame) return;
 
 	process_ctrls_event(&keypad, nds_screen_size_ratio);
-	// HOME, or Z held and Start pressed: the menu. The poll above is taken again when it closes, without
+	// HOME, or the hold button (Z) held and Start pressed: the menu. The poll above is taken again when it closes, without
 	// what is held then (gameMenu()).
 	{
-		const u32 padDown = pad | GECKO_ButtonsDown(), held = ctrlsPadHeld() | GECKO_ButtonsHeld();
-		const u32 chords = PAD_BUTTON_START | PAD_TRIGGER_L | PAD_TRIGGER_R;
-		if ((held & PAD_TRIGGER_Z) && (padDown & chords)) { ctrls_chord(); borderCancel(); }
-		const bool padMenu = (held & PAD_TRIGGER_Z) && (padDown & PAD_BUTTON_START);
-		if (s_menuDue || padMenu || (wpad & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME)) || menuTestDue()) {
-			WPADData *wd = WPAD_Data(0);
-			const GamePadKind kind = s_menuDue ? s_menuPad : padMenu && (PAD_ButtonsHeld(0) & PAD_TRIGGER_Z) ? GP_KIND_GC : wd->exp.type == WPAD_EXP_CLASSIC ? GP_KIND_CLASSIC :
-			         wd->exp.type == WPAD_EXP_NUNCHUK || (wpad & WPAD_BUTTON_HOME) ? GP_KIND_NUNCHUK : GP_KIND_GC;
-			openMenu(kind, s_menuDue ? s_menuPage : GM_PAGE_MENU);
+		const u32 down = acts | ctrlsWire(GECKO_ButtonsDown());
+		const u32 chords = ACT_BIT(ACT_START) | ACT_BIT(ACT_L) | ACT_BIT(ACT_R);
+		const bool chord = (down & chords) && (ctrlsHeld() & ACT_BIT(ACT_HOLD));
+		if (chord) { ctrls_chord(); borderCancel(); }
+		if (s_menuDue || (chord && (down & ACT_BIT(ACT_START))) || (down & ACT_BIT(ACT_MENU)) || home || menuTestDue()) {
+			openMenu(s_menuDue ? s_menuPage : GM_PAGE_MENU);
 			if (!menuClosed()) return;
 		}
 		const BorderAction a = s_menuDue ? BA_NONE : borderTick();
@@ -2654,13 +2649,13 @@ void DSExec(){
 #endif
 
 	// process_ctrls_event() has just polled the USB Gecko debug-serial channel;
-	// fold its edge events into `pad` too so the emulator-level controls below
+	// fold its edge events into `acts` too so the emulator-level controls below
 	// (console toggle, layout, ...) are drivable over it.
-	pad |= GECKO_ButtonsDown();
+	acts |= ctrlsWire(GECKO_ButtonsDown());
 	// §3.5: same for the transport-agnostic remote-input core (network feed);
 	// process_ctrls_event() above already advanced it. Self-stubs to nothing
 	// without -DDIIS_HARNESS -DHARNESS_INPUT.
-	pad |= harness_input_down();
+	acts |= ctrlsWire(harness_input_down());
 	
 	// Update cursor position and click
 	// The cursor can leave the touch screen; only touch while it is on it, and lift
@@ -2685,50 +2680,51 @@ void DSExec(){
 
 	update_keypad(keypad);     /* Update keypad */
 
-	if ((wpad & WPAD_BUTTON_1) || (pad & PAD_BUTTON_LEFT)){
+	if (acts & ACT_BIT(ACT_CONSOLE)){
 		show_console = !show_console;
 		log_console_enable_video(show_console);
 	}
 	
-	if ((wpad & WPAD_BUTTON_2) || (pad & PAD_BUTTON_UP)){
+	if (acts & ACT_BIT(ACT_LAYOUT)){
 		want_screen_layout = layoutAt((layoutIndex(screen_layout) + 1) % layoutCount());
 		change_screen_layout = true;
 	}
 	
-	if (pad & PAD_BUTTON_RIGHT){
+	if (acts & ACT_BIT(ACT_CURSOR)){
 		drawcursor ^= 1;
 	}
 
-	// DS-level quicksave/quickload (saves.cpp): Z held + L/R tap, fixed
+	// DS-level quicksave/quickload (saves.cpp): Z held + L/R tap (the buttons
+	// that are ACT_HOLD, ACT_L and ACT_R), fixed
 	// slot 0. Deliberately NOT a rewind buffer -- this is a single on-demand
 	// synchronous savestate_slot()/loadstate_slot() file write/read when the
 	// chord fires, nothing runs every frame, so there's no per-frame cost.
 	// The "held" side folds in GECKO_ButtonsHeld() so the chord is drivable
 	// over the USB-Gecko debug-input channel (z byte held 6 frames, then L/R)
 	// -- that's how the headless benchmark harness jumps a run to a savestate.
-	// Z+L+R quits: all three held, one of them pressed this frame (`pad` holds only
+	// Z+L+R quits: all three held, one of them pressed this frame (`acts` holds only
 	// this frame's presses, so requiring all three in it never fired). Z+L / Z+R are
 	// prefixes of that chord, so the L/R press only arms the save/load; it fires when
 	// that trigger is released, and is dropped if the chord became Z+L+R meanwhile
 	// (otherwise Z, L, R in sequence would overwrite slot 0 on the way to quitting).
-	static u32 pendingQuickState = 0;	// PAD_TRIGGER_L (save) / PAD_TRIGGER_R (load) / 0
-	const u32 padHeld = ctrlsPadHeld() | GECKO_ButtonsHeld();
-	const u32 quitChord = PAD_TRIGGER_Z | PAD_TRIGGER_L | PAD_TRIGGER_R;
-	const bool padQuit = (padHeld & quitChord) == quitChord && (pad & quitChord);
-	if ((padHeld & quitChord) == quitChord)
+	static u32 pendingQuickState = 0;	// ACT_BIT(ACT_L) (save) / ACT_BIT(ACT_R) (load) / 0
+	const u32 held = ctrlsHeld();
+	const u32 quitChord = ACT_BIT(ACT_HOLD) | ACT_BIT(ACT_L) | ACT_BIT(ACT_R);
+	const bool padQuit = (held & quitChord) == quitChord && (acts & quitChord);
+	if ((held & quitChord) == quitChord)
 		pendingQuickState = 0;
-	else if (pendingQuickState && !(padHeld & pendingQuickState) && (g_gxDsHas == 3 || nds.sleeping)) {
-		if (pendingQuickState == PAD_TRIGGER_L)
+	else if (pendingQuickState && !(held & pendingQuickState) && (g_gxDsHas == 3 || nds.sleeping)) {
+		if (pendingQuickState == ACT_BIT(ACT_L))
 			savestate_slot(0);
 		else
 			loadstate_slot(0);
 		pendingQuickState = 0;
 	}
-	else if (!pendingQuickState && (padHeld & PAD_TRIGGER_Z)) {
-		if (pad & PAD_TRIGGER_L)
-			pendingQuickState = PAD_TRIGGER_L;
-		else if (pad & PAD_TRIGGER_R)
-			pendingQuickState = PAD_TRIGGER_R;
+	else if (!pendingQuickState && (held & ACT_BIT(ACT_HOLD))) {
+		if (acts & ACT_BIT(ACT_L))
+			pendingQuickState = ACT_BIT(ACT_L);
+		else if (acts & ACT_BIT(ACT_R))
+			pendingQuickState = ACT_BIT(ACT_R);
 	}
 #ifdef DIIS_AUTOLOADSTATE
 	// Headless benchmark savestate jump (-DDIIS_AUTOLOADSTATE): rather than
@@ -2780,16 +2776,16 @@ void DSExec(){
 	{
 		static u32 execFrames = 0;
 		execFrames++;
-		if ((pad & PAD_TRIGGER_L) || (execFrames % (5*60) == 0)) {
+		if ((acts & ACT_BIT(ACT_L)) || (execFrames % (5*60) == 0)) {
 			GPU_DispCapDumpRing();
 		}
 	}
 #endif
 
-	if (wpad & WPAD_BUTTON_PLUS)
+	if (acts & ACT_BIT(ACT_SKIP_MORE))
 		SkipFrame++;
 	
-	if (wpad &WPAD_BUTTON_MINUS){
+	if (acts & ACT_BIT(ACT_SKIP_LESS)){
 		SkipFrame--;
 		
 		if(SkipFrame < 0)
@@ -3232,7 +3228,7 @@ static const char *menuSaveState(int slot)
 static GameMenuAction s_action = GM_RESUME;   // what the menu was left with, done between two frames
 static int s_actionSlot;
 
-static void gameMenu(GamePadKind pad, const char *note, GameMenuPage page)
+static void gameMenu(const char *note, GameMenuPage page)
 {
 	const u64 t0 = gettime();
 	spuOutPause(true);
@@ -3249,7 +3245,6 @@ static void gameMenu(GamePadKind pad, const char *note, GameMenuPage page)
 	m.page = page;
 	m.title = s_launchOk ? s_launch.info.lines[0] : path.RomName;
 	m.note = note;
-	m.pad = pad;
 	m.slot = -1;
 	m.game = &s_launch.game;
 	m.layout = layoutIndex(screen_layout);
@@ -3278,6 +3273,7 @@ static void gameMenu(GamePadKind pad, const char *note, GameMenuPage page)
 
 	log_console_enable_video(show_console);
 	presentUnpark();
+	ctrlsSetMap(libButtons(s_launch.game));   // (the Controls page)
 	ctrls_block_held();
 	borderCancel();
 	// Whatever measures real time does not see the pause.
@@ -3335,7 +3331,7 @@ static void gameActionDo()
 		if (!savestate_load(menuStatePath(s_actionSlot).c_str())) {
 			char b[64];
 			snprintf(b, sizeof(b), "Slot %d could not be loaded.", s_actionSlot);
-			gameMenu(GP_KIND_GC, b);
+			gameMenu(b);
 		}
 		break;
 	case GM_RESET:
@@ -3446,6 +3442,7 @@ static void ApplyLibrary(const char *rom)
 	SkipFrameTracker = 0;
 	drawfps = L.game.fps;
 	drawcursor = L.game.cursor;
+	ctrlsSetMap(libButtons(L.game));
 	if (ok) {
 		path.setGameDir(L.dir.c_str());
 		sdLogSetDir(L.dir.c_str());

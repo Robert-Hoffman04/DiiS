@@ -485,17 +485,24 @@ static int run(GuiScreen *root, bool overlay)
 	for (;;) {
 		guiPollInput();
 		const GuiInput &in = s_in;
-		if (sys_exit_requested() || (in.down & (overlay ? GUI_BTN_QUIT : GUI_BTN_HOME | GUI_BTN_QUIT))) {
+		GuiScreen *top = s_stack.back();
+		const bool raw = top->raw();
+		if (sys_exit_requested() || (!raw && (in.down & (overlay ? GUI_BTN_QUIT : GUI_BTN_HOME | GUI_BTN_QUIT)))) {
 			result = GUI_EXIT;
 			break;
 		}
-		if (overlay && (in.down & (GUI_BTN_HOME | GUI_BTN_MENU))) {
+		if (overlay && !raw && (in.down & (GUI_BTN_HOME | GUI_BTN_MENU))) {
 			result = GUI_CLOSE;
 			break;
 		}
 
-		GuiScreen *top = s_stack.back();
 		top->update(in);
+		// (raw: what is held then does nothing until released)
+		if (raw) {
+			s_blocked |= in.held;
+			s_in.down = s_in.held = 0;
+			s_in.pointerMoved = false;
+		}
 		const int before = top->focus.focused();
 		if (in.pointerOn && in.pointerMoved) {
 			const int id = top->focus.hitTest(in.px, in.py);

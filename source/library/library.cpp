@@ -183,6 +183,7 @@ static void default_config(LibConfig &c)
 	c.skip3d = LIB_SKIP3D_OFF;
 	c.hires = LIB_HIRES_NORMAL;
 	c.border = LIB_BORDER_SILVER;
+	c.buttons = BtnMap();
 	c.folders.clear();
 	LibFolder f;
 	f.subfolders = false;
@@ -220,6 +221,7 @@ void libInit(const char *root, const char *legacySaves)
 	if (skip3d != LIB_SKIP3D_DEFAULT) s_cfg.skip3d = skip3d;
 	if (hires != LIB_HIRES_DEFAULT) s_cfg.hires = hires;
 	if (border != LIB_BORDER_DEFAULT) s_cfg.border = border;
+	for (int k = 0; k < BK_N; k++) btnFromIni(s_cfg.buttons, (BtnKind)k, ini.get(btnIniKey((BtnKind)k)));
 	std::vector<LibFolder> folders;
 	bool anyFolderKey = false;
 	for (int i = 1; i <= LIB_MAX_FOLDERS; i++) {
@@ -251,6 +253,8 @@ bool libSaveConfig()
 	ini.set("skip3d", skip3d_key(s_cfg.skip3d));
 	ini.set("res3d", hires_key(s_cfg.hires));
 	ini.set("border", kBorderKeys[s_cfg.border]);
+	for (int k = 0; k < BK_N; k++)
+		if (!s_cfg.buttons.isDefault((BtnKind)k)) ini.set(btnIniKey((BtnKind)k), btnToIni(s_cfg.buttons, (BtnKind)k));
 	for (size_t i = 0; i < s_cfg.folders.size() && i < LIB_MAX_FOLDERS; i++) {
 		char k[32];
 		snprintf(k, sizeof(k), "folder%d", (int)i + 1);
@@ -328,6 +332,9 @@ bool libLoadGameSettings(const std::string &dir, LibGameSettings &out)
 	out.frameskip = atoi(ini.get("frameskip", "0").c_str());
 	out.fps = strcasecmp(ini.get("fps").c_str(), "Off") != 0;
 	out.cursor = strcasecmp(ini.get("cursor").c_str(), "Off") != 0;
+	for (int k = 0; k < BK_N; k++)
+		if (const std::string *v = ini.find(btnIniKey((BtnKind)k)))
+			out.ownButtons[k] = btnFromIni(out.buttons, (BtnKind)k, *v) && !v->empty();   // (broken: as if it was not there)
 	if (out.layout < 0) out.layout = 0;
 	if (out.layout240 < 0) out.layout240 = 0;
 	if (out.frameskip < 0) out.frameskip = 0;
@@ -353,6 +360,8 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 	if (s.frameskip) { snprintf(num, sizeof(num), "%d", s.frameskip); ini.set("frameskip", num); }
 	if (!s.fps) ini.set("fps", "Off");
 	if (!s.cursor) ini.set("cursor", "Off");
+	for (int k = 0; k < BK_N; k++)
+		if (s.ownButtons[k]) ini.set(btnIniKey((BtnKind)k), btnToIni(s.buttons, (BtnKind)k));
 	return ini.save(join(dir, "game.ini").c_str(), "DiiS per-game settings (cpu/render/alpha3d/timing/skip3d/res3d/border only when not the global default)");
 }
 
@@ -366,6 +375,14 @@ bool libSaveGameOverrides(const LibGame &g, const LibGameSettings &s)
 			if (s_games[i].info.id == g.info.id) s_games[i].dir = dir;
 	}
 	return libSaveGameSettings(dir, g.info, g.path.c_str(), s);
+}
+
+BtnMap libButtons(const LibGameSettings &g)
+{
+	BtnMap m = s_cfg.buttons;
+	for (int k = 0; k < BK_N; k++)
+		if (g.ownButtons[k]) m.copy((BtnKind)k, g.buttons);
+	return m;
 }
 
 // GBA user overrides from the game folder: banner.ini lines, 32x32 icon.png.

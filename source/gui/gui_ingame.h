@@ -18,7 +18,6 @@
 enum GameMenuAction { GM_RESUME, GM_LOAD, GM_RESET, GM_LIBRARY, GM_QUIT };
 // What it opens with: the menu, or only the question and the message of slot 0 (the screen border's buttons).
 enum GameMenuPage { GM_PAGE_MENU, GM_PAGE_QUICKSAVE, GM_PAGE_QUICKLOAD };
-enum GamePadKind { GP_KIND_GC, GP_KIND_NUNCHUK, GP_KIND_CLASSIC, GP_KIND_N };
 
 struct GameMenu {
 	GameMenuPage page;
@@ -26,7 +25,6 @@ struct GameMenu {
 	bool canLibrary;                 // "Quit to library" exists
 	std::string title;
 	std::string note;                // shown on the first page (why the last action failed)
-	GamePadKind pad;                 // whose controls the Controls page shows first
 	int slot;                        // result of GM_LOAD
 
 	// Settings in force. The menu changes them here and in `game` (what game.ini holds) and calls apply().

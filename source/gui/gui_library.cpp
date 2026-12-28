@@ -504,7 +504,7 @@ public:
 		if (f >= 0 && f < TAB_BASE) {
 			drawGameHeader(all[f], info);
 		} else if (f == TAB_SETTINGS) {
-			guiTextBox(GUI_FONT_BODY, in, "Settings, ROM folders, About", GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
+			guiTextBox(GUI_FONT_BODY, in, "Settings, controls, ROM folders, About", GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
 		} else if (f >= TAB_BASE && !shown.empty()) {
 			char buf[64];
 			snprintf(buf, sizeof(buf), "%d game%s shown", (int)shown.size(), shown.size() == 1 ? "" : "s");

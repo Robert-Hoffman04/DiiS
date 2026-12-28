@@ -3,7 +3,8 @@
  *
  * The menu's settings screens (menu rework phase 4):
  *   Settings       global CPU / render defaults, the ROM folder list (Add,
- *                  Remove, include-subfolders switch, Rescan), About.
+ *                  Remove, include-subfolders switch, Rescan), Controls
+ *                  (gui_ingame.cpp), About.
  *   Folder picker  directory-only browser from sd:/ (and usb:/ when it
  *                  mounts) for Settings > Add folder.
  * Every change is saved at once (config.ini / game.ini); a folder change
@@ -271,6 +272,7 @@ private:
 #define SET_SKIP3D 8
 #define SET_HIRES 9
 #define SET_BORDER 10
+#define SET_CONTROLS 11
 #define SET_SUB 100   // + folder: include-subfolders toggle
 #define SET_DEL 200   // + folder: Remove
 
@@ -338,10 +340,11 @@ public:
 			focus.add(list, SET_DEL + i, GuiRect(230, y, 50, FOLDER_ROW_H - 2));
 		}
 		const int bar = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
-		focus.add(bar, SET_ADD, GuiRect(20, 206, 75, 22));
-		focus.add(bar, SET_RESCAN, GuiRect(99, 206, 60, 22));
-		focus.add(bar, SET_ABOUT, GuiRect(163, 206, 60, 22));
-		focus.add(bar, SET_BACK, GuiRect(240, 206, 60, 22));
+		focus.add(bar, SET_ADD, GuiRect(20, 206, 64, 22));
+		focus.add(bar, SET_RESCAN, GuiRect(88, 206, 48, 22));
+		focus.add(bar, SET_CONTROLS, GuiRect(140, 206, 58, 22));
+		focus.add(bar, SET_ABOUT, GuiRect(202, 206, 44, 22));
+		focus.add(bar, SET_BACK, GuiRect(256, 206, 44, 22));
 		if (!focus.has(focus.focused()))
 			focus.setFocus(SET_CPU, true);
 	}
@@ -407,6 +410,7 @@ public:
 
 		guiButton(focus.screenRect(SET_ADD), "Add folder", false);
 		guiButton(focus.screenRect(SET_RESCAN), "Rescan", false);
+		guiButton(focus.screenRect(SET_CONTROLS), "Controls", false);
 		guiButton(focus.screenRect(SET_ABOUT), "About", false);
 		guiButton(focus.screenRect(SET_BACK), "Back", true);
 		const int f = focus.focused();
@@ -437,6 +441,8 @@ public:
 			guiPush(new FolderPicker(this));
 		else if (id == SET_RESCAN)
 			scan(true, "Rescanned every ROM");
+		else if (id == SET_CONTROLS)
+			guiPush(newControlsPage());
 		else if (id == SET_ABOUT)
 			guiPush(new AboutScreen);
 		else if (id == SET_BACK)

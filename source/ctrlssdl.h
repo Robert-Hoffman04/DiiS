@@ -29,6 +29,7 @@
 #include "MMU.h"
 
 #include "types.h"
+#include "library/lib_buttons.h"
 #include "gekko_utils/geckoinput.h"
 
 #define ADD_KEY(keypad,key) ( (keypad) |= (key) )
@@ -88,10 +89,6 @@ enum ds_keys {
 
 /* Keypad key names */
 extern const char *key_names[NB_KEYS];
-/* Current keyboard configuration */
-extern u16 keyboard_cfg[NB_KEYS];
-/* Current joypad configuration */
-extern u16 joypad_cfg[NB_KEYS];
 /* Number of detected joypads */
 extern u16 nbr_joy;
 
@@ -112,7 +109,6 @@ void cursorSpace(int &ox, int &oy, float &sx, float &sy);
 
 #endif // !GTK_UI
 
-void load_default_config(const u16 kbCfg[]);
 BOOL init_joy( void);
 void uninit_joy( void);
 void set_joy_keys(const u16 joyCfg[]);
@@ -126,11 +122,20 @@ u16 lookup_joy_key (u16 keyval);
 void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio);
 // What is held now does not reach the game until it is let go (the in-game menu closed with it).
 void ctrls_block_held();
-// Z on the GameCube pad began a chord (Z + Start / L / R): it is not a touch, if none has begun yet.
+// The hold button (Z) began a chord (+ Start / L / R): it is not a touch, if none has begun yet.
 void ctrls_chord();
-// The GameCube controller's buttons (PAD_*), a Classic Controller's among them: it is played like one.
+// The buttons in use (libButtons()).
+void ctrlsSetMap(const BtnMap &m);
+// The actions (ACT_BIT, lib_buttons.h) of the buttons held / newly pressed, all controllers.
+u32 ctrlsHeld();
+u32 ctrlsDown();
+// The same for PAD_* bits that come over a wire (USB Gecko, harness): always the default ones, so that scripts work with any mapping.
+u32 ctrlsWire(u32 pad);
+// The GameCube controller's buttons held (PAD_*), a Classic Controller's among them. For DiiS's menus, whose buttons are fixed.
 u32 ctrlsPadHeld();
-u32 ctrlsPadDown();
+// For the Controls page: the controller a button is held on, and the button just pressed on one of a kind (0: none).
+BtnKind ctrlsInHand();
+u32 ctrlsPressed(BtnKind k);
 void process_joystick_events( u16 *keypad);
 
 #endif /* CTRLSSDL_H */

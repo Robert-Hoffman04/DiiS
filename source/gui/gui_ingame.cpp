@@ -16,6 +16,7 @@
 #include "gui_ingame.h"
 #include "gui_menu.h"
 #include "../safe_file.h"
+#include "../ctrlssdl.h"
 
 #define NUM_SLOTS 10
 
@@ -494,62 +495,159 @@ private:
 };
 
 //---------------------------------------------------------------------------
-// Controls: what the buttons do, per controller (ctrlssdl.cpp, main.cpp DSExec()).
+// "Press the button for ...": takes the next button of that controller. HOME, or 5 seconds without one: no change.
 //---------------------------------------------------------------------------
-struct ControlRow { const char *what, *pad[GP_KIND_N]; bool dsOnly; };
-static const char *const kPads[GP_KIND_N] = { "GameCube controller", "Wiimote + Nunchuk", "Classic Controller" };
-static const ControlRow kControls[] = {
-	{ "A / B",              { "A / B",            "C / Z",                 "A / B" }, false },
-	{ "X / Y",              { "X / Y",            "-",                     "X / Y" }, true },
-	{ "Control Pad",        { "Control Stick",    "Nunchuk stick",         "Left stick" }, false },
-	{ "L / R",              { "L / R",            "-",                     "L / R, fully pressed" }, false },
-	{ "Start / Select",     { "Start / D-pad Right", "-",                  "+ / D-pad Right, or -" }, false },
-	{ "Touch screen",       { "Z, C-Stick moves", "A at the pointer",      "ZL or ZR, right stick moves" }, true },
-	{ "Blow (microphone)",  { "Hold D-pad Down",  "Hold B",                "Hold D-pad Down" }, true },
-	{ "This menu",          { "Z + Start",        "HOME",                  "HOME, or ZL and +" }, false },
-	{ "Save / load slot 0", { "Z + L / Z + R",    "-",                     "ZL + L / ZL + R" }, false },
-	{ "Next screen layout", { "D-pad Up",         "2",                     "D-pad Up" }, true },
-	{ "Frame skip",         { "-",                "+ / -",                 "Wiimote + / -" }, false },
-	{ "Debug console",      { "D-pad Left",       "1",                     "D-pad Left" }, false },
-	{ "Quit at once",       { "Z + L + R",        "-",                     "ZL + L + R" }, false },
-};
-
-class ControlsPage : public GuiScreen {
+class PressBox : public GuiScreen {
 public:
-	ControlsPage() { for (int i = 0; i < GP_KIND_N; i++) pad.add(kPads[i]); pad.sel = s_m->pad; }
-	void enter()
+	PressBox(BtnKind k, const char *w, std::function<void(u32)> f) : kind(k), what(w), set(f), t0(gettime()) {}
+	bool opaque() const { return false; }
+	bool raw() const { return true; }
+	void update(const GuiInput &in)
 	{
-		focus.clear();
-		int n = 0;
-		for (size_t i = 0; i < sizeof(kControls) / sizeof(kControls[0]); i++)
-			n += !(s_m->gba && kControls[i].dsOnly);
-		const int h = 45 + n * 12 + 11;
-		box = GuiRect(14, (GUI_H - h) / 2 & ~1, 292, h);
-		const int g = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
-		focus.add(g, 0, GuiRect(box.x + 12, box.y + 22, box.w - 24, 18));
+		const u32 b = ctrlsPressed(kind);
+		if (b) set(b);
+		if (b || (in.down & GUI_BTN_HOME) || left() <= 0) guiPop();
 	}
 	void draw()
 	{
-		guiDialogBox(box);
-		guiTextBox(GUI_FONT_BODY, GuiRect(box.x + 14, box.y + 8, 200, 12), "Controls", GUI_COL_TEXT_LIGHT);
-		guiChoiceDraw(focus.screenRect(0), "", pad, true, false, -1);
-		int y = box.y + 45;
-		for (size_t i = 0; i < sizeof(kControls) / sizeof(kControls[0]); i++) {
-			const ControlRow &r = kControls[i];
-			if (s_m->gba && r.dsOnly)
-				continue;
-			guiText(GUI_FONT_BODY, box.x + 16, y, r.what, kDim);
-			guiText(GUI_FONT_BODY, box.x + 126, y, r.pad[pad.sel], GUI_COL_TEXT_LIGHT, GUI_ALIGN_LEFT, box.w - 138);
-			y += 12;
-		}
-		guiFocusFrame(focus.highlight());
+		const GuiRect b(42, 84, 236, 72);
+		char buf[96];
+		guiDialogBox(b);
+		snprintf(buf, sizeof(buf), "Press the button for \"%s\"", what.c_str());
+		guiTextBox(GUI_FONT_BODY, GuiRect(b.x + 12, b.y + 12, b.w - 24, 14), buf, GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
+		guiTextBox(GUI_FONT_BODY, GuiRect(b.x + 12, b.y + 27, b.w - 24, 14), btnKindName(kind), GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
+		snprintf(buf, sizeof(buf), "Or wait to cancel: %d", left());
+		guiTextBox(GUI_FONT_BODY, GuiRect(b.x + 12, b.y + 47, b.w - 24, 14), buf, kDim, GUI_ALIGN_CENTER);
 	}
-	bool step(int, int dir) { pad.step(dir); return true; }
-	void activate(int) { pad.step(guiChoiceClick(focus.screenRect(0), -1)); }
 private:
-	GuiRect box;
-	GuiChoice pad;
+	BtnKind kind;
+	std::string what;
+	std::function<void(u32)> set;
+	u64 t0;
+	int left() const { const int s = 5 - (int)ticks_to_secs(gettime() - t0); return s > 0 ? s : 0; }
 };
+
+//---------------------------------------------------------------------------
+// Controls: what the buttons do, per controller (lib_buttons.h), and changing it. Also in the library's Settings (s_m is NULL).
+//---------------------------------------------------------------------------
+static const u32 kWiiDpad = WPAD_BUTTON_UP | WPAD_BUTTON_DOWN | WPAD_BUTTON_LEFT | WPAD_BUTTON_RIGHT;
+struct ControlRow { int act; const char *what; bool dsOnly; };
+static const ControlRow kControls[] = {
+	{ ACT_A, "A", false }, { ACT_B, "B", false }, { ACT_X, "X", true }, { ACT_Y, "Y", true }, { ACT_L, "L", false }, { ACT_R, "R", false },
+	{ ACT_START, "Start", false }, { ACT_SELECT, "Select", false },
+	{ ACT_UP, "Control Pad Up", false }, { ACT_DOWN, "Control Pad Down", false }, { ACT_LEFT, "Control Pad Left", false }, { ACT_RIGHT, "Control Pad Right", false },
+	{ ACT_TOUCH, "Touch", false }, { ACT_MIC, "Blow (microphone)", true }, { ACT_LAYOUT, "Next screen layout", true }, { ACT_CURSOR, "Touch cursor on / off", true },
+	{ ACT_SKIP_MORE, "More frame skip", false }, { ACT_SKIP_LESS, "Less frame skip", false }, { ACT_CONSOLE, "Debug console", false },
+	{ ACT_HOLD, "Hold for the hotkeys", false },
+};
+
+class ControlsPage : public MenuPage {
+public:
+	ControlsPage() : MenuPage("Controls", 292), hand(ctrlsInHand()), kind(hand) { for (int k = 0; k < BK_N; k++) hadOwn[k] = false; }
+	bool opaque() const { return s_m != 0; }
+
+	void build()
+	{
+		GuiChoice c;
+		for (int k = 0; k < BK_N; k++) c.add(btnKindName((BtnKind)k));
+		c.sel = kind;
+		choice("Controller", c, [this](int v) { kind = (BtnKind)v; note = ""; enter(); });
+		if (s_m) {
+			GuiChoice g;
+			g.add("All games");
+			g.add("This game only");
+			g.sel = own();
+			choice("Buttons for", g, [this](int v) { setOwn(v != 0); }, own());
+		}
+		const u32 *m = map().b[kind];
+		for (const ControlRow &r : kControls) {
+			if (s_m && s_m->gba && r.dsOnly) continue;
+			const int a = r.act;
+			std::string v = btnNames(kind, m[a], " or ");
+			if (a >= ACT_RIGHT && a <= ACT_DOWN && kind != BK_WIIMOTE) {
+				const char *stick = kind == BK_GC ? "Control Stick" : kind == BK_CLASSIC ? "Left stick" : "Nunchuk stick";
+				v = m[a] ? std::string(stick) + " or " + v : stick;
+			}
+			acts.resize(rows.size(), -1);
+			acts.push_back(a);
+			button(r.what, [this, a]() { guiPush(new PressBox(kind, name(a), [this, a](u32 b) { assign(a, b); })); }, true, v.c_str());
+			if (a == ACT_TOUCH)
+				button("Move the cursor", 0, false, kind == BK_GC ? "C-Stick" : kind == BK_CLASSIC ? "Right stick" : (~btnUsed(map(), kind) & kWiiDpad) ? "Pointer or D-pad" : "Pointer");
+		}
+		// The hotkeys, and the one way to the menu that is always there (btnDown()).
+		const std::string h = btnNames(kind, m[ACT_HOLD], "/"), l = btnNames(kind, m[ACT_L], "/"), r = btnNames(kind, m[ACT_R], "/");
+		const bool lr = m[ACT_HOLD] && m[ACT_L] && m[ACT_R], menu = m[ACT_HOLD] && m[ACT_START];
+		std::string open = menu ? h + " and " + btnNames(kind, m[ACT_START], "/") : kind == BK_GC ? "Z and Start" : kind == BK_CLASSIC ? "ZL/ZR and Plus" : "";
+		if (kind != BK_GC) open = open.empty() ? "HOME" : "HOME, or " + open;
+		button("Menu during a game", 0, false, open.c_str());
+		button("Save / load slot 0", 0, false, lr ? (h + " and " + l + " / " + r).c_str() : "-");
+		button("Quit at once", 0, false, lr ? (h + ", " + l + " and " + r).c_str() : "-");
+		button("Back to default", [this]() {
+			guiPush(new ConfirmBox(std::string("Back to the default buttons for this controller? (") + btnKindName(kind) + ")", "Yes", [this]() {
+				map().setDefault(kind);
+				note = "These are the default buttons.";
+				save();
+			}));
+		}, !map().isDefault(kind));
+		acts.resize(rows.size(), -1);
+	}
+	std::string sub()
+	{
+		if (!note.empty()) return note;
+		const int f = focus.focused();
+		if (s_m && f == 1) return own() ? "This game has its own buttons." : "A change here is for all games.";
+		if (f >= 0 && f < (int)acts.size() && acts[f] >= 0)
+			return hand == BK_WIIMOTE || hand == BK_NUNCHUK ? "A: another button    1: no button" : "A: another button    X: no button";
+		return "What the buttons do in a game.";
+	}
+	void focusChanged(int) { note = ""; }
+	void update(const GuiInput &in)
+	{
+		const int f = focus.focused();
+		if (!(in.down & GUI_BTN_X) || f < 0 || f >= (int)acts.size() || acts[f] < 0) return;
+		map().b[kind][acts[f]] = 0;
+		note = "";
+		save();
+	}
+
+private:
+	const BtnKind hand;
+	BtnKind kind;
+	std::string note;                            // the second line, until the focus moves
+	std::vector<int> acts;                       // row -> action, -1
+	bool hadOwn[BK_N];                           // the game's own buttons are still in game->buttons, though not in use
+
+	bool own() const { return s_m && s_m->game->ownButtons[kind]; }
+	BtnMap &map() { return own() ? s_m->game->buttons : libConfig().buttons; }
+	static const char *name(int a)
+	{
+		for (const ControlRow &r : kControls) if (r.act == a) return r.what;
+		return "";
+	}
+	void assign(int a, u32 b)
+	{
+		const int lost = btnAssign(map(), kind, a, b);
+		note = "";
+		if (lost >= 0) note = "\"" + std::string(name(lost)) + "\" is now on: " + btnNames(kind, map().b[kind][lost], " or ");
+		save();
+	}
+	void setOwn(bool on)
+	{
+		LibGameSettings &g = *s_m->game;
+		if (on && !hadOwn[kind]) g.buttons.copy(kind, libConfig().buttons);
+		hadOwn[kind] = true;
+		g.ownButtons[kind] = on;
+		note = "";
+		if (!s_m->apply(*s_m)) note = "Could not write game.ini.";
+		enter();
+	}
+	void save()
+	{
+		if (own() ? !s_m->apply(*s_m) : !libRoot().empty() && !libSaveConfig()) note = own() ? "Could not write game.ini." : "Could not write config.ini.";
+		enter();
+	}
+};
+GuiScreen *newControlsPage() { return new ControlsPage; }
 
 //---------------------------------------------------------------------------
 // The first page
@@ -571,7 +669,7 @@ public:
 		button("Settings", []() { guiPush(new SettingsPage); });
 		if (s_m->cheats)
 			button("Cheats", []() { guiPush(newCheatsPage(*s_m->cheats)); }, true, cheatsLabel(*s_m->cheats).c_str());
-		button("Controls", []() { guiPush(new ControlsPage); });
+		button("Controls", []() { guiPush(newControlsPage()); });
 		button("Reset game", []() { ask("Reset the game?", "Reset", GM_RESET); });
 		if (s_m->canLibrary)
 			button("Quit to library", []() { ask("Leave the game?", "Leave", GM_LIBRARY); });

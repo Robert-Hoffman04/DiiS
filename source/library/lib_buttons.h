@@ -1,0 +1,57 @@
+/****************************************************************************
+ * DiiS - lib_buttons.h
+ *
+ * What every button does in a game: one table, controller x action -> button(s). ctrlssdl.cpp reads the controllers through
+ * it, the Controls page (gui_ingame.cpp) shows and changes it, library.cpp keeps it. No libogc here (tools/library-test);
+ * the button bits are libogc's PAD_* and WPAD_* (checked in ctrlssdl.cpp). Sticks, pointer and HOME are not in it.
+ ***************************************************************************/
+#ifndef DIIS_LIB_BUTTONS_H
+#define DIIS_LIB_BUTTONS_H
+
+#include <stdint.h>
+#include <string>
+
+enum BtnKind { BK_GC, BK_CLASSIC, BK_WIIMOTE, BK_NUNCHUK, BK_N };
+
+enum BtnAct {
+	// the DS keys, in the order of ds_keys (ctrlssdl.h)
+	ACT_A, ACT_B, ACT_SELECT, ACT_START, ACT_RIGHT, ACT_LEFT, ACT_UP, ACT_DOWN, ACT_R, ACT_L, ACT_X, ACT_Y,
+	ACT_TOUCH, ACT_MIC, ACT_LAYOUT, ACT_CURSOR, ACT_CONSOLE,
+	ACT_SKIP_MORE, ACT_SKIP_LESS,   // frame skip
+	ACT_HOLD,                       // + Start: menu, + L / R: quick save / load, + L + R: quit
+	ACT_N,
+	ACT_TOUCH_LATE,                 // (results only) the touch, by a button that is also ACT_HOLD
+	ACT_MENU                        // (results only) Z + Start, where the table has no such chord
+};
+#define ACT_BIT(a) (1u << (a))
+#define ACT_DS_KEYS 0xFFFu
+
+struct BtnMap {
+	uint32_t b[BK_N][ACT_N];        // button bits, any of them does it; 0: no button
+	BtnMap();                       // the defaults
+	bool isDefault(BtnKind k) const;
+	void setDefault(BtnKind k);
+	void copy(BtnKind k, const BtnMap &from);
+};
+
+// The actions (ACT_BIT) of what is held / newly pressed. pad: PAD_*; wpad: WPAD_*, a controller of `kind` (not BK_GC).
+uint32_t btnHeld(const BtnMap &m, uint32_t pad, uint32_t wpad, BtnKind kind);
+uint32_t btnDown(const BtnMap &m, uint32_t padHeld, uint32_t padDown, uint32_t wpadHeld, uint32_t wpadDown, BtnKind kind);
+uint32_t btnUsed(const BtnMap &m, BtnKind k);      // the buttons that do something
+
+uint32_t btnMappable(BtnKind k);                   // the buttons that can be used
+
+// Gives action a the button b (one bit). If b did something else, that gets a's old button: the two swap. Returns the
+// action that lost b, or -1.
+int btnAssign(BtnMap &m, BtnKind k, int a, uint32_t b);
+
+const char *btnKindName(BtnKind k);                // "GameCube controller"
+std::string btnNames(BtnKind k, uint32_t buttons, const char *sep);   // "ZL or ZR", "-" for none
+
+// One line of config.ini / game.ini per controller: "A:B B:A", what is not the default ("Default" if nothing).
+const char *btnIniKey(BtnKind k);                  // "buttons_gamecube"
+std::string btnToIni(const BtnMap &m, BtnKind k);
+// A line that is broken anywhere is the default as a whole (false): half a swap would lose a button.
+bool btnFromIni(BtnMap &m, BtnKind k, const std::string &s);
+
+#endif // DIIS_LIB_BUTTONS_H

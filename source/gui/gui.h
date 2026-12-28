@@ -237,6 +237,7 @@ public:
 	virtual void focusChanged(int id) {}
 	virtual bool back() { return true; }           // B: true = pop this screen
 	virtual bool step(int id, int dir) { return false; }   // Left/Right (-1/+1) on the focused item: true = used, no focus move
+	virtual bool raw() const { return false; }     // true: the run loop does nothing with the buttons, not even HOME; update() reads them
 	virtual bool opaque() const { return true; }   // false: the screen below is drawn first (dialogs)
 	GuiFocus focus;
 };

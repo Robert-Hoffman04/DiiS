@@ -273,6 +273,103 @@ static void test_pace()
 	printf("pace: swinging load, on/off changes in the first / last 40 s: %d / %d\n", early, late);
 }
 
+// ---------------------------------------------------------------------
+// Buttons (lib_buttons.h): the defaults, the swap, the ini lines.
+// ---------------------------------------------------------------------
+static bool same_map(const BtnMap &a, const BtnMap &b) { return !memcmp(a.b, b.b, sizeof(a.b)); }
+
+static void test_buttons()
+{
+	const uint32_t A = 0x100, X = 0x400, Z = 0x10, START = 0x1000, RIGHT = 2, UP = 8, LEFT = 1;   // PAD_*
+	const uint32_t cZL = 0x80u << 16, cZR = 4u << 16, cL = 0x2000u << 16, cY = 0x20u << 16, cMINUS = 0x1000u << 16, cRIGHT = 0x8000u << 16, cPLUS = 0x400u << 16;
+	const BtnMap d;
+	CHECK(d.b[BK_GC][ACT_A] == A && d.b[BK_GC][ACT_SELECT] == RIGHT && d.b[BK_GC][ACT_CURSOR] == RIGHT && d.b[BK_GC][ACT_TOUCH] == Z && d.b[BK_GC][ACT_HOLD] == Z && d.b[BK_GC][ACT_UP] == 0);
+	CHECK(d.b[BK_CLASSIC][ACT_SELECT] == (cRIGHT | cMINUS) && d.b[BK_CLASSIC][ACT_HOLD] == (cZL | cZR));
+	CHECK(d.b[BK_WIIMOTE][ACT_TOUCH] == 8 && d.b[BK_WIIMOTE][ACT_A] == 0 && d.b[BK_NUNCHUK][ACT_A] == 2u << 16 && d.b[BK_NUNCHUK][ACT_B] == 1u << 16);
+
+	BtnMap m;
+	CHECK(btnAssign(m, BK_GC, ACT_A, X) == ACT_X && m.b[BK_GC][ACT_A] == X && m.b[BK_GC][ACT_X] == A);
+	CHECK(btnToIni(m, BK_GC) == "A:X X:A" && btnToIni(m, BK_CLASSIC) == "Default" && !m.isDefault(BK_GC));
+	CHECK(btnAssign(m, BK_GC, ACT_A, A) == ACT_X && same_map(m, d));
+	// Z is the touch and the chords: both go along
+	CHECK(btnAssign(m, BK_GC, ACT_TOUCH, X) == ACT_X && m.b[BK_GC][ACT_TOUCH] == X && m.b[BK_GC][ACT_HOLD] == X && m.b[BK_GC][ACT_X] == Z);
+	m = d;   // one of two buttons taken: the other one stays
+	btnAssign(m, BK_CLASSIC, ACT_L, cZR);
+	CHECK(m.b[BK_CLASSIC][ACT_L] == cZR && m.b[BK_CLASSIC][ACT_TOUCH] == cZL && m.b[BK_CLASSIC][ACT_HOLD] == cZL);
+	m = d;   // D-pad Right is also the cursor's: Y gets Minus
+	btnAssign(m, BK_CLASSIC, ACT_SELECT, cY);
+	CHECK(m.b[BK_CLASSIC][ACT_Y] == cMINUS && m.b[BK_CLASSIC][ACT_CURSOR] == cRIGHT);
+	m = d;   // a free button: nothing else moves
+	m.b[BK_GC][ACT_CONSOLE] = 0;
+	CHECK(btnAssign(m, BK_GC, ACT_CURSOR, LEFT) == -1 && m.b[BK_GC][ACT_SELECT] == RIGHT);
+	CHECK(btnAssign(m, BK_GC, ACT_CURSOR, RIGHT) == -1 && m.b[BK_GC][ACT_SELECT] == RIGHT);
+
+	// The menu: Z + Start as long as the table has no such chord
+	m = d;
+	CHECK(!(btnDown(m, Z | START, START, 0, 0, BK_WIIMOTE) & ACT_BIT(ACT_MENU)));
+	m.b[BK_GC][ACT_HOLD] = 0; m.b[BK_CLASSIC][ACT_START] = 0;
+	CHECK(btnDown(m, Z | START, START, 0, 0, BK_WIIMOTE) & ACT_BIT(ACT_MENU));
+	CHECK(btnDown(m, 0, 0, cZR | cPLUS, cPLUS, BK_CLASSIC) & ACT_BIT(ACT_MENU));
+	CHECK(!(btnDown(m, 0, 0, cL | cPLUS, cPLUS, BK_CLASSIC) & ACT_BIT(ACT_MENU)));
+
+	// Anything at random: no button is lost by a swap, only the pairs share one, the line gives the same table back
+	srand(3);
+	for (int n = 0; n < 200000; n++) {
+		if (n % 50 == 0) m = d;
+		const BtnKind k = (BtnKind)(rand() % BK_N);
+		const int a = rand() % ACT_N;
+		uint32_t b;
+		do b = 1u << (rand() % 32); while (!(b & btnMappable(k)));
+		const BtnMap before = m;
+		if (rand() % 12 == 0) m.b[k][a] = 0;
+		else {
+			btnAssign(m, k, a, b);
+			CHECK(m.b[k][a] == b);
+			if (before.b[k][a]) for (int i = 0; i < ACT_N; i++) CHECK(!before.b[k][i] || m.b[k][i]);
+		}
+		for (int i = 0; i < BK_N; i++) if (i != k) CHECK(!memcmp(before.b[i], m.b[i], sizeof(m.b[i])));
+		BtnMap r;
+		CHECK(btnFromIni(r, k, btnToIni(m, k)) && !memcmp(r.b[k], m.b[k], sizeof(m.b[k])));   // (false also if two others share one)
+		if (g_failures) { printf("  after: %s\n", btnToIni(m, k).c_str()); break; }
+	}
+
+	const char *broken[] = { "A:X", "A:Q X:A", "Jump:A", "A", "A:", "A:X+ X:A", ":", "A:C", "\x01\xff garbage", "A:X X:A Y:HOME", "Hold:Start Start:Start" };
+	for (const char *s : broken) { BtnMap r; CHECK(!btnFromIni(r, BK_GC, s) && same_map(r, d)); }
+	BtnMap r;
+	CHECK(btnFromIni(r, BK_GC, "  a:x   X:a ") && r.b[BK_GC][ACT_A] == X && btnFromIni(r, BK_GC, "") && !btnFromIni(r, BK_WIIMOTE, "A:C"));
+	(void)UP;
+}
+
+// config.ini / game.ini. Leaves the config as it was.
+static void test_button_files(const std::string &root, const std::string &legacy)
+{
+	const std::string dir = root + "/games/BTNS/", ini = root + "/config.ini";
+	mkdir(dir.c_str(), 0777);
+	LibIni f;
+	CHECK(libSaveConfig() && f.load(ini.c_str()) && !f.find("buttons_gamecube"));
+	btnAssign(libConfig().buttons, BK_GC, ACT_A, 0x200);
+	CHECK(libSaveConfig() && f.load(ini.c_str()) && f.get("buttons_gamecube") == "A:B B:A" && !f.find("buttons_classic"));
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().buttons.b[BK_GC][ACT_A] == 0x200);
+
+	LibGameSettings g, h;
+	LibRomInfo info;
+	info.id = "BTNS";
+	CHECK(libButtons(g).b[BK_GC][ACT_A] == 0x200);        // follows all games
+	g.ownButtons[BK_GC] = true;                           // its own: the default ones
+	CHECK(libSaveGameSettings(dir, info, "x", g) && f.load((dir + "game.ini").c_str()) && f.get("buttons_gamecube") == "Default" && !f.find("buttons_nunchuk"));
+	CHECK(libLoadGameSettings(dir, h) && h.ownButtons[BK_GC] && !h.ownButtons[BK_CLASSIC] && libButtons(h).b[BK_GC][ACT_A] == 0x100);
+	f.set("buttons_gamecube", "A:Banana"); f.set("buttons_classic", "");
+	CHECK(f.save((dir + "game.ini").c_str(), 0) && libLoadGameSettings(dir, h) && !h.ownButtons[BK_GC] && !h.ownButtons[BK_CLASSIC]);
+	f.load(ini.c_str()); f.set("buttons_gamecube", "A:B");
+	CHECK(f.save(ini.c_str(), 0));
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().buttons.isDefault(BK_GC));
+	CHECK(libSaveConfig());
+	remove((dir + "game.ini").c_str());
+	rmdir(dir.c_str());
+}
+
 static void test_library(const std::string &romDir, const std::string &outDir, const std::vector<Probed> &probed)
 {
 	if (probed.empty()) return;
@@ -301,6 +398,7 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 	libConfig().render = LIB_RENDER_GXACCURATE;
 	CHECK(libSaveConfig());
 	libInit((sd + "/DiiS").c_str(), saves.c_str());   // reload from disk
+	test_button_files(sd + "/DiiS", saves);
 	CHECK(libConfig().folders.size() == 1 && libConfig().render == LIB_RENDER_GXACCURATE && libConfig().alpha3d == LIB_A3D_GPU);
 	CHECK(libScan(false).size() == 1);
 
@@ -481,6 +579,7 @@ int main(int argc, char **argv)
 	test_crc_and_clean();
 	test_png_roundtrip();
 	test_pace();
+	test_buttons();
 	std::vector<Probed> probed;
 	dump_roms(romDir, outDir, probed);
 	test_library(romDir, outDir, probed);
