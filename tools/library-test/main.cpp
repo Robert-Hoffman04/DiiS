@@ -293,6 +293,16 @@ static void test_buttons()
 	CHECK(btnAssign(m, BK_GC, ACT_A, A) == ACT_X && same_map(m, d));
 	// Z is the touch and the chords: both go along
 	CHECK(btnAssign(m, BK_GC, ACT_TOUCH, X) == ACT_X && m.b[BK_GC][ACT_TOUCH] == X && m.b[BK_GC][ACT_HOLD] == X && m.b[BK_GC][ACT_X] == Z);
+	m = d;   // or the touch alone; the chords, and with them the menu, stay on Z
+	CHECK(btnPartner(m, BK_GC, ACT_TOUCH, X) == ACT_HOLD && btnPartner(m, BK_GC, ACT_HOLD, X) == ACT_TOUCH && btnPartner(m, BK_GC, ACT_A, X) == -1 && btnPartner(m, BK_GC, ACT_TOUCH, Z) == -1);
+	CHECK(btnAssign(m, BK_GC, ACT_TOUCH, X, true) == ACT_X && btnToIni(m, BK_GC) == "X:None Touch:X" && btnPartner(m, BK_GC, ACT_TOUCH, A) == -1);
+	CHECK(btnHeld(m, X, 0, BK_WIIMOTE) == ACT_BIT(ACT_TOUCH) && btnHeld(m, Z, 0, BK_WIIMOTE) == ACT_BIT(ACT_HOLD));
+	CHECK(btnAssign(m, BK_GC, ACT_TOUCH, Z) == -1 && m.b[BK_GC][ACT_HOLD] == Z && btnHeld(m, Z, 0, BK_WIIMOTE) == (ACT_BIT(ACT_TOUCH_LATE) | ACT_BIT(ACT_HOLD)));
+	m = d;   // the chords alone, onto Start: no chord is left, so Z + Start is the menu
+	CHECK(btnAssign(m, BK_GC, ACT_HOLD, START, true) == ACT_START && m.b[BK_GC][ACT_START] == 0 && (btnDown(m, Z | START, START, 0, 0, BK_WIIMOTE) & ACT_BIT(ACT_MENU)));
+	m = d;   // ZL and ZR: one for each
+	CHECK(btnPartner(m, BK_CLASSIC, ACT_TOUCH, cZL) == -1 && btnAssign(m, BK_CLASSIC, ACT_TOUCH, cZL) == -1 && btnAssign(m, BK_CLASSIC, ACT_HOLD, cZR) == -1);
+	CHECK(m.b[BK_CLASSIC][ACT_TOUCH] == cZL && m.b[BK_CLASSIC][ACT_HOLD] == cZR);
 	m = d;   // one of two buttons taken: the other one stays
 	btnAssign(m, BK_CLASSIC, ACT_L, cZR);
 	CHECK(m.b[BK_CLASSIC][ACT_L] == cZR && m.b[BK_CLASSIC][ACT_TOUCH] == cZL && m.b[BK_CLASSIC][ACT_HOLD] == cZL);
@@ -323,9 +333,19 @@ static void test_buttons()
 		const BtnMap before = m;
 		if (rand() % 12 == 0) m.b[k][a] = 0;
 		else {
-			btnAssign(m, k, a, b);
+			const bool alone = rand() % 4 == 0;
+			const int with = btnPartner(m, k, a, b);
+			btnAssign(m, k, a, b, alone);
 			CHECK(m.b[k][a] == b);
-			if (before.b[k][a]) for (int i = 0; i < ACT_N; i++) CHECK(!before.b[k][i] || m.b[k][i]);
+			if (alone && with >= 0) CHECK(m.b[k][with] == before.b[k][with]);
+			// the menu: a GameCube or Classic Controller always has one
+			for (int c = BK_GC; c <= BK_CLASSIC; c++) {
+				const uint32_t *t = m.b[c], h = t[ACT_HOLD] & -t[ACT_HOLD], s = t[ACT_START] & -t[ACT_START];
+				const uint32_t z = c == BK_GC ? Z : cZL, st = c == BK_GC ? START : cPLUS, both = h && s ? h | s : z | st, dn = h && s ? s : st;
+				const uint32_t dw = c == BK_GC ? btnDown(m, both, dn, 0, 0, BK_WIIMOTE) : btnDown(m, 0, 0, both, dn, BK_CLASSIC);
+				CHECK(h && s ? (dw & ACT_BIT(ACT_START)) != 0 && h != s : (dw & ACT_BIT(ACT_MENU)) != 0);
+			}
+			if (!alone && before.b[k][a]) for (int i = 0; i < ACT_N; i++) CHECK(!before.b[k][i] || m.b[k][i]);
 		}
 		for (int i = 0; i < BK_N; i++) if (i != k) CHECK(!memcmp(before.b[i], m.b[i], sizeof(m.b[i])));
 		BtnMap r;

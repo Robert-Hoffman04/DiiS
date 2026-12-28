@@ -135,6 +135,21 @@ void guiButton(const GuiRect &r, const char *label, bool primary)
 	guiTextBox(GUI_FONT_BODY, r, label, primary ? GUI_COL_TEXT_LIGHT : GUI_COL_TEXT, GUI_ALIGN_CENTER);
 }
 
+void guiRowDraw(const GuiRect &r, const char *label, const char *value, bool enabled, bool focused, GuiColor labelCol)
+{
+	const GuiColor off = guiRgba(150, 150, 150);
+	dsBox(r, focused ? GUI_COL_ROW_FOCUS : GUI_COL_PANEL);
+	const GuiRect t(r.x + GUI_ROW_PAD, r.y, r.w - 2 * GUI_ROW_PAD, r.h);
+	int lw = guiTextWidth(GUI_FONT_BODY, label), vw = guiTextWidth(GUI_FONT_BODY, value);
+	const int room = vw ? t.w - 8 : t.w;
+	if (lw + vw > room) {
+		if (vw <= room / 2) lw = room - vw;
+		else { if (lw > room / 2) lw = room / 2; vw = room - lw; }
+	}
+	guiTextBox(GUI_FONT_BODY, GuiRect(t.x, t.y, lw, t.h), label, enabled ? labelCol : off);
+	if (vw) guiTextBox(GUI_FONT_BODY, GuiRect(t.x + t.w - vw, t.y, vw, t.h), value, enabled ? GUI_COL_DIM : off, GUI_ALIGN_RIGHT);
+}
+
 bool GuiChoice::step(int dir)
 {
 	const int n = (int)values.size();
@@ -147,7 +162,7 @@ bool GuiChoice::step(int dir)
 static GuiRect valueArea(const GuiRect &r, int labelW)
 {
 	const int x = labelW < 0 ? r.x + 4 : labelW > 0 ? r.x + labelW : r.x + r.w / 2;
-	return GuiRect(x, r.y, r.x + r.w - 4 - x, r.h);
+	return GuiRect(x, r.y, r.x + r.w - (GUI_ROW_PAD - 4) - x, r.h);   // (the arrows are 4 px inside)
 }
 
 void guiChoiceDraw(const GuiRect &r, const char *label, const GuiChoice &c, bool focused, bool marked, int labelW, bool enabled)
@@ -156,7 +171,7 @@ void guiChoiceDraw(const GuiRect &r, const char *label, const GuiChoice &c, bool
 	dsBox(r, focused ? GUI_COL_ROW_FOCUS : GUI_COL_PANEL);
 	const GuiRect v = valueArea(r, labelW);
 	if (labelW >= 0)
-		guiTextBox(GUI_FONT_BODY, GuiRect(r.x + 7, r.y, v.x - r.x - 10, r.h), label, enabled ? GUI_COL_TEXT : off);
+		guiTextBox(GUI_FONT_BODY, GuiRect(r.x + GUI_ROW_PAD, r.y, v.x - r.x - GUI_ROW_PAD, r.h), label, enabled ? GUI_COL_TEXT : off);
 	const bool cycles = enabled && c.values.size() > 1;
 	const GuiColor arrow = cycles ? (focused ? GUI_COL_TEXT : GUI_COL_DIM) : guiRgba(200, 200, 200);
 	const int cy = v.y + v.h / 2;
@@ -178,8 +193,8 @@ int guiChoiceClick(const GuiRect &r, int labelW)
 void guiToggleDraw(const GuiRect &r, const char *label, bool on, bool focused)
 {
 	dsBox(r, focused ? GUI_COL_ROW_FOCUS : GUI_COL_PANEL);
-	const GuiRect sw(r.x + r.w - 27, r.y + (r.h - 11) / 2, 20, 11);
-	guiTextBox(GUI_FONT_BODY, GuiRect(r.x + 7, r.y, sw.x - r.x - 11, r.h), label, GUI_COL_TEXT);
+	const GuiRect sw(r.x + r.w - GUI_ROW_PAD - 20, r.y + (r.h - 11) / 2, 20, 11);
+	guiTextBox(GUI_FONT_BODY, GuiRect(r.x + GUI_ROW_PAD, r.y, sw.x - r.x - GUI_ROW_PAD - 4, r.h), label, GUI_COL_TEXT);
 	guiRoundRect(sw, 5, on ? GUI_COL_ACCENT : guiRgba(190, 190, 190));
 	guiRoundRect(GuiRect(on ? sw.x + sw.w - 10 : sw.x + 1, sw.y + 1, 9, 9), 4, GUI_COL_PANEL);
 }

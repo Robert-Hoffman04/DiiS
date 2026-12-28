@@ -31,7 +31,8 @@
  * direction inside the focused group (in content coordinates, so it reaches
  * rows scrolled out of view), else to the nearest visible item of another
  * group. The pointer (Wiimote IR, or GC C-stick / Classic right stick)
- * focuses the item under it; A then activates that item, B goes back.
+ * focuses the item under it; A then activates that item, B goes back. On a
+ * scroll bar A holds the bar, which follows the pointer.
  ***************************************************************************/
 #ifndef DIIS_GUI_H
 #define DIIS_GUI_H
@@ -207,6 +208,10 @@ public:
 	int scroll(int group) const { return (int)groups[group].scrollCur; }
 	int contentH(int group) const { return groups[group].contentH; }
 	void scrollBy(int group, int steps);           // e.g. Plus/Minus page; keeps the focus in view
+	// The scroll bar right of a group whose rows do not all fit (false: they do), and whether the pointer is on it or holds it.
+	bool scrollBar(int group, GuiRect &track, GuiRect &thumb) const;
+	bool barLit(int group) const { return lit == group; }
+	bool pointerScroll(const GuiInput &in);        // per frame: A held on a scroll bar; true: the pointer is on one, not on an item
 	GuiRect highlight() const;                     // animated rect of the focused item
 	void tick();                                   // per frame: animations
 
@@ -217,6 +222,8 @@ private:
 	std::vector<Group> groups;
 	std::vector<int> kept;                         // the groups' scroll at clear()
 	int focusId;
+	int lit, drag;                                 // group whose scroll bar the pointer is on / holds, -1
+	int dragOff, dragY;                            // where on the thumb it holds it; the pointer when it last moved it
 	float hl[4];
 	bool hlValid;
 
@@ -263,6 +270,8 @@ static const GuiColor GUI_COL_TEXT_LIGHT = guiRgba(248, 248, 248);   // on the t
 #define GUI_FOCUS_OUT (2 * GUI_DS_SCALE)
 #define GUI_GAP (GUI_FOCUS_OUT + 2)
 #define GUI_ROW_H 15   // a row of a list
+// The focus corners cover 9 px of a row at each end: its text, arrows and switch stay this far inside.
+#define GUI_ROW_PAD 11
 // Row i of a list (content coordinates), and the height of n rows, for the group's view.
 static inline GuiRect guiRow(int i, int w, int h = GUI_ROW_H) { return GuiRect(0, i * (h + GUI_GAP), w, h); }
 static inline int guiRowsH(int n, int h = GUI_ROW_H) { return n > 0 ? n * (h + GUI_GAP) - GUI_GAP : 0; }
@@ -284,6 +293,9 @@ GuiColor guiDsEdgeColor(int x, int y);
 void guiDialogBox(const GuiRect &r);
 
 void guiButton(const GuiRect &r, const char *label, bool primary);
+
+// A row of a list that is a button: the label on the left, the value on the right. If both do not fit, the longer one is cut.
+void guiRowDraw(const GuiRect &r, const char *label, const char *value = "", bool enabled = true, bool focused = false, GuiColor labelCol = GUI_COL_TEXT);
 
 // Choice (cycle) control: the label on the left, "<  value  >" on the right.
 // A screen forwards Left/Right on the focused row from GuiScreen::step() and

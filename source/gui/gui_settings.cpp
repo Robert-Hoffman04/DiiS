@@ -146,8 +146,7 @@ public:
 			if (!focus.visible((int)i))
 				continue;
 			const GuiRect r = focus.screenRect((int)i);
-			guiButton(r, "", false);
-			guiTextBox(GUI_FONT_BODY, GuiRect(r.x + 7, r.y, r.w - 14, r.h), dirs[i].c_str(), GUI_COL_TEXT);
+			guiRowDraw(r, dirs[i].c_str());
 		}
 		guiPopClip();
 		menuScrollBar(focus, list, guiRgba(200, 200, 200));
@@ -328,7 +327,7 @@ public:
 		nfolders = (int)libConfig().folders.size();
 		for (int i = 0; i < nfolders; i++) {
 			const GuiRect r = guiRow(NUM_CHOICES + 1 + i, 280);
-			focus.add(list, SET_SUB + i, GuiRect(230 - GUI_GAP - 96, r.y, 96, r.h));
+			focus.add(list, SET_SUB + i, GuiRect(230 - GUI_GAP - 99, r.y, 99, r.h));
 			focus.add(list, SET_DEL + i, GuiRect(230, r.y, 50, r.h));
 		}
 		const int bar = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
@@ -383,8 +382,7 @@ public:
 			const GuiRect pathR(view.x, s.y, s.x - view.x - GUI_GAP, s.h);
 			if (s.y + s.h < view.y || s.y > view.y + view.h)
 				continue;
-			guiButton(pathR, "", false);
-			guiTextBox(GUI_FONT_BODY, GuiRect(pathR.x + 6, pathR.y, pathR.w - 12, pathR.h), c.folders[i].path.c_str(), GUI_COL_TEXT);
+			guiRowDraw(pathR, c.folders[i].path.c_str());
 			guiToggleDraw(s, "Subfolders", c.folders[i].subfolders, focus.isFocused(SET_SUB + i));
 			const GuiRect d = focus.screenRect(SET_DEL + i);
 			guiButton(d, "", false);
@@ -433,7 +431,7 @@ public:
 		else if (id == SET_RESCAN)
 			scan(true, "Rescanned every ROM");
 		else if (id == SET_CONTROLS)
-			guiPush(newControlsPage());
+			guiPush(newControlsPage(ControlsFor()));
 		else if (id == SET_ABOUT)
 			guiPush(new AboutScreen);
 		else if (id == SET_BACK)

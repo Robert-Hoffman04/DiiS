@@ -181,7 +181,7 @@ void guiWarpPointer(int x, int y)
 //---------------------------------------------------------------------------
 // Focus
 //---------------------------------------------------------------------------
-GuiFocus::GuiFocus() : focusId(-1), hlValid(false) {}
+GuiFocus::GuiFocus() : focusId(-1), lit(-1), drag(-1), dragOff(0), dragY(0), hlValid(false) {}
 
 void GuiFocus::clear()
 {
@@ -190,6 +190,7 @@ void GuiFocus::clear()
 		kept.push_back(groups[i].scroll);
 	items.clear();
 	groups.clear();
+	lit = drag = -1;
 }
 
 int GuiFocus::addGroup(const GuiRect &view, int scrollStep)
@@ -333,6 +334,53 @@ void GuiFocus::scrollBy(int group, int steps)
 	}
 	if (best >= 0)
 		focusId = items[best].id;
+}
+
+bool GuiFocus::scrollBar(int group, GuiRect &track, GuiRect &thumb) const
+{
+	const Group &g = groups[group];
+	const int max = clampScroll(g, g.contentH);
+	if (!max)
+		return false;
+	track = GuiRect(g.view.x + g.view.w + 3, g.view.y, 3, g.view.h);
+	int h = g.view.h * g.view.h / g.contentH;
+	if (h < 10)
+		h = 10;
+	thumb = GuiRect(track.x, track.y + (track.h - h) * (int)g.scrollCur / max, track.w, h);
+	return true;
+}
+
+bool GuiFocus::pointerScroll(const GuiInput &in)
+{
+	if (!(in.held & GUI_BTN_A))
+		drag = -1;
+	lit = drag;
+	if (!in.pointerOn)
+		return drag >= 0;
+	GuiRect track, thumb;
+	for (size_t i = 0; i < groups.size() && lit < 0; i++) {
+		// (a wide target: all the room right of the rows)
+		if (!scrollBar((int)i, track, thumb) || !GuiRect(track.x - 3, track.y - 4, 15, track.h + 8).contains(in.px, in.py))
+			continue;
+		lit = (int)i;
+		if (in.down & GUI_BTN_A) {
+			drag = lit;
+			const bool on = in.py >= thumb.y && in.py < thumb.y + thumb.h;
+			dragOff = on ? in.py - thumb.y : thumb.h / 2;   // beside the thumb: that comes to the pointer
+			dragY = on ? in.py : -1;
+		}
+	}
+	if (drag >= 0 && in.py != dragY && scrollBar(drag, track, thumb)) {
+		const Group &g = groups[drag];
+		const int span = track.h - thumb.h, max = clampScroll(g, g.contentH);
+		int y = in.py - dragOff - track.y;
+		y = y < 0 ? 0 : y > span ? span : y;
+		dragY = in.py;
+		const int steps = ((span ? y * max / span : 0) + g.step / 2) / g.step - g.scroll / g.step;
+		if (steps)
+			scrollBy(drag, steps);
+	}
+	return lit >= 0;
 }
 
 // How well b lies in direction (dx,dy) of a; -1 = not that way. Smaller is
@@ -540,7 +588,8 @@ static int run(GuiScreen *root, bool overlay)
 			s_in.pointerMoved = false;
 		}
 		const int before = top->focus.focused();
-		if (in.pointerOn && in.pointerMoved) {
+		const bool onBar = !raw && top->focus.pointerScroll(in);
+		if (in.pointerOn && in.pointerMoved && !onBar) {
 			const int id = top->focus.hitTest(in.px, in.py);
 			if (id >= 0)
 				top->focus.setFocus(id, false, false);   // (no peek: the list would run away under the pointer)
@@ -552,7 +601,7 @@ static int run(GuiScreen *root, bool overlay)
 		if ((in.down & GUI_BTN_LEFT) && !(f >= 0 && top->step(f, -1))) top->focus.move(-1, 0);
 		if ((in.down & GUI_BTN_RIGHT) && !(f >= 0 && top->step(f, 1))) top->focus.move(1, 0);
 		focusMoved(top, before);
-		if (in.down & GUI_BTN_A) {
+		if ((in.down & GUI_BTN_A) && !onBar) {
 			// With the pointer shown, A acts on what it points at (nothing if
 			// it points at nothing); otherwise on the focused item.
 			const int id = in.pointerOn ? top->focus.hitTest(in.px, in.py) : top->focus.focused();

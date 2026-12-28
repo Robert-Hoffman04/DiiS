@@ -97,6 +97,7 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
 | Action | Control |
 |---|---|
 | Move selection | D-pad / stick, or point with the Wiimote |
+| Scroll a list by pointing | Point at the orange bar on its right, hold A and move up or down |
 | Select | A |
 | Back | B |
 | Quit to loader | HOME, or console Reset / Power |
@@ -124,14 +125,18 @@ There is no voice input: the microphone button only makes the sound of someone b
 
 ### Changing the buttons
 
-Open **Controls** in **Settings**, or in the menu during a game. It shows what every button does.
+Open **Controls** in **Settings**, on a game's page in the library, or in the menu during a game. It shows what every button does.
 
 1. Choose the controller: GameCube, Classic, Wiimote alone, or Wiimote + Nunchuk. The one in your hand is shown first.
 2. Go to a line, press A, then press the new button. Without a press nothing changes after 5 seconds.
 3. If that button was already used, the two swap. The second line says what moved.
+4. **Touch** and **Hold for the hotkeys** are both on Z (ZL and ZR). If you give one of them a button that is in use, DiiS asks:
+   **Move both**, or **Only this one**. With "Only this one" the other stays where it is, and what was on the new button has none until you
+   give it one. On a Classic Controller you can also split them without losing a button: ZL for one, ZR for the other.
 
 - X (Wiimote: 1) takes the button away from a line, so that it has none.
-- **Buttons for**, during a game: **All games**, or **This game only**. A game's own buttons win over those for all games.
+- **Buttons for**, during a game and on a game's page: **All games**, or **This game only**. A game's own buttons win over those for
+  all games. What you change on a game's page in the library is always for that game only.
 - **Back to default** is at the end of the list, and is for the controller shown.
 - The sticks and the pointer cannot be changed. You can put the Control Pad on buttons as well.
 - The menu stays reachable: HOME always opens it. With a GameCube or Classic Controller the hold button and Start do. If one

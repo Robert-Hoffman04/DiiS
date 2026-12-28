@@ -110,9 +110,11 @@ static void drawGameHeader(const LibEntry &e, const GuiRect &box)
 #define GP_CHEATS 6
 #define GP_HIRES 7
 #define GP_BORDER 8
+#define GP_CONTROLS 9
 #define GP_SLOT 100   // + slot
 #define GP_LABEL_W 100
 #define GP_PLAY_H 18
+#define GP_TOP_W 92   // Play, Cheats, Controls: they fill the width of the list
 // The settings (they scroll) and one row of slots (it scrolls) fill the box; without slots the settings get the room.
 #define GP_ROWS 5
 #define GP_ROWS_NOSLOTS 7
@@ -188,9 +190,11 @@ public:
 		const int x = b.x + 12, w = b.w - 24, y = b.y + 8 + DLG_HEADER_H;
 		focus.clear();
 		const int g = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
-		focus.add(g, GP_PLAY, GuiRect(x, y + GUI_FOCUS_OUT, 100, GP_PLAY_H));
-		if (!entry.game->info.isGba) {
-			focus.add(g, GP_CHEATS, GuiRect(x + 100 + GUI_GAP, y + GUI_FOCUS_OUT, 100, GP_PLAY_H));
+		focus.add(g, GP_PLAY, GuiRect(x, y + GUI_FOCUS_OUT, GP_TOP_W, GP_PLAY_H));
+		const bool gba = entry.game->info.isGba;
+		focus.add(g, GP_CONTROLS, GuiRect(x + (gba ? 1 : 2) * (GP_TOP_W + GUI_GAP), y + GUI_FOCUS_OUT, GP_TOP_W, GP_PLAY_H));
+		if (!gba) {
+			focus.add(g, GP_CHEATS, GuiRect(x + GP_TOP_W + GUI_GAP, y + GUI_FOCUS_OUT, GP_TOP_W, GP_PLAY_H));
 			const CheatsFor c = cheatsFor();
 			const std::string on = cheatsLabel(c);
 			cheats = on.empty() ? "Cheats" : "Cheats (" + on + ")";
@@ -238,6 +242,7 @@ public:
 		guiPushClip(GuiRect(b.x, b.y + 8 + DLG_HEADER_H, b.w, clipH));
 		guiButton(at(GP_PLAY), "Play", true);
 		if (focus.has(GP_CHEATS)) guiButton(at(GP_CHEATS), cheats.c_str(), false);
+		guiButton(at(GP_CONTROLS), "Controls", false);
 		GuiRect rowsV = focus.view(list);
 		rowsV.y += dy;
 		guiPushClip(rowsV);
@@ -301,6 +306,15 @@ public:
 		}
 		if (id == GP_CHEATS) {
 			guiPush(newCheatsPage(cheatsFor()));
+			return;
+		}
+		if (id == GP_CONTROLS) {
+			ControlsFor c;
+			c.game = &ov;
+			c.gba = entry.game->info.isGba;
+			c.title = entry.game->info.lines[0];
+			c.save = [this]() { save(); return error.empty(); };
+			guiPush(newControlsPage(c));
 			return;
 		}
 		s_pickRom = entry.game->path;
@@ -489,13 +503,7 @@ public:
 			guiImage(entryIcon(all[id]), r.x + (r.w - 32 * GUI_DS_SCALE) / 2, r.y + (r.h - 32 * GUI_DS_SCALE) / 2, GUI_DS_SCALE);
 		}
 		guiPopClip();
-		const int rows = ((int)shown.size() + GRID_COLS - 1) / GRID_COLS;
-		if (rows > GRID_ROWS) {
-			const int track = view.h, thumb = track * GRID_ROWS / rows;
-			const int y = view.y + (track - thumb) * focus.scroll(grid) / ((rows - GRID_ROWS) * CELL_H);
-			guiRect(GuiRect(view.x + view.w + 4, view.y, 3, track), guiRgba(200, 200, 200));
-			guiRect(GuiRect(view.x + view.w + 4, y, 3, thumb), GUI_COL_ACCENT);
-		}
+		menuScrollBar(focus, grid, guiRgba(200, 200, 200));
 		if (focus.visible(focus.focused()))
 			guiFocusFrame(focus.highlight());
 

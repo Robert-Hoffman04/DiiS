@@ -31,7 +31,7 @@ struct CheatsState {
 // The whole list (folder -1; owns the state) or one folder of it.
 class CheatsPage : public GuiScreen {
 public:
-	CheatsPage(CheatsState *state, int f) : s(state), folder(f), group(0), drawn(false) {}
+	CheatsPage(CheatsState *state, int f) : s(state), folder(f), group(0), drawn(false), lib(!state->game.running) {}
 	~CheatsPage() { if (folder < 0) delete s; }
 
 	void enter()
@@ -48,9 +48,10 @@ public:
 			for (size_t i = 0; i < it.size(); i++)
 				if (!(it[i].flags & CHEAT_IN_FOLDER)) rows.push_back(i);
 		}
-		group = focus.addGroup(GuiRect(kBox.x + 12, kBox.y + 34, kBox.w - 24, guiRowsH(ROWS)), STEP);
+		const GuiRect b = box();
+		group = focus.addGroup(GuiRect(b.x + 12, b.y + listY(), b.w - 24, guiRowsH(ROWS)), STEP);
 		for (size_t i = 0; i < rows.size(); i++)
-			focus.add(group, i, guiRow(i, kBox.w - 24));
+			focus.add(group, i, guiRow(i, b.w - 24));
 		if (!focus.has(focus.focused()))
 			focus.setFocus(folder < 0 && rows.size() > 1 ? 1 : 0, true);
 	}
@@ -91,22 +92,28 @@ public:
 
 	void draw()
 	{
-		if (!s->game.running) menuBackground();
-		guiDialogBox(kBox);
-		drawn = true;
-		const GuiRect head(kBox.x + 14, kBox.y + 8, kBox.w - 28, 12);
+		const int f = focus.focused();
 		const std::string on = countText(s->list.countOn());
-		guiTextBox(GUI_FONT_BODY, GuiRect(head.x, head.y, head.w - 90, head.h), folder < 0 ? "Cheats" : s->list.name(folder), GUI_COL_TEXT_LIGHT);
-		guiText(GUI_FONT_BODY, head.x, head.y + 12, s->failed ? "Could not write cheats_on.txt." : "Cheats can damage your saves: keep a copy of them.",
+		char at[40] = "";
+		if (!rows.empty()) snprintf(at, sizeof(at), "%s%s%d / %d", on.c_str(), on.empty() ? "" : "   ", f + 1, (int)rows.size());
+		const char *title = folder < 0 ? "Cheats" : s->list.name(folder);
+		if (lib) {
+			menuBackground();
+			menuHeader(title, at);
+		}
+		const GuiRect b = box();
+		guiDialogBox(b);
+		drawn = true;
+		const GuiRect head(b.x + 14, b.y + 8, b.w - 28, 12);
+		if (!lib) guiTextBox(GUI_FONT_BODY, GuiRect(head.x, head.y, head.w - 90, head.h), title, GUI_COL_TEXT_LIGHT);
+		guiText(GUI_FONT_BODY, head.x, lib ? head.y : head.y + 12, s->failed ? "Could not write cheats_on.txt." :
+		        "Cheats can damage your saves: keep a copy of them.",
 		        s->failed ? GUI_COL_ACCENT : kDim, GUI_ALIGN_LEFT, head.w);
 		if (!s->loaded || rows.empty()) {
-			guiTextWrap(GUI_FONT_BODY, GuiRect(head.x, head.y + 34, head.w, 160), s->loaded ? emptyText().c_str() : "Looking for cheats...", GUI_COL_TEXT_LIGHT);
+			guiTextWrap(GUI_FONT_BODY, GuiRect(head.x, b.y + listY() + 8, head.w, 160), s->loaded ? emptyText().c_str() : "Looking for cheats...", GUI_COL_TEXT_LIGHT);
 			return;
 		}
-		const int f = focus.focused();
-		char at[40];
-		snprintf(at, sizeof(at), "%s%s%d / %d", on.c_str(), on.empty() ? "" : "   ", f + 1, (int)rows.size());
-		guiTextBox(GUI_FONT_BODY, head, at, kDim, GUI_ALIGN_RIGHT);
+		if (!lib) guiTextBox(GUI_FONT_BODY, head, at, kDim, GUI_ALIGN_RIGHT);
 
 		guiPushClip(focus.view(group));
 		const int top = focus.scroll(group) / STEP;
@@ -116,18 +123,21 @@ public:
 		menuScrollBar(focus, group);
 		if (f >= 0) {
 			guiFocusFrame(focus.highlight());
-			const int y = kBox.y + 34 + guiRowsH(ROWS) + GUI_GAP;
-			guiTextWrap(GUI_FONT_BODY, GuiRect(head.x, y, head.w, kBox.y + kBox.h - 8 - y), info(rows[f]).c_str(), kDim);
+			const int y = b.y + listY() + guiRowsH(ROWS) + GUI_GAP;
+			guiTextWrap(GUI_FONT_BODY, GuiRect(head.x, y, head.w, b.y + b.h - 5 - y), info(rows[f]).c_str(), kDim);
 		}
 	}
 
 private:
 	enum { ALL_OFF = -1, ROWS = 7, STEP = GUI_ROW_H + GUI_GAP };
-	static const GuiRect kBox;
 	CheatsState *s;
 	int folder, group;
 	bool drawn;
+	const bool lib;                              // in the library: the title is in the top bar, the box below it
 	std::vector<int> rows;                       // item, or ALL_OFF
+
+	GuiRect box() const { return lib ? GuiRect(14, GUI_TOPBAR_H + 4, 292, 204) : GuiRect(14, 10, 292, 220); }
+	int listY() const { return lib ? 22 : 34; }
 
 	static std::string countText(int n)
 	{
@@ -145,14 +155,9 @@ private:
 			guiToggleDraw(q, l.name(i), l.on(i), focused);
 			return;
 		}
-		guiButton(q, "", false);
-		if (focused) guiRect(q.inset(1), GUI_COL_ROW_FOCUS);
-		const GuiRect t(q.x + 7, q.y, q.w - 14, q.h);
 		const bool dir = i != ALL_OFF && (l.items[i].flags & CHEAT_FOLDER);
-		guiTextBox(GUI_FONT_BODY, GuiRect(t.x, t.y, t.w - 50, t.h), i == ALL_OFF ? "All cheats off" : l.name(i),
-		           i == ALL_OFF || dir ? GUI_COL_TEXT : GUI_COL_DIM);
-		if (dir)
-			guiTextBox(GUI_FONT_BODY, t, (countText(l.countOn(i)) + "  >").c_str(), GUI_COL_DIM, GUI_ALIGN_RIGHT);
+		guiRowDraw(q, i == ALL_OFF ? "All cheats off" : l.name(i), dir ? (countText(l.countOn(i)) + "  >").c_str() : "",
+		           true, focused, i == ALL_OFF || dir ? GUI_COL_TEXT : GUI_COL_DIM);
 	}
 
 	// Under the list: the whole name if it is cut off in its row, what there is to know, the note.
@@ -161,7 +166,7 @@ private:
 		if (i == ALL_OFF) return "A cheat that is switched off stops writing. What it changed so far stays.";
 		const LibCheat &c = s->list.items[i];
 		std::string t;
-		if (guiTextWidth(GUI_FONT_BODY, s->list.name(i)) > kBox.w - 24 - 60) t = std::string(s->list.name(i)) + "\n";
+		if (guiTextWidth(GUI_FONT_BODY, s->list.name(i)) > box().w - 24 - 80) t = std::string(s->list.name(i)) + "\n";
 		if (c.flags & CHEAT_FOLDER) {
 			if (c.flags & CHEAT_ONE) t += "Only one of these can be on.\n";
 		} else if (c.badLine) {
@@ -189,7 +194,6 @@ private:
 			"The README shows how such a file looks.";
 	}
 };
-const GuiRect CheatsPage::kBox(14, 10, 292, 220);
 
 GuiScreen *newCheatsPage(const CheatsFor &g) { return new CheatsPage(new CheatsState(g), -1); }
 

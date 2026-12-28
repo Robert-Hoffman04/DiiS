@@ -25,7 +25,6 @@ static GameMenu *s_m;                    // for the time of guiGameMenu()
 static std::string *s_note;              // the message under the first page's title
 
 static const GuiColor kDim = guiRgba(190, 190, 190);
-static const GuiColor kOff = guiRgba(150, 150, 150);
 
 static void finish(GameMenuAction a) { guiQuit(a); }
 
@@ -43,33 +42,33 @@ static bool stateDate(int slot, char *out, size_t n)
 
 void menuScrollBar(const GuiFocus &f, int group, GuiColor track, int dy)
 {
-	GuiRect v = f.view(group);
-	v.y += dy;
-	const int contentH = f.contentH(group);
-	if (contentH <= v.h)
+	GuiRect t, thumb;
+	if (!f.scrollBar(group, t, thumb))
 		return;
-	const int thumb = v.h * v.h / contentH;
-	guiRect(GuiRect(v.x + v.w + 3, v.y, 3, v.h), track);
-	guiRect(GuiRect(v.x + v.w + 3, v.y + (v.h - thumb) * f.scroll(group) / (contentH - v.h), 3, thumb), GUI_COL_ACCENT);
+	t.y += dy;
+	thumb.y += dy;
+	guiRect(t, track);
+	guiRect(thumb, f.barLit(group) ? guiRgba(255, 180, 110) : GUI_COL_ACCENT);   // (lighter under the pointer)
 }
 
 //---------------------------------------------------------------------------
-// A list of rows in a dialog box, centred; it scrolls past MAX_ROWS.
+// A list of rows in a dialog box, centred; it scrolls past MAX_ROWS. In the library (bar set) the title is in the top bar.
 //---------------------------------------------------------------------------
 class MenuPage : public GuiScreen {
 public:
-	MenuPage(const std::string &t, int width) : title(t), w(width), list(0) {}
+	MenuPage(const std::string &t, int width) : title(t), headH(HEAD), w(width), list(0) {}
 	virtual void build() = 0;                    // adds the rows
 
 	void enter()
 	{
 		rows.clear();
 		build();
-		const int n = (int)rows.size(), shown = n < MAX_ROWS ? n : MAX_ROWS;
-		const int h = HEAD + guiRowsH(shown, ROW_H) + FOOT;
-		box = GuiRect((GUI_W - w) / 2, (GUI_H - h) / 2 & ~1, w, h);
+		const int n = (int)rows.size(), most = bar.empty() ? MAX_ROWS : MAX_ROWS - 1, shown = n < most ? n : most;
+		headH = bar.empty() ? HEAD : HEAD - 12;
+		const int h = headH + guiRowsH(shown, ROW_H) + FOOT, y0 = bar.empty() ? 0 : GUI_TOPBAR_H, y1 = bar.empty() ? GUI_H : GUI_H - GUI_SAFE_Y;
+		box = GuiRect((GUI_W - w) / 2, (y0 + y1 - h) / 2 & ~1, w, h);
 		focus.clear();
-		list = focus.addGroup(GuiRect(box.x + 12, box.y + HEAD, w - 24, guiRowsH(shown, ROW_H)), ROW_H + GUI_GAP);
+		list = focus.addGroup(GuiRect(box.x + 12, box.y + headH, w - 24, guiRowsH(shown, ROW_H)), ROW_H + GUI_GAP);
 		for (int i = 0; i < n; i++)
 			focus.add(list, i, guiRow(i, w - 24, ROW_H), rows[i].enabled);
 		if (!focus.has(focus.focused()) || !rows[focus.focused()].enabled)
@@ -81,9 +80,13 @@ public:
 
 	void draw()
 	{
+		if (!bar.empty()) {
+			menuBackground();
+			menuHeader(bar.c_str());
+		}
 		guiDialogBox(box);
-		guiTextBox(GUI_FONT_BODY, GuiRect(box.x + 14, box.y + 8, box.w - 28, 12), title.c_str(), GUI_COL_TEXT_LIGHT);
-		guiText(GUI_FONT_BODY, box.x + 14, box.y + 20, sub().c_str(), kDim, GUI_ALIGN_LEFT, box.w - 28);
+		if (bar.empty()) guiTextBox(GUI_FONT_BODY, GuiRect(box.x + 14, box.y + 8, box.w - 28, 12), title.c_str(), GUI_COL_TEXT_LIGHT);
+		guiText(GUI_FONT_BODY, box.x + 14, box.y + headH - 14, sub().c_str(), kDim, GUI_ALIGN_LEFT, box.w - 28);
 		const GuiRect v = focus.view(list);
 		guiPushClip(v);
 		for (size_t i = 0; i < rows.size(); i++) {
@@ -95,10 +98,7 @@ public:
 				guiChoiceDraw(q, r.label.c_str(), r.choice, focus.isFocused((int)i), r.marked, w * 2 / 5, r.enabled);
 				continue;
 			}
-			guiButton(q, "", false);
-			const GuiRect t(q.x + 7, q.y, q.w - 14, q.h);
-			guiTextBox(GUI_FONT_BODY, t, r.label.c_str(), r.enabled ? GUI_COL_TEXT : kOff);
-			guiTextBox(GUI_FONT_BODY, t, r.value.c_str(), r.enabled ? GUI_COL_DIM : kOff, GUI_ALIGN_RIGHT);
+			guiRowDraw(q, r.label.c_str(), r.value.c_str(), r.enabled);
 		}
 		guiPopClip();
 		menuScrollBar(focus, list);
@@ -139,8 +139,9 @@ protected:
 		std::function<void(int)> change;         // the new choice.sel
 	};
 	std::vector<Row> rows;
-	std::string title;
+	std::string title, bar;                      // bar: what the library's top bar says; "": over a paused game
 	GuiRect box;
+	int headH;
 
 	virtual std::string sub() { return ""; }     // the line under the title
 
@@ -163,11 +164,11 @@ private:
 };
 
 //---------------------------------------------------------------------------
-// Yes / no, over the page that asks. No has the focus.
+// Yes / no, over the page that asks. No has the focus. With a second action the right button does that, and B is the no.
 //---------------------------------------------------------------------------
 class ConfirmBox : public GuiScreen {
 public:
-	ConfirmBox(const std::string &t, const char *y, std::function<void()> f) : text(t), yes(y), act(f) {}
+	ConfirmBox(const std::string &t, const char *y, std::function<void()> f, const char *n = "Cancel", std::function<void()> f2 = 0) : text(t), yes(y), no(n), act(f), act2(f2) {}
 	bool opaque() const { return false; }
 	void enter()
 	{
@@ -182,18 +183,19 @@ public:
 		guiDialogBox(kBox);
 		guiTextWrap(GUI_FONT_BODY, GuiRect(kBox.x + 16, kBox.y + 12, kBox.w - 32, 48), text.c_str(), GUI_COL_TEXT_LIGHT);
 		guiButton(focus.screenRect(1), yes.c_str(), true);
-		guiButton(focus.screenRect(0), "Cancel", false);
+		guiButton(focus.screenRect(0), no.c_str(), false);
 		guiFocusFrame(focus.highlight());
 	}
 	void activate(int id)
 	{
 		guiPop();
 		if (id == 1) act();
+		else if (act2) act2();
 	}
 private:
 	static const GuiRect kBox;
-	std::string text, yes;
-	std::function<void()> act;
+	std::string text, yes, no;
+	std::function<void()> act, act2;
 };
 const GuiRect ConfirmBox::kBox(42, 72, 236, 96);
 
@@ -544,7 +546,8 @@ private:
 };
 
 //---------------------------------------------------------------------------
-// Controls: what the buttons do, per controller (lib_buttons.h), and changing it. Also in the library's Settings (s_m is NULL).
+// Controls: what the buttons do, per controller (lib_buttons.h), and changing it. Over a paused game, from the library's Settings
+// (g.game is NULL: for all games) and from a game's page there, where a change is always for that game.
 //---------------------------------------------------------------------------
 static const u32 kWiiDpad = WPAD_BUTTON_UP | WPAD_BUTTON_DOWN | WPAD_BUTTON_LEFT | WPAD_BUTTON_RIGHT;
 struct ControlRow { int act; const char *what; bool dsOnly; };
@@ -559,8 +562,11 @@ static const ControlRow kControls[] = {
 
 class ControlsPage : public MenuPage {
 public:
-	ControlsPage() : MenuPage("Controls", 292), hand(ctrlsInHand()), kind(hand) { for (int k = 0; k < BK_N; k++) hadOwn[k] = false; }
-	bool opaque() const { return s_m != 0; }
+	ControlsPage(const ControlsFor &f) : MenuPage("Controls", 292), g(f), hand(ctrlsInHand()), kind(hand)
+	{
+		for (int k = 0; k < BK_N; k++) hadOwn[k] = false;
+		if (!g.running) bar = g.game ? "Controls - " + g.title : "Controls";
+	}
 
 	void build()
 	{
@@ -568,16 +574,16 @@ public:
 		for (int k = 0; k < BK_N; k++) c.add(btnKindName((BtnKind)k));
 		c.sel = kind;
 		choice("Controller", c, [this](int v) { kind = (BtnKind)v; note = ""; enter(); });
-		if (s_m) {
-			GuiChoice g;
-			g.add("All games");
-			g.add("This game only");
-			g.sel = own();
-			choice("Buttons for", g, [this](int v) { setOwn(v != 0); }, own());
+		if (g.game) {
+			GuiChoice o;
+			o.add("All games");
+			o.add("This game only");
+			o.sel = own();
+			choice("Buttons for", o, [this](int v) { setOwn(v != 0); }, own());
 		}
 		const u32 *m = map().b[kind];
 		for (const ControlRow &r : kControls) {
-			if (s_m && s_m->gba && r.dsOnly) continue;
+			if (g.gba && r.dsOnly) continue;
 			const int a = r.act;
 			std::string v = btnNames(kind, m[a], " or ");
 			if (a >= ACT_RIGHT && a <= ACT_DOWN && kind != BK_WIIMOTE) {
@@ -586,7 +592,7 @@ public:
 			}
 			acts.resize(rows.size(), -1);
 			acts.push_back(a);
-			button(r.what, [this, a]() { guiPush(new PressBox(kind, name(a), [this, a](u32 b) { assign(a, b); })); }, true, v.c_str());
+			button(r.what, [this, a]() { guiPush(new PressBox(kind, name(a), [this, a](u32 b) { pick(a, b); })); }, true, v.c_str());
 			if (a == ACT_TOUCH)
 				button("Move the cursor", 0, false, kind == BK_GC ? "C-Stick" : kind == BK_CLASSIC ? "Right stick" : (~btnUsed(map(), kind) & kWiiDpad) ? "Pointer or D-pad" : "Pointer");
 		}
@@ -600,6 +606,7 @@ public:
 		button("Quit at once", 0, false, lr ? (h + ", " + l + " and " + r).c_str() : "-");
 		button("Back to default", [this]() {
 			guiPush(new ConfirmBox(std::string("Back to the default buttons for this controller? (") + btnKindName(kind) + ")", "Yes", [this]() {
+				forThisGame();
 				map().setDefault(kind);
 				note = "These are the default buttons.";
 				save();
@@ -611,7 +618,7 @@ public:
 	{
 		if (!note.empty()) return note;
 		const int f = focus.focused();
-		if (s_m && f == 1) return own() ? "This game has its own buttons." : "A change here is for all games.";
+		if (g.game && f == 1) return own() ? "This game has its own buttons." : g.running ? "A change here is for all games." : "If you change one, it is for this game only.";
 		if (f >= 0 && f < (int)acts.size() && acts[f] >= 0)
 			return hand == BK_WIIMOTE || hand == BK_NUNCHUK ? "A: another button    1: no button" : "A: another button    X: no button";
 		return "What the buttons do in a game.";
@@ -621,49 +628,73 @@ public:
 	{
 		const int f = focus.focused();
 		if (!(in.down & GUI_BTN_X) || f < 0 || f >= (int)acts.size() || acts[f] < 0) return;
-		map().b[kind][acts[f]] = 0;
 		note = "";
+		forThisGame();
+		map().b[kind][acts[f]] = 0;
 		save();
 	}
 
 private:
+	ControlsFor g;
 	const BtnKind hand;
 	BtnKind kind;
 	std::string note;                            // the second line, until the focus moves
 	std::vector<int> acts;                       // row -> action, -1
-	bool hadOwn[BK_N];                           // the game's own buttons are still in game->buttons, though not in use
+	bool hadOwn[BK_N];                           // the game's own buttons are still in g.game->buttons, though not in use
 
-	bool own() const { return s_m && s_m->game->ownButtons[kind]; }
-	BtnMap &map() { return own() ? s_m->game->buttons : libConfig().buttons; }
+	bool own() const { return g.game && g.game->ownButtons[kind]; }
+	BtnMap &map() { return own() ? g.game->buttons : libConfig().buttons; }
 	static const char *name(int a)
 	{
 		for (const ControlRow &r : kControls) if (r.act == a) return r.what;
 		return "";
 	}
-	void assign(int a, u32 b)
+	static std::string quoted(int a) { return std::string("\"") + name(a) + "\""; }
+	// Button b for action a. If another action is on a's button too (Touch and the hold button on Z) and b is taken, that is asked about first.
+	void pick(int a, u32 b)
 	{
-		const int lost = btnAssign(map(), kind, a, b);
+		const int with = btnPartner(map(), kind, a, b);
+		if (with < 0) { assign(a, b, false); return; }
+		const std::string to = btnNames(kind, b, "/");
+		BtnMap m = map();
+		const int lost = btnAssign(m, kind, a, b, true);
+		std::string t = quoted(with) + " is on " + btnNames(kind, map().b[kind][with], "/") + " as well. Move both to " + to + "?";
+		if (!m.b[kind][lost]) t += "\nWith only this one, " + quoted(lost) + " has no button.";
+		guiPush(new ConfirmBox(t, "Move both", [this, a, b]() { assign(a, b, false); }, "Only this one", [this, a, b]() { assign(a, b, true); }));
+	}
+	void assign(int a, u32 b, bool alone)
+	{
 		note = "";
-		if (lost >= 0) note = "\"" + std::string(name(lost)) + "\" is now on: " + btnNames(kind, map().b[kind][lost], " or ");
+		forThisGame();
+		const int lost = btnAssign(map(), kind, a, b, alone);
+		const u32 now = lost >= 0 ? map().b[kind][lost] : 0;
+		if (lost >= 0) note = quoted(lost) + (now ? " is now on: " + btnNames(kind, now, " or ") : " has no button now.");
 		save();
+	}
+	// On a game's page in the library: what is shown is the game's own from its first change on.
+	void forThisGame()
+	{
+		if (!g.game || g.running || own()) return;
+		g.game->buttons.copy(kind, libConfig().buttons);
+		g.game->ownButtons[kind] = hadOwn[kind] = true;
+		note = "This game has its own buttons now.";
 	}
 	void setOwn(bool on)
 	{
-		LibGameSettings &g = *s_m->game;
-		if (on && !hadOwn[kind]) g.buttons.copy(kind, libConfig().buttons);
+		if (on && !hadOwn[kind]) g.game->buttons.copy(kind, libConfig().buttons);
 		hadOwn[kind] = true;
-		g.ownButtons[kind] = on;
+		g.game->ownButtons[kind] = on;
 		note = "";
-		if (!s_m->apply(*s_m)) note = "Could not write game.ini.";
+		if (!g.save()) note = "Could not write game.ini.";
 		enter();
 	}
 	void save()
 	{
-		if (own() ? !s_m->apply(*s_m) : !libRoot().empty() && !libSaveConfig()) note = own() ? "Could not write game.ini." : "Could not write config.ini.";
+		if (own() ? !g.save() : !libRoot().empty() && !libSaveConfig()) note = own() ? "Could not write game.ini." : "Could not write config.ini.";
 		enter();
 	}
 };
-GuiScreen *newControlsPage() { return new ControlsPage; }
+GuiScreen *newControlsPage(const ControlsFor &g) { return new ControlsPage(g); }
 
 //---------------------------------------------------------------------------
 // The first page
@@ -685,7 +716,14 @@ public:
 		button("Settings", []() { guiPush(new SettingsPage); });
 		if (s_m->cheats)
 			button("Cheats", []() { guiPush(newCheatsPage(*s_m->cheats)); }, true, cheatsLabel(*s_m->cheats).c_str());
-		button("Controls", []() { guiPush(newControlsPage()); });
+		button("Controls", []() {
+			ControlsFor c;
+			c.game = s_m->game;
+			c.gba = s_m->gba;
+			c.running = true;
+			c.save = []() { return s_m->apply(*s_m); };
+			guiPush(newControlsPage(c));
+		});
 		button("Reset game", []() { ask("Reset the game?", "Reset", GM_RESET); });
 		if (s_m->canLibrary)
 			button("Quit to library", []() { ask("Leave the game?", "Leave", GM_LIBRARY); });

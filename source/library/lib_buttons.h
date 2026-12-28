@@ -43,7 +43,10 @@ uint32_t btnMappable(BtnKind k);                   // the buttons that can be us
 
 // Gives action a the button b (one bit). If b did something else, that gets a's old button: the two swap. Returns the
 // action that lost b, or -1.
-int btnAssign(BtnMap &m, BtnKind k, int a, uint32_t b);
+// alone: only a moves; what shares its old button stays there, and what was on b goes without (or keeps a second button).
+int btnAssign(BtnMap &m, BtnKind k, int a, uint32_t b, bool alone = false);
+// The action that shares a's button and would go along to b, a button that is taken; else -1.
+int btnPartner(const BtnMap &m, BtnKind k, int a, uint32_t b);
 
 const char *btnKindName(BtnKind k);                // "GameCube controller"
 std::string btnNames(BtnKind k, uint32_t buttons, const char *sep);   // "ZL or ZR", "-" for none

@@ -16,18 +16,19 @@ static inline void menuBackground()
 	guiDsBackground();
 }
 
-// The top bar: "DiiS" and the screen's title, light on the bar.
-static inline void menuHeader(const char *title)
+// The top bar: "DiiS" and the screen's title, light on the bar; right: at its other end.
+static inline void menuHeader(const char *title, const char *right = "")
 {
 	const GuiRect bar(8, GUI_SAFE_Y, GUI_W - 16, GUI_TOPBAR_H - GUI_SAFE_Y - 1);
 	guiTopBar();
 	const int w = guiTextWidth(GUI_FONT_BODY, "DiiS");
 	guiTextBox(GUI_FONT_BODY, bar, "DiiS", GUI_COL_TEXT_LIGHT);
 	if (title)
-		guiTextBox(GUI_FONT_BODY, GuiRect(bar.x + w + 8, bar.y, bar.w - w - 8, bar.h), title, guiRgba(210, 222, 230));
+		guiTextBox(GUI_FONT_BODY, GuiRect(bar.x + w + 8, bar.y, bar.w - w - 16 - guiTextWidth(GUI_FONT_BODY, right), bar.h), title, guiRgba(210, 222, 230));
+	guiTextBox(GUI_FONT_BODY, bar, right, guiRgba(210, 222, 230), GUI_ALIGN_RIGHT);
 }
 
-// The scroll bar right of a focus group whose rows do not all fit (gui_ingame.cpp). dy: the page is drawn that much lower.
+// Draws a focus group's scroll bar, if it has one (gui_ingame.cpp). dy: the page is drawn that much lower.
 void menuScrollBar(const GuiFocus &f, int group, GuiColor track = guiRgba(90, 90, 90), int dy = 0);
 
 // gui_cheats.cpp: a DS game's cheats.
@@ -47,8 +48,15 @@ GuiScreen *newTv240Question(bool stay, std::function<void(bool)> set, std::funct
 // gui_library.cpp: the way out. 480 lines, and the global setting off.
 void menuTv240Off();
 
-// gui_ingame.cpp: what the buttons do, and changing it. For all games; opened from the in-game menu also for that game only.
-GuiScreen *newControlsPage();
+// gui_ingame.cpp: what the buttons do, and changing it. For all games, or with a game also for that game only.
+struct ControlsFor {
+	LibGameSettings *game;         // NULL: for all games
+	bool gba, running;             // running: over the paused game; else from the library, where a game's page changes only that game
+	std::string title;             // the game's
+	std::function<bool()> save;    // writes `game`; false: not written
+	ControlsFor() : game(0), gba(false), running(false) {}
+};
+GuiScreen *newControlsPage(const ControlsFor &g);
 
 // gui_settings.cpp.
 GuiScreen *newSettingsScreen();

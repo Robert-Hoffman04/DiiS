@@ -105,7 +105,21 @@ static bool mayShare(int a, int b)
 	return (a == ACT_TOUCH && b == ACT_HOLD) || (a == ACT_HOLD && b == ACT_TOUCH) || (a == ACT_SELECT && b == ACT_CURSOR) || (a == ACT_CURSOR && b == ACT_SELECT);
 }
 
-int btnAssign(BtnMap &map, BtnKind k, int a, uint32_t b)
+int btnPartner(const BtnMap &map, BtnKind k, int a, uint32_t b)
+{
+	const uint32_t *m = map.b[k];
+	int with = -1;
+	bool taken = false;
+	if (m[a] & b) return -1;
+	for (int i = 0; i < ACT_N; i++) {
+		if (i == a) continue;
+		if (m[i] & b) taken = true;
+		else if (m[a] && m[i] == m[a]) with = i;
+	}
+	return taken ? with : -1;
+}
+
+int btnAssign(BtnMap &map, BtnKind k, int a, uint32_t b, bool alone)
 {
 	uint32_t *m = map.b[k];
 	const uint32_t old = m[a];
@@ -114,6 +128,11 @@ int btnAssign(BtnMap &map, BtnKind k, int a, uint32_t b)
 	for (int i = 0; i < ACT_N; i++)
 		if (i != a && (m[i] & b)) { users++; if (lost < 0) lost = i; }
 	if ((old & b) || !users || (users == 1 && mayShare(a, lost))) { m[a] = b; return -1; }
+	if (alone) {
+		for (int i = 0; i < ACT_N; i++) m[i] &= ~b;
+		m[a] = b;
+		return lost;
+	}
 	// What shares a's old button goes along with it (Z: the touch and the chords), or keeps a second button it has.
 	uint32_t others = 0;
 	for (int i = 0; i < ACT_N; i++)
