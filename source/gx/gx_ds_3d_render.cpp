@@ -6982,6 +6982,7 @@ static struct {
 	const void *list;
 	int count;
 	bool rgba6;   // the integer passes' pixel-format switches are in the list (gxDs3dIntPassBegin)
+	u8 bgA;       // so is the background alpha (gxDs3dEdgeCopyId); the early pass can guess it wrong (last scan's holes)
 	u8 sx, sy;    // the scale its viewports and copies were made for
 } s_dlKey;            // the last recorded pass (s_dlSize)
 static u32 s_dlGen;   // bumped per successful recording (gxDs3dFastReplayGen)
@@ -6989,7 +6990,7 @@ static u32 s_dlGen;   // bumped per successful recording (gxDs3dFastReplayGen)
 static inline bool gxDs3dDlKeyNow(int count)
 {
 	return s_dlKey.seq == g_gfx3dRenderSeq && s_dlKey.list == gfx3d.polylist && s_dlKey.count == count && s_dlKey.rgba6 == s_passRgba6 &&
-	       s_dlKey.sx == s_sx && s_dlKey.sy == s_sy;
+	       s_dlKey.bgA == s_passBgA && s_dlKey.sx == s_sx && s_dlKey.sy == s_sy;
 }
 
 // Task a3dgeomtex: would gxDs3dRenderFast() replay its recorded list now? If so, *gen names that
@@ -7091,7 +7092,7 @@ void gxDs3dRenderFast()
 		if (n) {
 			s_dlSize = n;
 			s_dlKey.seq = g_gfx3dRenderSeq; s_dlKey.list = gfx3d.polylist; s_dlKey.count = count; s_dlKey.rgba6 = s_passRgba6;
-			s_dlKey.sx = (u8)s_sx; s_dlKey.sy = (u8)s_sy; ++s_dlGen;
+			s_dlKey.bgA = s_passBgA; s_dlKey.sx = (u8)s_sx; s_dlKey.sy = (u8)s_sy; ++s_dlGen;
 			GXDS3D_TP_BEGIN(tp0);
 			GX_CallDispList(s_dl, s_dlSize);
 #ifdef DSA_GXGEOM_TAGPROF
