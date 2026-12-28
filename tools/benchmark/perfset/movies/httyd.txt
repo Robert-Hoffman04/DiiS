@@ -1,0 +1,5 @@
+# The menu closes, then Hiccup walks to and fro on the map
+150 tap 129 176
+250-3000 every 400 tap 104 44
+450-3000 every 400 tap 152 148
+end 3000

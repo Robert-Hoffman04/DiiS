@@ -1,0 +1,6 @@
+# The player walks to and fro through the town
+100-3000 every 480 RT 200
+310-3000 every 480 U 30
+350-3000 every 480 LT 180
+540-3000 every 480 D 30
+end 3000

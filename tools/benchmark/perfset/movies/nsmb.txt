@@ -1,0 +1,5 @@
+# Mario runs to and fro and jumps near the start of the level (a Goomba gets him at about frame 800)
+100-3000 every 160 RT 50
+180-3000 every 160 LT 50
+100-3000 every 48 B 26
+end 3000

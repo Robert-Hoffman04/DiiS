@@ -1,0 +1,3 @@
+# Link walks, rolls and swings his sword
+100-3000 play 7 RT,U,LT,D,RT+R,LT+R,B 5
+end 3000

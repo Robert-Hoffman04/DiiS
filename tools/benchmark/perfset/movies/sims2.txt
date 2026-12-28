@@ -1,0 +1,7 @@
+# The Sim walks to and fro on the street, where somebody talks to him
+100-3000 every 280 LT 60
+170-3000 every 280 RT 120
+300-3000 every 280 LT 60
+120-3000 every 140 U 25
+190-3000 every 140 D 25
+end 3000

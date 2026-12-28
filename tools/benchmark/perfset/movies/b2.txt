@@ -1,0 +1,6 @@
+# The player walks a square through the town
+100-3000 every 240 LT+B 55
+165-3000 every 240 U+B 28
+205-3000 every 240 RT+B 55
+270-3000 every 240 D+B 28
+end 3000

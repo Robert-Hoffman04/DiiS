@@ -1,0 +1,6 @@
+# Link runs after the stylus, to and fro through the grass, and rolls
+100-3000 every 320 tap 40 60 70
+180-3000 every 320 tap 70 160 70
+260-3000 every 320 tap 210 60 70
+340-3000 every 320 tap 200 150 70
+end 3000

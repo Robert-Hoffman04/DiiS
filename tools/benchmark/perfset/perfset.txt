@@ -1,0 +1,18 @@
+# The fixed performance set: one gameplay scene per game, the same in every autotest (docs/ARCHITECTURE.md "Measuring passes").
+# Do not change a scene that has results: a new number would not compare with the old ones. Add a line with a new name instead.
+# The state is tools/benchmark/states/perf_<name>.ds0 (not in git, made from the games), the buttons are movies/<name>.txt.
+# name|game|scene|ROM on the card|frames|measured from frame|TV pictures after frames|frames per second of the console|starts from its state or from power-on
+sm64|Super Mario 64 DS|Castle garden, running and swimming|autotest/roms/sm64.nds|1400|200|300,850,1400|59.83|state
+mkds|Mario Kart DS|Desert Hills, race start with the whole field|autotest/roms/mkds.nds|1120|200|300,700,1120|59.83|state
+nsmb|New Super Mario Bros.|World 1-1, jumping|autotest/roms/nsmb.nds|700|200|300,500,700|59.83|state
+kirby|Kirby: Canvas Curse (demo)|Plant Plain, drawing lines|autotest/roms/kirby.nds|1400|200|300,850,1400|59.83|state
+indy|LEGO Indiana Jones|Jungle level, walking|autotest/roms/indy.nds|1400|200|300,850,1400|59.83|state
+st|Zelda: Spirit Tracks|Aboda Village, on foot|autotest/roms/st.nds|1400|200|300,850,1400|59.83|state
+ph|Zelda: Phantom Hourglass|Mercay Island, running|autotest/roms/ph_a516.nds|1400|200|300,850,1400|59.83|state
+hg|Pokémon HeartGold|New Bark Town, running|autotest/roms/hg.nds|1400|200|300,850,1400|59.83|state
+sims2|The Sims 2|Strangetown street, walking|autotest/roms/sims2.nds|1400|200|300,850,1400|59.83|state
+httyd|How to Train Your Dragon|Map of Berk, walking|autotest/roms/httyd.nds|1400|200|300,850,1400|59.83|state
+vsd|Volumetric shadow demo|Figure with a shadow volume, turning|autotest/roms/vsd.nds|1400|200|300,850,1400|59.83|power-on
+minish|Zelda: The Minish Cap (GBA)|Hyrule Town, walking|autotest/roms/minish.gba|1400|200|300,850,1400|59.73|state
+b2|Pokémon Black 2|Aspertia City, walking|ROMS/DS/Pokemon - Black Version 2 (USA, Europe) (NDSi Enhanced).nds|1400|200|300,850,1400|59.83|state
+ruby|Pokémon Ruby (GBA)|Littleroot Town, walking|autotest/roms/ruby.gba|1400|200|300,850,1400|59.73|state

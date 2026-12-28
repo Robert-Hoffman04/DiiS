@@ -1,0 +1,4 @@
+# Full throttle with the field, into the long right-hand bend
+100 A 2900
+960-3000 every 24 RT 8
+end 3000

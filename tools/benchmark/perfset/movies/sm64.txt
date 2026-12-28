@@ -1,0 +1,3 @@
+# Yoshi runs about, jumps, and falls into the moat
+100-3000 play 5 U+Y,U+Y+LT,U+Y+RT,U+Y+B,LT+Y,RT+Y,U+Y,A 4
+end 3000

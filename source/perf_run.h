@@ -61,6 +61,7 @@ void prInit();                                        // once, on the emulation 
 bool prParseMode(const char *s, int *mode, int *arg); // the 9th field; false: unknown (runs as truth)
 void prEntryBegin(const char *tag, const char *dir, const char *modeName, int mode, int arg, u32 frames);
 void prFrameTick();                                   // after each frame's Draw()
+void prPause();                                       // between two frames: the time since the last one does not count
 void prEntryEnd();                                    // writes the logs
 const char *prEntrySummary();                         // one line for status.log
 u32  prFramesDone();                                  // frames since boot (hang watchdog)

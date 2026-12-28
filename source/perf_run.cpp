@@ -596,6 +596,17 @@ void prFrameTick()
 	}
 }
 
+// The frame before is marked: the next ones start on an idle GPU, tools/benchmark/perfset/table.py leaves them out too.
+void prPause()
+{
+	if (!s_run) return;
+	if (s_frameN) s_frames[s_frameN - 1].flags |= 0x80000000u;
+	pmcReadAll(s_pmcLast);
+	memset(s_waitTicks, 0, sizeof(s_waitTicks));
+	g_prInsn[0] = g_prInsn[1] = g_prSwaps = g_prAudReq = g_prAudGot = 0;
+	s_lastTick = (u32)gettime();
+}
+
 static void entryText(FILE *f)
 {
 	const PrEvents &ev = k_ev[s_mode == PR_WHY ? s_arg : s_mode == PR_ZONES ? kEvZones : 0];

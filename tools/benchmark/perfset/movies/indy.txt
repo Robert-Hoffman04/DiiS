@@ -1,0 +1,3 @@
+# Indy walks, jumps and hits
+100-3000 play 6 U,RT,D,LT,RT+B,U+B,Y,RT+U,LT+D 8
+end 3000

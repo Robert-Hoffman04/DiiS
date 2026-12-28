@@ -122,6 +122,8 @@ struct AutoPlaylistEntry {
 	char save[128];   // optional 16th field: the .sav the game starts with, empty = none (each entry has its saves in its own folder)
 	char cheats[128]; // optional 17th field: a cheats.txt (library/lib_cheats.h), all of it on from power-on, empty = none
 	u32  tv;          // optional 18th field, a sum: 1 = 240p (layouts 5, 6 and 2 only), 2 = no game but the overscan ruler, for so many frames
+	u32  shots[6];    // optional 19th field, "300,900": after these frames (ascending) the finished TV picture is saved
+	                  // (shot_<frame>_704x480.yuy2 in the entry's folder), 0 = no more. Not for the sample and zones passes
 	bool skip;        // done, or crashed, in an earlier start of the same run (autoResume)
 };
 #define AUTO_MAX 64
@@ -162,6 +164,9 @@ static void autoLogMem(int when) {
 static void frameLimiterTick();
 static void autoLayout(int l);
 static void autoTvMode(bool on);
+static void autoShot(const AutoPlaylistEntry &e, u32 frame);
+static void autoFinished();
+static volatile u32 s_shotSeq;   // the frame (s_presentSeq) draw_thread finished last
 static void autoReleasedHook() { autoLogMem(1); }
 
 static void autoMkdir(const char *p) {
@@ -344,6 +349,12 @@ static void autoPlaylistLoad() {
 		char *p15 = p14 ? strchr(p14 + 1, '|') : 0;
 		char *p16 = p15 ? strchr(p15 + 1, '|') : 0;
 		char *p17 = p16 ? strchr(p16 + 1, '|') : 0;
+		char *p18 = p17 ? strchr(p17 + 1, '|') : 0;
+		memset(e.shots, 0, sizeof(e.shots));
+		for (u32 i = 0; p18 && i < sizeof(e.shots) / sizeof(e.shots[0]); i++) {
+			e.shots[i] = (u32)strtoul(p18 + 1, 0, 0);
+			p18 = strchr(p18 + 1, ',');
+		}
 		if (p15) *p15 = 0;
 		if (p16) *p16 = 0;
 		if (p17) *p17 = 0;
@@ -1808,6 +1819,9 @@ static void *draw_thread(void*){
 		s_presentReadyNew = seq != lastSeq;
 		lastSeq = seq;
 		lastRetrace = s_presentRetraces;
+#ifdef DIIS_AUTO_PLAYLIST
+		s_shotSeq = seq;
+#endif
 		s_presentReadyFb = currfb;   // presentRetraceCb flips to it at the next retrace
 		GXDBG_MAIN("draw_thread: XFB ready, loop end");
 	}
@@ -1857,7 +1871,7 @@ void Execute() {
 #elif defined(DIIS_AUTO_PLAYLIST)
 	while (!quit_game && s_autoIdx < s_autoCount) {
 		const AutoPlaylistEntry &e = s_autoList[s_autoIdx];
-		u32 romFrame = 0;
+		u32 romFrame = 0, shot = 0;
 		bool stateLoaded = false;
 		autoCheats(e);
 		gxFallbackSum(NULL, 0);
@@ -1870,6 +1884,7 @@ void Execute() {
 			if (e.sound & 4) frameLimiterTick();
 			if ((e.sound & 2) && romFrame == (e.frames > 1200 ? e.frames - 1200 : 120)) audRecBegin(20);
 			++romFrame;
+			if (shot < sizeof(e.shots) / sizeof(e.shots[0]) && romFrame == e.shots[shot]) { shot++; autoShot(e, romFrame); }
 			if (!stateLoaded && e.state[0] && romFrame >= 90) {
 				stateLoaded = true;
 				bool ok = savestate_load(e.state);
@@ -1915,7 +1930,7 @@ void Execute() {
 			}
 		}
 	}
-	if (s_autoIdx == s_autoCount) autoLogStatus("ALL DONE");
+	if (s_autoIdx == s_autoCount) { autoLogStatus("ALL DONE"); autoFinished(); }
 #else
 	// A save is many pages over many frames: quitting in the middle of one would leave half of it, so
 	// the game runs on until it has been quiet for half a second (10 s at most).
@@ -3226,6 +3241,13 @@ static void rulerText(int x, int y, const char *s)
 			for (int i = 0; i < 8; i++)
 				if (console_font_8x16[(u8)*s * 16 + j] & (0x80 >> i)) s_ruler[(y + j) * XFB_W + x + i] = 235;
 }
+static void rulerShow()            // in both XFBs; draw_thread is parked
+{
+	for (int f = 0; f < 2; f++)
+		for (int i = 0; i < XFB_W * (int)viMode.xfbHeight / 2; i++)
+			((vu32 *)xfb[f])[i] = s_ruler[i * 2] << 24 | 128 << 16 | s_ruler[i * 2 + 1] << 8 | 128;
+	free(s_ruler);
+}
 static void autoRuler(const AutoPlaylistEntry &e)
 {
 	const int H = viMode.xfbHeight, N = 16, X = (XFB_W - N * 34) / 2, SIDE = H < 480 ? (H - 176) / 18 : N, Y = (H - SIDE * 18) / 2;
@@ -3254,14 +3276,64 @@ static void autoRuler(const AutoPlaylistEntry &e)
 	for (int i = 0; i < rows; i++) rulerText((XFB_W - 8 * strlen(text[i])) / 2, H / 2 - rows * 10 + i * 20, text[i]);
 
 	presentPark();
-	for (int f = 0; f < 2; f++)
-		for (int i = 0; i < XFB_W * H / 2; i++)
-			((vu32 *)xfb[f])[i] = s_ruler[i * 2] << 24 | 128 << 16 | s_ruler[i * 2 + 1] << 8 | 128;
-	free(s_ruler);
+	rulerShow();
 	const u64 t0 = gettime();
 	u32 held = 0;
 	for (; held < e.frames && !quit_game; held++) VIDEO_WaitVSync();
 	autoLogStatus("RULER %s columns=%d rows=%d step=4 fields=%u ms=%u", e.tag, XFB_W, H, (unsigned)held, (unsigned)ticks_to_millisecs(gettime() - t0));
+	presentUnpark();
+}
+
+// The TV picture of the frame just drawn, without the FPS counter and the cursor. draw_thread runs on its own and may be a frame
+// behind, so it draws this frame once more; the game waits meanwhile, and prPause() keeps all of it out of the frame times.
+static void autoShot(const AutoPlaylistEntry &e, u32 frame)
+{
+	const u64 t0 = gettime();
+	LWP_MutexLock(vidmutex);
+	const bool fps = drawfps;
+	const int cur = drawcursor;
+	const bool borderCur = s_borderCursor;
+	drawfps = false; drawcursor = 0; s_borderCursor = false;
+	const u32 seq = s_presentSeq = s_presentSeq + 1;
+	LWP_MutexUnlock(vidmutex);
+	LWP_ThreadSignal(s_presentQueue);
+	for (int i = 0; i < 120 && (s32)(s_shotSeq - seq) < 0; i++) VIDEO_WaitVSync();
+	const bool drawn = (s32)(s_shotSeq - seq) >= 0;
+	presentPark();   // that XFB is on the TV now, and nobody writes to it
+	char path[300];
+	snprintf(path, sizeof(path), "%s%s/shot_%05u_%ux%u.yuy2", DIIS_AUTO_OUTDIR, e.tag, (unsigned)frame, (unsigned)XFB_W, (unsigned)viMode.xfbHeight);
+	const u32 size = XFB_W * 2 * viMode.xfbHeight, PART = 32768;
+	const u8 *const from = (const u8 *)xfb[currfb];   // (uncached)
+	char *const buf = (char *)memalign(32, PART);
+	FILE *f = buf ? fopen(path, "wb") : NULL;
+	bool ok = f != NULL;
+	for (u32 at = 0; ok && at < size; at += PART) {
+		const u32 n = size - at < PART ? size - at : PART;
+		memcpy(buf, from + at, n);
+		ok = fwrite(buf, 1, n, f) == n;
+	}
+	if (f && fclose(f)) ok = false;
+	free(buf);
+	drawfps = fps; drawcursor = cur; s_borderCursor = borderCur;
+	presentUnpark();
+	autoLogStatus("SHOT %s frame=%u ok=%d%s ms=%u", e.tag, (unsigned)frame, ok && drawn ? 1 : 0, drawn ? "" : " (not drawn)", (unsigned)ticks_to_millisecs(gettime() - t0));
+#ifdef DIIS_PERFRUN
+	prPause();
+#endif
+}
+
+// After the last entry, until the program leaves by itself.
+static void autoFinished()
+{
+	const int H = viMode.xfbHeight;
+	static const char *const text = "Autotest finished. All results are on the SD card.";
+	s_ruler = (u8 *)malloc(XFB_W * H);
+	if (!s_ruler) return;
+	memset(s_ruler, 16, XFB_W * H);
+	rulerText((XFB_W - 8 * strlen(text)) / 2, H / 2 - 8, text);
+	presentPark();
+	rulerShow();
+	for (int i = 0; i < 600 && !quit_game; i++) VIDEO_WaitVSync();
 	presentUnpark();
 }
 #endif

@@ -6,7 +6,7 @@
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(cd "$HERE/../.." && pwd)"
 WORK="${WORK:-$ROOT/tools/benchmark/results/coldboot}"; mkdir -p "$WORK/run"; WORK="$(cd "$WORK" && pwd)"
 OUT="$WORK/run/${2:-library}"; SCRIPT="${3:-$HERE/library.txt}"; UD="$WORK/user"; LIB="$WORK/library.raw"
-export MTOOLS_SKIP_CHECK=1 QT_QPA_PLATFORM=xcb GDK_BACKEND=x11 DISPLAY="${DISPLAY:-:0}"; . "$ROOT/tools/benchmark/dolphin_modes.sh"
+export MTOOLS_SKIP_CHECK=1 DOLPHIN=${DOLPHIN:-picture} QT_QPA_PLATFORM=xcb GDK_BACKEND=x11 DISPLAY="${DISPLAY:-:0}"; . "$ROOT/tools/benchmark/dolphin_modes.sh"
 exec 9> "$WORK/.lock"; flock 9; SD=""; . "$HERE/setup.sh"
 printf "[Wiimote%s]\nSource = 0\n" 1 2 3 4 > "$UD/Config/WiimoteNew.ini"   # (an emulated Wiimote would point at the screen)
 grep -q 'Pipe/0/coldboot' "$UD/Config/GCPadNew.ini" 2> /dev/null || {

@@ -1,0 +1,2 @@
+# No input: the figure in the middle turns by itself, its shadow volume with it
+end 3000
