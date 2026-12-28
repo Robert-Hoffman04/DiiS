@@ -67,7 +67,7 @@ struct BorderLayout {
 #define B(b) b, (int)(sizeof(b) / sizeof(b[0]))
 static const BorderLayout kLayouts[] = {
 	{ SCREEN_VERT_NORMAL,    ds_stacked_shl,     ds_stacked_shl_end,     { { 192, 48, 256, 384 } }, B(kStacked) },
-	{ SCREEN_VERT_SEPARATED, ds_stacked_gap_shl, ds_stacked_gap_shl_end, { { 192, 24, 256, 192 }, { 192, 264, 256, 192 } }, B(kStackedGap) },
+	{ SCREEN_VERT_SEPARATED, ds_stacked_gap_shl, ds_stacked_gap_shl_end, { { 192, 36, 256, 192 }, { 192, 252, 256, 192 } }, B(kStackedGap) },
 	{ SCREEN_HORI_NORMAL,    ds_side_shl,        ds_side_shl_end,        { { 64, 144, 512, 192 } }, B(kSide) },
 	{ SCREEN_MAIN_NORMAL,    ds_top_shl,         ds_top_shl_end,         { { 64, 48, 512, 384 } }, B(kTop) },
 	{ SCREEN_SUB_NORMAL,     ds_bottom_shl,      ds_bottom_shl_end,      { { 64, 48, 512, 384 } }, B(kBottom) },

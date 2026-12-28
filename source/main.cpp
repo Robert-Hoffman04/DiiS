@@ -1377,9 +1377,9 @@ static void do_screen_layout()
         case SCREEN_VERT_SEPARATED:
 			// normal
 			topX =     int((rmode->viWidth / 2) - (width / 2.0f));
-			topY =     int((rmode->viHeight / 2) - ((height * 2.0f) / 2) - 24);
+			topY =     int((rmode->viHeight / 2) - ((height * 2.0f) / 2) - 12);   // 36 lines above and below: room for the screen border's edge
 			bottomX = topX;
-			bottomY = topY+height+48;
+			bottomY = topY+height+24;
 			scaley = scalex = 1.0;
 			break;
 
