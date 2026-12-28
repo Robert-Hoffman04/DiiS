@@ -5776,11 +5776,12 @@ static void gxDs3dTagScreenQuad(GXTexObj *tex, u8 r = 0, float nearer = 0.0f, u8
 	GX_End();
 }
 
-static void gxDs3dTagCopy(void *dst, u32 fmt)
+// clear: the planes whose update is on get the copy clear's values.
+static void gxDs3dTagCopy(void *dst, u32 fmt, bool clear = false)
 {
 	GX_SetTexCopySrc(0, 0, kScreenW * s_sx, kScreenH * s_sy);
 	GX_SetTexCopyDst(kScreenW * s_sx, kScreenH * s_sy, fmt, GX_FALSE);
-	GX_CopyTex(dst, GX_FALSE);
+	GX_CopyTex(dst, clear ? GX_TRUE : GX_FALSE);
 	GXDS3D_COPY(kScreenW * s_sx * kScreenH * s_sy);
 }
 
@@ -6534,7 +6535,7 @@ static void gxPpFrame()
 // The IDs need no pass of their own: the opaque polygons draw into an RGBA6 EFB with their ID as
 // the pixel engine's constant alpha (gxDs3dEdgeId), and the alpha is copied out as an I8 texture before
 // the first translucent polygon (gxDs3dEdgeCopyId), then set to what the callers expect: 255 under
-// geometry, their background's elsewhere. The shadow draws' opaque-ID test reads the same texture where it can
+// geometry, their background's elsewhere (gxDs3dIdLastCopy). The shadow draws' opaque-ID test reads the same texture where it can
 // (s_shIdFromA), instead of the replay of the opaque polygons (gxDs3dShadowIdPass).
 // gxDs3dEdgePass draws one screen quad per direction: the ID texture is sampled at P, N and
 // N's other side through shifted coordinates, compared in the TEV, and N's ID looks its colour up in a
@@ -6611,10 +6612,26 @@ static void gxDs3dEdgeBegin()
 	gxDs3dLoadScreenOrtho();
 }
 
+// The pass's last copy of the EFB alpha. The copy's own clear sets it to a, in place of a screen quad: a copy clears
+// only the planes whose update is on (GX_SetColorUpdate, GX_SetAlphaUpdate, GX_SetZMode), so the colours and the depth
+// stay. The clear values go back to main.cpp's, which every other copy that clears relies on.
+// gxOldDraws() & kGxOldEdgeAlpha: no clear, gxDs3dEdgeCopyId draws the quad.
+static void gxDs3dIdLastCopy(void *dst, u8 a)
+{
+	if (gxOldDraws() & kGxOldEdgeAlpha) { gxDs3dTagCopy(dst, GX_CTF_A8); return; }
+	GX_SetColorUpdate(GX_FALSE);
+	GX_SetAlphaUpdate(GX_TRUE);
+	GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
+	GX_SetCopyClear((GXColor){ 0, 0, 0, a }, GX_MAX_Z24);
+	gxDs3dTagCopy(dst, GX_CTF_A8, true);
+	GX_SetCopyClear((GXColor){ 0, 0, 0, 0 }, GX_MAX_Z24);
+	GX_SetColorUpdate(GX_TRUE);
+}
+
 // The translucent polygons without fog into the EFB alpha, which still holds the opaque ones' numbers, and a copy of
 // it for the fog quads. The alpha alone, as the pixel engine's constant, like the IDs: no save of
 // the colours, no other pixel format.
-static void gxDs3dFogMarks(GxDs3dFastCtx &c, int n0)
+static void gxDs3dFogMarks(GxDs3dFastCtx &c, int n0, u8 a)
 {
 	GXDS3D_PASS(kPpFogPoly);
 	GX_SetColorUpdate(GX_FALSE);
@@ -6625,29 +6642,37 @@ static void gxDs3dFogMarks(GxDs3dFastCtx &c, int n0)
 	gxDs3dFogMaskTrans(c, n0);
 	GX_SetDstAlpha(GX_DISABLE, 0);
 	GX_SetColorUpdate(GX_TRUE);
-	gxDs3dTagCopy(s_fogRBuf, GX_CTF_A8);
+	gxDs3dIdLastCopy(s_fogRBuf, a);
 	GX_PixModeSync();
 	GX_InvalidateTexAll();
 }
 
 // n0: the first translucent polygon's indexlist position.
-static void gxDs3dEdgeCopyId(GxDs3dFastCtx &c, int n0)
+// Returns true where the rest of the pass writes alpha 255 alone (GX_SetDstAlpha; the caller turns it off): with
+// blending over an opaque clear every pixel ends at 255, so no quad has to put back what the blends would leave.
+static bool gxDs3dEdgeCopyId(GxDs3dFastCtx &c, int n0)
 {
+	const bool old = (gxOldDraws() & kGxOldEdgeAlpha) != 0;
+	const bool opaque = !old && s_gateHasTrans && s_transMode == kTransPlain, marks = s_idPair && s_gateFogTr;
+	const u8 bg = opaque ? 255 : s_passBgA;
 	c.edge = false;
 	gxDs3dEdgeId(c, -1);
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
-	gxDs3dTagCopy(s_edIdBuf, GX_CTF_A8);
+	if (marks) gxDs3dTagCopy(s_edIdBuf, GX_CTF_A8);
+	else gxDs3dIdLastCopy(s_edIdBuf, bg);
 	GX_PixModeSync();
 	GX_InvalidateTexAll();
 	if (s_idPair) {
-		if (s_gateFogTr) gxDs3dFogMarks(c, n0);
+		if (marks) gxDs3dFogMarks(c, n0, bg);
 		gxDs3dIdPairViews(s_gateFogTr);
 	}
-	gxDs3dEdgeAlphaQuad(s_passBgA);
-	if (s_passBgA != 255) gxDs3dEdgeAlphaQuad(255, gxDs3dFogQuadZ(gxDs3dClearZ()));
+	if (old) gxDs3dEdgeAlphaQuad(bg);
+	if (bg != 255) gxDs3dEdgeAlphaQuad(255, gxDs3dFogQuadZ(gxDs3dClearZ()));
+	if (opaque) GX_SetDstAlpha(GX_ENABLE, 255);
 	GX_SetZMode(GX_TRUE, GX_LESS, GX_TRUE);
 	GX_SetAlphaCompare(GX_GREATER, 0, GX_AOP_AND, GX_ALWAYS, 0);
 	c.first = true; c.haveLast = false; c.curMtx = -1; c.blendOn = false; c.tagMode = -1;
+	return opaque;
 }
 
 // 256 x 4 RGBA8, texel = the ID (s_idPair: its number) as the alpha copy gives it (id << 2 | id >> 4): rasterize.cpp's
@@ -6783,6 +6808,7 @@ static void gxDs3dRenderFastDraw()
 	if (toonLut) GX_LoadTexObj(&s_toonLutTex, GX_TEXMAP7);
 
 	const bool ids = c.edge, edges = ids && s_gateEdge, shIdA = ids && s_shIdFromA;
+	bool a255 = false;   // gxDs3dEdgeCopyId's
 	c.toonLut = toonLut;
 	c.first = true;
 	c.curMtx = -1;
@@ -6829,7 +6855,7 @@ static void gxDs3dRenderFastDraw()
 		}
 		POLY &p = gfx3d.polylist->list[i];
 		if (c.edge && p.isTranslucent()) {
-			gxDs3dEdgeCopyId(c, n);
+			a255 = gxDs3dEdgeCopyId(c, n);
 			if (shIdA) c.shIdA = true;
 		}
 		if (fogMask && p.isTranslucent()) { gxDs3dFogRedrawMask(c, n); fogMask = false; }
@@ -6881,12 +6907,13 @@ static void gxDs3dRenderFastDraw()
 	}
 	if (c.tagMode > 0) GX_SetNumTevStages(1);
 	s_shRec = false;
-	if (c.edge) gxDs3dEdgeCopyId(c, polycount);   // no translucent polygon
+	if (c.edge) a255 = gxDs3dEdgeCopyId(c, polycount);   // no translucent polygon
 	if (fogMask) {   // no translucent polygon
 		gxDs3dFogRedrawMask(c, polycount);
 		if (c.tagMode > 0) GX_SetNumTevStages(1);
 	}
-	if (ids && s_gateHasTrans && s_transMode == kTransPlain) {
+	if (a255) GX_SetDstAlpha(GX_DISABLE, 0);
+	else if (ids && s_gateHasTrans && s_transMode == kTransPlain) {
 		// the blends moved the alpha, which this EFB keeps: opaque everywhere (kTransPlain: over an opaque clear)
 		gxDs3dEdgeAlphaQuad(255);
 		c.first = true; c.tagMode = -1;
