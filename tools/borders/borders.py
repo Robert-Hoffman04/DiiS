@@ -8,7 +8,7 @@ from PIL import Image
 
 HERE = sys.argv[1] if len(sys.argv) > 1 else '.'
 CW, CH, PAD = 704, 480, 32              # TV picture; canvas x = picture x - PAD
-SAFE = (36, 24)                         # 5% title-safe margins
+EDGE = 24                               # a TV can cut off 5% at the top and bottom: a shell ends here, or runs off the picture
 LIGHT = np.array([-0.50, -0.866])       # towards the light: upper left
 
 # ------------------------------------------------------------------ finishes
@@ -265,14 +265,16 @@ def draw_side(a, L):
 def draw_half(a, L):
     """close-up of one clamshell half, 2x grid: Top = lid with the hinge below, Bottom = base with the hinge above"""
     top = bool(L['top']); x, y = L['top'] or L['bottom']; a.gloss = [(300, 314), (319, 323)] if top else [(250, 264), (269, 273)]
-    if top: d, o = a.rr(5, 3, 342, 224, (26, 26, 5, 5)), a.rr(5, 229, 342, 60, 5)
-    else:   d, o = a.rr(5, 13, 342, 224, (5, 5, 26, 26)), a.rr(5, -49, 342, 60, 5)
+    e = EDGE // 2                                                # the hinge side runs off the picture
+    if top: d, o = a.rr(5, e, 342, 227 - e, (26, 26, 5, 5)), a.rr(5, 229, 342, 60, 5)
+    else:   d, o = a.rr(5, 13, 342, 227 - e, (5, 5, 26, 26)), a.rr(5, -49, 342, 60, 5)
     shadow(a, np.minimum(d, o), 2, 4, [6, 3, 0])
-    for q in (o, d): shell(a, q, 0.7); groove(a, q, 9)
+    for q in (o, d): shell(a, q, 0.7); groove(a, q, 5)
     bezel(a, a.rr(x-5, y-5, W+10, H+10, 5), [(x, y, W, H)], 1)
     hy = 223 if top else 1
     barrel(a, 18, hy, 316, 15, False, [44, 308])
-    led(a, 314, hy + 6, 7, 4, True); led(a, 323, hy + 6, 4, 4, False)
+    ly = hy + 3 if top else 25                                   # Bottom: on the base, the hinge may be cut off
+    led(a, 314, ly, 7, 4, True); led(a, 323, ly, 4, 4, False)
     if top:
         for cx in (29, 323):                                     # speaker: 2x2 holes with a lit lower right
             for j in range(-2, 3):
@@ -290,17 +292,17 @@ def draw_ds(a, L):
     R, q = 34, 8                                                 # outer / hinge-side corner radii
     if lay in (0, 1):
         cy = 240; x, w = 50, 604; gap = 2 if lay == 0 else 0
-        y0, y1 = (10, 470) if lay == 0 else (3, 477)
+        y0, y1 = (EDGE, CH-EDGE) if lay == 0 else (-60, CH+60)      # gap: the game is at EDGE itself, so the shell runs off
         hb = 14 if lay == 0 else 20
         dl, db = halves(((x, y0, w, cy-gap-y0), (R, R, q, q)), ((x, cy+gap, w, y1-cy-gap), (q, q, R, R)), False)
     for d in (dl, db):
         shell(a, d)
-        groove(a, d, 8 if lay == 1 else 16)
+        groove(a, d, 8)
     # plates and the pictures
     G = 16; a.gloss = [(L['top'][0] + 300, L['top'][0] + 324), (L['top'][0]+332, L['top'][0]+340)]
     ls = [(*L['top'], W, H)]; bs = [(*L['bottom'], W, H)]
     def plate(s, sq):
-        x, y, w, h = s[0]; t, r, b, l = [0 if c in sq else 11 if lay == 1 and c in 'tb' else G for c in 'trbl']; rr = 10
+        x, y, w, h = s[0]; t, r, b, l = [0 if c in sq else (12, 6)[lay] if c in 'tb' else G for c in 'trbl']; rr = 10
         rad = (0 if 't' in sq or 'l' in sq else rr, 0 if 't' in sq or 'r' in sq else rr, 0 if 'b' in sq or 'r' in sq else rr, 0 if 'b' in sq or 'l' in sq else rr)
         return a.rr(x-l, y-t, w+l+r, h+t+b, rad)
     if ls: bezel(a, plate(ls, 'b' if lay == 0 else ''), ls, 2)
@@ -319,24 +321,25 @@ def draw_ds(a, L):
         cy = L['top'][1] + (92 if lay == 0 else 96)
         for cx in (128, 576): holes(a, cx, cy, 33, 11, 2.6)
         yb = L['bottom'][1] + (204 if lay == 0 else 188)
-        for sx in (84, 620): screw(a, sx, 440 if lay == 0 else 446, 5)
-        for fx in (106, 566): foot(a, fx, 20 if lay == 0 else 12, 32, 9, 4)
-        if lay == 0: led(a, 596, 268, 14, 6, True); led(a, 614, 268, 8, 6, False)
+        for sx in (84, 620): screw(a, sx, 428 if lay == 0 else 440, 5)
+        if lay == 0:
+            for fx in (106, 566): foot(a, fx, EDGE + 10, 32, 9, 4)
+            led(a, 596, 268, 14, 6, True); led(a, 614, 268, 8, 6, False)
     return a
 
 def draw_gba(a, L):
     x, y = L['gba']; a.gloss = [(238, 252), (257, 261)]
-    d = a.rr(5, 6, 342, 229, (44, 44, 62, 62))
+    d = a.rr(5, EDGE//2, 342, (CH - 2*EDGE)//2, (44, 44, 62, 62))
     shadow(a, d, 2, 4, [6, 3, 0])
-    cart = a.rr(116, -8, 120, 24, 3); a.fill(cart <= 0, 'glass', 2); a.fill((cart <= 0) & (a.X.astype(int) % 6 < 2), 'glass', 1)
-    shell(a, d, 0.7); groove(a, d, 9)
-    e1, e2 = a.rr(x-9, y-11, 258, 190, (12, 12, 0, 0)), a.disc(x+120, 215.5-680, 680); k = 9   # straight sides, curved chin
+    cart = a.rr(116, -8, 120, 30, 3); a.fill(cart <= 0, 'glass', 2); a.fill((cart <= 0) & (a.X.astype(int) % 6 < 2), 'glass', 1)
+    shell(a, d, 0.7); groove(a, d, 8)
+    e1, e2 = a.rr(x-9, y-11, 258, 190, (12, 12, 0, 0)), a.disc(x+120, 212.5-950, 950); k = 9   # straight sides, curved chin
     p = np.where(a.Y < y + 100, e1, np.hypot(np.maximum(e1+k, 0), np.maximum(e2+k, 0)) - k + np.minimum(np.maximum(e1, e2)+k, 0)); bezel(a, p, [(x, y, 240, 160)], 1)
     led(a, x + 116, y + 165, 8, 4, True)
     for i, n in enumerate((14, 20, 24, 24, 20, 14)): slots(a, 308 + 4*i, 143 - n//2, 1, 4, 2, n)
-    for sx in (74, 278): screw(a, sx, 221, 3)
+    for sx in (74, 278): screw(a, sx, 213, 3)
     for i in range(9): # grip ribs under the lens
-        r = a.rr(142 + i*8, 219, 4, 7, 2); a.add(r <= 0, np.where(a.X < 144 + i*8, 1, -1))
+        r = a.rr(142 + i*8, 214, 4, 5, 2); a.add(r <= 0, np.where(a.X < 144 + i*8, 1, -1))
 
 def draw(layout, finish, L=None):
     L = L or LAYOUTS[layout]; sc = L['scale']; a = Art(CW//sc, CH//sc, FINISHES[finish])
