@@ -239,7 +239,7 @@ def button(a, x, y, w, h, kind, state, u):
 W, H = 256, 192
 LAYOUTS = {   # id = the screen_layout number in source/FrontEnd.h
  'ds_stacked':     dict(id=0, scale=1, top=(224, 48),  bottom=(224, 240), save=(96, 304), load=(544, 304), free=[(96, 376), (544, 376)]),
- 'ds_stacked_gap': dict(id=1, scale=1, top=(224, 36),  bottom=(224, 252), save=(96, 322), load=(544, 322), free=[(96, 388), (544, 388)]),
+ 'ds_stacked_gap': dict(id=1, scale=1, top=(224, 32),  bottom=(224, 256), save=(96, 322), load=(544, 322), free=[(96, 388), (544, 388)]),
  'ds_side':        dict(id=2, scale=1, top=(96, 144),  bottom=(352, 144), wall=48, save=(254, 362), load=(386, 362), free=[(168, 362), (472, 362)]),
  'ds_top':         dict(id=5, scale=2, top=(48, 24),   bottom=None,       btn=(22, 21), save=(18, 92), load=(312, 92), free=[(18, 130), (312, 130), (18, 168), (312, 168)]),
  'ds_bottom':      dict(id=6, scale=2, top=None,       bottom=(48, 24),   btn=(22, 21), save=(18, 78), load=(312, 78), free=[(18, 116), (312, 116), (18, 154), (312, 154)]),
@@ -297,12 +297,12 @@ def draw_ds(a, L):
         dl, db = halves(((x, y0, w, cy-gap-y0), (R, R, q, q)), ((x, cy+gap, w, y1-cy-gap), (q, q, R, R)), False)
     for d in (dl, db):
         shell(a, d)
-        groove(a, d, 8 if lay == 0 else 5)
+        if lay == 0: groove(a, d, 8)                             # (gap: the rim is too thin for one)
     # plates and the pictures
-    G = 16; a.gloss = [(L['top'][0] + 300, L['top'][0] + 324), (L['top'][0]+332, L['top'][0]+340)]
+    G = (16, 6)[lay]; a.gloss = [(L['top'][0] + 300, L['top'][0] + 324), (L['top'][0]+332, L['top'][0]+340)]
     ls = [(*L['top'], W, H)]; bs = [(*L['bottom'], W, H)]
     def plate(s, sq):
-        x, y, w, h = s[0]; t, r, b, l = [0 if c in sq else (12, 4)[lay] if c in 'tb' else G for c in 'trbl']; rr = 10
+        x, y, w, h = s[0]; t, r, b, l = [0 if c in sq else (12, 3)[lay] if c in 'tb' else G for c in 'trbl']; rr = (10, 5)[lay]
         rad = (0 if 't' in sq or 'l' in sq else rr, 0 if 't' in sq or 'r' in sq else rr, 0 if 'b' in sq or 'r' in sq else rr, 0 if 'b' in sq or 'l' in sq else rr)
         return a.rr(x-l, y-t, w+l+r, h+t+b, rad)
     if ls: bezel(a, plate(ls, 'b' if lay == 0 else ''), ls, 2)
@@ -312,7 +312,7 @@ def draw_ds(a, L):
         for bx, cut in ((66, 104), (514, 600)):
             barrel(a, bx, 226, 124, 28, False, [cut])
         for bx in (208, 480): a.fill((a.X >= bx) & (a.X < bx+16) & (np.abs(a.Y-240) < 1), 'glass', 0)
-    elif lay == 1: barrel(a, 72, 232, 560, 16, False, [122, 582]); mic = (352, 240)
+    elif lay == 1: barrel(a, 66, 226, 572, 28, False, [122, 582]); mic = (352, 240)
     if lay == 1:
         a.fill(a.disc(*mic, 2.6) <= 0, 'hinge', 0)
         led(a, 596, mic[1]-3, 14, 6, True); led(a, 614, mic[1]-3, 8, 6, False)
