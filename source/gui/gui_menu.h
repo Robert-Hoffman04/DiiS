@@ -40,8 +40,12 @@ GuiScreen *newCheatsPage(const CheatsFor &g);
 std::string cheatsLabel(const CheatsFor &g);   // "3 on", or ""
 
 // gui_ingame.cpp: 240p was switched on. Goes to that mode with set(true) and asks "Can you see this?"; anything but
-// a yes within 10 seconds is set(false) again. stay: the mode stays after a yes (a game is running), else back first.
-GuiScreen *newTv240Question(bool stay, std::function<void(bool)> set, std::function<void()> yes);
+// a yes within 10 seconds is set(false) again. stay: the mode stays after a yes, else back first. global: for DiiS itself,
+// so it also says how to get out when a later start shows nothing.
+GuiScreen *newTv240Question(bool stay, std::function<void(bool)> set, std::function<void()> yes, bool global = false);
+
+// gui_library.cpp: the way out. 480 lines, and the global setting off.
+void menuTv240Off();
 
 // gui_ingame.cpp: what the buttons do, and changing it. For all games; opened from the in-game menu also for that game only.
 GuiScreen *newControlsPage();

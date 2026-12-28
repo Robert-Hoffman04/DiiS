@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "gui_menu.h"
+#include "../xfb.h"
 
 #define LABEL_W 110   // label column of the choice rows
 
@@ -262,7 +263,7 @@ private:
 #define SET_RESCAN 3
 #define SET_ABOUT 4
 #define SET_BACK 5
-#define SET_A3D 6
+#define SET_TV240 6
 #define SET_TIMING 7
 #define SET_SKIP3D 8
 #define SET_HIRES 9
@@ -273,7 +274,7 @@ private:
 
 // One list: the choices, the line "ROM folders", a row for each folder.
 #define SET_ROWS 8   // that fit
-static const int kChoices[] = { SET_CPU, SET_RENDER, SET_A3D, SET_TIMING, SET_SKIP3D, SET_HIRES, SET_BORDER };
+static const int kChoices[] = { SET_CPU, SET_RENDER, SET_TV240, SET_TIMING, SET_SKIP3D, SET_HIRES, SET_BORDER };
 #define NUM_CHOICES (int)(sizeof(kChoices) / sizeof(kChoices[0]))
 
 // Same folder: case-insensitive (FAT), trailing '/' ignored except on a root.
@@ -297,9 +298,9 @@ public:
 		for (int r = LIB_RENDER_SOFTWARE; r <= LIB_RENDER_GXFAST; r++)
 			render.add(libRenderName((LibRender)r));
 		render.sel = c.render - LIB_RENDER_SOFTWARE;
-		for (int a = LIB_A3D_GPU; a <= LIB_A3D_CPU; a++)
-			a3d.add(libAlpha3dName((LibAlpha3d)a));
-		a3d.sel = c.alpha3d - LIB_A3D_GPU;
+		for (int t = LIB_TV240_OFF; t <= LIB_TV240_ON; t++)
+			tv240.add(libTv240Name((LibTv240)t));
+		tv240.sel = c.tv240 - LIB_TV240_OFF;
 		for (int t = LIB_TIMING_EXACT; t <= LIB_TIMING_RELAXED; t++)
 			timing.add(libTimingName((LibTiming)t));
 		timing.sel = c.timing - LIB_TIMING_EXACT;
@@ -367,7 +368,7 @@ public:
 		guiPushClip(view);
 		guiChoiceDraw(focus.screenRect(SET_CPU), "CPU", cpu, focus.isFocused(SET_CPU), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_RENDER), "Render mode", render, focus.isFocused(SET_RENDER), false, LABEL_W);
-		guiChoiceDraw(focus.screenRect(SET_A3D), "3D transparency", a3d, focus.isFocused(SET_A3D), false, LABEL_W);
+		guiChoiceDraw(focus.screenRect(SET_TV240), "240p (CRT TV)", tv240, focus.isFocused(SET_TV240), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_TIMING), "DS timing", timing, focus.isFocused(SET_TIMING), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_SKIP3D), "3D at 30 fps", skip3d, focus.isFocused(SET_SKIP3D), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_HIRES), "3D resolution", hires, focus.isFocused(SET_HIRES), false, LABEL_W);
@@ -393,7 +394,8 @@ public:
 		menuScrollBar(focus, list, guiRgba(200, 200, 200));
 
 		guiText(GUI_FONT_BODY, 20, 187, scanPending ? "Scanning..." :
-		        focus.isFocused(SET_HIRES) ? "Double needs a screen layout with an enlarged screen." :
+		        focus.isFocused(SET_TV240) ? "For CRT TVs. Many newer TVs cannot show it." :
+		        focus.isFocused(SET_HIRES) ? g_tv240 ? "Only for games that are not in 240p." : "Double needs a screen layout with an enlarged screen." :
 		        focus.isFocused(SET_BORDER) ? "There is none in the big and full layouts." : status.c_str(), GUI_COL_DIM, GUI_ALIGN_LEFT, 280);
 		if (scanPending)
 			scanDrawn = true;
@@ -409,7 +411,7 @@ public:
 
 	bool step(int id, int dir)
 	{
-		if (id == SET_CPU || id == SET_RENDER || id == SET_A3D || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER) {
+		if (id == SET_CPU || id == SET_RENDER || id == SET_TV240 || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER) {
 			change(id, dir);
 			return true;
 		}
@@ -420,7 +422,7 @@ public:
 	{
 		if (id == SET_CPU)
 			change(id, guiChoiceClick(focus.screenRect(id), LABEL_W));
-		else if (id == SET_RENDER || id == SET_A3D || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER)
+		else if (id == SET_RENDER || id == SET_TV240 || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER)
 			change(id, guiChoiceClick(focus.screenRect(id), LABEL_W));
 		else if (id >= SET_SUB && id < SET_SUB + nfolders)
 			toggleSubfolders(id - SET_SUB);
@@ -459,7 +461,7 @@ public:
 	}
 
 private:
-	GuiChoice cpu, render, a3d, timing, skip3d, hires, border;
+	GuiChoice cpu, render, tv240, timing, skip3d, hires, border;
 	int nfolders;                 // rows built by the last enter()
 	std::string status, scanNote;   // scanNote: what led to the pending scan
 	int list;
@@ -492,10 +494,9 @@ private:
 			render.step(dir);
 			c.render = (LibRender)(LIB_RENDER_SOFTWARE + render.sel);
 			save();
-		} else if (id == SET_A3D) {
-			a3d.step(dir);
-			c.alpha3d = (LibAlpha3d)(LIB_A3D_GPU + a3d.sel);
-			save();
+		} else if (id == SET_TV240) {   // the library follows at once; on only after the question
+			if (c.tv240 != LIB_TV240_ON) guiPush(newTv240Question(true, tvMode240, [this]() { setTv240(LIB_TV240_ON); }, true));
+			else { tvMode240(false); setTv240(LIB_TV240_OFF); }
 		} else if (id == SET_TIMING) {
 			timing.step(dir);
 			c.timing = (LibTiming)(LIB_TIMING_EXACT + timing.sel);
@@ -513,6 +514,13 @@ private:
 			c.border = (LibBorder)(LIB_BORDER_NONE + border.sel);
 			save();
 		}
+	}
+
+	void setTv240(LibTv240 v)
+	{
+		libConfig().tv240 = v;
+		tv240.sel = v - LIB_TV240_OFF;
+		save();
 	}
 
 	void toggleSubfolders(int i)

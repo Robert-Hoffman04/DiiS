@@ -663,6 +663,20 @@ static bool FindIOS(u32 ios)
 }
 #endif
 
+#ifdef DIIS_USE_LIBRARY
+// The way out of 240p for everything, for who sees nothing. (A Wiimote mostly connects later: LibraryScreen::update().)
+static bool startHeldB()
+{
+	for (int i = 0, seen = 0; i < 40 && seen < 3; i++) {   // (a GameCube controller answers after some fields, too)
+		VIDEO_WaitVSync();
+		if (PAD_ScanPads() & 1) seen++;
+		WPAD_ScanPads();
+		if ((PAD_ButtonsHeld(0) & PAD_BUTTON_B) || (WPAD_ButtonsHeld(0) & (WPAD_BUTTON_B | WPAD_CLASSIC_BUTTON_B))) return true;
+	}
+	return false;
+}
+#endif
+
 #ifdef __cplusplus
 extern "C"
 #endif
@@ -703,13 +717,19 @@ int main(int argc, char **argv){
 			for (int i = 0; i < 3 && !fatMountSimple("usb", &__io_usbstorage); i++)
 				sleep(1);
 		}
+		if (libConfig().tv240 == LIB_TV240_ON) {
+			if (startHeldB()) menuTv240Off();
+			else tvMode240(true);
+		}
 	}
 	// The menu (gui/gui_library.cpp): Library -> Game -> Play / Load state.
 	// Home, Reset or Power there leave the app.
 	{
 		std::string rom;
-		if (guiLibraryRun(rom, bootStateSlot) == GUI_EXIT)
+		if (guiLibraryRun(rom, bootStateSlot) == GUI_EXIT) {
+			tvMode240(false);
 			sys_exit();
+		}
 		strncpy(rom_filename, rom.c_str(), MAXPATHLEN - 1);
 		rom_filename[MAXPATHLEN - 1] = 0;
 	}
@@ -3245,15 +3265,12 @@ static void autoRuler(const AutoPlaylistEntry &e)
 }
 #endif
 
-// The render, 3D transparency, timing, 3D-skip and 3D-resolution modes of s_launch: the core takes them over at its next frame.
+// The render, timing, 3D-skip and 3D-resolution modes of s_launch: the core takes them over at its next frame.
 static void applyLaunchModes()
 {
 	const LibLaunch &L = s_launch;
 	gxSetRenderMode(L.render == LIB_RENDER_SOFTWARE ? RenderMode::Software :
 	                L.render == LIB_RENDER_GXACCURATE ? RenderMode::GxAccurate : RenderMode::GxFast);
-#ifndef DIIS_FORCE_A3DMODE
-	gxSetA3dMode(L.alpha3d == LIB_A3D_CPU ? A3dMode::Wait : A3dMode::Gpu);
-#endif
 #ifdef DIIS_RELAXED_UNSET
 	rtRequest(L.timing == LIB_TIMING_RELAXED ? RT_USER_SET : 0);
 #endif
@@ -3281,7 +3298,7 @@ static bool menuApply(GameMenu &m)
 	const LibCpu cpu = L.cpu;
 	L.cpu = L.game.cpu != LIB_CPU_DEFAULT ? L.game.cpu : c.cpu;
 	L.render = L.game.render != LIB_RENDER_DEFAULT ? L.game.render : c.render;
-	L.alpha3d = L.game.alpha3d != LIB_A3D_DEFAULT ? L.game.alpha3d : c.alpha3d;
+	L.tv240 = L.game.tv240 != LIB_TV240_DEFAULT ? L.game.tv240 : c.tv240;
 	L.timing = L.game.timing != LIB_TIMING_DEFAULT ? L.game.timing : c.timing;
 	L.skip3d = L.game.skip3d != LIB_SKIP3D_DEFAULT ? L.game.skip3d : c.skip3d;
 	L.hires = L.game.hires != LIB_HIRES_DEFAULT ? L.game.hires : c.hires;
@@ -3307,7 +3324,6 @@ static const char *menuLayoutName(int l)
 
 static void menuTv240(GameMenu &m, bool on)
 {
-	m.game->tv240 = on;
 	tvMode240(on);
 	want_screen_layout = s_otherLayout;
 	s_otherLayout = screen_layout;
@@ -3424,7 +3440,7 @@ static void __attribute__((cold, noinline)) changeGame()
 	for (;;) {
 		std::string rom;
 		int slot = -1;
-		tvMode240(false);          // the library has 480 lines; ApplyLibrary() sets the next game's mode
+		tvMode240(libTv240On(LIB_TV240_DEFAULT));   // the library's; ApplyLibrary() sets the next game's
 		if (guiLibraryRun(rom, slot) == GUI_EXIT) { quit_game = true; break; }
 		ApplyLibrary(rom.c_str());
 		sdLogSetRom(rom.c_str());
@@ -3546,7 +3562,7 @@ static void menuTestCmd(const char *a)
 
 #ifdef DIIS_USE_LIBRARY
 // After a ROM is picked: find/create its game folder, move its old saves in,
-// point saves/states/logs at the folder and apply the CPU, render, 3D alpha,
+// point saves/states/logs at the folder and apply the CPU, render,
 // timing and 3D-skip mode (the game's own override, else the global default from config.ini).
 // Pre-boot (NDS_Init() hasn't run), so they apply at once.
 static void ApplyLibrary(const char *rom)
@@ -3562,7 +3578,7 @@ static void ApplyLibrary(const char *rom)
 	jitSetEnabled(L.cpu != LIB_CPU_INTERP);
 #endif
 	applyLaunchModes();
-	tvMode240(L.game.tv240);
+	tvMode240(L.tv240 == LIB_TV240_ON);
 	want_screen_layout = layoutAt(g_tv240 ? L.game.layout240 : L.game.layout);
 	s_otherLayout = !g_tv240 ? kLayouts240[L.game.layout240 < 3 ? L.game.layout240 : 0] : L.game.layout < LAYOUTS ? L.game.layout : 0;
 	change_screen_layout = true;

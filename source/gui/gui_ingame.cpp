@@ -17,6 +17,7 @@
 #include "gui_menu.h"
 #include "../safe_file.h"
 #include "../ctrlssdl.h"
+#include "../xfb.h"
 
 #define NUM_SLOTS 10
 
@@ -201,15 +202,16 @@ const GuiRect ConfirmBox::kBox(42, 72, 236, 96);
 //---------------------------------------------------------------------------
 class Tv240Question : public GuiScreen {
 public:
-	Tv240Question(bool s, std::function<void(bool)> f, std::function<void()> y) : stay(s), done(false), t0(0), set(f), yes(y) {}
+	Tv240Question(bool s, std::function<void(bool)> f, std::function<void()> y, bool g) : stay(s), global(g), done(false), t0(0), set(f), yes(y) {}
 	~Tv240Question() { if (!done) set(false); }   // (HOME, Reset, Power)
 	bool opaque() const { return false; }
 	void enter()
 	{
 		focus.clear();
 		const int g = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
-		focus.add(g, 1, GuiRect(58, 134, 96, 20));
-		focus.add(g, 0, GuiRect(166, 134, 96, 20));
+		const int y = global ? 146 : 134;
+		focus.add(g, 1, GuiRect(58, y, 96, 20));
+		focus.add(g, 0, GuiRect(166, y, 96, 20));
 		focus.setFocus(0, true);
 		set(true);
 		t0 = gettime();
@@ -217,13 +219,14 @@ public:
 	void update(const GuiInput &) { if (left() <= 0) answer(false); }
 	void draw()
 	{
-		const GuiRect b(42, 72, 236, 96);
+		const GuiRect b(42, 72, 236, global ? 108 : 96);
 		char buf[64];
 		guiDialogBox(b);
 		guiTextBox(GUI_FONT_TITLE, GuiRect(b.x + 16, b.y + 10, b.w - 32, 20), "Can you see this?", GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
 		const int s = left();
 		snprintf(buf, sizeof(buf), "240p goes off by itself in %d second%s.", s, s == 1 ? "" : "s");
 		guiTextBox(GUI_FONT_BODY, GuiRect(b.x + 10, b.y + 36, b.w - 20, 14), buf, kDim, GUI_ALIGN_CENTER);
+		if (global) guiTextBox(GUI_FONT_BODY, GuiRect(b.x + 10, b.y + 50, b.w - 20, 14), "No picture later? Hold B while DiiS starts.", kDim, GUI_ALIGN_CENTER);
 		guiButton(focus.screenRect(1), "Yes, keep 240p", false);
 		guiButton(focus.screenRect(0), "No", false);
 		guiFocusFrame(focus.highlight());
@@ -231,7 +234,7 @@ public:
 	void activate(int id) { answer(id == 1); }
 	bool back() { answer(false); return false; }
 private:
-	bool stay, done;
+	bool stay, global, done;
 	u64 t0;
 	std::function<void(bool)> set;
 	std::function<void()> yes;
@@ -245,7 +248,7 @@ private:
 		guiPop();
 	}
 };
-GuiScreen *newTv240Question(bool stay, std::function<void(bool)> set, std::function<void()> yes) { return new Tv240Question(stay, set, yes); }
+GuiScreen *newTv240Question(bool stay, std::function<void(bool)> set, std::function<void()> yes, bool global) { return new Tv240Question(stay, set, yes, global); }
 
 //---------------------------------------------------------------------------
 // Save state / Load state
@@ -384,7 +387,7 @@ public:
 	void draw()
 	{
 		guiDialogBox(box);
-		guiTextBox(GUI_FONT_BODY, GuiRect(box.x + 14, box.y + 8, 200, 12), s_m->game->tv240 ? "Screen layout in 240p" : "Screen layout", GUI_COL_TEXT_LIGHT);
+		guiTextBox(GUI_FONT_BODY, GuiRect(box.x + 14, box.y + 8, 200, 12), g_tv240 ? "Screen layout in 240p" : "Screen layout", GUI_COL_TEXT_LIGHT);
 		for (int i = 0; i < s_m->layouts; i++) {
 			const GuiRect r = focus.screenRect(i);
 			guiButton(r, "", false);
@@ -406,7 +409,7 @@ public:
 	}
 	void activate(int id)
 	{
-		s_m->layout = (s_m->game->tv240 ? s_m->game->layout240 : s_m->game->layout) = id;
+		s_m->layout = (g_tv240 ? s_m->game->layout240 : s_m->game->layout) = id;
 		s_m->apply(*s_m);
 	}
 private:
@@ -429,19 +432,18 @@ public:
 			override("DS timing", g.timing, libTimingName(c.timing), LIB_TIMING_RELAXED, libTimingName);
 			override("3D at 30 fps", g.skip3d, libSkip3dName(c.skip3d), LIB_SKIP3D_AUTO, libSkip3dName);
 			hiresRow = (int)rows.size();
-			override("3D resolution", g.hires, libHiresName(c.hires), LIB_HIRES_DOUBLE, libHiresName, !g.tv240);
+			override("3D resolution", g.hires, libHiresName(c.hires), LIB_HIRES_DOUBLE, libHiresName, !g_tv240);
 		}
 		borderRow = (int)rows.size();
 		override("Screen border", g.border, libBorderName(c.border), LIB_BORDER_PURPLE, libBorderName);
 		tvRow = (int)rows.size();
 		GuiChoice tv;
-		tv.add("Off");
-		tv.add("On");
+		tv.add(std::string("Default (") + libTv240Name(c.tv240) + ")");
+		for (int t = LIB_TV240_OFF; t <= LIB_TV240_ON; t++)
+			tv.add(libTv240Name((LibTv240)t));
 		tv.sel = g.tv240;
-		choice("240p (CRT TV)", tv, [this](int v) { if (v) askTv240(); else { setTv240(false); apply(); } }, g.tv240);
+		choice("240p (CRT TV)", tv, [this](int v) { changeTv240((LibTv240)v); }, g.tv240 != LIB_TV240_DEFAULT);
 		override("Render mode", g.render, libRenderName(c.render), LIB_RENDER_GXFAST, libRenderName);
-		if (!s_m->gba)
-			override("3D transparency", g.alpha3d, libAlpha3dName(c.alpha3d), LIB_A3D_CPU, libAlpha3dName);
 #ifdef DIIS_JIT
 		override("CPU", g.cpu, libCpuName(c.cpu), LIB_CPU_INTERP, libCpuName);
 #endif
@@ -464,7 +466,7 @@ public:
 		if (focus.isFocused(tvRow)) return "For CRT TVs. Many newer TVs cannot show it.";
 		if (hiresRow >= 0 && focus.isFocused(hiresRow)) return "Double needs a layout with an enlarged screen.";
 		if (!s_m->gba && focus.isFocused(borderRow))
-			return !s_m->game->tv240 ? "Not in the big and full layouts." :
+			return !g_tv240 ? "Not in the big and full layouts." :
 			       s_m->layout == 2 ? "None now: \"1 next to 2\" fills the whole picture." : "Not in \"1 next to 2\", which fills the picture.";
 		return "Changes work at once and are kept for this game.";
 	}
@@ -473,9 +475,18 @@ private:
 	bool failed;
 	int hiresRow, borderRow, tvRow;
 	static void setTv240(bool on) { s_m->tv240(*s_m, on); }
-	static void askTv240()       // (game.ini gets it with the yes)
+	void changeTv240(LibTv240 v)
 	{
-		guiPush(newTv240Question(true, setTv240, []() { if (!s_m->apply(*s_m)) *s_note = "Could not write game.ini."; }));
+		if (libTv240On(v) && !g_tv240) {   // (game.ini gets it with the yes)
+			guiPush(newTv240Question(true, setTv240, [v]() {
+				s_m->game->tv240 = v;
+				if (!s_m->apply(*s_m)) *s_note = "Could not write game.ini.";
+			}));
+			return;
+		}
+		s_m->game->tv240 = v;
+		if (libTv240On(v) != g_tv240) setTv240(false);
+		apply();
 	}
 	void apply() { failed = !s_m->apply(*s_m); enter(); }
 

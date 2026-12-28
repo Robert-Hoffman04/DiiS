@@ -104,13 +104,12 @@ static void drawGameHeader(const LibEntry &e, const GuiRect &box)
 #define GP_PLAY 0
 #define GP_CPU 1
 #define GP_RENDER 2
-#define GP_A3D 3
+#define GP_TV240 3
 #define GP_TIMING 4
 #define GP_SKIP3D 5
 #define GP_CHEATS 6
 #define GP_HIRES 7
 #define GP_BORDER 8
-#define GP_TV240 9
 #define GP_SLOT 100   // + slot
 #define GP_LABEL_W 100
 #define GP_PLAY_H 18
@@ -158,10 +157,10 @@ public:
 		for (int r = LIB_RENDER_SOFTWARE; r <= LIB_RENDER_GXFAST; r++)
 			render.add(libRenderName((LibRender)r));
 		render.sel = ov.render;   // DEFAULT, SOFTWARE, GXACCURATE, GXFAST
-		a3d.add(std::string("Default (") + libAlpha3dName(c.alpha3d) + ")");
-		for (int a = LIB_A3D_GPU; a <= LIB_A3D_CPU; a++)
-			a3d.add(libAlpha3dName((LibAlpha3d)a));
-		a3d.sel = ov.alpha3d;   // DEFAULT, GPU, CPU
+		tv240.add(std::string("Default (") + libTv240Name(c.tv240) + ")");
+		for (int t = LIB_TV240_OFF; t <= LIB_TV240_ON; t++)
+			tv240.add(libTv240Name((LibTv240)t));
+		tv240.sel = ov.tv240;   // DEFAULT, OFF, ON
 		timing.add(std::string("Default (") + libTimingName(c.timing) + ")");
 		for (int t = LIB_TIMING_EXACT; t <= LIB_TIMING_RELAXED; t++)
 			timing.add(libTimingName((LibTiming)t));
@@ -178,9 +177,6 @@ public:
 		for (int b = LIB_BORDER_NONE; b <= LIB_BORDER_PURPLE; b++)
 			border.add(libBorderName((LibBorder)b));
 		border.sel = ov.border;   // DEFAULT, NONE, SILVER, GREY, PURPLE
-		tv240.add("Off");
-		tv240.add("On");
-		tv240.sel = ov.tv240;
 	}
 
 	bool opaque() const { return false; }
@@ -200,9 +196,9 @@ public:
 			cheats = on.empty() ? "Cheats" : "Cheats (" + on + ")";
 		}
 		list = focus.addGroup(GuiRect(x, y + GUI_FOCUS_OUT + GP_PLAY_H + GUI_GAP, w, guiRowsH(nslots ? GP_ROWS : GP_ROWS_NOSLOTS)), GUI_ROW_H + GUI_GAP);
-		static const int kRows[] = { GP_CPU, GP_RENDER, GP_A3D, GP_TIMING, GP_SKIP3D, GP_HIRES, GP_BORDER, GP_TV240 };
+		static const int kRows[] = { GP_CPU, GP_RENDER, GP_TV240, GP_TIMING, GP_SKIP3D, GP_HIRES, GP_BORDER };   // (240p among the first GP_ROWS)
 		for (int i = 0; i < (int)(sizeof(kRows) / sizeof(kRows[0])); i++)
-			focus.add(list, kRows[i], guiRow(i, w), !ov.tv240 || kRows[i] != GP_HIRES);
+			focus.add(list, kRows[i], guiRow(i, w), !libTv240On(ov.tv240) || kRows[i] != GP_HIRES);
 		slots = focus.addGroup(GuiRect(x, y + 140, w, GP_SLOT_H), GP_SLOT_H + GUI_GAP);
 		for (int i = 0; i < nslots; i++)
 			focus.add(slots, GP_SLOT + slot[i], GuiRect((i % GP_SLOTS_X) * (GP_SLOT_W + GUI_GAP), guiRow(i / GP_SLOTS_X, 0, GP_SLOT_H).y, GP_SLOT_W, GP_SLOT_H));
@@ -248,17 +244,16 @@ public:
 		guiChoiceDraw(at(GP_CPU), "CPU", cpu, focus.isFocused(GP_CPU), ov.cpu != LIB_CPU_DEFAULT, GP_LABEL_W);
 		guiChoiceDraw(at(GP_RENDER), "Render mode", render, focus.isFocused(GP_RENDER),
 		              ov.render != LIB_RENDER_DEFAULT, GP_LABEL_W);
-		guiChoiceDraw(at(GP_A3D), "3D transparency", a3d, focus.isFocused(GP_A3D),
-		              ov.alpha3d != LIB_A3D_DEFAULT, GP_LABEL_W);
+		guiChoiceDraw(at(GP_TV240), "240p (CRT TV)", tv240, focus.isFocused(GP_TV240),
+		              ov.tv240 != LIB_TV240_DEFAULT, GP_LABEL_W);
 		guiChoiceDraw(at(GP_TIMING), "DS timing", timing, focus.isFocused(GP_TIMING),
 		              ov.timing != LIB_TIMING_DEFAULT, GP_LABEL_W);
 		guiChoiceDraw(at(GP_SKIP3D), "3D at 30 fps", skip3d, focus.isFocused(GP_SKIP3D),
 		              ov.skip3d != LIB_SKIP3D_DEFAULT, GP_LABEL_W);
 		guiChoiceDraw(at(GP_HIRES), "3D resolution", hires, focus.isFocused(GP_HIRES),
-		              ov.hires != LIB_HIRES_DEFAULT, GP_LABEL_W, !ov.tv240);
+		              ov.hires != LIB_HIRES_DEFAULT, GP_LABEL_W, !libTv240On(ov.tv240));
 		guiChoiceDraw(at(GP_BORDER), "Screen border", border, focus.isFocused(GP_BORDER),
 		              ov.border != LIB_BORDER_DEFAULT, GP_LABEL_W);
-		guiChoiceDraw(at(GP_TV240), "240p (CRT TV)", tv240, focus.isFocused(GP_TV240), ov.tv240, GP_LABEL_W);
 		guiPopClip();
 		menuScrollBar(focus, list, guiRgba(90, 90, 90), dy);
 
@@ -266,7 +261,7 @@ public:
 		guiText(GUI_FONT_BODY, rowsV.x, ty, "Load state", GUI_COL_TEXT_LIGHT);
 		if (!error.empty())
 			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, error.c_str(), GUI_COL_ACCENT, GUI_ALIGN_RIGHT);
-		else if (focus.isFocused(GP_BORDER) && ov.tv240 && ov.layout240 == 2 && !entry.game->info.isGba)
+		else if (focus.isFocused(GP_BORDER) && libTv240On(ov.tv240) && ov.layout240 == 2 && !entry.game->info.isGba)
 			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, "None in \"1 next to 2\"", kDlgDim, GUI_ALIGN_RIGHT);
 		if (!nslots)
 			guiText(GUI_FONT_BODY, rowsV.x + 60, ty, "none saved yet", kDlgDim);
@@ -290,7 +285,7 @@ public:
 
 	bool step(int id, int dir)
 	{
-		if (!isOpen() || (id != GP_CPU && id != GP_RENDER && id != GP_A3D && id != GP_TIMING && id != GP_SKIP3D && id != GP_HIRES && id != GP_BORDER && id != GP_TV240))
+		if (!isOpen() || (id != GP_CPU && id != GP_RENDER && id != GP_TIMING && id != GP_SKIP3D && id != GP_HIRES && id != GP_BORDER && id != GP_TV240))
 			return !isOpen();   // no navigation while it moves
 		change(id, dir);
 		return true;
@@ -300,7 +295,7 @@ public:
 	{
 		if (!isOpen())
 			return;
-		if (id == GP_CPU || id == GP_RENDER || id == GP_A3D || id == GP_TIMING || id == GP_SKIP3D || id == GP_HIRES || id == GP_BORDER || id == GP_TV240) {
+		if (id == GP_CPU || id == GP_RENDER || id == GP_TIMING || id == GP_SKIP3D || id == GP_HIRES || id == GP_BORDER || id == GP_TV240) {
 			change(id, guiChoiceClick(focus.screenRect(id), GP_LABEL_W));
 			return;
 		}
@@ -328,7 +323,7 @@ private:
 	int slot[NUM_SLOTS];
 	char date[NUM_SLOTS][20];
 	LibGameSettings ov;
-	GuiChoice cpu, render, a3d, timing, skip3d, hires, border, tv240;
+	GuiChoice cpu, render, tv240, timing, skip3d, hires, border;
 	std::string error, cheats;
 
 	CheatsFor cheatsFor() const
@@ -360,9 +355,6 @@ private:
 		} else if (id == GP_RENDER) {
 			render.step(dir);
 			ov.render = (LibRender)render.sel;
-		} else if (id == GP_A3D) {
-			a3d.step(dir);
-			ov.alpha3d = (LibAlpha3d)a3d.sel;
 		} else if (id == GP_SKIP3D) {
 			skip3d.step(dir);
 			ov.skip3d = (LibSkip3d)skip3d.sel;
@@ -373,11 +365,14 @@ private:
 			border.step(dir);
 			ov.border = (LibBorder)border.sel;
 		} else if (id == GP_TV240) {
-			if (!ov.tv240) {   // on only after the question, which is asked in 240p
-				guiPush(newTv240Question(false, tvMode240, [this]() { setTv240(true); }));
+			tv240.step(dir);
+			const LibTv240 v = (LibTv240)tv240.sel;
+			if (libTv240On(v) && !g_tv240) {   // on only after the question, which is asked in 240p (the library is not in it)
+				tv240.sel = ov.tv240;
+				guiPush(newTv240Question(false, tvMode240, [this, v]() { setTv240(v); }));
 				return;
 			}
-			setTv240(false);
+			setTv240(v);
 			enter();
 			return;
 		} else {
@@ -388,9 +383,9 @@ private:
 	}
 
 	void save() { error = libSaveGameOverrides(*entry.game, ov) ? "" : "Could not write game.ini."; }
-	void setTv240(bool on)   // (3D resolution is grey with it)
+	void setTv240(LibTv240 v)   // (3D resolution is grey with it)
 	{
-		tv240.sel = ov.tv240 = on;
+		tv240.sel = ov.tv240 = v;
 		save();
 	}
 };
@@ -442,6 +437,13 @@ public:
 
 	void update(const GuiInput &in)
 	{
+		// B held at the start turns 240p off for who sees nothing (main()). A Wiimote may connect only now: a second of it, in the first ten.
+		static int frames, held;
+		if (g_tv240 && frames < 600) {
+			frames++;
+			held = in.held & GUI_BTN_B ? held + 1 : 0;
+			if (held == 60) menuTv240Off();
+		}
 		if (in.down & GUI_BTN_PLUS) focus.scrollBy(grid, 1);
 		if (in.down & GUI_BTN_MINUS) focus.scrollBy(grid, -1);
 	}
@@ -539,6 +541,13 @@ private:
 		all.clear();
 	}
 };
+
+void menuTv240Off()
+{
+	tvMode240(false);
+	libConfig().tv240 = LIB_TV240_OFF;
+	libSaveConfig();
+}
 
 int guiLibraryRun(std::string &rom, int &stateSlot)
 {

@@ -60,12 +60,10 @@ static inline bool gxRenderModeIsSoftware()
 }
 
 // docs/3d-alpha-gx.md §5.5: where a GxFast 3D alpha frame's per-line flags come from.
-// Wait (the setting's "cpu", step 4): GX_DrawDone, then a CPU scan of the A8 copy (exact
+// Wait ("cpu", step 4): GX_DrawDone, then a CPU scan of the A8 copy (exact
 // flags). Gpu (step 6): no wait and no scan; every 3D line counts as translucent with holes,
-// so the band plan takes the two-pass draw wherever a 2nd target is under the 3D. Default
-// Gpu. Set at launch from the library's "3D transparency" setting (config.ini / game.ini
-// alpha3d=GPU|CPU, step 7) and by harness PKT_CTRL "alpha3d cpu|gpu";
-// -DDIIS_FORCE_A3DMODE=0|1 forces a test build to Wait|Gpu (the library setting is skipped).
+// so the band plan takes the two-pass draw wherever a 2nd target is under the 3D. Always Gpu,
+// but for tests: harness PKT_CTRL "alpha3d cpu|gpu", or a build with -DDIIS_FORCE_A3DMODE=0|1 (Wait|Gpu).
 enum class A3dMode {
 	Wait,   // "cpu"
 	Gpu,    // "gpu"

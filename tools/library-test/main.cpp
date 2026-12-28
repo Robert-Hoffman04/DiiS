@@ -387,7 +387,7 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 
 	libInit((sd + "/DiiS").c_str(), saves.c_str());
 	CHECK(exists(sd + "/DiiS/config.ini"));
-	CHECK(libConfig().cpu == LIB_CPU_JIT && libConfig().render == LIB_RENDER_GXFAST && libConfig().alpha3d == LIB_A3D_GPU);
+	CHECK(libConfig().cpu == LIB_CPU_JIT && libConfig().render == LIB_RENDER_GXFAST && libConfig().tv240 == LIB_TV240_OFF);
 	CHECK(libConfig().timing == LIB_TIMING_EXACT);
 	CHECK(libConfig().skip3d == LIB_SKIP3D_OFF);
 	CHECK(libConfig().folders.size() == 2 && libConfig().folders[0].path == "sd:/ROMS/DS");
@@ -399,7 +399,7 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 	CHECK(libSaveConfig());
 	libInit((sd + "/DiiS").c_str(), saves.c_str());   // reload from disk
 	test_button_files(sd + "/DiiS", saves);
-	CHECK(libConfig().folders.size() == 1 && libConfig().render == LIB_RENDER_GXACCURATE && libConfig().alpha3d == LIB_A3D_GPU);
+	CHECK(libConfig().folders.size() == 1 && libConfig().render == LIB_RENDER_GXACCURATE && libConfig().tv240 == LIB_TV240_OFF);
 	CHECK(libScan(false).size() == 1);
 
 	libConfig().folders[0].subfolders = true;
@@ -432,14 +432,14 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 		LibLaunch L;
 		CHECK(libPrepareLaunch(rom.c_str(), L));
 		CHECK(L.dir == sd + "/DiiS/games/" + libFolderName(ds->info) + "/");
-		CHECK(L.cpu == LIB_CPU_JIT && L.render == LIB_RENDER_GXACCURATE && L.alpha3d == LIB_A3D_GPU);
+		CHECK(L.cpu == LIB_CPU_JIT && L.render == LIB_RENDER_GXACCURATE && L.tv240 == LIB_TV240_OFF);
 		CHECK(exists(L.dir + "save.dsv") && exists(L.dir + "state0.ds0") && exists(L.dir + "state9.ds9"));
 		CHECK(!exists(saves + "/" + base + ".dsv") && !exists(saves + "/" + base + ".ds0"));
 		CHECK(L.messages.size() == 3);
 		for (size_t m = 0; m < L.messages.size(); m++) printf("  launch 1: %s\n", L.messages[m].c_str());
 		LibIni gi;
 		CHECK(gi.load((L.dir + "game.ini").c_str()));
-		CHECK(gi.get("id") == ds->info.id && gi.get("rom") == rom && !gi.find("cpu") && !gi.find("render") && !gi.find("alpha3d"));
+		CHECK(gi.get("id") == ds->info.id && gi.get("rom") == rom && !gi.find("cpu") && !gi.find("render") && !gi.find("tv240"));
 
 		// Per-game override + a conflicting old file: the old one stays.
 		LibGameSettings s;
@@ -448,35 +448,57 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 		write_text(saves + "/" + base + ".ds0", "another state zero");
 		LibLaunch L2;
 		CHECK(libPrepareLaunch(rom.c_str(), L2));
-		CHECK(L2.dir == L.dir && L2.cpu == LIB_CPU_INTERP && L2.render == LIB_RENDER_GXACCURATE && L2.alpha3d == LIB_A3D_GPU);
+		CHECK(L2.dir == L.dir && L2.cpu == LIB_CPU_INTERP && L2.render == LIB_RENDER_GXACCURATE && L2.tv240 == LIB_TV240_OFF);
 		CHECK(exists(saves + "/" + base + ".ds0"));
 		CHECK(L2.messages.size() == 1 && L2.messages[0].find("Kept") == 0);
 		for (size_t m = 0; m < L2.messages.size(); m++) printf("  launch 2: %s\n", L2.messages[m].c_str());
 
-		// 3D transparency override: written as alpha3d=CPU, read back, resolved at launch;
+		// 240p override: written as tv240=On, read back, resolved at launch;
 		// back to Default removes the key.
-		s.alpha3d = LIB_A3D_CPU;
+		s.tv240 = LIB_TV240_ON;
 		CHECK(libSaveGameSettings(L.dir, L.info, rom.c_str(), s));
 		LibIni gi3;
-		CHECK(gi3.load((L.dir + "game.ini").c_str()) && gi3.get("alpha3d") == "CPU");
+		CHECK(gi3.load((L.dir + "game.ini").c_str()) && gi3.get("tv240") == "On");
 		LibGameSettings s3;
-		CHECK(libLoadGameSettings(L.dir, s3) && s3.cpu == LIB_CPU_INTERP && s3.alpha3d == LIB_A3D_CPU);
+		CHECK(libLoadGameSettings(L.dir, s3) && s3.cpu == LIB_CPU_INTERP && s3.tv240 == LIB_TV240_ON);
 		LibLaunch L3;
 		CHECK(libPrepareLaunch(rom.c_str(), L3));
-		CHECK(L3.game.alpha3d == LIB_A3D_CPU && L3.alpha3d == LIB_A3D_CPU && L3.cpu == LIB_CPU_INTERP);
-		s.alpha3d = LIB_A3D_DEFAULT;
+		CHECK(L3.game.tv240 == LIB_TV240_ON && L3.tv240 == LIB_TV240_ON && L3.cpu == LIB_CPU_INTERP);
+		s.tv240 = LIB_TV240_DEFAULT;
 		CHECK(libSaveGameSettings(L.dir, L.info, rom.c_str(), s));
 		LibLaunch L4;
-		CHECK(libPrepareLaunch(rom.c_str(), L4) && L4.alpha3d == LIB_A3D_GPU);
-		CHECK(gi3.load((L.dir + "game.ini").c_str()) && !gi3.find("alpha3d"));
-		// Global CPU: config.ini round trip, a game without an override follows it.
-		libConfig().alpha3d = LIB_A3D_CPU;
+		CHECK(libPrepareLaunch(rom.c_str(), L4) && L4.tv240 == LIB_TV240_OFF);
+		CHECK(gi3.load((L.dir + "game.ini").c_str()) && !gi3.find("tv240"));
+		// Global On: config.ini round trip, a game without an override follows it.
+		libConfig().tv240 = LIB_TV240_ON;
 		CHECK(libSaveConfig());
 		libInit((sd + "/DiiS").c_str(), saves.c_str());
-		CHECK(libConfig().alpha3d == LIB_A3D_CPU);
+		CHECK(libConfig().tv240 == LIB_TV240_ON);
 		LibLaunch L5;
-		CHECK(libPrepareLaunch(rom.c_str(), L5) && L5.alpha3d == LIB_A3D_CPU);
-		libConfig().alpha3d = LIB_A3D_GPU;
+		CHECK(libPrepareLaunch(rom.c_str(), L5) && L5.tv240 == LIB_TV240_ON);
+		CHECK(libTv240On(LIB_TV240_DEFAULT) && libTv240On(LIB_TV240_ON) && !libTv240On(LIB_TV240_OFF));
+		// The other way round: a game's Off is kept against it, and is not the same as no line.
+		s.tv240 = LIB_TV240_OFF;
+		CHECK(libSaveGameSettings(L.dir, L.info, rom.c_str(), s));
+		CHECK(libPrepareLaunch(rom.c_str(), L5) && L5.game.tv240 == LIB_TV240_OFF && L5.tv240 == LIB_TV240_OFF);
+		s.tv240 = LIB_TV240_DEFAULT;
+		// Files of older versions: "alpha3d" means nothing any more, and goes with the next save; "tv240=On" stays On.
+		libConfig().tv240 = LIB_TV240_OFF;
+		CHECK(libSaveConfig());
+		LibIni old;
+		CHECK(old.load((sd + "/DiiS/config.ini").c_str()));
+		old.set("alpha3d", "CPU");
+		CHECK(old.save((sd + "/DiiS/config.ini").c_str(), "old"));
+		libInit((sd + "/DiiS").c_str(), saves.c_str());
+		CHECK(libConfig().render == LIB_RENDER_GXACCURATE && libConfig().tv240 == LIB_TV240_OFF);
+		CHECK(old.load((L.dir + "game.ini").c_str()));
+		old.set("alpha3d", "CPU");
+		old.set("tv240", "On");
+		CHECK(old.save((L.dir + "game.ini").c_str(), "old"));
+		CHECK(libPrepareLaunch(rom.c_str(), L5) && L5.tv240 == LIB_TV240_ON && L5.cpu == LIB_CPU_INTERP);
+		CHECK(libSaveGameSettings(L.dir, L.info, rom.c_str(), L5.game) && old.load((L.dir + "game.ini").c_str()));
+		CHECK(old.get("tv240") == "On" && !old.find("alpha3d"));
+		CHECK(libSaveGameSettings(L.dir, L.info, rom.c_str(), s) && libPrepareLaunch(rom.c_str(), L5));
 		CHECK(libSaveConfig());
 
 		// DS timing: the same three steps (override, back to Default, global).

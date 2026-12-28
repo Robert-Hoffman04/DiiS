@@ -71,14 +71,15 @@ const char *libRenderName(LibRender r)
 	}
 }
 
-const char *libAlpha3dName(LibAlpha3d a)
+const char *libTv240Name(LibTv240 t)
 {
-	switch (a) {
-	case LIB_A3D_GPU: return "GPU";
-	case LIB_A3D_CPU: return "CPU";
-	default:          return "Default";
+	switch (t) {
+	case LIB_TV240_OFF: return "Off";
+	case LIB_TV240_ON:  return "On";
+	default:            return "Default";
 	}
 }
+bool libTv240On(LibTv240 t) { return (t != LIB_TV240_DEFAULT ? t : s_cfg.tv240) == LIB_TV240_ON; }
 
 const char *libTimingName(LibTiming t)
 {
@@ -136,11 +137,11 @@ static LibRender parse_render(const std::string &s)
 	return LIB_RENDER_DEFAULT;
 }
 
-static LibAlpha3d parse_alpha3d(const std::string &s)
+static LibTv240 parse_tv240(const std::string &s)
 {
-	if (!strcasecmp(s.c_str(), "GPU")) return LIB_A3D_GPU;
-	if (!strcasecmp(s.c_str(), "CPU")) return LIB_A3D_CPU;
-	return LIB_A3D_DEFAULT;
+	if (!strcasecmp(s.c_str(), "Off")) return LIB_TV240_OFF;
+	if (!strcasecmp(s.c_str(), "On")) return LIB_TV240_ON;
+	return LIB_TV240_DEFAULT;
 }
 
 static LibTiming parse_timing(const std::string &s)
@@ -178,7 +179,7 @@ static void default_config(LibConfig &c)
 {
 	c.cpu = LIB_CPU_JIT;
 	c.render = LIB_RENDER_GXFAST;
-	c.alpha3d = LIB_A3D_GPU;
+	c.tv240 = LIB_TV240_OFF;
 	c.timing = LIB_TIMING_EXACT;
 	c.skip3d = LIB_SKIP3D_OFF;
 	c.hires = LIB_HIRES_NORMAL;
@@ -209,14 +210,14 @@ void libInit(const char *root, const char *legacySaves)
 	}
 	const LibCpu cpu = parse_cpu(ini.get("cpu"));
 	const LibRender render = parse_render(ini.get("render"));
-	const LibAlpha3d alpha3d = parse_alpha3d(ini.get("alpha3d"));
+	const LibTv240 tv240 = parse_tv240(ini.get("tv240"));
 	const LibTiming timing = parse_timing(ini.get("timing"));
 	const LibSkip3d skip3d = parse_skip3d(ini.get("skip3d"));
 	const LibHires hires = parse_hires(ini.get("res3d"));
 	const LibBorder border = parse_border(ini.get("border"));
 	if (cpu != LIB_CPU_DEFAULT) s_cfg.cpu = cpu;
 	if (render != LIB_RENDER_DEFAULT) s_cfg.render = render;
-	if (alpha3d != LIB_A3D_DEFAULT) s_cfg.alpha3d = alpha3d;
+	if (tv240 != LIB_TV240_DEFAULT) s_cfg.tv240 = tv240;
 	if (timing != LIB_TIMING_DEFAULT) s_cfg.timing = timing;
 	if (skip3d != LIB_SKIP3D_DEFAULT) s_cfg.skip3d = skip3d;
 	if (hires != LIB_HIRES_DEFAULT) s_cfg.hires = hires;
@@ -248,7 +249,7 @@ bool libSaveConfig()
 	LibIni ini;
 	ini.set("cpu", libCpuName(s_cfg.cpu));
 	ini.set("render", libRenderName(s_cfg.render));
-	ini.set("alpha3d", libAlpha3dName(s_cfg.alpha3d));
+	ini.set("tv240", libTv240Name(s_cfg.tv240));
 	ini.set("timing", libTimingName(s_cfg.timing));
 	ini.set("skip3d", skip3d_key(s_cfg.skip3d));
 	ini.set("res3d", hires_key(s_cfg.hires));
@@ -262,7 +263,7 @@ bool libSaveConfig()
 		snprintf(k, sizeof(k), "folder%d_subfolders", (int)i + 1);
 		ini.set(k, s_cfg.folders[i].subfolders ? "1" : "0");
 	}
-	return ini.save(config_path().c_str(), "DiiS settings (cpu: JIT|Interpreter, render: Software|GxAccurate|GxFast, alpha3d: GPU|CPU, timing: Exact|Relaxed, skip3d: Off|Auto, res3d: Normal|Double, border: None|Silver|Grey|Purple)");
+	return ini.save(config_path().c_str(), "DiiS settings (cpu: JIT|Interpreter, render: Software|GxAccurate|GxFast, tv240: Off|On, timing: Exact|Relaxed, skip3d: Off|Auto, res3d: Normal|Double, border: None|Silver|Grey|Purple)");
 }
 
 //---------------------------------------------------------------------------
@@ -321,12 +322,11 @@ bool libLoadGameSettings(const std::string &dir, LibGameSettings &out)
 	if (!ini.load(join(dir, "game.ini").c_str())) return false;
 	out.cpu = parse_cpu(ini.get("cpu"));
 	out.render = parse_render(ini.get("render"));
-	out.alpha3d = parse_alpha3d(ini.get("alpha3d"));
+	out.tv240 = parse_tv240(ini.get("tv240"));
 	out.timing = parse_timing(ini.get("timing"));
 	out.skip3d = parse_skip3d(ini.get("skip3d"));
 	out.hires = parse_hires(ini.get("res3d"));
 	out.border = parse_border(ini.get("border"));
-	out.tv240 = strcasecmp(ini.get("tv240").c_str(), "On") == 0;
 	out.layout240 = atoi(ini.get("layout240", "0").c_str());
 	out.layout = atoi(ini.get("layout", "0").c_str());
 	out.frameskip = atoi(ini.get("frameskip", "0").c_str());
@@ -348,12 +348,11 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 	ini.set("rom", romPath ? romPath : "");
 	if (s.cpu != LIB_CPU_DEFAULT) ini.set("cpu", libCpuName(s.cpu));
 	if (s.render != LIB_RENDER_DEFAULT) ini.set("render", libRenderName(s.render));
-	if (s.alpha3d != LIB_A3D_DEFAULT) ini.set("alpha3d", libAlpha3dName(s.alpha3d));
+	if (s.tv240 != LIB_TV240_DEFAULT) ini.set("tv240", libTv240Name(s.tv240));
 	if (s.timing != LIB_TIMING_DEFAULT) ini.set("timing", libTimingName(s.timing));
 	if (s.skip3d != LIB_SKIP3D_DEFAULT) ini.set("skip3d", skip3d_key(s.skip3d));
 	if (s.hires != LIB_HIRES_DEFAULT) ini.set("res3d", hires_key(s.hires));
 	if (s.border != LIB_BORDER_DEFAULT) ini.set("border", kBorderKeys[s.border]);
-	if (s.tv240) ini.set("tv240", "On");
 	char num[16];
 	if (s.layout240) { snprintf(num, sizeof(num), "%d", s.layout240); ini.set("layout240", num); }
 	if (s.layout) { snprintf(num, sizeof(num), "%d", s.layout); ini.set("layout", num); }
@@ -362,7 +361,7 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 	if (!s.cursor) ini.set("cursor", "Off");
 	for (int k = 0; k < BK_N; k++)
 		if (s.ownButtons[k]) ini.set(btnIniKey((BtnKind)k), btnToIni(s.buttons, (BtnKind)k));
-	return ini.save(join(dir, "game.ini").c_str(), "DiiS per-game settings (cpu/render/alpha3d/timing/skip3d/res3d/border only when not the global default)");
+	return ini.save(join(dir, "game.ini").c_str(), "DiiS per-game settings (cpu/render/tv240/timing/skip3d/res3d/border only when not the global default)");
 }
 
 bool libSaveGameOverrides(const LibGame &g, const LibGameSettings &s)
@@ -639,7 +638,7 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 	out.game = LibGameSettings();
 	out.cpu = s_cfg.cpu;
 	out.render = s_cfg.render;
-	out.alpha3d = s_cfg.alpha3d;
+	out.tv240 = s_cfg.tv240;
 	out.timing = s_cfg.timing;
 	out.skip3d = s_cfg.skip3d;
 	out.hires = s_cfg.hires;
@@ -658,7 +657,7 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 	libMigrate(out.info, romPath, out.dir, out.messages);
 	if (out.game.cpu != LIB_CPU_DEFAULT) out.cpu = out.game.cpu;
 	if (out.game.render != LIB_RENDER_DEFAULT) out.render = out.game.render;
-	if (out.game.alpha3d != LIB_A3D_DEFAULT) out.alpha3d = out.game.alpha3d;
+	if (out.game.tv240 != LIB_TV240_DEFAULT) out.tv240 = out.game.tv240;
 	if (out.game.timing != LIB_TIMING_DEFAULT) out.timing = out.game.timing;
 	if (out.game.skip3d != LIB_SKIP3D_DEFAULT) out.skip3d = out.game.skip3d;
 	if (out.game.hires != LIB_HIRES_DEFAULT) out.hires = out.game.hires;

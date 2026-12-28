@@ -32,7 +32,7 @@ struct GameMenu {
 	int layout, frameskip;           // layout: of the TV mode in use
 	bool fps, cursor;
 	int layouts;                     // how many there are in it
-	void (*tv240)(GameMenu &m, bool on);   // to 240p or back, with the layouts of that mode
+	void (*tv240)(GameMenu &m, bool on);   // the TV mode, with its layouts; `game` keeps its setting
 	bool (*apply)(GameMenu &m);      // takes over all settings and writes game.ini; false: not written
 	const char *(*layoutName)(int layout);
 	// Where the two screens are on the 640x480 picture (empty: not shown).

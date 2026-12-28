@@ -8,12 +8,12 @@
  *
  * On the app's device (sd: or usb:, whichever boot.dol was started from):
  *
- *   DiiS/config.ini               cpu=, render=, alpha3d=, timing=, skip3d=, res3d=, border=, folderN= / folderN_subfolders=,
+ *   DiiS/config.ini               cpu=, render=, tv240=, timing=, skip3d=, res3d=, border=, folderN= / folderN_subfolders=,
  *                                 buttons_<controller>= when not the default (lib_buttons.h)
  *   DiiS/library.cache            path, size, mtime, id, titles, icon per ROM
  *   DiiS/games/<id> <title>/      one per game, found by its id prefix:
- *       game.ini                  id=, rom= (last seen), cpu= / render= / alpha3d= / timing= / skip3d= / res3d= / border= overrides only,
- *                                 layout= / tv240= / layout240= / frameskip= / fps= / cursor= when not the default,
+ *       game.ini                  id=, rom= (last seen), cpu= / render= / tv240= / timing= / skip3d= / res3d= / border= overrides only,
+ *                                 layout= / layout240= / frameskip= / fps= / cursor= when not the default,
  *                                 buttons_<controller>= when the game has its own ("Default": which are the default ones)
  *       banner.ini, icon.png      GBA only, optional, user-written (line1=..line3=, 32x32)
  *       cheats.txt, cheats_on.txt DS only: the user's own cheats, and which ones are on (lib_cheats.h)
@@ -35,8 +35,8 @@
 
 enum LibCpu    { LIB_CPU_DEFAULT, LIB_CPU_JIT, LIB_CPU_INTERP };
 enum LibRender { LIB_RENDER_DEFAULT, LIB_RENDER_SOFTWARE, LIB_RENDER_GXACCURATE, LIB_RENDER_GXFAST };
-// GxFast 3D alpha frames (docs/3d-alpha-gx.md §5.5): GPU = gxA3dMode Gpu, CPU = Wait.
-enum LibAlpha3d { LIB_A3D_DEFAULT, LIB_A3D_GPU, LIB_A3D_CPU };
+// "240p (CRT TV)" (docs/240p.md). Of LibConfig: the library's TV mode too.
+enum LibTv240 { LIB_TV240_DEFAULT, LIB_TV240_OFF, LIB_TV240_ON };
 // DS scheduler timing (relaxed_timing.h): EXACT = no RT_* flag, RELAXED = RT_USER_SET.
 enum LibTiming { LIB_TIMING_DEFAULT, LIB_TIMING_EXACT, LIB_TIMING_RELAXED };
 // "3D at 30 fps when slow" (skip3d.h): AUTO = SKIP3D_AUTO.
@@ -54,7 +54,7 @@ struct LibFolder {
 struct LibConfig {
 	LibCpu cpu;         // never DEFAULT
 	LibRender render;   // never DEFAULT
-	LibAlpha3d alpha3d; // never DEFAULT
+	LibTv240 tv240;     // never DEFAULT
 	LibTiming timing;   // never DEFAULT
 	LibSkip3d skip3d;   // never DEFAULT
 	LibHires hires;     // never DEFAULT
@@ -66,22 +66,21 @@ struct LibConfig {
 struct LibGameSettings {
 	LibCpu cpu;         // DEFAULT = follow LibConfig
 	LibRender render;
-	LibAlpha3d alpha3d;
+	LibTv240 tv240;
 	LibTiming timing;
 	LibSkip3d skip3d;
 	LibHires hires;
 	LibBorder border;
-	// No global value: 0 / on (240p: off) is the default, and not written. All but 240p are set in the in-game menu only.
-	bool tv240;         // 240p (CRT TV)
-	int layout240;      // its layout (main.cpp kLayouts240), 2: both screens, which leaves no room for a border
+	// No global value: 0 / on is the default, and not written. Set in the in-game menu only.
+	int layout240;      // the layout in 240p (main.cpp kLayouts240), 2: both screens, which leaves no room for a border
 	int layout;         // screen layout (main.cpp SCREEN_*)
 	int frameskip;      // frames left out after every drawn one
 	bool fps;           // FPS counter
 	bool cursor;        // touch cursor
 	BtnMap buttons;     // for the controllers in ownButtons; the others follow LibConfig
 	bool ownButtons[BK_N];
-	LibGameSettings() : cpu(LIB_CPU_DEFAULT), render(LIB_RENDER_DEFAULT), alpha3d(LIB_A3D_DEFAULT),
-		timing(LIB_TIMING_DEFAULT), skip3d(LIB_SKIP3D_DEFAULT), hires(LIB_HIRES_DEFAULT), border(LIB_BORDER_DEFAULT), tv240(false), layout240(0), layout(0), frameskip(0), fps(true), cursor(true), ownButtons() {}
+	LibGameSettings() : cpu(LIB_CPU_DEFAULT), render(LIB_RENDER_DEFAULT), tv240(LIB_TV240_DEFAULT),
+		timing(LIB_TIMING_DEFAULT), skip3d(LIB_SKIP3D_DEFAULT), hires(LIB_HIRES_DEFAULT), border(LIB_BORDER_DEFAULT), layout240(0), layout(0), frameskip(0), fps(true), cursor(true), ownButtons() {}
 };
 
 struct LibGame {
@@ -100,7 +99,7 @@ struct LibLaunch {
 	LibGameSettings game;                         // the game's own overrides (may be DEFAULT)
 	LibCpu cpu;                                   // resolved: game override, else global
 	LibRender render;
-	LibAlpha3d alpha3d;
+	LibTv240 tv240;
 	LibTiming timing;
 	LibSkip3d skip3d;
 	LibHires hires;
@@ -149,7 +148,8 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out);
 
 const char *libCpuName(LibCpu c);
 const char *libRenderName(LibRender r);
-const char *libAlpha3dName(LibAlpha3d a);
+const char *libTv240Name(LibTv240 t);
+bool libTv240On(LibTv240 t);   // a game's setting: DEFAULT is what LibConfig says
 const char *libTimingName(LibTiming t);
 const char *libSkip3dName(LibSkip3d s);     // for the menu; the ini files hold Off / Auto
 const char *libHiresName(LibHires h);       // for the menu; the ini files hold Normal / Double
