@@ -1011,8 +1011,23 @@ static inline int jitLoadThunk(u32 size, bool signExt, bool wordRotate)
 // even if the same block closes the window again (IME = 1; IME = 0). Takeable:
 // CPSR.I clear, IME set, IE & IF non-zero with the new value. Byte / half stores
 // to IE count as enabling everything: a needless refusal is only slow. Clobbers r9, r10.
+//
+// So is a half / word store to a DMA control register that starts the channel at once:
+// the transfer runs before the next instruction. The SDK's MI_Dma* functions clear channel
+// 0's source and destination a few instructions after starting it, in the same block (How to
+// Train Your Dragon, The Sims 2: no sprites). Any value with the start bit goes to
+// jitSmcRefused(), which looks at the mode.
 static void emitIrqStoreRefusal(u32*& p, const JitCpuProfile& cpu, u32 size)
 {
+	if (size > 1) {
+		*p++ = PPC_ADDIS(PPC_R10, PPC_R12, 0xFC00);              // off = EA - DMA0CNT (its upper half)
+		*p++ = PPC_ADDI(PPC_R10, PPC_R10, size == 4 ? -0xB8 : -0xBA);
+		*p++ = PPC_CMPLI(0, PPC_R10, 0x28);
+		u32* notDma = p++;                                        // BGE
+		*p++ = PPC_RLWINM(PPC_R10, PPC_R11, size == 4 ? 1 : 17, 31, 31) | 1;
+		*p++ = PPC_BNELR();
+		*notDma = PPC_BGE((u32)((p - notDma) * 4));
+	}
 	*p++ = PPC_ADDIS(PPC_R10, PPC_R12, 0xFC00);              // off = EA - 0x04000208
 	*p++ = PPC_ADDI(PPC_R10, PPC_R10, -0x208);
 	*p++ = PPC_CMPLI(0, PPC_R10, 0x0C);
@@ -1091,10 +1106,26 @@ static bool irqStoreOpens(int core, u32 ea, u32 val, u32 bytes)
 	return (ie & MMU.reg_IF[core]) != 0;
 }
 
+// True if [ea, ea + bytes) holds a DMA control register that this store sets to start at once
+// (ARM9: immediate, GXFIFO; ARM7: immediate). `known`: val is what it stores.
+static bool dmaStoreStarts(int core, u32 ea, u32 val, u32 bytes, bool known)
+{
+	const u32 from = ea & ~3u;
+	if (from - 0x04000080u >= 0x60u) return false;
+	for (u32 cnt = 0x040000B8u; cnt < 0x040000E0u; cnt += 12) {
+		if (cnt < from || cnt >= ea + bytes) continue;
+		if (!known) return true;
+		if (bytes == 2) { if (!(ea & 2)) return false; val <<= 16; }
+		const u32 mode = val >> 27 & 7;
+		return bytes > 1 && val >> 31 && (core == JIT_ARM9 ? mode == 0 || mode == 7 : !(mode & 6));
+	}
+	return false;
+}
+
 // Behind JTH_SMC_STORE: a store onto a page that holds compiled code (or shares its
 // page flag: the flags cover 64 MB), or one a thunk refused. Returns non-zero, and
 // does nothing, if it touches the running block [start, start + len) itself -- the
-// rest of that block may be stale after it -- or opens an IRQ window; the site then
+// rest of that block may be stale after it -- or opens an IRQ window or starts a DMA; the site then
 // leaves the block in front of it. Otherwise does the store (JIT_SMC_CHECK_ONLY: the
 // site does), whose write hook kills the blocks it hits, and the block goes on:
 // which other blocks are compiled at the moment must not show in the timeline.
@@ -1111,7 +1142,11 @@ static bool jitSmcRefused(u32 ea, u32 val, u32 site, u32 start, u32 len)
 	const u32 bytes = site & 0xFFu;
 	if ((ea >> 24) == 4) {
 		if (cpu.gbaIrqGuard) return true;
-		if (!(site & JIT_SMC_CHECK_ONLY)) { if (irqStoreOpens(CORE, ea, val, bytes)) return true; }
+		if (!(site & JIT_SMC_CHECK_ONLY)) { if (irqStoreOpens(CORE, ea, val, bytes) || dmaStoreStarts(CORE, ea, val, bytes, true)) return true; }
+		else if (dmaStoreStarts(CORE, ea, 0, bytes, false)) {
+			*(u32*)(g_jitTraceFrame + 124) = 0x040000B8u;
+			return true;
+		}
 		else if (ea < 0x04000214u && ea + bytes > 0x04000208u && MMU.reg_IF[CORE] && !(CORE == JIT_ARM9 ? NDS_ARM9 : NDS_ARM7).CPSR.bits.I) {
 			// A block store or SWP over IME / IE, values unknown here: leave it to the
 			// interpreter whenever an IRQ is waiting. Reported as a store to IME.

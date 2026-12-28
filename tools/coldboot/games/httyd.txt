@@ -1,0 +1,23 @@
+# rom: How to Train Your Dragon*.nds
+# Title, character, dragon customization, name, story, map of Berk, attack roster.
+640-700 every 30 tap 128 56
+800 tap 60 100
+900 tap 240 178
+1100 tap 216 144
+1300 tap 216 144
+1500 tap 60 20
+1650 tap 120 80
+1800 tap 90 20
+2000 tap 240 178
+2150-2300 every 30 tap 100 60 
+2400-2850 every 60 tap 240 178
+2960-3100 every 60 tap 220 128
+3160-4000 every 60 tap 240 178
+3190-3300 every 60 tap 220 128
+3600 tap 128 178 12
+3800 tap 128 178 12
+4000 tap 128 178 12
+4200 tap 14 178 20
+4400 tap 60 150 12
+4700-4900 every 60 tap 216 144
+end 5000

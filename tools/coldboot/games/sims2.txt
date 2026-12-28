@@ -1,0 +1,18 @@
+# rom: Sims 2, The*.nds
+# Title, all pages of Create-a-Sim, the street of the main world, into the city hall.
+300-1500 every 60 tap 128 56
+1560 tap 182 36
+1800 tap 14 64
+2000 tap 14 104
+2200 tap 14 142
+2400 tap 14 180
+2560-2700 every 60 tap 116 168
+2800-3300 every 60 tap 230 166
+3400-3600 every 40 tap 188 112
+3400-3600 every 60 tap 124 126
+3700 LT 40
+3760-9000 play 5 U,U,U,LT,RT,U+RT,U+LT 5
+4700 tap 236 16
+4900-5300 every 50 tap 130 138
+5400-7000 play 7 U,LT,RT,U+RT,U+LT,D 5
+end 6400

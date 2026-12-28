@@ -103,9 +103,9 @@ static FORCEINLINE void arm9_quotaMathStore(u32 addr)
 // LCDC, starts an immediate DMA into it and maps the bank back a few
 // instructions later (another block), so every extended-palette upload landed
 // unmapped and was dropped. jitYieldChain(): the next block entry yields,
-// armInnerLoop sees the reschedule and the DMA runs. The rest of the current
-// block still runs before the DMA (a remap inside the same block would still
-// be early).
+// armInnerLoop sees the reschedule and the DMA runs. Stores that start the
+// channel at once never come here with compiled code behind them: the thunks refuse
+// them (emitIrqStoreRefusal()), so the DMA runs before the rest of the block too.
 static __attribute__((noinline)) void arm9_slowWriteDma(u32 addr, u32 val, u32 size)
 {
 	arm9_write(addr, val, size);

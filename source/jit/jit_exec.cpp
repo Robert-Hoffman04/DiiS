@@ -480,15 +480,17 @@ static FORCEINLINE BasicBlock* jitGetOrCompile(JITCache& jc, int core, u32 pc, b
 	return b;
 }
 
-// A store thunk refused a store that opens an IRQ window (emitIrqStoreRefusal(),
-// jit_trace.cpp): it is reported like an SMC refusal, but with an IRQ-register EA,
+// A store thunk refused a store that opens an IRQ window or starts a DMA (emitIrqStoreRefusal(),
+// jit_trace.cpp): it is reported like an SMC refusal, but with an I/O register's EA,
 // which can't hold code. The run ended in front of the store with everything before
 // it done, so interpret that one instruction here: the store requests a reschedule,
-// armInnerLoop stops and the IRQ is taken before the next instruction. Tested
+// armInnerLoop stops and the IRQ is taken / the DMA runs before the next instruction. Tested
 // before zero progress.
 static FORCEINLINE bool jitIrqStoreRefused(const JITResult& r, int core)
 {
-	return r.smcHit == JIT_HIT_SMC && r.smcAddress - 0x04000200u < 0x20u && (jitProfile[core]->irqRegBase || jitProfile[core]->gbaIrqGuard);
+	if (r.smcHit != JIT_HIT_SMC) return false;
+	return (r.smcAddress - 0x04000200u < 0x20u && (jitProfile[core]->irqRegBase || jitProfile[core]->gbaIrqGuard))
+	    || (r.smcAddress - 0x040000B8u < 0x28u && jitProfile[core]->irqRegBase);
 }
 
 template<int PROCNUM>
