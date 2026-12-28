@@ -24,6 +24,7 @@
 #include "gx_color.h"
 #include "gx_swizzle.h"
 #include "gx_texformat.h"
+#include "gx_fallback_log.h"
 #include "../GPU.h"
 #include "../MMU.h"
 #if GXDS_CORE == 0
@@ -117,9 +118,9 @@ static u64 s_dsbBakeTicks;   // emulated-timebase ticks spent inside bakes (Dolp
 // a full bake (s_dsbBakeCi/s_dsbBakeRgb above) -- see gxDsBEnsureBgPlane/gxDsBEnsureObjTex.
 static u32 s_dsbTlutOnlyBg, s_dsbTlutOnlyObj;
 static u64 s_dsbTlutOnlyTicks;
-#define DSB_WHY(s_) do { s_dsbWhy = (s_); } while (0)
+#define DSB_WHY(s_) do { s_dsbWhy = (s_); GXFB(why2d[GXDS_CORE] = (s_)); } while (0)
 #else
-#define DSB_WHY(s_) do { } while (0)
+#define DSB_WHY(s_) GXFB(why2d[GXDS_CORE] = (s_))
 #endif
 
 // main.cpp: re-applies the one-time GX present state InitVideo() sets up
@@ -6297,8 +6298,8 @@ static void gxDsAPickScale()
 {
 	s_hx = s_hy = 1;
 #if !defined(DSA_GXTEX_DIRECTCOPY) && !defined(DSA_GXGEOM_A3DDIAG) && !defined(DSB_ABCMP)
-	if (!g_gxHiMode || !gxRenderModeIsFast() || rmode->aa || s_frameSplit) return;
-	if (((gxOldDraws() & kGxOldHiCap) || s_hiLatch || s_hiCapMem < 0) && gxDsADual()) return;
+	if (!g_gxHiMode || !gxRenderModeIsFast() || rmode->aa || s_frameSplit) { GXFB(why1x = s_frameSplit ? "split" : "off"); return; }
+	if (((gxOldDraws() & kGxOldHiCap) || s_hiLatch || s_hiCapMem < 0) && gxDsADual()) { GXFB(why1x = "dual"); return; }
 	const GxHiScale h = gxHiWant(GXDS_SCREEN.offset ? 1 : 0);
 	s_hx = h.x; s_hy = h.y;
 #endif
@@ -7977,7 +7978,7 @@ static bool gxDsBRenderFrameImpl()
 	s_3dTexMode = false;
 	if (g_gxHiMode && ((any3dBand && gxDs3dGeomFrameSupported()) || hiCap)) {
 		gxDsAPickScale();
-		if (s_hx * s_hy > 1 && (!gxDsBHiBufs() || (capScreen && !gxDsACapHalfBuf()))) s_hx = s_hy = 1;
+		if (s_hx * s_hy > 1 && (!gxDsBHiBufs() || (capScreen && !gxDsACapHalfBuf()))) { s_hx = s_hy = 1; GXFB(why1x = "memory"); }
 	}
 	// An alpha frame's textures were made with the scan, maybe at another scale (setting, layout): again.
 	if (any3dBand && s_3dScanValid && !s_3dClearOnly && (s_3dAskX != s_hx || s_3dAskY != s_hy) &&
@@ -8099,7 +8100,7 @@ static bool gxDsBRenderFrameImpl()
 	if (any3dBand) {
 		PZ_SUB_SCOPE(PZ_2DA_3DTEX);
 		gxDsA3dEnsureTex(s_3d, 0, 0);
-		if (!geomPass && s_3d.sx * s_3d.sy == 1) s_hx = s_hy = 1;   // a 1x 3D layer (the CPU has it): nothing to gain
+		if (!geomPass && s_3d.sx * s_3d.sy == 1) { s_hx = s_hy = 1; if (g_gxHiMode) GXFB(why1x = "cpu3d"); }   // a 1x 3D layer (the CPU has it): nothing to gain
 		if (fade3dAny && !s_3dTexMode) gxDsA3dEnsureTex(s_3dFx, fadeMode, fadeLvl);   // texture mode: s_3dGxFx below
 	}
 #endif
@@ -8363,6 +8364,7 @@ static bool gxDsBRenderFrameImpl()
 		gxDsPresentSet(slot, s_copyBackBuf, s_fenceTok, s_hx, s_hy);
 #if GXDS_CORE == 0
 		s_hiShown = s_hx * s_hy > 1;
+		GXFB(px = s_hx * s_hy);
 #endif
 	} else
 #endif

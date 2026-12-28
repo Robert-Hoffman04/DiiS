@@ -68,6 +68,7 @@
 #endif
 #include "perf_zones.h"   // no-op macros unless -DDIIS_PERFZONES
 #include "perf_run.h"
+#include "gx/gx_fallback_log.h"
 #ifdef DSLZ_FRAMECRC
 #include "harness/harness_profile.h"
 #endif
@@ -1712,8 +1713,15 @@ static void execHardware_hblank()
 			// vidmutex, ending with the EFB clear + GxRestorePresentState()), then
 			// Engine B's; the two never overlap in the FIFO.
 			if (nds.VCount == 191) {
+#ifdef DIIS_RTDIAG
+				bool aOnGx;
+				{ PZ_SUB_SCOPE(PZ_2DA_GX); aOnGx = gxDsEngineARenderFrame(); }
+				{ PZ_SUB_SCOPE(PZ_2DB_GX); gxDsEngineBRenderFrame(); }
+				if (!skip2d) gxFallbackLogFrame(aOnGx);
+#else
 				{ PZ_SUB_SCOPE(PZ_2DA_GX); gxDsEngineARenderFrame(); }
 				{ PZ_SUB_SCOPE(PZ_2DB_GX); gxDsEngineBRenderFrame(); }
+#endif
 				if (!skip2d) g_gxDsHas = g_gxDsNeed;
 #ifdef DSHEAP_STATS
 				{ static u32 s_heapFrame; if ((++s_heapFrame % 60) == 0) dsHeapStats("frame"); }

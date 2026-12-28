@@ -96,6 +96,7 @@ enum {
 	kGxOldFogRedraw = 32768, // the fog mask always from a pass of its own (gxDs3dIdCodes)
 	kGxOldHidden = 65536,   // the DS screen the layout does not show is drawn all the same (gxDsPresentNeed)
 	kGxOldHiCap = 131072,   // "3D resolution: Double" keeps no 2x display captures: 3D on both screens at 1x (gxDsAPickScale)
+	kGxOldShadowMarks = 262144, // a frame where a shadow crosses overlapping ones of another polygon ID falls back to the CPU (gxDs3dShadowPlan)
 };
 u32 gxOldDraws();
 void gxSetOldDraws(u32 mask);

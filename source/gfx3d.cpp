@@ -49,6 +49,7 @@
 #include "gx/gx_ds_3d_render.h"   // gxDs3dGeomFrameSupported (deferred-raster gate)
 #include "gx/gx_rendermode.h"
 #include "gx/gx_fence.h"
+#include "gx/gx_fallback_log.h"
 #include "gx/gx_ds_enginea_render.h"   // gxDsEngineA3dHoldOk
 #include "skip3d.h"
 #include "mem_opt.h"
@@ -4110,6 +4111,7 @@ void gfx3d_ensureRendered(){
 #endif
 			return;
 		}
+		GXFB(rb += gx);
 		if (gx) { s_rasterGx = true; return; }
 	}
 #endif
@@ -4117,6 +4119,7 @@ void gfx3d_ensureRendered(){
 	if (gfx3d.polylist && s_lanes[ge_listIdx(gfx3d.polylist)].nr) { GE_LANE_STAT(1); ge_laneMaterializeFlushed(); }
 #endif
 	gfx3d_rasterLatchSwap();   // the values the eager raster would have read at VBlank end
+	GXFB(cpu++);
 	{ PZ_SCOPE(PZ_GPU_RENDER); PZ_SUB_CLS(4); gpu3D->NDS_3D_Render(); }
 	gfx3d_rasterLatchSwap();   // and back to the live registers
 }
@@ -4280,6 +4283,7 @@ static void gfx3d_renderFlushed(){
 		GE_LANE_STAT(0);
 		ge_laneMaterializeFlushed();
 		s_laneBackoff = GE_LANE_BACKOFF;
+		GXFB(lane++);
 		geomPass = !gxRenderModeIsSoftware() && gxDs3dGeomFramePrepare();
 	}
 #endif
@@ -4298,6 +4302,7 @@ static void gfx3d_renderFlushed(){
 		return;
 	}
 
+	GXFB(cpu++);
 	{ PZ_SCOPE(PZ_GPU_RENDER); PZ_SUB_CLS(4); gpu3D->NDS_3D_Render(); }
 }
 

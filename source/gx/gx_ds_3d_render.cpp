@@ -2,6 +2,7 @@
 #include "gx_fence.h"   // Task gpu-overlap
 #include "gx_tlut.h"
 #include "gx_rendermode.h"
+#include "gx_fallback_log.h"
 #include "gx_swizzle.h"
 #include "../gfx3d.h"
 #include "../MMU.h"
@@ -14,7 +15,7 @@
 #include <malloc.h>
 #include <math.h>
 #include <string.h>
-#if defined(DSA_GXGEOM_DEBUGWHY) || defined(DSA_GXGEOM_TEXSTATS) || defined(DSA_GXGEOM_TAGPROF) || defined(DSA_GXGEOM_POLYSTATS) || defined(DSA_GXGEOM_VISCHECK) || defined(GE_LANESTATS)
+#if defined(DSA_GXGEOM_DEBUGWHY) || defined(DSA_GXGEOM_TEXSTATS) || defined(DSA_GXGEOM_TAGPROF) || defined(DSA_GXGEOM_POLYSTATS) || defined(DSA_GXGEOM_VISCHECK) || defined(GE_LANESTATS) || defined(DIIS_RTDIAG)
 #include "../harness/harness.h"
 #include "../harness/harness_profile.h"
 #endif
@@ -1446,7 +1447,7 @@ static bool s_tagCarrySh = false;        // a carried range has shadow draws (gx
 // (gxDs3dShadowPrepass), so a later group's draw there is rejected like the CPU's
 // translucent-ID rule rejects it. s_shMarkRuns counts them, [s_shMarkN0[k], s_shMarkN1[k]] the
 // first kShMarkMax (indexlist ranges, in order; Task shadow-cases: was the last one only).
-static const int kShMarkMax = 16;
+static const int kShMarkMax = 256;
 static int s_shMarkRuns = 0, s_shMarkN0[kShMarkMax], s_shMarkN1[kShMarkMax];
 
 // Task tagcost: what the plan found per translucent polygon it visited, so the pass's draws
@@ -1491,7 +1492,7 @@ static void gxDs3dPlanStore(int i, const VERT *const *cv, int nv, bool clipped, 
 // budget, carried range with 3 a depth-writing (bit 11) polygon, 4 a shadow draw, 5 an
 // alpha-31 polygon over an earlier one (only with -DDSA_GXGEOM_MUTATE_R5BAIL, Task transid-r5); 6 a run polygon over the run's
 // alpha-31 one (only with -DDSA_GXGEOM_MUTATE_A31RUNBAIL, Task tidwhy-a31), 7 RGB565.
-#ifdef DSA_GXGEOM_TEXSTATS
+#if defined(DSA_GXGEOM_TEXSTATS) || defined(DIIS_RTDIAG)
 static int s_tidWhy;
 #define GXDS3D_TIDWHY(k) do { s_tidWhy = (k); return -1; } while (0)
 #else
@@ -1778,8 +1779,14 @@ static int gxDs3dTransIdPlan()
 // group adds 128 to the carried counter where its draws shade, so later groups' draws are
 // rejected there (gxDs3dShadowPrepass); a same-ID polygon after such draws starts a carried
 // run of its own. The marks stay in the counter, so (Task shadow-cases) a group marks only
-// the draws of its marked run, and the plan bails (`shwhy` 12) if a later group's draw outside
-// that run meets a marked draw's outline (1 px margin), or one group holds two marked runs.
+// the draws of its marked run. Where a later group's draw outside that run meets a marked draw's outline
+// (1 px margin), or one group holds draws of two (Mario Kart DS's fake item box: its volume's layers overlap,
+// and a kart's shadow crosses them; was bail `shwhy` 12), the plan is made again with the groups split
+// where a marked run begins or ends, and the marks are taken out of the counter there before that group
+// counts (strip; for a group in a marked run before the run's first group, in the box of the whole run):
+// more than 64 = marked, 128 less, not below 0. Bounded inexactness: 65 or more masks waiting on such a pixel are
+// taken for a mark, and a pixel with masks left over at the end of a marked run that also rejected n of
+// its draws keeps n too few. gxOldDraws() & kGxOldShadowMarks: the bail.
 // Task shadow-cases, also: (1) opaque-list mode-3 polygons (alpha 31, or alpha 0 untextured)
 // are y-sorted among the opaque ones; a group is drawn at its own indexlist position anyway,
 // and any polygon between a group's masks and draws ends it (opaque ones too: their depth
@@ -1795,7 +1802,7 @@ static int gxDs3dTransIdPlan()
 // group inside a tagged run's span (was `shwhy` 1: the prepass overwrote the run's tags in
 // s_tagLoBuf) keeps s in s_shSBuf; nothing it draws reaches the screen, a3_c81.
 // ---------------------------------------------------------------------------------
-#if defined(DSA_GXGEOM_SHADOWDBG) || defined(DSA_GXGEOM_TEXSTATS)
+#if defined(DSA_GXGEOM_SHADOWDBG) || defined(DSA_GXGEOM_TEXSTATS) || defined(DIIS_RTDIAG)
 // TEXSTATS `shwhy=`: 1-7 gxDs3dShadowPlan (1 only with -DDSA_GXGEOM_MUTATE_SHRUNBAIL), 8 opaque-list draw without fog bit in a
 // fog-redraw frame (any opaque-list mode-3 polygon with -DDSA_GXGEOM_MUTATE_SHOPAQUE), 9 GxAccurate, 10 RGB565 EFB, 11 draw in a
 // tagged run (4: draw alpha 31), 12 a draw meeting an earlier group's marks outside their run (-DDSA_GXGEOM_MUTATE_SHMARK12: the old rule)
@@ -1810,7 +1817,8 @@ static int s_shWhy;   // which gxDs3dShadowPlan bail (1-based, in source order)
 // box: the outlines of its draws (1/16 px, empty: x0 > x1). Filled in by gxDs3dShadowRects: end, the group behind
 // the section it begins (0: it begins none), level, the count of the section it is in, rect, the pixels of that count.
 struct GxDs3dRect { u16 x, y, w, h; };   // a part of the pass's 256x192 (gxDs3dRectOf)
-struct GxDs3dShGroup { int m0, m1, d0, d1, runHead, markRun; bool keep, mark, ownS; float box[4]; int end, level; GxDs3dRect rect; };
+// strip: earlier marked runs' marks are taken out in sbox before it counts, for all of run stripRun (-1: for itself).
+struct GxDs3dShGroup { int m0, m1, d0, d1, runHead, markRun, stripRun; bool keep, mark, ownS, strip; float box[4], sbox[4]; int end, level; GxDs3dRect rect; };
 static inline void gxDs3dBoxNone(float *b) { b[0] = b[1] = 1e30f; b[2] = b[3] = -1e30f; }
 static inline void gxDs3dBoxAdd(float *b, float x0, float y0, float x1, float y1)
 {
@@ -1893,8 +1901,9 @@ static inline int gxDs3dTagRunHead(int r)
 }
 
 // planOk: gxDs3dTransIdPlan has just run to completion on this list (its s_planSlot entries are
-// current for the translucent polygons).
-static bool gxDs3dShadowPlan(bool planOk)
+// current for the translucent polygons). splitRuns: groups end where a marked run begins or ends, and other groups' marks
+// are stripped; again: false because it needs that.
+static bool gxDs3dShadowPlanTry(bool planOk, bool splitRuns, bool &again)
 {
 	static GxDs3dTransShape s_dsh[kMaxTrans];            // the open group's rebuilt draw shapes
 	static const GxDs3dTransShape *s_dshp[kMaxTrans];    // its draws' shapes (s_dsh or s_planSh)
@@ -1917,7 +1926,7 @@ static bool gxDs3dShadowPlan(bool planOk)
 	static const int kOpDrawMax = 256;
 	static GxDs3dTransShape s_od[kOpDrawMax];
 	int nod = 0, odGrp = 0;   // entries [odGrp, nod) are the open group's
-	int masks = 0, nd = 0, lastRun = 0, shRun = 0, lastDraw = -1, mk = 0;
+	int masks = 0, nd = 0, lastRun = 0, shRun = 0, lastDraw = -1, mk = 0, drawRun = -1;   // drawRun: the marked run of the last on-screen draw
 	GxDs3dShGroup *g = NULL;              // the open group
 	const int polycount = gfx3d.polylist->count;
 	// Task rec-prep-opt: without opaque-list mode-3 polygons, each opaque one only adds its ID to
@@ -1975,6 +1984,7 @@ static bool gxDs3dShadowPlan(bool planOk)
 				g->runHead = shRun ? gxDs3dTagRunHead(shRun) : 0;
 				g->ownS = false;
 				g->markRun = -1;
+				g->strip = false;
 				gxDs3dBoxNone(g->box);
 			}
 			g->m1 = g->d0 = g->d1 = n + 1;
@@ -2023,7 +2033,16 @@ static bool gxDs3dShadowPlan(bool planOk)
 			}
 			shOk = gxDs3dTransShapeBuild(p, cv, nv, shb);
 		}
+		const bool onScreen = shOk && shp->x1 > 0 && shp->x0 < 16.0f * kScreenW && shp->y1 > 0 && shp->y0 < 16.0f * kScreenH;
 		bool split = false;
+		if (splitRuns && onScreen) {
+			// (a draw that draws nothing is between two runs, or not, without a difference)
+			int m = mk;
+			while (m < s_shMarkRuns && n > s_shMarkN1[m]) ++m;
+			const int run = m < s_shMarkRuns && n >= s_shMarkN0[m] ? m : -1;
+			split = g && nd && run != drawRun;
+			drawRun = run;
+		}
 		for (int k = 0; shOk && g && k < nd && !split; ++k) split = !gxDs3dTransShapesDisjoint(*s_dshp[k], *shp);
 		if (split) {
 			// overlaps an earlier draw of its group: a group of its own (no masks) from here,
@@ -2033,7 +2052,6 @@ static bool gxDs3dShadowPlan(bool planOk)
 		}
 		s_dshp[g ? nd : 0] = shp;
 		const GxDs3dTransShape &sh = *shp;
-		const bool onScreen = shOk && sh.x1 > 0 && sh.x0 < 16.0f * kScreenW && sh.y1 > 0 && sh.y0 < 16.0f * kScreenH;
 #ifdef DSA_GXGEOM_MUTATE_SHMARK12
 		// mutation: the pre-change rule (with a marked run, every on-screen draw must be in it)
 		if (s_shMarkRuns && onScreen && (n < s_shMarkN0[0] || n > s_shMarkN1[0])) { GXDS3D_SHWHY(12); return false; }
@@ -2047,6 +2065,7 @@ static bool gxDs3dShadowPlan(bool planOk)
 			g->runHead = shRun ? gxDs3dTagRunHead(shRun) : 0;
 			g->ownS = false;
 			g->markRun = -1;
+			g->strip = false;
 			gxDs3dBoxNone(g->box);
 			nd = 0;
 		}
@@ -2059,7 +2078,7 @@ static bool gxDs3dShadowPlan(bool planOk)
 #ifdef DSA_GXGEOM_SHADOWDBG
 				harness_profile_emitf("shdbg12 n=%d runs=%d group of two", n, s_shMarkRuns);
 #endif
-				GXDS3D_SHWHY(12); return false;
+				again = !splitRuns; GXDS3D_SHWHY(12); return false;
 			}
 			g->markRun = mk;
 		}
@@ -2157,11 +2176,32 @@ static bool gxDs3dShadowPlan(bool planOk)
 #ifdef DSA_GXGEOM_SHADOWDBG
 				harness_profile_emitf("shdbg12 n=%d meets marked n=%d run=%d", s_db[b].n, s_db[a].n, run);
 #endif
-				GXDS3D_SHWHY(12); return false;
+				if (!splitRuns) { again = true; GXDS3D_SHWHY(12); return false; }
+				// (a run's first group does it for all of the run, before it marks anything itself)
+				GxDs3dShGroup *h = &s_shGroups[s_db[b].g];
+				const int own = h->markRun;
+				if (own >= 0) while (h > s_shGroups && h[-1].d1 > s_shMarkN0[own]) --h;
+				h->strip = true;
+				h->stripRun = own;
 			}
 		}
 	}
+	for (int k = 0; splitRuns && k < s_shGroupCount; ++k) {
+		GxDs3dShGroup &h = s_shGroups[k];
+		if (!h.strip) continue;
+		gxDs3dBoxNone(h.sbox);
+		for (int l = k; l < s_shGroupCount && (l == k || (h.stripRun >= 0 && s_shGroups[l].m0 <= s_shMarkN1[h.stripRun])); ++l)
+			if (s_shGroups[l].box[0] <= s_shGroups[l].box[2])
+				gxDs3dBoxAdd(h.sbox, s_shGroups[l].box[0], s_shGroups[l].box[1], s_shGroups[l].box[2], s_shGroups[l].box[3]);
+	}
 	return true;
+}
+
+static bool gxDs3dShadowPlan(bool planOk)
+{
+	bool again = false;
+	if (gxDs3dShadowPlanTry(planOk, false, again)) return true;
+	return again && !(gxOldDraws() & kGxOldShadowMarks) && gxDs3dShadowPlanTry(planOk, true, again);
 }
 
 // Task gxfast-transid: shadow draws in a carried range (gxDs3dTransIdPlan) stamp where they
@@ -3014,7 +3054,7 @@ static int gxDs3dFrameGate(bool requireTex)
 	if (anyShadow && !gxDs3dShadowPlan(anyTrans)) return kGateShadow;   // (anyTrans: the plan ran, nt >= 0)
 	s_shKeepCount = 0;
 	if (s_tagCarrySh && !gxDs3dCarryShadowKeep()) {
-#ifdef DSA_GXGEOM_TEXSTATS
+#if defined(DSA_GXGEOM_TEXSTATS) || defined(DIIS_RTDIAG)
 		s_tidWhy = 4;
 #endif
 		return kGateTransId;
@@ -3141,6 +3181,19 @@ bool gxDs3dGeomFrameSupported()
 
 static void gxDs3dReplayDrop();
 
+#ifdef DIIS_RTDIAG
+GxFallbackLog g_gxFb;
+void gxFallbackLogFrame(bool aOnGx)
+{
+	static u32 n;
+	GxFallbackLog &l = g_gxFb;
+	harness_profile_emitf("r3d %u seq=%u gate=%s/%d lane=%d cpu=%d rb=%d a=%s px=%d 1x=%s", (unsigned)n++, (unsigned)g_gfx3dRenderSeq, l.gate ? l.gate : "-",
+	                      l.gateN, l.lane, l.cpu, l.rb, aOnGx ? "GX" : l.why2d[0] ? l.why2d[0] : "-", aOnGx ? l.px : 0, l.why1x ? l.why1x : "-");
+	l.lane = l.cpu = l.rb = l.px = 0;
+	l.why2d[0] = l.why2d[1] = l.why1x = NULL;
+}
+#endif
+
 bool gxDs3dGeomFramePrepare()
 {
 	PZ_SUB_SCOPE(PZ_GX3D_PREP);
@@ -3163,6 +3216,10 @@ bool gxDs3dGeomFramePrepare()
 	GXDS3D_TP_BEGIN(tp0);
 	const int g = gxDs3dFrameGate(false);
 	GXDS3D_TP_END(kTpPrep, tp0);
+#ifdef DIIS_RTDIAG
+	g_gxFb.gate = kGateNames[g];
+	g_gxFb.gateN = g == kGateTransId ? s_tidWhy : g == kGateShadow ? s_shWhy : 0;
+#endif
 #ifdef GE_LANESTATS
 	{
 		const GeLaneRun *lr;
@@ -5600,7 +5657,8 @@ static inline float gxDs3dFogQuadZ(float z)
 
 // A full-screen quad at the pass's EFB origin: colour (r, 0, 0), alpha a (tex NULL) or tex, no Z, no blend.
 // nearer (a depth as GX_Position takes it, < 0): only where the depth buffer holds something nearer.
-static void gxDs3dTagScreenQuad(GXTexObj *tex, u8 r = 0, float nearer = 0.0f, u8 a = 255)
+// unmark: a texel over 64 has 128 taken off, not below 0 (gxDs3dShadowStrip).
+static void gxDs3dTagScreenQuad(GXTexObj *tex, u8 r = 0, float nearer = 0.0f, u8 a = 255, bool unmark = false)
 {
 	GXDS3D_QPASS();
 	GXDS3D_PRIM(2, 4);
@@ -5620,6 +5678,18 @@ static void gxDs3dTagScreenQuad(GXTexObj *tex, u8 r = 0, float nearer = 0.0f, u8
 		GX_LoadTexObj(tex, GX_TEXMAP3);
 		GX_SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP3, GX_COLORNULL);
 		GX_SetTevOp(GX_TEVSTAGE0, GX_REPLACE);
+		if (unmark) {   // prev = tex > 1/4 ? 1 : 0; tex - prev * 1/2 (alpha: the texel's)
+			GX_SetNumTevStages(2);
+			GX_SetTevKColorSel(GX_TEVSTAGE0, GX_TEV_KCSEL_1_4);
+			GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_TEXC, GX_CC_KONST, GX_CC_ONE, GX_CC_ZERO);
+			GX_SetTevColorOp(GX_TEVSTAGE0, GX_TEV_COMP_R8_GT, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+			GX_SetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD0, GX_TEXMAP3, GX_COLORNULL);
+			GX_SetTevKColorSel(GX_TEVSTAGE1, GX_TEV_KCSEL_1_2);
+			GX_SetTevColorIn(GX_TEVSTAGE1, GX_CC_ZERO, GX_CC_KONST, GX_CC_CPREV, GX_CC_TEXC);
+			GX_SetTevColorOp(GX_TEVSTAGE1, GX_TEV_SUB, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+			GX_SetTevAlphaIn(GX_TEVSTAGE1, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA);
+			GX_SetTevAlphaOp(GX_TEVSTAGE1, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+		}
 	} else {
 		GX_SetVtxDesc(GX_VA_CLR0, GX_DIRECT);
 		GX_SetNumTexGens(0);
@@ -5712,7 +5782,9 @@ static void gxDs3dShadowRects()
 				gxDs3dShadowPolyBox(gfx3d.polylist->list[gfx3d.indexlist[n]], b);   // (1 px margin)
 				gxDs3dBoxAdd(mb[k], b[0], b[1], b[2], b[3]);
 			}
-			if (g.box[0] <= g.box[2]) gxDs3dBoxAdd(db[k], g.box[0] - 32.0f, g.box[1] - 32.0f, g.box[2] + 32.0f, g.box[3] + 32.0f);
+			// (what a group strips of marks counts as its draws: no group before it may still need them there)
+			const float *const b = g.strip ? g.sbox : g.box;
+			if (b[0] <= b[2]) gxDs3dBoxAdd(db[k], b[0] - 32.0f, b[1] - 32.0f, b[2] + 32.0f, b[3] + 32.0f);
 		}
 		for (int k = 0; k < s_shGroupCount;) {
 			int e = k + 1;
@@ -6093,6 +6165,9 @@ static void gxDs3dFogRedrawMask(GxDs3dFastCtx &c, int n0)
 static inline bool gxDs3dRectMeet(const GxDs3dRect &a, const GxDs3dRect &b) { return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h; }
 static inline bool gxDs3dRectIn(const GxDs3dRect &a, const GxDs3dRect &b) { return a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h; }
 
+static inline int gxDs3dMax3(int a, int b, int c) { return a > b ? (a > c ? a : c) : (b > c ? b : c); }
+static inline int gxDs3dMin3(int a, int b, int c) { return a < b ? (a < c ? a : c) : (b < c ? b : c); }
+
 // The counter's start in q: 0, or what an earlier count kept.
 static void gxDs3dShadowCntStart(const GxDs3dRect &q)
 {
@@ -6107,6 +6182,24 @@ static void gxDs3dShadowCntStart(const GxDs3dRect &q)
 		const GxDs3dRect i = { (u16)x0, (u16)y0, (u16)(x1 - x0), (u16)(y1 - y0) };
 		gxDs3dScissor(i);
 		gxDs3dTagScreenQuad(&s_shCntTex);
+	}
+}
+
+// Takes the marks of earlier runs out of the counter in the box of group g (GxDs3dShGroup::strip): what
+// gxDs3dShadowCntStart drew there again, more than 64 as 128 less. in: the pixels that are saved.
+static void gxDs3dShadowStrip(const GxDs3dShGroup &g, const GxDs3dRect &in, bool each)
+{
+	// (its draws' pixels, a margin of 1 as in the conflict test; not on tile borders: another group's marks may be next to it)
+	const int bx0 = (int)gxDs3dClampF(g.sbox[0] * (1.0f / 16.0f) - 1.0f, kScreenW), by0 = (int)gxDs3dClampF(g.sbox[1] * (1.0f / 16.0f) - 1.0f, kScreenH);
+	const int bx1 = (int)gxDs3dClampF(g.sbox[2] * (1.0f / 16.0f) + 2.0f, kScreenW), by1 = (int)gxDs3dClampF(g.sbox[3] * (1.0f / 16.0f) + 2.0f, kScreenH);
+	for (int k = 0; k < (each ? 1 : s_shCntN); ++k) {
+		const GxDs3dRect &h = each ? in : s_shCntRect[k];
+		const int x0 = gxDs3dMax3(bx0, in.x, h.x), y0 = gxDs3dMax3(by0, in.y, h.y);
+		const int x1 = gxDs3dMin3(bx1, in.x + in.w, h.x + h.w), y1 = gxDs3dMin3(by1, in.y + in.h, h.y + h.h);
+		if (x0 >= x1 || y0 >= y1) continue;
+		const GxDs3dRect i = { (u16)x0, (u16)y0, (u16)(x1 - x0), (u16)(y1 - y0) };
+		gxDs3dScissor(i);
+		gxDs3dTagScreenQuad(&s_shCntTex, 0, 0.0f, 255, true);
 	}
 }
 
@@ -6153,11 +6246,15 @@ static void gxDs3dShadowPrepass(GxDs3dFastCtx &c, int gi, int ge, int level, boo
 	if (!s_shEach) {
 		if (s_shCntN) GX_InvalidateTexAll();
 		for (int i = 0; i < nq; ++i) gxDs3dShadowCntStart(q[i]);
+#ifndef DSA_GXGEOM_MUTATE_SHNOSTRIP   // mutation: the marks stay for everyone
+		SHGROUPS(k) if (s_shGroups[k].strip) gxDs3dShadowStrip(s_shGroups[k], s_shGroups[k].rect, false);
+#endif
 	} else {
 		gxDs3dScissor(q[0]);
 		if (cntValid) {
 			GX_InvalidateTexAll();
 			gxDs3dTagScreenQuad(&s_shCntTex);
+			if (g.strip) { gxDs3dShadowStrip(g, q[0], true); gxDs3dScissor(q[0]); }
 		} else {
 			gxDs3dTagScreenQuad(NULL);
 		}

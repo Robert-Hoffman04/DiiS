@@ -160,7 +160,11 @@
 //      an EQUAL draw (ID 5); then a floor-replica EQUAL mask and an EQUAL red draw over it (rejected wherever the mask
 //      counted). 81: masks + an off-screen draw inside a tagged ID-21 run (two overlapping triangles), the box's draws
 //      after the run (was `shwhy` 1). 82: two marked runs (overlapping same-ID draws of two volumes each, IDs 5 and 6) on
-//      disjoint parts of the screen (was `shwhy` 12). 83: 82 with the second pair over the first -> GxFast BAIL shadow.
+//      disjoint parts of the screen (was `shwhy` 12). 83: 82 with the second pair over the first (was a
+//      GxFast bail; now the first run's marks are taken out of the counter there, task N20).
+//  98  shadows of several IDs through each other (Task N20, Mario Kart DS's fake item box): one group with two marked runs and
+//      a single draw across both, then a marked run of two groups of which only the second meets an earlier run, then a single
+//      volume over everything. GxFast engaged.
 //  84-89  translucent polygons whose 3D alpha stays < 31 (Task trans-blendclear; GxFast), BLDCNT 2nd target = backdrop
 //      so that alpha shows. 84: case 34 over a clear of alpha 0 (magenta: first fragments are written, not blended).
 //      85: case 34 over a clear of alpha 12. 86: case 34 with blending off (DISP3DCNT bit 3). 87: 86 over a clear of
@@ -373,7 +377,7 @@
 #define A3_HILITE 0
 // 51-55: shadow volumes (see the header). A3_SHADOW: the variant (1-5).
 #define A3_SHADOW 0
-#if (A3_CASE >= 51 && A3_CASE <= 55) || (A3_CASE >= 77 && A3_CASE <= 83)
+#if (A3_CASE >= 51 && A3_CASE <= 55) || (A3_CASE >= 77 && A3_CASE <= 83) || A3_CASE == 98
 #undef A3_SHADOW
 #if A3_CASE == 77
 #define A3_SHADOW 6
@@ -389,6 +393,8 @@
 #define A3_SHADOW 11
 #elif A3_CASE == 83
 #define A3_SHADOW 12
+#elif A3_CASE == 98
+#define A3_SHADOW 13
 #elif A3_CASE == 51
 #define A3_SHADOW 1
 #elif A3_CASE == 52
@@ -1274,6 +1280,26 @@ static void shadowScene(void)
 	SH_MASK(15); box(-1.0f + SH_DX, -0.9f, -0.5f, -0.4f + SH_DX, 0.3f, 0.1f, 0, 0, 0);
 	SH_DRAW(12, 6); box(-1.3f + SH_DX, -0.9f, -0.3f, -0.7f + SH_DX, 0.2f, 0.3f, 80, 10, 10);
 	SH_DRAW(12, 6); box(-1.0f + SH_DX, -0.9f, -0.5f, -0.4f + SH_DX, 0.3f, 0.1f, 80, 10, 10);
+#elif A3_SHADOW == 13
+#define SH_BOX(a, id, x0, x1, z0, z1, r, g, b) do { if (id) SH_DRAW(a, id); else SH_MASK(a); box(x0, -0.9f, z0, x1, 0.2f, z1, r, g, b); } while (0)
+	// all masks, then IDs 5, 5, 6, 6 and 7
+	SH_BOX(15, 0, -1.3f, -0.7f, -0.3f, 0.3f, 0, 0, 0);
+	SH_BOX(15, 0, -1.0f, -0.4f, -0.5f, 0.1f, 0, 0, 0);
+	SH_BOX(15, 0, -0.8f, -0.1f, 0.0f, 0.5f, 0, 0, 0);
+	SH_BOX(15, 0, -0.5f, 0.3f, 0.2f, 0.8f, 0, 0, 0);
+	SH_BOX(15, 0, -1.2f, 0.6f, 0.1f, 0.4f, 0, 0, 0);
+	SH_BOX(15, 5, -1.3f, -0.7f, -0.3f, 0.3f, 20, 20, 40);
+	SH_BOX(15, 5, -1.0f, -0.4f, -0.5f, 0.1f, 20, 20, 40);
+	SH_BOX(12, 6, -0.8f, -0.1f, 0.0f, 0.5f, 80, 10, 10);
+	SH_BOX(12, 6, -0.5f, 0.3f, 0.2f, 0.8f, 80, 10, 10);
+	SH_BOX(10, 7, -1.2f, 0.6f, 0.1f, 0.4f, 10, 80, 10);
+	// ID 8: the first volume beside all of it, the second over the first and the ones above
+	SH_BOX(14, 0, 0.7f, 1.4f, -0.4f, 0.4f, 0, 0, 0);
+	SH_BOX(14, 8, 0.7f, 1.4f, -0.4f, 0.4f, 90, 90, 10);
+	SH_BOX(14, 0, -0.9f, 1.1f, -0.2f, 0.25f, 0, 0, 0);
+	SH_BOX(14, 8, -0.9f, 1.1f, -0.2f, 0.25f, 90, 90, 10);
+	SH_BOX(8, 0, -1.1f, 1.2f, -0.6f, 0.15f, 0, 0, 0);
+	SH_BOX(8, 9, -1.1f, 1.2f, -0.6f, 0.15f, 10, 10, 120);
 #else
 	SH_MASK(15); box(-0.5f, -0.9f, -0.3f, 0.3f, 0.2f, 0.3f, 0, 0, 0);
 	SH_DRAW(15, 5); box(-0.5f, -0.9f, -0.3f, 0.3f, 0.2f, 0.3f, 20, 20, 40);
