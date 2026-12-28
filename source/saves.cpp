@@ -366,7 +366,7 @@ static void mmu_savestate(EMUFILE* os)
 // module appears here.
 static void gba_modules_savestate(EMUFILE* os)
 {
-	write32le(3, os); // version (2: gba_gpio.cpp, 3: gbaTimeline*(), each at the end)
+	write32le(4, os); // version (2: gba_gpio.cpp, 3: gbaTimeline*(), each at the end, 4: more of it)
 	gbaDmaSaveState(os);
 	gbaTimersSaveState(os);
 	gbaApuSaveState(os);
@@ -380,7 +380,7 @@ static bool gba_modules_loadstate(EMUFILE* is, int size)
 {
 	u32 version;
 	if (!read32le(&version, is)) return false;
-	if (version < 1 || version > 3) return false;
+	if (version < 1 || version > 4) return false;
 
 	if (!gbaDmaLoadState(is, size)) return false;
 	if (!gbaTimersLoadState(is, size)) return false;
@@ -389,7 +389,7 @@ static bool gba_modules_loadstate(EMUFILE* is, int size)
 	if (!gbaPpuLoadState(is, size)) return false;
 	if (version < 2) gbaGpioReset();
 	else if (!gbaGpioLoadState(is)) return false;
-	return gbaTimelineLoadState(is, version >= 3);
+	return gbaTimelineLoadState(is, version);
 }
 
 SFORMAT SF_WIFI[]={

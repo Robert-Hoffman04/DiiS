@@ -24,6 +24,7 @@
 #endif
 
 GbaTiming gbaTiming;
+u32 gbaJitSite;
 
 static u8 s_baked;       // bit n: compiled code holds the costs of WSn
 static u16 s_waitcnt;
@@ -81,9 +82,11 @@ void gbaTimingRecompute(u16 waitcnt)
 		t.branch[0][a] = 2 + n32[r] + s32w[r];
 		t.branch[1][a] = 2 + n16[r] + s16[r];
 	}
+	const u8 pfEnd = t.pfEnd;   // (gbaTimingData() moves it)
 	for (u32 cls = 0; cls < 4; cls++)
 		for (u32 sz = 0; sz < 3; sz++)
 			for (u32 r = 0; r < 16; r++) t.spin[cls][sz][r] = gbaTimingData(r << 24, 1u << sz, cls << 4 | GBA_SITE_FIRST, false);
+	t.pfEnd = pfEnd;
 
 	if (t.on && (changed & s_baked)) t.flush = true;
 }

@@ -569,7 +569,7 @@ void gbaApuMixAudio(s16* buf, u32 numSamples)
 // GBA savestate support. See gba_apu.h's comment.
 void gbaApuSaveState(EMUFILE* os)
 {
-	write32le(2, os); // version (2: the PSG channels)
+	write32le(3, os); // version (2: the PSG channels, 3: where in a tick and in an output sample)
 	for (int w = 0; w < 2; w++)
 	{
 		os->fwrite((char*)s_fifo[w], sizeof(s_fifo[w]));
@@ -587,13 +587,14 @@ void gbaApuSaveState(EMUFILE* os)
 	write16le(s_psg.sweepFreq, os); write16le(s_psg.lfsr, os);
 	write8le(s_psg.frame, os); write8le(s_psg.frameTick, os);
 	os->fwrite((char*)s_psg.wave, sizeof(s_psg.wave));
+	write32le(s_tickAcc, os); write32le(s_outPhase, os);
 }
 
 bool gbaApuLoadState(EMUFILE* is, int size)
 {
 	u32 version;
 	if (!read32le(&version, is)) return false;
-	if (version != 1 && version != 2) return false;
+	if (version < 1 || version > 3) return false;
 
 	for (int w = 0; w < 2; w++)
 	{
@@ -624,5 +625,13 @@ bool gbaApuLoadState(EMUFILE* is, int size)
 		&& read16le(&s_psg.sweepFreq, is) && read16le(&s_psg.lfsr, is)
 		&& read8le(&s_psg.frame, is) && read8le(&s_psg.frameTick, is);
 	psgDecode();
-	return ok && (u32)is->fread((char*)s_psg.wave, sizeof(s_psg.wave)) == sizeof(s_psg.wave);
+	ok = ok && (u32)is->fread((char*)s_psg.wave, sizeof(s_psg.wave)) == sizeof(s_psg.wave);
+	if (version == 3)
+	{
+		u32 tick, phase;
+		if (!ok || !read32le(&tick, is) || !read32le(&phase, is)) return false;
+		if (tick < TICK) s_tickAcc = tick;
+		if (phase < GBA_CLOCK) s_outPhase = phase;
+	}
+	return ok;
 }

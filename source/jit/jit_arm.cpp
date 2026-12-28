@@ -613,7 +613,7 @@ void emitDataProcToPc(JitTraceCtx& ctx, u32 op, bool S, u8 cond = COND_AL)
 		if (((op >> 4) & 1) && ((op >> 7) & 1)) { ctx.endBlock = true; return; }  // not a DP encoding
 		if (rm == 15)                           { ctx.endBlock = true; return; }
 		if (!ignoresRn && rn == 15 && !pcBaseOk) { ctx.endBlock = true; return; }
-		if (regShift && rs == 15)               { ctx.endBlock = true; return; }
+		if (regShift && (rs == 15 || (rn == 15 && MMU.isGBA))) { ctx.endBlock = true; return; }   // (armShiftReadsPc())
 	}
 	// S-form (exception return): no pc operand, no register-shifted operand2
 	// (cyclesForArm() charges it 2, OP_xxxS's PC-write path 4).

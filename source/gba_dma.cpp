@@ -348,7 +348,9 @@ void gbaDmaOnFifoTrigger(u32 fifoAddr)
 // GBA savestate support. See gba_dma.h's comment.
 void gbaDmaSaveState(EMUFILE* os)
 {
-	write32le(1, os); // version
+	write32le(2, os); // version (2: the bus and the CPU's stall)
+	write32le(s_bus, os);
+	write32le(s_stall, os);
 	for (int i = 0; i < 4; i++)
 	{
 		GbaDmaChan &d = s_d[i];
@@ -368,7 +370,9 @@ bool gbaDmaLoadState(EMUFILE* is, int size)
 {
 	u32 version;
 	if (!read32le(&version, is)) return false;
-	if (version != 1) return false;
+	if (version != 1 && version != 2) return false;
+	s_bus = s_stall = 0;
+	if (version == 2 && !(read32le(&s_bus, is) && read32le(&s_stall, is))) return false;
 
 	for (int i = 0; i < 4; i++)
 	{

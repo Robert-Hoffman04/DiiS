@@ -1036,6 +1036,13 @@ FORCEINLINE void _MMU_write32(const int PROCNUM, const MMU_ACCESS_TYPE AT, const
 //	#define MMU_read32_acl(proc,adr,access) ((access==CP15_ACCESS_EXECUTE)?_MMU_read32<proc,MMU_AT_CODE>(adr):_MMU_read32<proc,MMU_AT_DATA>(adr))
 //#endif
 
+// The address of a word (low = 3) or halfword (1) access. On the GBA the bus gets it whole: the save memory looks at
+// all of it, everything else aligns it (_MMU_ARM7GBA_*).
+template<int PROCNUM> FORCEINLINE u32 busAddr(u32 adr, u32 low)
+{
+	return PROCNUM == ARMCPU_ARM7 && MMU.isGBA ? adr : adr & ~low;
+}
+
 // Use this macros for reading/writing, so the GDB stub isn't broken
 #ifdef GDB_STUB
 	#define READ32(a,b)		cpu->mem_if->read32(a,(b) & 0xFFFFFFFC)
@@ -1045,10 +1052,10 @@ FORCEINLINE void _MMU_write32(const int PROCNUM, const MMU_ACCESS_TYPE AT, const
 	#define READ8(a,b)		cpu->mem_if->read8(a,b)
 	#define WRITE8(a,b,c)	cpu->mem_if->write8(a,b,c)
 #else
-	#define READ32(a,b)		_MMU_read32<PROCNUM>((b) & 0xFFFFFFFC)
-	#define WRITE32(a,b,c)	_MMU_write32<PROCNUM>((b) & 0xFFFFFFFC,c)
-	#define READ16(a,b)		_MMU_read16<PROCNUM>((b) & 0xFFFFFFFE)
-	#define WRITE16(a,b,c)	_MMU_write16<PROCNUM>((b) & 0xFFFFFFFE,c)
+	#define READ32(a,b)		_MMU_read32<PROCNUM>(busAddr<PROCNUM>(b, 3))
+	#define WRITE32(a,b,c)	_MMU_write32<PROCNUM>(busAddr<PROCNUM>(b, 3),c)
+	#define READ16(a,b)		_MMU_read16<PROCNUM>(busAddr<PROCNUM>(b, 1))
+	#define WRITE16(a,b,c)	_MMU_write16<PROCNUM>(busAddr<PROCNUM>(b, 1),c)
 	#define READ8(a,b)		_MMU_read08<PROCNUM>(b)
 	#define WRITE8(a,b,c)	_MMU_write08<PROCNUM>(b, c)
 #endif
@@ -1075,12 +1082,12 @@ FORCEINLINE void _MMU_write32(u32 addr, u32 val) { _MMU_write32(PROCNUM, AT, add
 // LDRSH into LDRSB; the ARM9 ignores address bit 0.
 template<int PROCNUM> FORCEINLINE u32 LDRH_VALUE(u32 adr)
 {
-	const u32 h = _MMU_read16<PROCNUM>(adr & ~1u);
+	const u32 h = _MMU_read16<PROCNUM>(busAddr<PROCNUM>(adr, 1));
 	return (PROCNUM == ARMCPU_ARM7 && (adr & 1)) ? (h >> 8) | (h << 24) : h;
 }
 template<int PROCNUM> FORCEINLINE u32 LDRSH_VALUE(u32 adr)
 {
-	const s32 h = (s16)_MMU_read16<PROCNUM>(adr & ~1u);
+	const s32 h = (s16)_MMU_read16<PROCNUM>(busAddr<PROCNUM>(adr, 1));
 	return (u32)((PROCNUM == ARMCPU_ARM7 && (adr & 1)) ? h >> 8 : h);
 }
 

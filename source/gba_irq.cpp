@@ -145,6 +145,7 @@ void gbaIrqInstallTrampoline()
 }
 
 void gbaBiosLatchSet(u32 opcode) { s_biosLatch = opcode; }
+u32& gbaBiosLatchSp() { return s_irqSp; }
 
 u32 gbaBiosLatch()
 {

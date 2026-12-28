@@ -433,6 +433,7 @@ u32 armcpu_exec()
 				#ifdef DEVELOPER
 				DEBUG_statistics.instructionHits[1].arm[INSTRUCTION_INDEX(ARMPROC.instruction)]++;
 				#endif
+				if (armShiftReadsPc(ARMPROC.instruction) && MMU.isGBA) ARMPROC.R[15] += 4;
 				cExecute = arm_instructions_set_1[INSTRUCTION_INDEX(ARMPROC.instruction)](ARMPROC.instruction);
 			}
 		}

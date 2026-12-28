@@ -62,6 +62,11 @@ FORCEINLINE u32 gbaTimingData(u32 addr, u32 size, u32 site, bool store)
 	return d & GBA_STALL ? gbaTimingStall(d & ~GBA_STALL, site) : d;
 }
 
+// Set while compiled code reads or writes outside of work RAM: the access's site, | GBA_SITE_JIT. Its low PC bits and
+// R15 (the last target of a computed branch) give the instruction (gbaOpenBus()); the cycles are in the trace's frame.
+#define GBA_SITE_JIT 0x10000
+extern u32 gbaJitSite;
+
 // ---- JIT, compile time ---- (these note which cartridge timing ends up in compiled code)
 u32 gbaTimingStatic(u32 pc, bool thumb, u32 op);          // without data accesses, multiplier and branch
 u32 gbaTimingBranch(u32 target, bool thumb);
@@ -77,5 +82,9 @@ u32 gbaTimingInsn(u32 op, u32 pc, bool thumb, bool executed, u32 next, bool next
 // CPU cycles until the PPU, the timers and the IRQs have their next turn (gbaRunSegment()), at least 1. For
 // an instruction the interpreter runs from armInnerLoop(), as every SWI is.
 u32 gbaCyclesLeft();
+
+// CPU cycles of the running segment so far (exact in the interpreter; in compiled code without those of the running block
+// that it has not added up yet), for the registers that count on between two turns.
+u32 gbaCyclesDone();
 
 #endif

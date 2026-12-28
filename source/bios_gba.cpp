@@ -537,7 +537,8 @@ static u32 biosWaitMore()
 // ----------------------------------------------------------------------
 // 0x0B CpuSet / 0x0C CpuFastSet
 // ----------------------------------------------------------------------
-// `n` units from src to dst; `val` is what a fill stores.
+// `n` units from src to dst; `val` is what a fill stores. The addresses go out as they are: the MMU aligns them, but
+// for the save memory, which has a bus of 8 bits.
 static void copyUnits(bool fill, bool word, u32 src, u32 dst, u32 n, u32 val)
 {
 	if (word)
@@ -546,7 +547,7 @@ static void copyUnits(bool fill, bool word, u32 src, u32 dst, u32 n, u32 val)
 		else      for (; n; n--, dst += 4, src += 4) _MMU_write32<ARMCPU_ARM7>(dst, _MMU_read32<ARMCPU_ARM7>(src));
 	}
 	else if (fill)    for (; n; n--, dst += 2) _MMU_write16<ARMCPU_ARM7>(dst, val);
-	else if (src & 1) for (; n; n--, dst += 2, src += 2) _MMU_write16<ARMCPU_ARM7>(dst, _MMU_read16<ARMCPU_ARM7>(src & ~1u) >> 8);   // LDRH from an odd address: the upper byte alone
+	else if (src & 1) for (; n; n--, dst += 2, src += 2) _MMU_write16<ARMCPU_ARM7>(dst, _MMU_read16<ARMCPU_ARM7>(src) >> 8);   // LDRH from an odd address: the upper byte alone
 	else              for (; n; n--, dst += 2, src += 2) _MMU_write16<ARMCPU_ARM7>(dst, _MMU_read16<ARMCPU_ARM7>(src));
 }
 
@@ -560,9 +561,8 @@ static u32 copyRun(bool fast, bool resumed)
 	const bool fill = BIT24(cnt), word = fast || BIT26(cnt);
 	u32 n = cnt & 0x1FFFFF;
 	if (fast) n = (n + 7) & ~7;                    // always whole blocks of 8
-	if (word) { src &= ~3u; dst &= ~3u; } else dst &= ~1u;
 	const u32 size = word ? 4 : 2, val = resumed ? cpu->R[3] : !fill ? 0 : word ? _MMU_read32<ARMCPU_ARM7>(src)
-	                             : src & 1 ? _MMU_read16<ARMCPU_ARM7>(src & ~1u) >> 8 : _MMU_read16<ARMCPU_ARM7>(src);
+	                             : src & 1 ? _MMU_read16<ARMCPU_ARM7>(src) >> 8 : _MMU_read16<ARMCPU_ARM7>(src);
 	if (!gbaTiming.on) { copyUnits(fill, word, src, dst, n, val); if (resumed) biosLeave(true); return 1; }
 
 	// A round of its loop, by the areas it is in now (a copy across two is rare); before the loop; after it.

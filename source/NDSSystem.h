@@ -383,7 +383,7 @@ void NDS_Reset();
 void NDS_DebugForceGBAMode(bool enable);
 // Savestate: what the GBA frame loop and the BIOS bus latch carry over. Loading, `have` = the state holds it.
 void gbaTimelineSaveState(EMUFILE* os);
-bool gbaTimelineLoadState(EMUFILE* is, bool have);
+bool gbaTimelineLoadState(EMUFILE* is, u32 version);
 int NDS_ImportSave(const char *filename);
 bool NDS_ExportSave(const char *filename);
 

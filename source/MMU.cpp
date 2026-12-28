@@ -5044,23 +5044,31 @@ static u32 gbaCartRomOffset(u32 windowOffset) { return windowOffset & MMU.CART_R
 bool gbaRomMirrored = false;
 static inline bool gbaRomBeyond(u32 windowOffset) { return windowOffset > MMU.CART_ROM_MASK && !gbaRomMirrored; }
 
-// What a read finds that no device answers: the opcode the CPU has prefetched. The JIT only knows where the
-// running block began, so the value is some nearby opcode there.
+// What a read finds that no device answers: the opcode the CPU has prefetched. In THUMB code the two halves of the
+// bus are two opcodes where memory is 32 bits wide (GBATEK, "Unpredictable Things").
 u32 gbaOpenBus()
 {
-	const u32 pc = NDS_ARM7.instruct_adr, r = pc >> 24;
+	u32 pc = NDS_ARM7.instruct_adr;
+	if (gbaJitSite)   // right up to 256 bytes behind the last computed branch's target, else one near it
+	{
+		pc = NDS_ARM7.R[15] - (NDS_ARM7.CPSR.bits.T ? 4 : 8);
+		pc += ((gbaJitSite >> 7) - pc) & 0xFF;
+	}
+	const u32 r = pc >> 24;
 	if (r == 1 || r == 4 || r >= 0xE || (r == 0 && pc >= 0x3FF0)) return 0;   // running where nothing answers either
 	if (!NDS_ARM7.CPSR.bits.T) return _MMU_read32<ARMCPU_ARM7, MMU_AT_CODE>((pc + 8) & ~3u);
-	return _MMU_read16<ARMCPU_ARM7, MMU_AT_CODE>((pc + 4) & ~1u) * 0x10001u;
+	const u32 h = _MMU_read16<ARMCPU_ARM7, MMU_AT_CODE>((pc + 4) & ~1u);
+	if (r != 0 && r != 3 && r != 7) return h * 0x10001u;
+	if (pc & 2) return h << 16 | _MMU_read16<ARMCPU_ARM7, MMU_AT_CODE>((pc + 2) & ~1u);
+	return h | (u32)_MMU_read16<ARMCPU_ARM7, MMU_AT_CODE>((r == 3 ? pc + 2 : pc + 6) & ~1u) << 16;
 }
 
 // EEPROM (§4.3 step 4, gba_backup.cpp) overlaps GBA_REGION_CART_ROM's own
 // address range -- see the enum comment above gbaDecodeAddr. Real hardware
 // only defines the bit-serial protocol via DMA (gba_dma.cpp special-cases
 // a whole transfer that targets this window, bypassing these accessors
-// entirely); a direct, non-DMA 16-bit touch here has no real protocol
-// meaning, so it's serviced as an inert "always ready" stub (1) rather
-// than corrupting cart-ROM data that happens to share the address, and an
+// entirely); a direct, non-DMA 16-bit read is how games wait for a write
+// to end: it gives the chip's ready bit (gbaEepromStatus()). An
 // 8-/32-bit touch (never used by the real protocol) is just unmapped.
 static inline bool gbaEepromRegionHit(const GBADecodedAddr& d, u32 adr)
 {
@@ -5102,7 +5110,7 @@ u16 FASTCALL _MMU_ARM7GBA_read16(u32 adr)
 	GBADecodedAddr d = gbaDecodeAddr(adr);
 	if (d.region == GBA_REGION_CART_ROM)
 	{
-		if (gbaEepromRegionHit(d, adr)) return 1;
+		if (gbaEepromRegionHit(d, adr)) return gbaEepromStatus();
 		if (gbaRomBeyond(d.offset)) return (u16)(d.offset >> 1);
 		return T1ReadWord_guaranteedAligned(MMU.CART_ROM, gbaCartRomOffset(d.offset));
 	}
@@ -5172,11 +5180,12 @@ void FASTCALL _MMU_ARM7GBA_write08(u32 adr, u8 val)
 
 void FASTCALL _MMU_ARM7GBA_write16(u32 adr, u16 val)
 {
+	const u32 raw = adr;
 	adr &= ~1u; // see _MMU_ARM7GBA_read08
 	GBADecodedAddr d = gbaDecodeAddr(adr);
 	if (d.region == GBA_REGION_IO) { gbaIoWrite16(d.offset, val); return; }
 	if (gbaEepromRegionHit(d, adr)) return;   // see gbaEepromRegionHit's comment
-	if (d.region == GBA_REGION_SRAM) { gbaSramWrite8(d.offset, val); return; }
+	if (d.region == GBA_REGION_SRAM) { gbaSramWrite8(raw & 0xFFFF, (u8)(val >> 8 * (raw & 1))); return; }   // an 8-bit bus: one byte, from its own lane
 	u8* buf = gbaWritableBuffer(d.region);
 	if (!buf) { if (d.region == GBA_REGION_CART_ROM) gbaGpioWrite16(d.offset, val); return; }
 	gxLazyGbaData(d.region);
@@ -5187,11 +5196,12 @@ void FASTCALL _MMU_ARM7GBA_write16(u32 adr, u16 val)
 
 void FASTCALL _MMU_ARM7GBA_write32(u32 adr, u32 val)
 {
+	const u32 raw = adr;
 	adr &= ~3u; // see _MMU_ARM7GBA_read08
 	GBADecodedAddr d = gbaDecodeAddr(adr);
 	if (d.region == GBA_REGION_IO) { gbaIoWrite32(d.offset, val); return; }
 	if (gbaEepromRegionHit(d, adr)) return;
-	if (d.region == GBA_REGION_SRAM) { gbaSramWrite8(d.offset, (u8)val); return; }
+	if (d.region == GBA_REGION_SRAM) { gbaSramWrite8(raw & 0xFFFF, (u8)(val >> 8 * (raw & 3))); return; }
 	u8* buf = gbaWritableBuffer(d.region);
 	if (!buf)
 	{

@@ -80,6 +80,7 @@ u32 gbaSramAccessCycles();
 
 // The serial port (no partner): time passes / a state was loaded.
 void gbaSioStep(int cycles);
+u32& gbaSioLeft();   // part of a savestate
 void gbaSioLoaded();
 
 #endif

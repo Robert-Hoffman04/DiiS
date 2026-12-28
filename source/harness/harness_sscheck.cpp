@@ -9,6 +9,7 @@
 
 #include "../saves.h"
 #include "../emufile.h"
+#include "../armcpu.h"
 
 #include <zlib.h>
 #include <stdio.h>
@@ -17,11 +18,16 @@
 
 static int s_armed  = 0;
 static u32 s_target = 0;   // 0 = next tick
+static u32 s_frames = 0;   // > 0: the replay check, over this many frames
+static u32 s_times = 1;    // .. done so often, one after the other
 
 void harness_sscheck_cmd(const char *args)
 {
 	while (*args == ' ') args++;
-	s_target = (u32)strtoul(args, 0, 10);
+	char *rest;
+	s_target = (u32)strtoul(args, &rest, 10);
+	s_frames = (u32)strtoul(rest, &rest, 10);
+	s_times = (u32)strtoul(rest, 0, 10);
 	s_armed = 1;
 	harness_profile_emitf("sscheck armed frame=%lu", (unsigned long)s_target);
 }
@@ -128,31 +134,23 @@ static void ssc_name(const u8 *img, u32 n, u32 o, char *out, size_t outsz)
 	snprintf(out, outsz, "tail+%lx", (unsigned long)o);
 }
 
-static void ssc_run(u32 frame)
+// NULL if it failed. Exact size: a dry pass (no reference: just counts bytes) comes first, so
+// the vector never reallocates (and never transiently doubles).
+static EMUFILE_MEMORY *ssc_save()
 {
-	// Exact-size A: a dry pass (no reference: just counts bytes) sizes it,
-	// so the vector never reallocates (and never transiently doubles).
 	EMUFILE_SSCOMPARE sizer(0, 0);
 	savestate_save(&sizer, 0);
-	u32 alen = (u32)sizer.size();
-	EMUFILE_MEMORY *a = new EMUFILE_MEMORY(alen);
-	bool okA = savestate_save(a, 0);
-	alen = (u32)a->size();
-	if (!okA || alen < 32) {
-		harness_profile_emitf("sscheck FAIL frame=%lu save=0", (unsigned long)frame);
-		harness_expect_fail("sscheck", "save A failed", __FILE__, __LINE__);
-		delete a;
-		return;
-	}
-	u32 crc = (u32)crc32(0L, a->buf(), alen);
-	a->fseek(0, SEEK_SET);
-	bool okL = savestate_load(a);
-	if (!okL) {
-		harness_profile_emitf("sscheck FAIL frame=%lu bytes=%lu load=0", (unsigned long)frame, (unsigned long)alen);
-		harness_expect_fail("sscheck", "load A failed", __FILE__, __LINE__);
-		delete a;
-		return;
-	}
+	EMUFILE_MEMORY *m = new EMUFILE_MEMORY(sizer.size());
+	if (savestate_save(m, 0) && m->size() >= 32) return m;
+	harness_expect_fail("sscheck", "save failed", __FILE__, __LINE__);
+	delete m;
+	return 0;
+}
+
+// The machine as it is now against the image `a`.
+static void ssc_report(u32 frame, EMUFILE_MEMORY *a)
+{
+	const u32 alen = (u32)a->size(), crc = (u32)crc32(0L, a->buf(), alen);
 	EMUFILE_SSCOMPARE b(a->buf(), (s32)alen);
 	savestate_save(&b, 0);
 	u32 blen = (u32)b.size();
@@ -178,12 +176,96 @@ static void ssc_run(u32 frame)
 		}
 		harness_expect_fail("sscheck", "savestate round-trip differs", __FILE__, __LINE__);
 	}
+}
+
+static void ssc_run(u32 frame)
+{
+	EMUFILE_MEMORY *a = ssc_save();
+	if (!a) {
+		harness_profile_emitf("sscheck FAIL frame=%lu save=0", (unsigned long)frame);
+		return;
+	}
+	const u32 alen = (u32)a->size();
+	a->fseek(0, SEEK_SET);
+	bool okL = savestate_load(a);
+	if (!okL) {
+		harness_profile_emitf("sscheck FAIL frame=%lu bytes=%lu load=0", (unsigned long)frame, (unsigned long)alen);
+		harness_expect_fail("sscheck", "load A failed", __FILE__, __LINE__);
+		delete a;
+		return;
+	}
+	ssc_report(frame, a);
 	delete a;
+}
+
+// The replay check: image A at the start; after `s_frames` the checksums of the state's 4 KB blocks (no second image:
+// a 16 MB GBA cartridge leaves no room for one); then A is loaded, the same frames run again, and the blocks compared.
+#define SSC_BLOCK 4096
+class EMUFILE_SSBLOCKS : public EMUFILE_SSCOMPARE {
+	u32 *crc; s32 at;
+public:
+	EMUFILE_SSBLOCKS(u32 *c) : EMUFILE_SSCOMPARE(0, 0), crc(c), at(0) { }
+	virtual void fwrite(const void *ptr, size_t bytes) {
+		const u8 *p = (const u8 *)ptr;
+		for (size_t left = bytes; left; ) {   // (sizes filled in later go to their own block: order is the same both times)
+			u32 q = (u32)at, k = SSC_BLOCK - q % SSC_BLOCK;
+			if (k > left) k = (u32)left;
+			crc[q / SSC_BLOCK] = (u32)crc32(crc[q / SSC_BLOCK], p, k);
+			p += k; left -= k; at += k;
+		}
+		EMUFILE_SSCOMPARE::fwrite(ptr, bytes);
+	}
+	virtual int fseek(int offset, int origin) { EMUFILE_SSCOMPARE::fseek(offset, origin); at = ftell(); return 0; }
+};
+static EMUFILE_MEMORY *s_a;
+static u32 *s_crc, s_blocks, s_left;
+
+static u32 *ssc_blocks(u32 n)
+{
+	u32 *c = (u32 *)calloc(n, 4);
+	if (c) { EMUFILE_SSBLOCKS f(c); savestate_save(&f, 0); }
+	return c;
+}
+
+static void ssc_replay(u32 frame)
+{
+	if (s_a && --s_left) return;
+	s_left = s_frames;
+	if (!s_a) {
+		harness_profile_emitf("ssreplay start frame=%lu pc7=%08lx", (unsigned long)frame, (unsigned long)NDS_ARM7.instruct_adr);
+		if ((s_a = ssc_save())) return;
+	} else if (!s_crc) {
+		s_blocks = (u32)s_a->size() / SSC_BLOCK + 16;
+		s_crc = ssc_blocks(s_blocks);
+		s_a->fseek(0, SEEK_SET);
+		if (s_crc && savestate_load(s_a)) return;
+		harness_expect_fail("ssreplay", "load failed", __FILE__, __LINE__);
+	} else {
+		u32 *c = ssc_blocks(s_blocks), bad = 0, first = 0;
+		for (u32 i = s_blocks; c && i--; ) if (c[i] != s_crc[i]) { bad++; first = i; }
+		if (c && !bad) harness_profile_emitf("ssreplay ok frame=%lu bytes=%lu", (unsigned long)frame, (unsigned long)s_a->size());
+		else {
+			char nm[64];
+			ssc_name(s_a->buf(), (u32)s_a->size(), first * SSC_BLOCK, nm, sizeof nm);
+			harness_profile_emitf("ssreplay FAIL frame=%lu blocks=%lu first=%s", (unsigned long)frame, (unsigned long)bad, nm);
+			for (u32 i = 0, n = 0; c && i < s_blocks && n < SSC_RUNS; i++) if (c[i] != s_crc[i]) {
+				ssc_name(s_a->buf(), (u32)s_a->size(), i * SSC_BLOCK, nm, sizeof nm);
+				harness_profile_emitf("ssreplay diff %s", nm); n++;
+			}
+			harness_expect_fail("ssreplay", "the frames after a load differ", __FILE__, __LINE__);
+		}
+		free(c);
+	}
+	delete s_a; free(s_crc);
+	s_a = 0; s_crc = 0;
+	if (s_times > 1) s_times--;
+	else s_armed = 0;
 }
 
 void harness_sscheck_tick(u32 frame)
 {
 	if (!s_armed || (s_target && frame < s_target)) return;
+	if (s_frames) { ssc_replay(frame); return; }
 	s_armed = 0;
 	ssc_run(frame);
 }

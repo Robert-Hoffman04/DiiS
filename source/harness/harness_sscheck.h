@@ -22,6 +22,12 @@
     DS save->reload is not frame-exact), so do not combine it with a frame-
     hash comparison past <frame>.
 
+    PKT_CTRL "sscheck <frame> <n> [times]" is the replay check, which also finds state
+    that no chunk holds: n frames run from A, checksums of the state after them
+    are kept, A is loaded and the same n frames run again. "ssreplay start
+    frame=N pc7=<ARM7's PC>", then "ssreplay ok" or "ssreplay FAIL" with the
+    4 KB blocks that differ, named as above.
+
     Real bodies under DIIS_HARNESS && HARNESS_SSCHECK, static-inline no-ops
     otherwise.
 */

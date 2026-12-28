@@ -1917,7 +1917,7 @@ TEMPLATE static u32 FASTCALL  OP_MOV_LSL_IMM(const u32 i)
 TEMPLATE static u32 FASTCALL  OP_MOV_LSL_REG(const u32 i)
 {
 	LSL_REG;
-	if (REG_POS(i,0) == 15) shift_op += 4;
+	if (REG_POS(i,0) == 15 && !(PROCNUM && MMU.isGBA)) shift_op += 4;   // (GBA: armShiftReadsPc())
 	OP_MOV(2,4);
 }
 
@@ -1930,7 +1930,7 @@ TEMPLATE static u32 FASTCALL  OP_MOV_LSR_IMM(const u32 i)
 TEMPLATE static u32 FASTCALL  OP_MOV_LSR_REG(const u32 i)
 {
 	LSR_REG;  
-	if (REG_POS(i,0) == 15) shift_op += 4;
+	if (REG_POS(i,0) == 15 && !(PROCNUM && MMU.isGBA)) shift_op += 4;   // (GBA: armShiftReadsPc())
 	OP_MOV(2,4);
 }
 
@@ -1974,7 +1974,7 @@ TEMPLATE static u32 FASTCALL  OP_MOV_S_LSL_IMM(const u32 i)
 TEMPLATE static u32 FASTCALL  OP_MOV_S_LSL_REG(const u32 i)
 {
 	S_LSL_REG;
-	if (REG_POS(i,0) == 15) shift_op += 4;
+	if (REG_POS(i,0) == 15 && !(PROCNUM && MMU.isGBA)) shift_op += 4;   // (GBA: armShiftReadsPc())
 	OP_MOVS(2,4);
 }
 
@@ -1987,7 +1987,7 @@ TEMPLATE static u32 FASTCALL  OP_MOV_S_LSR_IMM(const u32 i)
 TEMPLATE static u32 FASTCALL  OP_MOV_S_LSR_REG(const u32 i)
 {
 	S_LSR_REG;  
-	if (REG_POS(i,0) == 15) shift_op += 4;
+	if (REG_POS(i,0) == 15 && !(PROCNUM && MMU.isGBA)) shift_op += 4;   // (GBA: armShiftReadsPc())
 	OP_MOVS(2,4);
 }
 

@@ -88,6 +88,9 @@ bool gbaEepromAddrHit(u32 addr);
 void gbaEepromCommandWrite(const u16* bits, u32 count);
 void gbaEepromCommandRead(u16* outBits, u32 count);
 
+// What a read outside a command finds: 1, or 0 while a write is being programmed.
+u16 gbaEepromStatus();
+
 // GBA savestate support. Deliberately does NOT
 // include s_sram/s_eeprom's contents: that's the persistent .sav payload,
 // already written out separately (gbaBackupFlushIfDirty(), on its own

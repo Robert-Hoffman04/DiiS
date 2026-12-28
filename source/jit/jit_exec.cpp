@@ -320,7 +320,10 @@ static FORCEINLINE u32 jitInterpFallback(u32 opcode, u32 pc)
 	if (THUMB)
 		c = (PROCNUM == ARMCPU_ARM9 ? thumb_instructions_set_0 : thumb_instructions_set_1)[opcode >> 6](opcode);
 	else if (CONDITION(opcode) == 0x0E || TEST_COND(CONDITION(opcode), CODE(opcode), cpu.CPSR))
+	{
+		if (PROCNUM == ARMCPU_ARM7 && armShiftReadsPc(opcode) && MMU.isGBA) cpu.R[15] += 4;
 		c = (PROCNUM == ARMCPU_ARM9 ? arm_instructions_set_0 : arm_instructions_set_1)[INSTRUCTION_INDEX(opcode)](opcode);
+	}
 	else
 		executed = false;   // condition false: 1S, as armcpu_exec
 	if (PROCNUM == ARMCPU_ARM7 && MMU.isGBA && gbaTiming.on)

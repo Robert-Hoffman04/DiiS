@@ -37,6 +37,10 @@ void gbaTimersReset();
 // segment, matching the PPU's own per-segment hooks.
 void gbaTimersStep(int gbaCycles);
 
+// Before the CPU reads a counter (gbaIoRead16()) or writes a register: the part
+// of the running segment up to now, which the next gbaTimersStep() leaves out.
+void gbaTimersSync();
+
 // I/O write hooks for the TMxCNT_L/TMxCNT_H registers -- see gba_io.cpp
 // for the dispatcher that routes writes here.
 void gbaTimersIoWrite8(u32 offset, u8 val);

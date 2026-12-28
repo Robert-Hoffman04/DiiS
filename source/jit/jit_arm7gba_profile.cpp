@@ -69,7 +69,10 @@ template<u32 size> static u32 arm7gba_timedRead(u32 addr, u32 site)
 		const u8* p = r == 3 ? MMU.GBA_IWRAM + (addr & 0x7FFF & ~(size - 1)) : MMU.GBA_EWRAM + (addr & 0x3FFFF & ~(size - 1));
 		return size == 1 ? *p : size == 2 ? T1ReadWord_guaranteedAligned((void*)p, 0) : T1ReadLong_guaranteedAligned((u8*)p, 0);
 	}
-	return size == 1 ? _MMU_ARM7GBA_read08(addr) : size == 2 ? _MMU_ARM7GBA_read16(addr) : _MMU_ARM7GBA_read32(addr);
+	gbaJitSite = site | GBA_SITE_JIT;
+	const u32 v = size == 1 ? _MMU_ARM7GBA_read08(addr) : size == 2 ? _MMU_ARM7GBA_read16(addr) : _MMU_ARM7GBA_read32(addr);
+	gbaJitSite = 0;
+	return v;
 }
 
 static const u8* arm7gba_timedReadBlock(u32 addr, u32 site)
@@ -80,14 +83,16 @@ static const u8* arm7gba_timedReadBlock(u32 addr, u32 site)
 	if (r == 2 && (addr & 0x3FFFF) + 4 * words <= 0x40000) return MMU.GBA_EWRAM + (addr & 0x3FFFF);
 	if (r == 3 && (addr & 0x7FFF)  + 4 * words <= 0x8000)  return MMU.GBA_IWRAM + (addr & 0x7FFF);
 	static u32 s_words[16];
+	gbaJitSite = site | GBA_SITE_JIT;
 	for (u32 i = 0; i < words; i++) T1WriteLong((u8*)s_words, 4 * i, _MMU_ARM7GBA_read32(addr + 4 * i));
+	gbaJitSite = 0;
 	return (const u8*)s_words;
 }
 
 template<u32 size> static void arm7gba_timedWrite(u32 addr, u32 val, u32 site)
 {
 	*(u32*)(g_jitTraceFrame + 92) += gbaTimingData(addr, size, site, true);
-	if ((addr >> 24) == 4) { arm7gba_slowWrite(addr, val, size); return; }
+	if ((addr >> 24) == 4) { gbaJitSite = site | GBA_SITE_JIT; arm7gba_slowWrite(addr, val, size); gbaJitSite = 0; return; }
 	if (size == 1) _MMU_ARM7GBA_write08(addr, (u8)val);
 	else if (size == 2) _MMU_ARM7GBA_write16(addr, (u16)val);
 	else _MMU_ARM7GBA_write32(addr, val);

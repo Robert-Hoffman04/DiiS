@@ -26,7 +26,7 @@
 // value instead). That means the reload register and the live counter are
 // two different pieces of state sharing one address, which is why this
 // file keeps its own shadow state (s_t[]) rather than trusting whatever is
-// sitting in MMU.GBA_IOREG at that offset -- gbaTimersStep() re-publishes
+// sitting in MMU.GBA_IOREG at that offset -- every step re-publishes
 // the live counter into the IOREG buffer after every step so a plain
 // generic-path read (MMU.cpp's _MMU_ARM7GBA_read16, no special-casing
 // needed there) sees the right value, mirroring the same "keep hardware
@@ -36,6 +36,7 @@
 #include "gba_timers.h"
 #include "gba_irq.h"
 #include "gba_apu.h"
+#include "gba_timing.h"
 #include "MMU.h"
 #include "mem.h"
 #include "readwrite.h"
@@ -50,10 +51,11 @@ struct GbaTimer
 	u16 reload;
 	u32 counter;   // live count, kept in 0..0xFFFF
 	u16 control;   // raw TMxCNT_H bits, as last written
-	u32 subCycles; // GBA cycles accumulated since the last prescaler tick
+	s32 subCycles; // GBA cycles accumulated since the last prescaler tick; below 0 just after the start
 };
 
 static GbaTimer s_t[4];
+static u32 s_done;     // cycles of the running segment the timers are ahead by: gbaTimersSync()
 static const int s_prescale[4] = { 1, 64, 256, 1024 };
 
 static inline bool running(int i)  { return (s_t[i].control >> 7) & 1; }
@@ -94,28 +96,46 @@ void gbaTimersReset()
 {
 	for (int i = 0; i < 4; i++)
 		s_t[i] = GbaTimer{ 0, 0, 0, 0 };
+	s_done = 0;
 }
 
+static void step(u32 gbaCycles);
+
+// A segment is over.
 void gbaTimersStep(int gbaCycles)
+{
+	const u32 done = s_done;
+	s_done = 0;
+	step((u32)gbaCycles - done);
+}
+
+// The CPU looks at or writes a timer: up to where it is now.
+void gbaTimersSync()
+{
+	const u32 now = gbaCyclesDone(), done = s_done;
+	if (now <= done) return;
+	s_done = now;
+	step(now - done);
+}
+
+static void step(u32 gbaCycles)
 {
 	for (int i = 0; i < 4; i++)
 	{
 		if (!running(i) || cascade(i)) continue; // cascade timers advance only via overflow() above
 
-		int presc = s_prescale[s_t[i].control & 3];
-		s_t[i].subCycles += (u32)gbaCycles;
-		while (s_t[i].subCycles >= (u32)presc)
+		GbaTimer& t = s_t[i];
+		const s32 presc = s_prescale[t.control & 3];
+		t.subCycles += gbaCycles;
+		for (s32 left; t.subCycles >= (left = (0x10000 - t.counter) * presc); )   // cycles until it overflows
 		{
-			s_t[i].subCycles -= presc;
-			s_t[i].counter++;
-			if (s_t[i].counter > 0xFFFF)
-			{
-				gbaApuSetEventTime((u32)gbaCycles - s_t[i].subCycles);
-				overflow(i);
-			}
+			t.subCycles -= left;
+			gbaApuSetEventTime(gbaCycles - t.subCycles);
+			overflow(i);
 		}
+		if (t.subCycles >= presc) { const s32 n = t.subCycles / presc; t.counter += n; t.subCycles -= n * presc; }
 	}
-	gbaApuStep((u32)gbaCycles);
+	gbaApuStep(gbaCycles);
 	for (int i = 0; i < 4; i++)
 		syncCounterToBuffer(i);
 }
@@ -124,6 +144,7 @@ void gbaTimersIoWrite16(u32 offset, u16 val)
 {
 	int i = (offset - IO_TM0CNT_L) / 4;
 	if (i < 0 || i > 3) return;
+	gbaTimersSync();
 	bool isControl = ((offset - IO_TM0CNT_L) % 4) == 2;
 
 	if (!isControl)
@@ -139,7 +160,7 @@ void gbaTimersIoWrite16(u32 offset, u16 val)
 		// Rising edge of the start bit: real hardware reloads the counter
 		// immediately rather than waiting for the next prescaler tick.
 		s_t[i].counter = s_t[i].reload;
-		s_t[i].subCycles = 0;
+		s_t[i].subCycles = -2;   // it starts 2 cycles later (mGBA's test suite)
 	}
 	syncCounterToBuffer(i);
 }
@@ -162,7 +183,7 @@ void gbaTimersSaveState(EMUFILE* os)
 		write16le(s_t[i].reload, os);
 		write32le(s_t[i].counter, os);
 		write16le(s_t[i].control, os);
-		write32le(s_t[i].subCycles, os);
+		write32le((u32)s_t[i].subCycles, os);
 	}
 }
 
@@ -171,13 +192,14 @@ bool gbaTimersLoadState(EMUFILE* is, int size)
 	u32 version;
 	if (!read32le(&version, is)) return false;
 	if (version != 1) return false;
+	s_done = 0;            // (states are made between two frames)
 
 	for (int i = 0; i < 4; i++)
 	{
 		if (!read16le(&s_t[i].reload, is)) return false;
 		if (!read32le(&s_t[i].counter, is)) return false;
 		if (!read16le(&s_t[i].control, is)) return false;
-		if (!read32le(&s_t[i].subCycles, is)) return false;
+		if (!read32le((u32*)&s_t[i].subCycles, is)) return false;
 		syncCounterToBuffer(i);
 	}
 	return true;

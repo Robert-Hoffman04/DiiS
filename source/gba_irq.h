@@ -58,5 +58,6 @@ bool gbaIrqTakeable();
 enum { BIOS_LATCH_BOOT = 0xE129F000, BIOS_LATCH_SWI = 0xE3A02004, BIOS_LATCH_IRQ = 0xE25EF004, BIOS_LATCH_IRQ_DONE = 0xE55EC002 };
 u32 gbaBiosLatch();
 void gbaBiosLatchSet(u32 opcode);
+u32& gbaBiosLatchSp();   // part of a savestate
 
 #endif

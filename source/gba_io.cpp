@@ -48,7 +48,7 @@ static inline bool inTimerRange(u32 off) { return off >= IO_TM0CNT_L && off <= I
 // write-only or not there (GBATEK; checked against the "I/O read" page of the mGBA test suite). Registers not listed read 0.
 static u16 s_readMask[0x200];        // by halfword
 static bool s_readOpen[0x200];
-static int s_sioLeft = 0;            // cycles until the running serial transfer ends, see sioWrite16()
+static u32 s_sioLeft = 0;            // cycles until the running serial transfer ends, see sioWrite16()
 
 void gbaIoReset()
 {
@@ -84,6 +84,7 @@ u16 gbaIoRead16(u32 offset)
 {
 	const u32 i = (offset & 0x3FF) >> 1;
 	if (s_readOpen[i]) return (u16)(gbaOpenBus() >> ((offset & 2) * 8));
+	if (i - 0x80 < 8) gbaTimersSync();
 	return T1ReadWord_guaranteedAligned(MMU.GBA_IOREG, i << 1) & s_readMask[i];
 }
 
@@ -131,7 +132,8 @@ static void sioWrite16(u32 offset, u16 val)
 
 void gbaSioStep(int cycles)
 {
-	if (!s_sioLeft || (s_sioLeft -= cycles) > 0) return;
+	if (!s_sioLeft) return;
+	if (s_sioLeft > (u32)cycles) { s_sioLeft -= cycles; return; }
 	s_sioLeft = 0;
 	const u16 cnt = T1ReadWord(MMU.GBA_IOREG, IO_SIOCNT);
 	if (cnt & 0x1000) T1WriteLong(MMU.GBA_IOREG, IO_SIODATA, 0xFFFFFFFF);
@@ -140,7 +142,9 @@ void gbaSioStep(int cycles)
 	if (cnt & 0x4000) gbaRequestIrq(1 << 7);
 }
 
-// A state saved during a transfer: it ends at the next step.
+u32& gbaSioLeft() { return s_sioLeft; }
+
+// A state of an older version, saved during a transfer: it ends at the next step.
 void gbaSioLoaded()
 {
 	const u16 cnt = T1ReadWord(MMU.GBA_IOREG, IO_SIOCNT);

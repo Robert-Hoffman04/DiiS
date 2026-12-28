@@ -2370,6 +2370,7 @@ static const int GBA_LINES_TOTAL  = 228;
 // DMA held the bus (gbaDmaTakeStall()). They come off this segment.
 static s32 s_gbaAhead = 0;
 static u64 s_gbaSegEnd;
+static u32 s_gbaSegTicks;     // its length
 
 u32 gbaCyclesLeft()
 {
@@ -2377,8 +2378,20 @@ u32 gbaCyclesLeft()
 	return left > 2 ? (u32)(left + 1) >> 1 : 1;
 }
 
+u32 gbaCyclesDone()
+{
+	s64 left = (s64)(s_gbaSegEnd - nds_timer);
+#ifdef DIIS_JIT
+	if (gbaJitSite)   // the chain's cycles so far: r3 in the trace's frame, from the start value it had at this nds_timer on
+		left -= 2 * (s64)(s32)(*(u32*)(g_jitTraceFrame + 92) - g_jitYieldBias - jitQuotaStart(jitQuotaClamp((s32)(left >> 1), JIT_ARM7_QUOTA_CAP)));   // (a block adds its fetches at its end)
+#endif
+	return left <= 0 ? s_gbaSegTicks >> 1 : left >= (s64)s_gbaSegTicks ? 0 : (u32)(s_gbaSegTicks - left) >> 1;
+}
+
 static void gbaRunSegment(bool jit, s32 ticks)
 {
+	s_gbaSegTicks = ticks;
+	s_gbaSegEnd = nds_timer;   // (skipped: over at once)
 	s_gbaAhead += 2 * (s32)gbaDmaTakeStall();
 	if (s_gbaAhead >= ticks) { s_gbaAhead -= ticks; return; }
 	const u64 base = nds_timer;   // armInnerLoop keeps nds_timer advanced as it runs
@@ -2402,9 +2415,12 @@ void gbaTimelineSaveState(EMUFILE* os)
 {
 	write32le((u32)s_gbaAhead, os);
 	write32le(gbaBiosLatch(), os);
+	write32le(gbaBiosLatchSp(), os);
+	write32le(gbaSioLeft(), os);
+	write8le(gbaTiming.pfEnd, os);
 }
 
-bool gbaTimelineLoadState(EMUFILE* is, bool have)
+bool gbaTimelineLoadState(EMUFILE* is, u32 version)
 {
 	s_gbaAhead = 0;
 	gbaIrqInstallTrampoline();    // over the one of an older version that came with the BIOS chunk
@@ -2412,10 +2428,13 @@ bool gbaTimelineLoadState(EMUFILE* is, bool have)
 	gbaSioLoaded();
 	if (MMU.GBA_IWRAM[0x7FFA] == 1) MMU.GBA_IWRAM[0x7FFA] = 0;   // older versions set it at boot; a soft reset would go to EWRAM
 	u32 v;
-	if (!have) return true;
+	if (version < 3) return true;
 	if (!read32le(&v, is)) return false; s_gbaAhead = (s32)v < 0 || v > 0x100000 ? 0 : (s32)v;
 	if (!read32le(&v, is)) return false; gbaBiosLatchSet(v);
-	return true;
+	if (version < 4) return true;
+	if (!read32le(&v, is)) return false; gbaBiosLatchSp() = v;
+	if (!read32le(&v, is)) return false; gbaSioLeft() = v <= 0x1000 ? v : 0;
+	return read8le(&gbaTiming.pfEnd, is) != 0;
 }
 
 // Runs exactly one GBA video frame's worth of ARM7 execution, rendering

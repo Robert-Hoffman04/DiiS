@@ -74,6 +74,7 @@
 
 #include "gba_backup.h"
 #include "MMU.h"
+#include "NDSSystem.h"
 #include "readwrite.h"
 #include "safe_file.h"
 #include <stdio.h>
@@ -112,6 +113,11 @@ static bool s_haveSavePath = false;
 
 static u32 s_eepromPendingAddr = 0;   // record index set by the last read-request
 static bool s_eepromHavePending = false;
+// The chip programs a record for about 7 ms and reads as 0 meanwhile: games poll it before the next one. The time is
+// mGBA's (GBATEK: 108368, "typical"). Only the answer waits: the data is in s_eeprom at once, so nothing is lost
+// whenever the player quits or saves a state.
+static const u32 EEPROM_WRITE_CYCLES = 115000;
+static u64 s_eepromReady = 0;         // nds_timer from which on it is done
 
 void gbaBackupDetect(const u8* rom, u32 romSize)
 {
@@ -165,6 +171,7 @@ void gbaBackupReset()
 	s_flashBank = 0;
 	s_flashStep = s_flashCmd = 0;
 	s_flashId = false;
+	s_eepromReady = 0;   // (nds_timer starts again)
 }
 
 static void changed()
@@ -347,6 +354,8 @@ static u32 extractBits(const u16* bits, u32 startBit, u32 n)
 	return v;
 }
 
+u16 gbaEepromStatus() { return nds_timer >= s_eepromReady; }
+
 void gbaEepromCommandWrite(const u16* bits, u32 count)
 {
 	// Address width and command shape are both fully determined by the
@@ -391,6 +400,8 @@ void gbaEepromCommandWrite(const u16* bits, u32 count)
 	for (int b = 0; b < 8; b++)
 		data[7 - b] = (u8)extractBits(bits, 2 + addrBits + (u32)b * 8, 8);
 
+	s_eepromHavePending = false;
+	s_eepromReady = nds_timer + 2 * EEPROM_WRITE_CYCLES;   // (nds_timer stands still during a DMA)
 	u8* dst = &s_eeprom[record * 8];
 	if (memcmp(dst, data, 8) != 0)
 	{
@@ -401,8 +412,12 @@ void gbaEepromCommandWrite(const u16* bits, u32 count)
 
 void gbaEepromCommandRead(u16* outBits, u32 count)
 {
-	u32 record = s_eepromHavePending ? s_eepromPendingAddr : 0;
-	const u8* src = &s_eeprom[record * 8];
+	if (!s_eepromHavePending)   // nothing asked for: the chip says whether it is ready
+	{
+		for (u32 i = 0; i < count; i++) outBits[i] = gbaEepromStatus();
+		return;
+	}
+	const u8* src = &s_eeprom[s_eepromPendingAddr * 8];
 
 	for (u32 i = 0; i < count; i++)
 	{
@@ -411,13 +426,14 @@ void gbaEepromCommandRead(u16* outBits, u32 count)
 		u8 byte = src[7 - (dataBit >> 3)];           // see gbaEepromCommandWrite's comment
 		outBits[i] = (byte >> (7 - (dataBit & 7))) & 1;
 	}
+	if (count >= 68) s_eepromHavePending = false;
 }
 
 // GBA savestate support. See gba_backup.h's comment
 // for why s_sram/s_eeprom's contents are deliberately excluded.
 void gbaBackupSaveState(EMUFILE* os)
 {
-	write32le(2, os); // version (2: Flash command state)
+	write32le(3, os); // version (2: Flash command state, 3: EEPROM write time)
 	write32le((u32)s_type, os);
 	write32le(s_eepromPendingAddr, os);
 	write8le(s_eepromHavePending ? 1 : 0, os);
@@ -426,13 +442,14 @@ void gbaBackupSaveState(EMUFILE* os)
 	write8le(s_flashStep, os);
 	write8le(s_flashCmd, os);
 	write8le(s_flashId ? 1 : 0, os);
+	write32le(nds_timer < s_eepromReady ? (u32)(s_eepromReady - nds_timer) : 0, os);
 }
 
 bool gbaBackupLoadState(EMUFILE* is, int size)
 {
 	u32 version;
 	if (!read32le(&version, is)) return false;
-	if (version != 1 && version != 2) return false;
+	if (version < 1 || version > 3) return false;
 
 	u32 v; u8 b;
 	if (!read32le(&v, is)) return false;   // the type: the loaded ROM's own stands (states from before Flash support say NONE)
@@ -440,12 +457,17 @@ bool gbaBackupLoadState(EMUFILE* is, int size)
 	if (!read8le(&b, is)) return false; s_eepromHavePending = b != 0;
 	if (!read8le(&b, is)) return false; if (b) s_dirty = true;   // (a save made since then still has to reach the card)
 	gbaBackupReset();
-	if (version == 2)
+	if (version >= 2)
 	{
 		if (!read8le(&b, is)) return false; s_flashBank = ((u32)(b & 1) << 16) & (s_flashSize ? s_flashSize - 1 : 0);
 		if (!read8le(&s_flashStep, is)) return false;
 		if (!read8le(&s_flashCmd, is)) return false;
 		if (!read8le(&b, is)) return false; s_flashId = b != 0;
+	}
+	if (version >= 3)
+	{
+		if (!read32le(&v, is)) return false;
+		s_eepromReady = nds_timer + v;   // (chunk with nds_timer: before this one)
 	}
 	return true;
 }

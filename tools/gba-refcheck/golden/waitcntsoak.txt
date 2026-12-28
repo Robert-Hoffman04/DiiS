@@ -1,1 +1,1 @@
-waitcntsoak slow=64064 fast=41888
+waitcntsoak slow=64615 fast=42194

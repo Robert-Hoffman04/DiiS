@@ -33,6 +33,13 @@
 
 #define INSTRUCTION_INDEX(i) ((((i)>>16)&0xFF0)|(((i)>>4)&0xF))
 
+// An ARM data-processing instruction with a shift by register that reads R15 as Rm or Rn: PC + 12 there, not + 8
+// (the shift takes a cycle more). Only done for the GBA.
+inline bool armShiftReadsPc(u32 i)
+{
+	return (i & 0x0E000090) == 0x10 && (i & 0x01900000) != 0x01000000 && ((i & 0xF) == 15 || ((i >> 16) & 0xF) == 15);
+}
+
 inline u32 ROR(u32 i, u32 j)   { return ((((u32)(i))>>(j)) | (((u32)(i))<<(32-(j)))); }
 
 template<typename T>
