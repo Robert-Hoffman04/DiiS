@@ -193,6 +193,21 @@ int jitThumbSelfTest()
 		               (unsigned)r.instructions, (unsigned)v.nreal, (unsigned)r.bailedOut, detail);
 	}
 
+	// The divider / sqrt result must be there before the event that ends the busy state: a chain runs on
+	// without it, and games read the result after enough cycles without asking for the busy bit.
+	_MMU_write32<ARMCPU_ARM9>(0x04000280, 0);
+	_MMU_write32<ARMCPU_ARM9>(0x04000290, (u32)-1000);
+	_MMU_write32<ARMCPU_ARM9>(0x04000298, 7);
+	_MMU_write32<ARMCPU_ARM9>(0x0400029C, 0);
+	_MMU_write32<ARMCPU_ARM9>(0x040002B0, 0);
+	_MMU_write32<ARMCPU_ARM9>(0x040002B8, 144);
+	const s32 quot = (s32)_MMU_read32<ARMCPU_ARM9>(0x040002A0), rem = (s32)_MMU_read32<ARMCPU_ARM9>(0x040002A8);
+	const u32 root = _MMU_read32<ARMCPU_ARM9>(0x040002B4);
+	const bool busy = (_MMU_read32<ARMCPU_ARM9>(0x04000280) & _MMU_read32<ARMCPU_ARM9>(0x040002B0) & 0x8000) != 0;
+	const bool mathOk = quot == -142 && rem == -6 && root == 12 && busy;
+	if (mathOk) pass++; else fail++;
+	if (f) fprintf(f, "[jit] div/sqrt     %s quot=%d rem=%d root=%u busy=%d\n", mathOk ? "PASS" : "FAIL", (int)quot, (int)rem, (unsigned)root, (int)busy);
+
 	if (f) {
 		fprintf(f, "[jit] thumb selftest: %d pass, %d fail, %d skip\n", pass, fail, skip);
 		fclose(f);

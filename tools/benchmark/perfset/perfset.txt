@@ -16,3 +16,4 @@ vsd|Volumetric shadow demo|Figure with a shadow volume, turning|autotest/roms/vs
 minish|Zelda: The Minish Cap (GBA)|Hyrule Town, walking|autotest/roms/minish.gba|1400|200|300,850,1400|59.73|state
 b2|Pokémon Black 2|Aspertia City, walking|ROMS/DS/Pokemon - Black Version 2 (USA, Europe) (NDSi Enhanced).nds|1400|200|300,850,1400|59.83|state
 ruby|Pokémon Ruby (GBA)|Littleroot Town, walking|autotest/roms/ruby.gba|1400|200|300,850,1400|59.73|state
+gta|GTA: Chinatown Wars|Streets of BOABO, on foot among cars and people|autotest/roms/gta.nds|1400|200|300,850,1400|59.83|state

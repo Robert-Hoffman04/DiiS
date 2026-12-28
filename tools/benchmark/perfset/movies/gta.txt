@@ -1,0 +1,3 @@
+# On foot along the street past people and cars, over the crossings and on beside the park
+100 U 1300
+end 1400
