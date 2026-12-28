@@ -1077,6 +1077,7 @@ static GxObjMosTex s_objMos[128];
 static bool s_objMosOn[128];    // this frame draws OAM index i from s_objMos[i]
 static u8 *s_objMosPool;
 static u32 s_objMosPoolSz;
+static u8 *s_objLiftPool;       // gxObjLiftPlan's textures, allocated by the first frame that lifts a pixel
 static u16 s_lineMosaic[GBA_SCREEN_H];   // MOSAIC of each line's draw band
 
 bool gxGbaRenderInit()
@@ -1203,6 +1204,7 @@ void gxGbaRenderShutdown()
 	free(s_mosTex16); s_mosTex16 = nullptr;
 	free(s_mosTex16Fx); s_mosTex16Fx = nullptr;
 	free(s_objMosPool); s_objMosPool = nullptr; s_objMosPoolSz = 0;
+	free(s_objLiftPool); s_objLiftPool = nullptr;
 	s_initDone = false;
 }
 
@@ -2684,7 +2686,9 @@ static bool gxObjAffineMosaicStart(int x, int boxW, int boxH, int w, int h, int 
 	return outX >= 0;
 }
 
-static void gxObjMosaicRow(const GxObjDraw &d, bool oneDim, bool colorMode, int tileNum, int line, int mosH, int mosV, int x0, u8 *row)
+// put(sx, index): every texel the sprite has on the line, transparent ones (index 0) too, at screen columns [xa, xb).
+template <typename F>
+static inline void gxObjRowTexels(const GxObjDraw &d, bool oneDim, bool colorMode, int tileNum, int line, int mosH, int mosV, int xa, int xb, F put)
 {
 	const int x = d.x, w = d.texW, h = d.texH, boxW = d.boxW, boxH = d.boxH;
 	int sampleRow = line - (line % mosV) - d.y;
@@ -2702,13 +2706,15 @@ static void gxObjMosaicRow(const GxObjDraw &d, bool oneDim, bool colorMode, int 
 		if (!gxObjAffineMosaicStart(x, boxW, boxH, w, h, sampleRow, d.pa, d.pb, d.pc, d.pd, outX) || outX >= x + colEnd) return;
 		colBegin = outX - x;
 	}
+	const int colHold = colBegin;
+	if (colBegin < xa - x) colBegin = xa - x;
+	if (colEnd > xb - x) colEnd = xb - x;
 	for (int col = colBegin; col < colEnd; ++col) {
 		const int sx = x + col;
-		if (sx < 0 || sx >= GBA_SCREEN_W) continue;
 		int sampleCol = col;
 		if (mosH > 1) {
 			const int snapped = sx - (sx % mosH) - x;
-			if (d.affine) sampleCol = snapped >= colBegin ? snapped : colBegin - 1;
+			if (d.affine) sampleCol = snapped >= colHold ? snapped : colHold - 1;
 			else sampleCol = snapped < 0 ? 0 : snapped >= w ? w - 1 : snapped;
 		}
 		int texx, texy;
@@ -2722,8 +2728,13 @@ static void gxObjMosaicRow(const GxObjDraw &d, bool oneDim, bool colorMode, int 
 			texy = d.vflip ? (h - 1 - sampleRow) : sampleRow;
 		}
 		const u8 v = T1ReadByte(MMU.GBA_VRAM, gxObjTexelAddr(oneDim, colorMode, tileNum, w, texx, texy));
-		row[sx - x0] = colorMode ? v : (texx & 1) ? (v >> 4) : (v & 0xF);
+		put(sx, colorMode ? v : (u8)((texx & 1) ? (v >> 4) : (v & 0xF)));
 	}
+}
+
+static void gxObjMosaicRow(const GxObjDraw &d, bool oneDim, bool colorMode, int tileNum, int line, int mosH, int mosV, int x0, u8 *row)
+{
+	gxObjRowTexels(d, oneDim, colorMode, tileNum, line, mosH, mosV, 0, GBA_SCREEN_W, [&](int sx, u8 v) { row[sx - x0] = v; });
 }
 
 // Before the lock: the screen rect (widened by up to 15 columns) and pool space of every visible sprite
@@ -2777,6 +2788,150 @@ static void gxBuildObjMosaicTex(u16 dispcnt)
 		GX_InitTexObjCI(&m.texObj, tex, m.tw, m.th, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, kObjTlutSlot);
 		GX_InitTexObjFilterMode(&m.texObj, GX_NEAR, GX_NEAR);
 	}
+}
+
+// The OBJ priority hand-over (renderObjLine): a transparent pixel of sprite T gives its priority and semi-transparency to
+// the pixel of a sprite L already there, when T has the better priority and the higher OAM index. The painter's stack
+// has no such pixels: L's texels under T's holes are drawn once more, last in the tier they are lifted into, from a CI8
+// texture of L's indices as on screen, through L's TLUT. Nothing has to be taken away: a sprite that would cover the
+// lifted pixel had won it. Only pairs whose lift can be seen are looked at (a BG between the two tiers, a third sprite
+// between them, or a different semi-transparency); T's box is then scanned with every sprite in it, as renderObjLine.
+struct GxObjLift { GXTexObj texObj; s16 x0, y0; u16 w, h, tw, th; u8 oamIndex, prio; bool semi; };
+static const int kObjLiftMax = 48;
+static const u32 kObjLiftPoolSz = 64 * 1024;
+static GxObjLift s_objLift[kObjLiftMax];
+static int s_objLiftCount;
+static u32 s_objLiftUsed;
+#ifdef GBA_GX_STATS
+static u32 s_gbaStLiftCand, s_gbaStLiftScan, s_gbaStLifted;   // sprites T with a pair that shows, texels scanned, textures drawn
+#endif
+
+static inline bool gxFxLineLayerDrawn(int bit, int mode, u16 dispcnt);
+
+// First column right of the sprite (a mosaic one goes on to the end of its last block).
+static inline int gxObjRight(const GxObjDraw &d)
+{
+	return d.x + d.boxW + ((T1ReadWord(MMU.GBA_OAM, d.oamIndex * 8) >> 12) & 1 ? 15 : 0);
+}
+
+// The sprites over the rectangle [x0, x1) x [y0, y1). False: out of space.
+static bool gxObjLiftScan(u16 dispcnt, int x0, int y0, int x1, int y1)
+{
+	const bool oneDim = (dispcnt >> 6) & 1;
+	const int first = s_objLiftCount, w = x1 - x0;
+	const u32 tw = (w + 7) & ~7, th = (y1 - y0 + 3) & ~3, bytes = tw * th;
+	u8 in[256];
+	int n = 0;
+	for (int i = 0; i < s_objDrawCount; ++i) {
+		const GxObjDraw &d = s_objDraws[i];
+		if (d.x < x1 && gxObjRight(d) > x0 && d.y < y1 && d.y + d.boxH > y0) in[n++] = (u8)i;
+	}
+	// a pixel: 0 none, else bits 0-7 colour index, 8-15 OAM index, 16-17 priority, 18 semi-transparent, 19 lifted
+	u32 row[144];   // (a double-size sprite with a mosaic)
+	for (int y = y0; y < y1; ++y) {
+		memset(row, 0, w * sizeof(u32));
+		u32 lifted = 0;
+		for (int k = 0; k < n; ++k) {
+			const GxObjDraw &d = s_objDraws[in[k]];
+			if (y < d.y || y >= d.y + d.boxH) continue;
+			const u16 a0 = T1ReadWord(MMU.GBA_OAM, d.oamIndex * 8), a2 = T1ReadWord(MMU.GBA_OAM, d.oamIndex * 8 + 4);
+			const u16 mos = (a0 >> 12) & 1 ? s_lineMosaic[y] : 0;
+			const u32 prio = (u32)d.priority << 16, flags = prio | (d.semiTransparent ? 0x40000u : 0), own = flags | (u32)d.oamIndex << 8;
+			gxObjRowTexels(d, oneDim, (a0 >> 13) & 1, a2 & 0x3FF, y, ((mos >> 8) & 0xF) + 1, ((mos >> 12) & 0xF) + 1, x0, x1, [&](int sx, u8 v) {
+				u32 &p = row[sx - x0];
+				if (p && (p & 0x30000) <= prio) return;
+				if (v) p = own | v;
+				else if (p) { p = (p & 0xFFFF) | flags | 0x80000; lifted = 1; }
+			});
+		}
+		if (!lifted) continue;
+		const u32 rowOff = ((u32)(y - y0) >> 2) * tw * 4 + ((y - y0) & 3) * 8;
+		GxObjLift *m = nullptr;
+		u32 mKey = 0;
+		u8 *tex = nullptr;
+		for (int x = 0; x < w; ++x) {
+			const u32 p = row[x], key = p & 0xFFF00;
+			if (!(p & 0x80000)) continue;
+			if (key != mKey) {
+				int i = first;
+				while (i < s_objLiftCount && (s_objLift[i].oamIndex != ((p >> 8) & 0xFF) || s_objLift[i].prio != ((p >> 16) & 3) || s_objLift[i].semi != (((p >> 18) & 1) != 0))) ++i;
+				m = &s_objLift[i];
+				if (i == s_objLiftCount) {
+					if (i == kObjLiftMax || s_objLiftUsed + bytes > kObjLiftPoolSz) return false;
+					if (!s_objLiftPool && !(s_objLiftPool = (u8 *)memalign(32, kObjLiftPoolSz))) return false;
+					m->x0 = (s16)x0; m->y0 = (s16)y0; m->w = (u16)w; m->h = (u16)(y1 - y0); m->tw = (u16)tw; m->th = (u16)th;
+					m->oamIndex = (u8)(p >> 8); m->prio = (p >> 16) & 3; m->semi = (p >> 18) & 1;
+					u8 *t = s_objLiftPool + s_objLiftUsed;   // the previous GX frame drained: nothing reads it
+					memset(t, 0, bytes);
+					GX_InitTexObjCI(&m->texObj, t, tw, th, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, kObjTlutSlot);
+					GX_InitTexObjFilterMode(&m->texObj, GX_NEAR, GX_NEAR);
+					s_objLiftUsed += bytes;
+					++s_objLiftCount;
+				}
+				mKey = key;
+				tex = s_objLiftPool + s_objLiftUsed - (u32)(s_objLiftCount - (m - s_objLift)) * bytes + rowOff;   // this scan's are the last ones
+			}
+			tex[(x >> 3) * 32 + (x & 7)] = (u8)p;
+		}
+	}
+	return true;
+}
+
+// Before the lock, after gxMosaicPlan (s_lineMosaic). False: more than s_objLift holds, the frame bails.
+static bool __attribute__((noinline)) gxObjLiftPlan(int mode, u16 dispcnt, int bandCount)
+{
+	s_objLiftCount = 0;
+	s_objLiftUsed = 0;
+#ifdef GBA_MUTATE_OBJLIFT   // mutation: no hand-over (blendhdma must then differ)
+	return true;
+#endif
+	int worst = 0, bgPrio = -1;   // the worst priority so far; the priorities of the enabled BGs, one bit each
+	for (int t = 0; t < s_objDrawCount; ++t) {
+		const GxObjDraw &d = s_objDraws[t];
+		if (d.priority >= worst) { worst = d.priority; continue; }
+		if (bgPrio < 0) {
+			bgPrio = 0;
+			for (int b = 0; b < bandCount; ++b)
+				for (int bg = 0; bg < 4; ++bg)
+					if (gxFxLineLayerDrawn(bg, mode, s_bandRegs[b].dispcnt)) bgPrio |= 1 << (s_bandRegs[b].bgcnt[bg] & 3);
+		}
+		const int tx1 = gxObjRight(d), ty1 = d.y + d.boxH;
+		int x0 = GBA_SCREEN_W, y0 = GBA_SCREEN_H, x1 = 0, y1 = 0;
+		for (int l = 0; l < t; ++l) {
+			const GxObjDraw &o = s_objDraws[l];
+			if (o.priority <= d.priority || o.x >= tx1 || o.y >= ty1 || o.y + o.boxH <= d.y || gxObjRight(o) <= d.x) continue;
+			bool seen = o.semiTransparent != d.semiTransparent || (bgPrio & ((1 << o.priority) - (1 << d.priority)));
+			for (int k = t + 1; k < s_objDrawCount && !seen; ++k) {
+				const GxObjDraw &c = s_objDraws[k];
+				seen = c.priority >= d.priority && c.priority < o.priority && c.x < tx1 && gxObjRight(c) > d.x && c.y < ty1 && c.y + c.boxH > d.y;
+			}
+			if (!seen) continue;
+			const int ox1 = gxObjRight(o), oy1 = o.y + o.boxH;
+			if (o.x < x0) x0 = o.x;
+			if (o.y < y0) y0 = o.y;
+			if (ox1 > x1) x1 = ox1;
+			if (oy1 > y1) y1 = oy1;
+		}
+		if (x0 < d.x) x0 = d.x;
+		if (y0 < d.y) y0 = d.y;
+		if (x1 > tx1) x1 = tx1;
+		if (y1 > ty1) y1 = ty1;
+		if (x0 < 0) x0 = 0;
+		if (y0 < 0) y0 = 0;
+		if (x1 > GBA_SCREEN_W) x1 = GBA_SCREEN_W;
+		if (y1 > GBA_SCREEN_H) y1 = GBA_SCREEN_H;
+		if (x0 >= x1 || y0 >= y1) continue;
+#ifdef GBA_GX_STATS
+		++s_gbaStLiftCand; s_gbaStLiftScan += (x1 - x0) * (y1 - y0);
+#endif
+		if (!gxObjLiftScan(dispcnt, x0, y0, x1, y1)) return false;
+	}
+	if (s_objLiftUsed)
+		DCFlushRange(s_objLiftPool, s_objLiftUsed);
+#ifdef GBA_GX_STATS
+	s_gbaStLifted += s_objLiftCount;
+#endif
+	return true;
 }
 
 // `slot`: the plane slot the band draws this BG from (s_bandPlane).
@@ -3338,6 +3493,25 @@ static void gxDrawObjLayerWindowed(int prio, int y0, int y1, const GxBandBlendPl
 			}
 		});
 	}
+	// Pixels lifted into this tier: over all its sprites (none of them won there, see gxObjLiftPlan).
+	for (int i = 0; i < s_objLiftCount; ++i) {
+		GxObjLift &m = s_objLift[i];
+		if (m.prio != prio || m.y0 >= y1 || m.y0 + m.h <= y0) continue;
+		GxObjTexSlot &slot = s_objTex[m.oamIndex];
+		s_passObjSemi = m.semi;
+#ifndef GBA_MUTATE_OBJFADE
+		const bool fade = fx.mode != GXTEXEFFECT_NONE && !(m.semi && bp.semiBlend && s_cmp);
+#else
+		const bool fade = false;
+#endif
+		gxForWindowSel(4, fade, [&](bool on) {
+			if (fade && on)
+				gxObjFxTlutLoad(slot, fx);
+			else
+				gxLoadTlut(&slot.tlutObj, kObjTlutSlot);
+			gxDrawQuad(&m.texObj, m.x0, m.y0, m.x0 + m.w, m.y0 + m.h, 0, 0, (f32)m.w / m.tw, (f32)m.h / m.th);
+		});
+	}
 }
 
 static bool gxComposeAlloc()
@@ -3523,17 +3697,18 @@ bool gxGbaRenderReady()
 #include "../harness/harness_profile.h"
 // -DGBA_GX_STATS: per-frame outcome counters (bail reason / handled / composed), emitted every 60 frames
 static u32 s_gbaStBail[16], s_gbaStFrames;
-static const char *const kGbaStName[16] = { "sw", "lazy", "objwin", "mosaic", "mode", "affsz", "alpha", "handled", "fblank", "init", "alpha2l", "composed", "bandovf", "fxmem", "objfade", "bgcfg" };
+static const char *const kGbaStName[16] = { "sw", "lazy", "objwin", "mosaic", "mode", "affsz", "alpha", "handled", "fblank", "init", "alpha2l", "composed", "bandovf", "fxmem", "objlift", "bgcfg" };
 static bool gxGbaStat(int k, bool r)
 {
 	++s_gbaStBail[k];
 	if ((++s_gbaStFrames % 60) == 0) {
 		char buf[256]; int n = 0;
 		for (int i = 0; i < 16; ++i) n += snprintf(buf + n, sizeof(buf) - n, " %s=%u", kGbaStName[i], (unsigned)s_gbaStBail[i]);
-		harness_profile_emitf("gbagx n=%u%s a1p=%u bld=%04x alpha=%04x act=%03x dc=%04x objs=%d bgbake=%u affbake=%u bgpatch=%u bgtlut=%u fxline=%u fxbake=%u fxdrain=%u fxtlut=%u", (unsigned)s_gbaStFrames, buf, (unsigned)s_gbaStA1p,
+		harness_profile_emitf("gbagx n=%u%s a1p=%u bld=%04x alpha=%04x act=%03x dc=%04x objs=%d bgbake=%u affbake=%u bgpatch=%u bgtlut=%u fxline=%u fxbake=%u fxdrain=%u fxtlut=%u liftcand=%u liftscan=%u lifted=%u", (unsigned)s_gbaStFrames, buf, (unsigned)s_gbaStA1p,
 		                      (unsigned)g_gbaStLastBld[0], (unsigned)g_gbaStLastBld[1], (unsigned)g_gbaStLastBld[2], (unsigned)g_gbaStLastBld[3], s_objDrawCount,
 		                      (unsigned)s_gbaStBgBake, (unsigned)s_gbaStAffBake, (unsigned)s_gbaStBgPatch, (unsigned)s_gbaStBgTlut, (unsigned)s_gbaStFxLine,
-		                      (unsigned)s_gbaStFxBake, (unsigned)s_gbaStFxDrain, (unsigned)s_gbaStFxTlut);
+		                      (unsigned)s_gbaStFxBake, (unsigned)s_gbaStFxDrain, (unsigned)s_gbaStFxTlut,
+		                      (unsigned)s_gbaStLiftCand, (unsigned)s_gbaStLiftScan, (unsigned)s_gbaStLifted);
 	}
 	return r;
 }
@@ -3930,6 +4105,9 @@ bool gxGbaRenderFrame()
 	int mosaicBgs = gxMosaicPlan(mode, tiled, bandCount, outStarts, outEnds, blendPlan);
 	if (mosaicBgs < 0)
 		GBA_ST(3, false);
+
+	if (!gxObjLiftPlan(mode, dispcnt, bandCount))
+		GBA_ST(14, false);
 
 	// Tiled BG planes per (BG, BGxCNT config) the bands draw (see gxAssignPlanes)
 	u16 planeCnt[2][4];

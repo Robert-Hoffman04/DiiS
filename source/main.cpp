@@ -174,7 +174,8 @@ static void autoMkdir(const char *p) {
 
 // The game's saves: in the entry's folder, fresh in every run, never in the player's.
 static void autoPrepSave(const AutoPlaylistEntry &e, const char *dir) {
-	static const char *const old[] = { "save.dsv", "save.dsv.bak", "save.dsv.chk", "save.sav", "save.sav.bak", "save.sav.chk" };
+	static const char *const old[] = { "save.dsv", "save.dsv.bak", "save.dsv.chk", "save.sav", "save.sav.bak", "save.sav.chk",
+		"save.eeprom.sav", "save.eeprom.sav.bak", "save.eeprom.sav.chk" };
 	char to[300];
 	for (u32 i = 0; i < sizeof(old) / sizeof(old[0]); i++) {
 		snprintf(to, sizeof(to), "%s%s", dir, old[i]);

@@ -50,7 +50,8 @@ GbaBackupType gbaBackupType();
 // buffer -- a missing file is a clean "no prior save", not an error. Call
 // once, right after gbaBackupDetect(), from the GBA ROM-load path only --
 // never from NDS_Reset()'s per-reset GBA block, or a soft reset would wipe
-// the player's save.
+// the player's save. `path` ends in ".sav"; an EEPROM game's file is
+// "<name>.eeprom.sav", made from "<name>.sav" if only that is there.
 void gbaBackupLoadFile(const char* path);
 
 // Writes the backup buffer to `path` (remembered from gbaBackupLoadFile)

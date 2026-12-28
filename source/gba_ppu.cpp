@@ -733,6 +733,10 @@ static void renderObjLine(int line, Pixel out[GBA_SCREEN_W], bool *winMask)
 			colBegin = outX - x;
 		}
 
+		// A transparent pixel of a sprite in front (better priority, higher OAM index) hands its priority and
+		// semi-transparency to the sprite pixel already there (mGBA's rule; GX: gxObjLiftPlan).
+		auto handOver = [&](Pixel &p) { p.priority = priority; p.semiTransparent = semiTransparent; };
+
 		for (int col = colBegin; col < colEnd; col++) {
 			int sx = x + col;
 			if (sx < 0 || sx >= GBA_SCREEN_W) continue;
@@ -768,11 +772,11 @@ static void renderObjLine(int line, Pixel out[GBA_SCREEN_W], bool *winMask)
 			if (!colorMode) {
 				u8 byte = T1ReadByte(MMU.GBA_VRAM, a);
 				colorIdx = (texx & 1) ? (byte >> 4) : (byte & 0xF);
-				if (colorIdx == 0) continue;
+				if (colorIdx == 0) { if (!isWindowObj && out[sx].opaque) handOver(out[sx]); continue; }
 				color = objPaletteColor(palNum * 16 + colorIdx);
 			} else {
 				colorIdx = T1ReadByte(MMU.GBA_VRAM, a);
-				if (colorIdx == 0) continue;
+				if (colorIdx == 0) { if (!isWindowObj && out[sx].opaque) handOver(out[sx]); continue; }
 				color = objPaletteColor(colorIdx);
 			}
 

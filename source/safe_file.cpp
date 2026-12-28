@@ -242,6 +242,11 @@ bool SafeSave::begin(const char *name)
 	return good;
 }
 
+bool SafeSave::wrote(const void *data, unsigned len) const
+{
+	return j.magic == JOURNAL_MAGIC && len && j.size == len && j.crc == checkOf(data, len);
+}
+
 bool SafeSave::backup()
 {
 	if (!good || backed || noBackup || phase) return true;

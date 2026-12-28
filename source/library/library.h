@@ -17,7 +17,7 @@
  *                                 buttons_<controller>= when the game has its own ("Default": which are the default ones)
  *       banner.ini, icon.png      GBA only, optional, user-written (line1=..line3=, 32x32)
  *       cheats.txt, cheats_on.txt DS only: the user's own cheats, and which ones are on (lib_cheats.h)
- *       save.dsv | save.sav       backup memory
+ *       save.dsv | save.sav       backup memory (GBA EEPROM games: save.eeprom.sav, gba_backup.cpp)
  *       state0.ds0 .. state9.ds9  savestates
  *       perfzones.log, gxstats.log
  *

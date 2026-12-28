@@ -71,6 +71,10 @@
 // devices and every mainstream emulator (mGBA, VBA, ...) write, so a save
 // file is portable in either direction. Written next to where DS .dsv
 // saves already go (path.BATTERY), as <romname>.sav instead of .dsv.
+// EEPROM games: <romname>.eeprom.sav. Up to v0.1.5 DiiS wrote each 8-byte
+// record back to front, as <romname>.sav. The name says which order a file
+// has, so no copy of an old save is ever taken for a new one: see
+// gbaBackupLoadFile().
 
 #include "gba_backup.h"
 #include "MMU.h"
@@ -78,6 +82,7 @@
 #include "readwrite.h"
 #include "safe_file.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static GbaBackupType s_type = GBA_BACKUP_NONE;
@@ -87,7 +92,7 @@ static GbaBackupType s_type = GBA_BACKUP_NONE;
 // Which one it is shows in the length of the game's first command (0 until
 // then); the file has the chip's size. Older versions wrote 8 KB for both,
 // which still loads.
-static u8 s_eeprom[8192];
+static u8 s_eeprom[8192];            // each record in the order of the bus, as in the file
 static u32 s_eepromSize = 0;
 static u8 s_sram[0x8000];
 
@@ -118,10 +123,14 @@ static bool s_eepromHavePending = false;
 // whenever the player quits or saves a state.
 static const u32 EEPROM_WRITE_CYCLES = 115000;
 static u64 s_eepromReady = 0;         // nds_timer from which on it is done
+static const u8* s_rom = NULL;        // the cartridge, for savIsForeign()
+static u32 s_romSize = 0;
 
 void gbaBackupDetect(const u8* rom, u32 romSize)
 {
 	s_type = GBA_BACKUP_NONE;
+	s_rom = rom;
+	s_romSize = romSize;
 	s_eepromHavePending = false;
 	delete[] s_flash;
 	s_flash = NULL;
@@ -210,20 +219,114 @@ void gbaBackupClose()
 
 GbaBackupType gbaBackupType() { return s_type; }
 
+static void reverseRecords(u8* p, u32 len)
+{
+	for (; len >= 8; p += 8, len -= 8)
+		for (int i = 0; i < 4; i++) { const u8 t = p[i]; p[i] = p[7 - i]; p[7 - i] = t; }
+}
+
+// <name>.sav of an EEPROM game that DiiS did not provably write: did another emulator? Games keep a signature in their
+// save that is also in the ROM (Minish Cap: "AGBZELDA:THE MINISH CAP:ZELDA 5"), and the ROM has it in the order of the
+// CPU's memory: another emulator's file has such a record back to front. Yes only if the ROM has at least one record of
+// the file reversed and none as it is; records of fewer than 6 different bytes and plain counting say nothing.
+static bool savIsForeign(const u8* sav, u32 len)
+{
+	static const u32 BITS = 1 << 15;
+	u8* const seen = (u8*)calloc(BITS / 8, 1);
+	if (!seen) return false;
+	#define SEEN_HASH(p) ((((u32)(p)[0] << 24 | (p)[1] << 16 | (p)[2] << 8 | (p)[3]) * 2654435761u) >> 17)
+	u8 key[2][8];
+	u32 used = 0, hit[2] = { 0, 0 };
+	u16 rec[1024];
+	for (u32 r = 0; r + 8 <= len && used < 1024; r += 8)
+	{
+		int kinds = 0;
+		bool up = true, down = true;
+		for (int i = 0; i < 8; i++)
+		{
+			bool first = true;
+			for (int k = 0; k < i; k++) if (sav[r + k] == sav[r + i]) first = false;
+			kinds += first;
+			if (i > 1 && (u8)(sav[r + i] - sav[r + i - 1]) != (u8)(sav[r + 1] - sav[r])) up = down = false;
+		}
+		if (kinds < 6 || up || down) continue;
+		memcpy(key[0], sav + r, 8);
+		memcpy(key[1], sav + r, 8);
+		reverseRecords(key[1], 8);
+		for (int o = 0; o < 2; o++) { const u32 h = SEEN_HASH(key[o]); seen[h >> 3] |= 1 << (h & 7); }
+		rec[used++] = (u16)r;
+	}
+	for (u32 a = 0; used && a + 8 <= s_romSize; a += 4)
+	{
+		const u32 h = SEEN_HASH(s_rom + a);
+		if (!(seen[h >> 3] & (1 << (h & 7)))) continue;
+		for (u32 k = 0; k < used; k++)
+		{
+			const u8* const s = sav + rec[k];
+			const u8* const m = s_rom + a;
+			if (memcmp(s, m, 8) == 0) hit[0]++;
+			int i = 0;
+			while (i < 8 && s[i] == m[7 - i]) i++;
+			hit[1] += i == 8;
+		}
+		if (hit[0]) break;
+	}
+	#undef SEEN_HASH
+	free(seen);
+	return hit[1] && !hit[0];
+}
+
+// The first start with this version: <name>.sav, if there is one, becomes <name>.eeprom.sav. Only read, so it stays as
+// the backup (and DiiS up to v0.1.5 still plays it). That happens until the new file is there, complete, and never again.
+static void importOldEeprom(const char* old)
+{
+	SafeSave f;
+	if (!f.begin(old)) return;   // (this repairs it if the power went while it was written)
+	FILE* const in = fopen(old, "rb");
+	u32 n = 0, size = 0;
+	if (in)
+	{
+		fseek(in, 0, SEEK_END);
+		size = ftell(in);
+		if (size > sizeof(s_eeprom)) size = sizeof(s_eeprom);
+		rewind(in);
+		n = fread(s_eeprom, 1, size, in);
+		fclose(in);
+	}
+	if (!n || n != size)   // the card fails: write nothing that would hide the save at the next start
+	{
+		s_haveSavePath = false;
+		printf("Old save: cannot be read, saving is off\n");
+		return;
+	}
+	if (n == 512) s_eepromSize = 512;
+	const bool foreign = !f.wrote(s_eeprom, n) && savIsForeign(s_eeprom, n);
+	if (!foreign) reverseRecords(s_eeprom, sizeof(s_eeprom));
+	const SafePart p = contents();
+	s_dirty = !s_file.writeAll(&p, 1);
+	if (s_dirty) { s_flushDelay = 300; s_pending = 1; }   // refused by the card: once more a little later
+	printf("Save %s: %s\n", foreign ? "of another emulator" : "of an older DiiS", s_dirty ? "could not be converted yet" : "converted");
+}
+
 void gbaBackupLoadFile(const char* path)
 {
 	s_haveSavePath = false;
 	if (!path || s_type == GBA_BACKUP_NONE) return;
 
-	strncpy(s_savePath, path, sizeof(s_savePath) - 1);
-	s_savePath[sizeof(s_savePath) - 1] = 0;
+	const size_t stem = strlen(path) - 4;   // without ".sav"
+	if (s_type == GBA_BACKUP_EEPROM) snprintf(s_savePath, sizeof(s_savePath), "%.*s.eeprom.sav", (int)stem, path);
+	else snprintf(s_savePath, sizeof(s_savePath), "%s", path);
 	s_haveSavePath = true;
 
 	s_dirty = false;
 	s_flushDelay = 0;
 	s_pending = 0;
-	if (!s_file.begin(path)) return;   // no prior save -- not an error
-	FILE* f = fopen(path, "rb");
+	if (!s_file.begin(s_savePath))   // no prior save -- not an error
+	{
+		if (s_type == GBA_BACKUP_EEPROM) importOldEeprom(path);
+		return;
+	}
+	FILE* f = fopen(s_savePath, "rb");
 	if (!f) return;
 
 	const SafePart p = contents();
@@ -388,17 +491,12 @@ void gbaEepromCommandWrite(const u16* bits, u32 count)
 		return;
 	}
 
-	// GBATEK: despite the 64-bit data field being clocked out MSB-first as
-	// one big-endian integer, real hardware (and every game written for
-	// it) treats the *bytes* within that integer as transmitted highest-
-	// index-first -- i.e. the first 8 bits on the wire are byte 7 of the
-	// in-memory record, not byte 0. Confirmed empirically against a real
-	// save: storing bytes in transmission order round-tripped Minish
-	// Cap's own EEPROM validation string as the scrambled
-	// "ADLEZBGANIM EHT:" instead of the correct ":THE MINISH CAP:ZELDA ".
+	// Kept in the order of the bus, like mGBA and VBA. The
+	// games' library sends a record's last byte first, so text in a save reads
+	// back to front in the file ("ADLEZBGA" in Minish Cap's).
 	u8 data[8];
 	for (int b = 0; b < 8; b++)
-		data[7 - b] = (u8)extractBits(bits, 2 + addrBits + (u32)b * 8, 8);
+		data[b] = (u8)extractBits(bits, 2 + addrBits + (u32)b * 8, 8);
 
 	s_eepromHavePending = false;
 	s_eepromReady = nds_timer + 2 * EEPROM_WRITE_CYCLES;   // (nds_timer stands still during a DMA)
@@ -423,7 +521,7 @@ void gbaEepromCommandRead(u16* outBits, u32 count)
 	{
 		if (i < 4) { outBits[i] = 0; continue; }   // dummy bits
 		u32 dataBit = i - 4;                        // 0..63, MSB-first
-		u8 byte = src[7 - (dataBit >> 3)];           // see gbaEepromCommandWrite's comment
+		u8 byte = src[dataBit >> 3];
 		outBits[i] = (byte >> (7 - (dataBit & 7))) & 1;
 	}
 	if (count >= 68) s_eepromHavePending = false;

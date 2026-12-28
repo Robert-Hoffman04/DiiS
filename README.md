@@ -281,9 +281,14 @@ slot 0. What the hotkeys change is not kept; what the menu changes is.
 - If you quit while a game is saving, DiiS lets it finish first (up to 10 seconds).
 - Save states and battery saves are written to the game's folder,
   `DiiS/games/<id> <title>/`.
-- The game's save is `save.dsv` (DS) or `save.sav` (GBA). A power cut while it is being written does not lose it: the
+- The game's save is `save.dsv` (DS) or `save.sav` (GBA; `save.eeprom.sav` for GBA games that save to an EEPROM chip, like
+  The Minish Cap). A power cut while it is being written does not lose it: the
   version before it is kept in `save.dsv.bak` / `save.sav.bak` and comes back by itself at the next start
-  (`save.dsv.chk` belongs to that). To start a game from scratch, delete all three.
+  (`save.dsv.chk` belongs to that). To start a game from scratch, delete every file that starts with `save.`
+- GBA saves can be exchanged with mGBA and VBA: copy the other `.sav` into the game's folder as `save.sav`, or as
+  `save.eeprom.sav` for an EEPROM game, and delete the `.bak` and `.chk` files next to it.
+- Up to v0.1.5, DiiS stored EEPROM saves in a byte order of its own, as `save.sav`. The first start of such a game makes a
+  `save.eeprom.sav` from it. The old `save.sav` stays as it was, as a backup; DiiS does not use it any more.
 
 
 ## Advance Input Expansion Pak - TODO

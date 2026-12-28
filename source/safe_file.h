@@ -53,6 +53,7 @@ public:
 	// Goes on while busy().
 	bool step(const SafePart *part, int n, bool &ok);
 	bool writeAll(const SafePart *part, int n);   // all of it now
+	bool wrote(const void *data, unsigned len) const;   // after begin(): .chk says this is what SafeSave last wrote there
 	bool busy() const { return phase != 0; }
 	void finish() { bool ok; if (phase == 2) step(0, 0, ok); }   // busy with nothing new to write: the last bit
 

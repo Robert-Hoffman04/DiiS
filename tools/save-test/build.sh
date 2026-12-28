@@ -1,5 +1,6 @@
 #!/bin/bash
-# Host-only tests (no devkitPPC, no Dolphin): source/safe_file.cpp against power cuts (main.cpp), the DS save chip (chip.cpp).
+# Host-only tests (no devkitPPC, no Dolphin): source/safe_file.cpp against power cuts (main.cpp), the DS save chip (chip.cpp),
+# the GBA EEPROM file (eeprom.cpp).
 #   tools/save-test/build.sh [full]
 # libfat's source is fetched once, at the version of the installed libfat-ogc 2.1.0.
 set -e -o pipefail
@@ -26,5 +27,8 @@ rc=0
 mkdir -p $OUT/mc; cp ../../source/mc.cpp $OUT/mc/
 g++ -std=gnu++17 -g -O1 -w -fsigned-char -fsanitize=address,undefined -fno-sanitize=alignment -Imcshim -I$OUT/mc -I../../source chip.cpp ../../source/safe_file.cpp ../../source/readwrite.cpp -lz -o $OUT/chip_test
 $OUT/chip_test $OUT/mc | grep -v "^Save type\|^DeSmuME\|^Auto\|^Missing\|^Not a\|^Save file" || rc=1
+mkdir -p $OUT/gba; cp ../../source/gba_backup.cpp $OUT/gba/
+g++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-sanitize=alignment -Igbashim -I$OUT/gba -I../../source eeprom.cpp ../../source/safe_file.cpp ../../source/readwrite.cpp -lz -o $OUT/eeprom_test
+$OUT/eeprom_test $OUT/gba $EEPROM_FILES | grep -v "^Save \|^Old save" || rc=1   # EEPROM_FILES="<old DiiS .sav> <mGBA .sav> <ROM>"
 for i in fat32 fat16; do $OUT/save_test $OUT/$i.img "$@" || rc=1; done
 exit $rc

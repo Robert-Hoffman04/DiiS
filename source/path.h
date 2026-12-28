@@ -239,7 +239,7 @@ public:
 	// Per-game folder (ROM library, source/library/library.h), with trailing
 	// '/'. Set before NDS_LoadROM; empty = the old flat layout
 	// (<module dir>/<rom name>.ext), which harness/benchmark builds keep.
-	// With it set: save.dsv / save.sav, state<N>.ds<N>.
+	// With it set: save.dsv / save.sav (GBA EEPROM: save.eeprom.sav, gba_backup.cpp), state<N>.ds<N>.
 	char gameDir[MAX_PATH];
 
 	void setGameDir(const char *dir)
