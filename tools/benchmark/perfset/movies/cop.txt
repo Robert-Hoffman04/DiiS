@@ -1,0 +1,5 @@
+# New York: gas held down a street with cars and people, through the crossings and along the pavement
+90 B 1320
+125 LT 8
+330 LT 10
+end 1400

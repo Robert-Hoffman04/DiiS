@@ -1412,6 +1412,7 @@ static bool s_gateToon = false;
 // Task ge-lane (gxDs3dLaneGate): W-buffer frame, the lane projection's near / far plane (as w;
 // 0 without one); the lane runs' polygon IDs (drawn before any other polygon).
 static float s_lnNear = 0, s_lnFar = 0;
+static bool s_lnPlanes = false;   // the lane's projections have several near / far pairs: [s_lnNear, s_lnFar] holds them all (gxDs3dLanePlanes)
 static u64 s_lnIds = 0;
 static u64 s_opIdFog, s_opIdUnf;   // polygon IDs of the opaque polygons (lane runs too) with and without fog (GxFast)
 
@@ -2657,13 +2658,12 @@ GXTexObj *gxDs3dClearImageTex()
 //  - a skinned polygon's vertices each keep their own matrix (the stored path re-derives them,
 //    gxDs3dMixedObj).
 // W-buffer frames: GX's clip in z must also be the DS's near and far planes, which for a
-// projection with depth affine in w are w = n and w = f. The lane runs must share one such
-// projection (else the frame's lane is materialized: kGateLane), and the frame's depth mapping
+// projection with depth affine in w are w = n and w = f. The frame's depth mapping
 // becomes C (1 - K/w) with K = n and C putting w = f at depth 1 (gxDs3dWSetup; the stored
-// polygons' vertices widen [K, f] if they reach past it).
+// polygons' vertices widen [K, f] if they reach past it). With several near / far pairs K and C
+// take the widest range and each run is clipped at its own planes (gxDs3dLanePlanes).
 // Frames the pass can't draw this way are refused here (kGateLane: not GxFast, a matrix the
-// fold can't take, mixed projections in a run, a W frame without one near/far pair or with an
-// orthographic lane run), and gfx3d_VBlankEndSignal then materializes the lane into the list.
+// fold can't take, mixed projections in a run), and gfx3d_VBlankEndSignal then materializes the lane into the list.
 // ---------------------------------------------------------------------------------
 
 // Polygon i of a lane run: its vertices (run-relative), in the DS's order (gfx3d.cpp SetVertex).
@@ -2706,6 +2706,18 @@ static bool gxDs3dDepthAffine(const float *P, float &alpha, float &beta)
 	return true;
 }
 
+// Its near and far planes in w (far: INFINITY without one in front, SM64DS: alpha 1). 0, or the gate's refusal.
+static int gxDs3dNearFar(const float *P, float &n, float &f)
+{
+	float a, b;
+	if (!gxDs3dDepthAffine(P, a, b)) return 2;
+	n = -b / (1.0f + a);
+	f = b / (1.0f - a);
+	if (!(n > 0.0f)) return 3;
+	if (!(f > n) || !(f < 1e30f)) f = INFINITY;
+	return 0;
+}
+
 // The gate's part for the lane runs (see above): their textures (s_texUse / requireTex as the
 // polygon walk), IDs, fog redraw, and whether the pass can draw each one's matrices.
 #ifdef GE_LANESTATS
@@ -2736,7 +2748,8 @@ static int gxDs3dLaneGate(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, boo
 #endif
 	u32 lastKey[7] = { 0 };
 	bool haveNF = false;
-	float n0 = 0, f0 = 0;
+	float n0 = 0, f0 = 0, n1 = 0, f1 = 0;   // the first pair, and the range of all
+	s_lnPlanes = false;
 	for (int k = 0; k < nlr; ++k) {
 #ifndef DSA_GXGEOM_MUTATE_LANEKEY
 		const GeLaneKey &r = lk[k];
@@ -2811,15 +2824,16 @@ static int gxDs3dLaneGate(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, boo
 				if (!gxDs3dFastXformBuild(p, x, wbuf, 1.0f)) return GXDS3D_LNWHY(1);
 				if (wbuf && x.projType != GX_ORTHOGRAPHIC) {
 					// (an orthographic one has no near / far plane in w: its depth is clamped, see gxDs3dWSetup)
-					float a, b;
-					if (!gxDs3dDepthAffine(p.projMatrix, a, b)) return GXDS3D_LNWHY(2);
-					const float nn = -b / (1.0f + a);
-					float ff = b / (1.0f - a);
-					if (!(nn > 0.0f)) return GXDS3D_LNWHY(3);
-					if (!(ff > nn) || !(ff < 1e30f)) ff = INFINITY;   // no far plane in front (SM64DS: alpha 1)
-					if (!haveNF) { n0 = nn; f0 = ff; haveNF = true; }
+					float nn, ff;
+					if (const int why = gxDs3dNearFar(p.projMatrix, nn, ff)) { (void)why; return GXDS3D_LNWHY(why); }
+					if (!haveNF) { n0 = n1 = nn; f0 = f1 = ff; haveNF = true; }
 					else if (fabsf(nn - n0) > 1e-5f * n0 || (ff == INFINITY) != (f0 == INFINITY) ||
-					         (ff != INFINITY && fabsf(ff - f0) > 1e-5f * f0)) return GXDS3D_LNWHY(4);
+					         (ff != INFINITY && fabsf(ff - f0) > 1e-5f * f0)) {
+						// C.O.P. The Recruit: the sky with a far plane of 1024, the city with 256. Each keeps its own (gxDs3dLanePlanes).
+						s_lnPlanes = true;
+						n1 = nn < n1 ? nn : n1; f1 = ff > f1 ? ff : f1;
+					} else { nn = n0; ff = f0; }
+					x.proj[2][2] = nn; x.proj[2][3] = ff;   // (for lastKey: a run has one pair)
 				}
 				{
 					const int o = x.projType == GX_ORTHOGRAPHIC ? 3 : 2;
@@ -2851,7 +2865,7 @@ static int gxDs3dLaneGate(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, boo
 		}
 	}
 	if (wbuf) {
-		s_lnNear = n0; s_lnFar = f0;
+		s_lnNear = n1; s_lnFar = f1;
 		if (!haveNF) s_lnNear = s_lnFar = 0;   // (nothing drawn: gxDs3dWSetup keeps the stored polygons' K)
 	}
 	return kGateOk;
@@ -4037,6 +4051,23 @@ static void gxDs3dWSetup()
 	s_wK = (any && k > 0) ? k * 0.99f : 1.0f;   // gxDs3dFrameGate guarantees every w > 0
 }
 
+// A frame whose lane has several near / far pairs: GX must clip a run at its own planes, and still give the frame's depth
+// C (1 - K/w). The run gets a depth mapping of its own planes, c (1 - k/w) in [0, 1] between them, and a viewport that puts
+// this range where the frame's has it, d0 to d1 (both are linear in 1/w). False: the frame's own mapping will do.
+static bool gxDs3dLanePlanes(const float *P, float &k, float &c, float &d0, float &d1)
+{
+	float n, f;
+	if (!s_lnPlanes || !s_wLane || gxDs3dNearFar(P, n, f)) return false;   // (an orthographic one: its depth is clamped)
+	k = n * (1.0f - 1e-4f);   // (margins: gxDs3dWSetup)
+	if (k < s_wK) k = s_wK;
+	c = 1.0f;
+	if (f != INFINITY) { f *= 1.0f + 1e-4f; c = f / (f - k); }
+	d0 = s_wC * (1.0f - s_wK / k);
+	d1 = d0 + s_wC * s_wK / (c * k);
+	if (d1 > 1.0f) d1 = 1.0f;
+	return true;
+}
+
 #ifdef DSA_GXGEOM_MUTATE_WREV
 // mutation: W depth order reversed (far wins), must fail a3_c32/a3_c33
 static inline float gxDs3dWDepthInv(float invw) { return invw > 0.0f ? s_wK * invw : 1.0f; }
@@ -5017,8 +5048,8 @@ static const int kDeqPieces = 12, kDeqLayersMin = 8, kDeqPartsMin = 48, kDeqLaye
 struct GxDs3dDeqLayer {
 	GxDs3dDeqPiece piece[kDeqPieces];   // not covered yet
 	int pieces, e;                      // e: s_deq entry
-	float devMax, box[4];               // box: x / w, y / w (min, max)
-	bool closed, parts;                 // closed: what follows is drawn after it; parts: may be drawn in parts
+	float devMax, box[4], d[2];         // box: x / w, y / w (min, max); d: gxDs3dDeqDepth (min, max)
+	bool parts;                         // may be drawn in parts
 };
 static int s_deqParts = 0;
 struct GxDs3dDeqPart { GxDs3dDeqPiece g; int e; };
@@ -5047,6 +5078,9 @@ static void gxDs3dDeqFree()
 static const int kDeqWork = 3000;   // base polygons looked at in a frame, for all layers together (a frame has 2048)
 static float s_deqDevW, s_deqDevZ;   // depth difference = devW |1 - w ratio| / w (W-buffer) or devZ |dz| / w
 
+// A point's depth as the margin counts it: linear on the screen, and gxDs3dDeqCut's dev(v) / w is the base's minus the layer's.
+static inline float gxDs3dDeqDepth(const float *v, float invW) { return (s_deqDevW + s_deqDevZ * v[2]) * invW; }
+
 static void gxDs3dDeqCut(GxDs3dDeqLayer &L, const float (*tri)[4], const POLY &base)
 {
 	const float *const a = tri[0], *const b = tri[1], *const c = tri[2];
@@ -5069,7 +5103,12 @@ static void gxDs3dDeqCut(GxDs3dDeqLayer &L, const float (*tri)[4], const POLY &b
 		return s_deqDevW * (k[0] + k[1] + k[2] - 1.0f) + s_deqDevZ * (k[0] * a[2] + k[1] * b[2] + k[2] * c[2] - v[2]);
 	};
 	const int planes = gxOldDraws() & kGxOldDeqMargin ? 3 : 5;
+	// Bit i: piece i was cut off by this very base and lies outside it. It is not looked at again: rounding can find a sliver of
+	// it inside each time, and the loop then never ended (C.O.P. The Recruit froze in its first street).
+	u32 outside = 0;
+	static_assert(kDeqPieces < 32, "one bit each");
 	for (int i = 0; i < L.pieces; ) {
+		if ((outside >> i) & 1) { ++i; continue; }
 		const int n0 = L.pieces;   // (pieces cut off below: dropped again if this base is none)
 		GxDs3dDeqPiece in = L.piece[i];
 		bool ok = true;
@@ -5088,6 +5127,7 @@ static void gxDs3dDeqCut(GxDs3dDeqLayer &L, const float (*tri)[4], const POLY &b
 			if (!anyIn) { ok = false; break; }
 			if (!anyOut) continue;
 			if (L.pieces == kDeqPieces || in.n > 8) { ok = false; break; }
+			outside |= 1u << L.pieces;
 			GxDs3dDeqPiece &out = L.piece[L.pieces++], keep;
 			out.n = keep.n = 0;
 			for (int j = 0; j < in.n; ++j) {
@@ -5105,12 +5145,13 @@ static void gxDs3dDeqCut(GxDs3dDeqLayer &L, const float (*tri)[4], const POLY &b
 		}
 		if (planes == 3) for (int j = 0; j < in.n && ok; ++j) ok = fabsf(dev(in.v[j])) <= L.devMax * in.v[j][3];
 		ok = ok && !(gxDs3dTexFormat(base) != 0 && gxDs3dTexHoles(base.texParam, base.texPalette));
-		if (!ok) { L.pieces = n0; ++i; continue; }
+		if (!ok) { L.pieces = n0; outside &= (1u << n0) - 1; ++i; continue; }
 		if (L.parts) {
 			if (s_deqParts < s_deqPartCap) { s_deqPart[s_deqParts].g = in; s_deqPart[s_deqParts++].e = L.e; }
 			else L.parts = false;
 		}
-		L.piece[i] = L.piece[--L.pieces];   // covered. (A piece cut off just now may come here: it is outside, one more look)
+		L.piece[i] = L.piece[--L.pieces];   // covered
+		outside = (outside | ((outside >> L.pieces) & 1) << i) & ((1u << L.pieces) - 1);
 	}
 }
 
@@ -5153,6 +5194,36 @@ static bool gxDs3dDeqFrame(const POLY &p, float (*e)[3])
 	return true;
 }
 
+// Which layers a base's box can touch: bit k = layer k, by cells of 1/32 along x / w and y / w. min[c]: layers that begin at or
+// before cell c, max[c]: that end at or after it. (C.O.P. The Recruit: 69 layers under ~900 bases, 15 ms a frame one by one in Dolphin.)
+static const int kDeqCells = 64;
+struct GxDs3dDeqAxis { u64 min[kDeqCells], max[kDeqCells]; };
+static inline int gxDs3dDeqCell(float x) { x = (x + 1.0f) * (kDeqCells / 2); return x <= 0.0f ? 0 : x >= kDeqCells - 1 ? kDeqCells - 1 : (int)x; }
+static void gxDs3dDeqAxisMake(GxDs3dDeqAxis &a, const GxDs3dDeqLayer *l, int nl, int lo)   // lo: 0 = x, 2 = y
+{
+	memset(&a, 0, sizeof(a));
+	for (int k = 0; k < nl; ++k) {
+		a.min[gxDs3dDeqCell(l[k].box[lo])] |= 1ull << k;
+		a.max[gxDs3dDeqCell(l[k].box[lo + 1])] |= 1ull << k;
+	}
+	for (int c = 1; c < kDeqCells; ++c) { a.min[c] |= a.min[c - 1]; a.max[kDeqCells - 1 - c] |= a.max[kDeqCells - c]; }
+}
+static u64 gxDs3dDeqNear(const GxDs3dDeqAxis &ax, const GxDs3dDeqAxis &ay, const float (*t)[4], int n, float *d)   // d: its depth (min, max)
+{
+	d[0] = 1e30f; d[1] = -1e30f;
+	float x0 = 2.0f, x1 = -2.0f, y0 = 2.0f, y1 = -2.0f;
+	for (int j = 0; j < n; ++j) {
+		if (!(t[j][3] > 1e-6f)) { d[0] = -1e30f; d[1] = 1e30f; return ~0ull; }   // behind the eye: it has no box
+		const float i = 1.0f / t[j][3], x = t[j][0] * i, y = t[j][1] * i;
+		x0 = x < x0 ? x : x0; x1 = x > x1 ? x : x1;
+		y0 = y < y0 ? y : y0; y1 = y > y1 ? y : y1;
+		const float z = gxDs3dDeqDepth(t[j], i);
+		d[0] = z < d[0] ? z : d[0]; d[1] = z > d[1] ? z : d[1];
+	}
+	const float e = 1e-4f;   // (rounding: gxDs3dDeqMiss does not divide)
+	return ax.min[gxDs3dDeqCell(x1 + e)] & ax.max[gxDs3dDeqCell(x0 - e)] & ay.min[gxDs3dDeqCell(y1 + e)] & ay.max[gxDs3dDeqCell(y0 - e)];
+}
+
 // kDeqCover / kDeqPart for the layers without a base of their own triangles: one look at every polygon.
 static void gxDs3dDeqCover(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, const u8 *vis)
 {
@@ -5177,7 +5248,7 @@ static void gxDs3dDeqCover(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, co
 		bool clipped;
 		const int nv = gxDs3dPolyVerts(p, cv, clipped);
 		if (nv < 3 || nv > 8) continue;
-		L.box[0] = L.box[2] = 1e30f; L.box[1] = L.box[3] = -1e30f;
+		L.box[0] = L.box[2] = L.d[0] = 1e30f; L.box[1] = L.box[3] = L.d[1] = -1e30f;
 		bool ok = true;
 		for (int j = 0; j < nv && ok; ++j) {
 			const float *const v = cv[j]->coord;
@@ -5187,15 +5258,23 @@ static void gxDs3dDeqCover(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, co
 			const float x = v[0] / v[3], y = v[1] / v[3];
 			L.box[0] = fminf(L.box[0], x); L.box[1] = fmaxf(L.box[1], x);
 			L.box[2] = fminf(L.box[2], y); L.box[3] = fmaxf(L.box[3], y);
+			const float z = gxDs3dDeqDepth(v, 1.0f / v[3]);
+			L.d[0] = fminf(L.d[0], z); L.d[1] = fmaxf(L.d[1], z);
 		}
 		if (!ok) continue;
 		for (int k = 0; k < 4; k += 2) { all[k] = fminf(all[k], L.box[k]); all[k + 1] = fmaxf(all[k + 1], L.box[k + 1]); }
 		float fr[3][3];
-		L.piece[0].n = nv; L.pieces = 1; L.e = e; L.closed = false;
+		L.piece[0].n = nv; L.pieces = 1; L.e = e;
 		L.parts = gxDs3dDeqFrame(p, fr);
 		L.devMax = 0.95f * gxDs3dDeqCoverBias(p, wbuf);
 		++nl; ++open;
 	}
+	if (!nl) return;
+	static GxDs3dDeqAxis ax, ay;
+	gxDs3dDeqAxisMake(ax, s_deqLayer, nl, 0);
+	gxDs3dDeqAxisMake(ay, s_deqLayer, nl, 2);
+	static_assert(kDeqLayersMax <= 64, "one bit each");
+	u64 live = nl == 64 ? ~0ull : (1ull << nl) - 1;   // layers still to be covered
 	int work = kDeqWork;
 	float t[4][4], m[4][4];
 	const POLYMTX *const mtx = gfx3d.polylist->mtx;
@@ -5203,16 +5282,20 @@ static void gxDs3dDeqCover(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, co
 	int slot = -1;
 	const auto cut = [&](int n, const POLY &b, u32 viewport) {
 		if (gxDs3dDeqMiss(t, n, all)) return;
-		for (int k = 0; k < nl; ++k) {
+		float d[2];
+		for (u64 near = live & gxDs3dDeqNear(ax, ay, t, n, d); near; near &= near - 1) {
+			const int k = __builtin_ctzll(near);
 			GxDs3dDeqLayer &L = s_deqLayer[k];
-			if (!L.pieces || L.closed || s_deq[L.e].p->viewport != viewport || gxDs3dDeqMiss(t, n, L.box)) continue;
+			const float far = 1.01f * L.devMax + 1e-6f;   // the margin is nowhere met: most of what is behind or in front of it
+			if (d[0] > L.d[1] + far || d[1] < L.d[0] - far) continue;
+			if (s_deq[L.e].p->viewport != viewport || gxDs3dDeqMiss(t, n, L.box)) continue;
 			gxDs3dDeqCut(L, t, b);
 			if (n == 4 && L.pieces) {   // 0 2 3
 				float q[3][4];
 				memcpy(q[0], t[0], sizeof(q[0])); memcpy(q[1], t[2], 2 * sizeof(q[0]));
 				gxDs3dDeqCut(L, q, b);
 			}
-			open -= !L.pieces;
+			if (!L.pieces) { --open; live &= ~(1ull << k); }
 		}
 	};
 	for (int k = 0; k < nlr && open; ++k) {
@@ -5249,7 +5332,7 @@ static void gxDs3dDeqCover(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, co
 		if (q.isTranslucent()) break;
 		if (q.polyAttr & (1 << 14)) {   // no base; a layer: the ones behind it are drawn after it
 			for (int k = 0; k < nl; ++k)
-				if (s_deq[s_deqLayer[k].e].p == &q && s_deqLayer[k].pieces) { s_deqLayer[k].closed = true; --open; }
+				if (s_deq[s_deqLayer[k].e].p == &q && s_deqLayer[k].pieces) { live &= ~(1ull << k); --open; }
 			continue;
 		}
 		if ((vis && (vis[i] & kVisCull)) || (q.polyAttr & (31 << 16)) != (31 << 16) || gxDs3dPolyMode(q) == 3) continue;
@@ -5645,7 +5728,9 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 	if (deqHow == kDeqPath || deqHow == kDeqBias) clipped = false;   // as its lane base: GX clips
 	if (deqHow == kDeqPart) clipped = true;   // its parts are clip-space polygons
 	const bool deqBias = deqHow >= kDeqBias;
-	if (deqBias) {
+	float lnK, lnC, d0 = 0.0f, d1 = 1.0f;
+	const bool lnPl = s_lnPlanes && (deqHow == kDeqPath || deqHow == kDeqBias) && gxDs3dLanePlanes(p.projMatrix, lnK, lnC, d0, d1);   // clipped and mapped as its base
+	if (deqBias || lnPl) {
 		// the projection just loaded (projKey), with the depth moved nearer; c.haveLast off: reloaded next time
 		const bool o = c.ortho;
 		float pv[6];
@@ -5655,7 +5740,12 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 		m[0][0] = pv[0]; m[0][o ? 3 : 2] = pv[1];
 		m[1][1] = pv[2]; m[1][o ? 3 : 2] = pv[3];
 		m[2][2] = pv[4]; m[2][3] = pv[5];
-		const float bias = deqHow == kDeqBias ? gxDs3dDeqBias(p, c.wbuf, kDeqCapBias) : gxDs3dDeqCoverBias(p, c.wbuf);
+		float bias = !deqBias ? 0.0f : deqHow == kDeqBias ? gxDs3dDeqBias(p, c.wbuf, kDeqCapBias) : gxDs3dDeqCoverBias(p, c.wbuf);
+		if (lnPl) {   // (a lane base: full-screen viewport)
+			m[2][2] = 1.0f - lnC; m[2][3] = -lnC * lnK;
+			bias /= d1 - d0;
+			GX_SetViewport(0, 0, (f32)(kScreenW * s_sx), (f32)(kScreenH * s_sy), d0, d1);
+		}
 		if (o) { m[2][3] -= bias; m[3][3] = 1; }   // depth = z_clip + 1
 		else   { m[2][2] += bias; m[3][2] = -1; }   // depth = z_clip / w + 1, z_clip = m22 (-w) + m23
 		GX_LoadProjectionMtx(m, c.projKey[6]);
@@ -6083,12 +6173,15 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 			gxDs3dFastXformBuild(p, x, c.wbuf, s_wK);
 			if (x.projType == GX_ORTHOGRAPHIC) { x.proj[0][3] += dx; x.proj[1][3] -= dy; }
 			else                               { x.proj[0][2] -= dx; x.proj[1][2] += dy; }
+			float k, C, d0 = 0.0f, d1 = 1.0f;
+			if (s_lnPlanes && gxDs3dLanePlanes(p.projMatrix, k, C, d0, d1)) { x.proj[2][2] = 1.0f - C; x.proj[2][3] = -C * k; }
 			const int o = x.projType == GX_ORTHOGRAPHIC ? 3 : 2;
 			const float pv[6] = { x.proj[0][0], x.proj[0][o], x.proj[1][1], x.proj[1][o], x.proj[2][2], x.proj[2][3] };
 			u32 pk[7];
 			memcpy(pk, pv, sizeof(pv));
 			pk[6] = x.projType;
 			if (!haveProj || memcmp(pk, projKey, sizeof(pk))) {
+				if (s_lnPlanes) GX_SetViewport(0, 0, (f32)(kScreenW * s_sx), (f32)(kScreenH * s_sy), d0, d1);
 				GX_LoadProjectionMtx(x.proj, x.projType);
 				memcpy(projKey, pk, sizeof(pk));
 				haveProj = true;
@@ -6158,6 +6251,7 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 			GX_End();
 		}
 	}
+	if (s_lnPlanes) gxDs3dFullViewport();
 	GX_SetCullMode(GX_CULL_NONE);
 	if (chanReg) GX_SetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);   // (the pass's own)
 	c.first = true; c.haveLast = false; c.curMtx = -1;

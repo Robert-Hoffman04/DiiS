@@ -922,7 +922,7 @@ FORCEINLINE void _MMU_write08(const int PROCNUM, const MMU_ACCESS_TYPE AT, const
 		// is registered at this page. F1: tested inline against the runtime
 		// CPU mode so Interpreter mode pays one load+branch here, not a call
 		// (safe to skip: every mode switch flushes both caches -- jit.h).
-		if (g_jitOn) jitInvalidateSMC(addr);
+		if (g_jitOn) jitInvalidateSMC(addr, 1);
 #endif
 		return;
 	}
@@ -964,7 +964,7 @@ FORCEINLINE void _MMU_write16(const int PROCNUM, const MMU_ACCESS_TYPE AT, const
 		CallRegisteredLuaMemHook(addr, 2, val, LUAMEMHOOK_WRITE);
 #endif
 #ifdef DIIS_JIT
-		if (g_jitOn) jitInvalidateSMC(addr); // see _MMU_write08's comment
+		if (g_jitOn) jitInvalidateSMC(addr, 2); // see _MMU_write08's comment
 #endif
 		return;
 	}
@@ -1006,7 +1006,7 @@ FORCEINLINE void _MMU_write32(const int PROCNUM, const MMU_ACCESS_TYPE AT, const
 		CallRegisteredLuaMemHook(addr, 4, val, LUAMEMHOOK_WRITE);
 #endif
 #ifdef DIIS_JIT
-		if (g_jitOn) jitInvalidateSMC(addr); // see _MMU_write08's comment
+		if (g_jitOn) jitInvalidateSMC(addr, 4); // see _MMU_write08's comment
 #endif
 		return;
 	}

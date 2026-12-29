@@ -55,10 +55,10 @@
 JITCache jitCacheArm7;
 JITCache jitCacheArm9;
 
-void jitInvalidateSMC(u32 addr)
+void jitInvalidateSMC(u32 addr, u32 bytes)
 {
-	jitCacheArm7.invalidateSMCTarget(addr);
-	jitCacheArm9.invalidateSMCTarget(addr);
+	jitCacheArm7.invalidateSMCTarget(addr, bytes);
+	jitCacheArm9.invalidateSMCTarget(addr, bytes);
 }
 
 void jitFlushAllCaches()
@@ -569,7 +569,7 @@ static u32* jitBlockYieldStub(u32* code)
 }
 
 // SMC eviction handler
-void JITCache::invalidateSMCTarget(u32 targetEA) {
+void JITCache::invalidateSMCTarget(u32 targetEA, u32 bytes) {
 	// Reachable from MMU write hooks that can fire before jitInit() (and, with
 	// two caches now, via jitInvalidateSMC() even if only one is up).
 	if (!isInitialized) return;
@@ -612,7 +612,7 @@ void JITCache::invalidateSMCTarget(u32 targetEA) {
 			const u32 blockStartPC = curr->startPC, blockBytes = curr->byteLength();
 
 			// Overlap Detection: Write Range vs Block Range
-			if (smcOverlap(targetEA, 36, blockStartPC, blockBytes)) {
+			if (smcOverlap(bytes <= 4 ? targetEA & ~(bytes - 1) : targetEA, bytes, blockStartPC, blockBytes)) {
 				if (curr->execute) {
 					// Surgical Trampoline Patch: overwrite the first instruction with a
 					// branch to the block's own quota-yield stub (r4 = startPC), whose exit

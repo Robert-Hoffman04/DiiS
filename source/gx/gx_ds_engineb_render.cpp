@@ -11,6 +11,7 @@
 #define GXDS_FORCE_CPU 1
 #endif
 #include <math.h>
+#include "../texcache.h"
 #include "gx_ds_engine_impl.inc"
 
 // Shared write-funnel entry points (declared in gx_ds_engineb_render.h): one call from
@@ -175,5 +176,5 @@ static void gxDsLazyVramWrite(u32 off, u32 size)
 }
 
 void gxDsMarkWrite(u32 adr, u32 size)     { if (g_gxDsLazyOn) gxDsLazyDataWrite(adr); gxDsEngineAMarkWrite(adr, size); gxDsEngineBMarkWrite(adr, size); }
-void gxDsMarkVram(u32 lcdcOffset, u32 size) { gxDsCapTouch(lcdcOffset, size, kGxDsCapWhyMark); if (g_gxDsHiCapN) gxDsHiCapWrote(lcdcOffset, size); if (g_gxDsLazyOn) gxDsLazyVramWrite(lcdcOffset, size); gxDsEngineAMarkVram(lcdcOffset, size); gxDsEngineBMarkVram(lcdcOffset, size); }
-void gxDsInvalidateAll()                  { gxDsCapDropAll(); gxDsEngineAInvalidateAll(); gxDsEngineBInvalidateAll(); s_lzVisDirty = true; }
+void gxDsMarkVram(u32 lcdcOffset, u32 size) { TexCache_VramWritten(lcdcOffset, size); gxDsCapTouch(lcdcOffset, size, kGxDsCapWhyMark); if (g_gxDsHiCapN) gxDsHiCapWrote(lcdcOffset, size); if (g_gxDsLazyOn) gxDsLazyVramWrite(lcdcOffset, size); gxDsEngineAMarkVram(lcdcOffset, size); gxDsEngineBMarkVram(lcdcOffset, size); }
+void gxDsInvalidateAll()                  { TexCache_VramWritten(0, 0xA4000); gxDsCapDropAll(); gxDsEngineAInvalidateAll(); gxDsEngineBInvalidateAll(); s_lzVisDirty = true; }

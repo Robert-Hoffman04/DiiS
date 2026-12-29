@@ -1192,6 +1192,12 @@ static inline bool gxDsBIsAffineType(u8 t)
 	       t == BGType_AffineExt_Direct || t == BGType_Large8bpp;
 }
 
+// A BG the mode does not have (BG0 / 1 / 3 in mode 6: C.O.P. The Recruit) draws nothing, enabled or not. BG0 as the 3D layer is there in every mode.
+static inline bool gxDsBIsNoBg(const GPU *gpu, const _DISPCNT &d, int bg)
+{
+	return gpu->BGTypes[bg] == BGType_Invalid && !(GXDS_CORE == 0 && bg == 0 && d.BG0_3D);
+}
+
 // The BG2/BG3 reference-point latch in effect at `line` (s_lzAffRun), both BGs, every in-scope
 // line. Line 0: the CPU re-latches BGxX/BGxY from affineInfo[] inside GPU_RenderLine(l==0), which
 // runs AFTER this hook, so the live parms->BGxX still holds last frame's accumulated value here.
@@ -1260,7 +1266,8 @@ static void gxDsBSnapshotBandRegs(GPU *gpu, GxDsBBandRegs *r, int line, bool *af
 	for (int i = 0; i < 4; ++i) {
 		r->bgPrio[i] = (u8)gpu->dispx_st->dispx_BGxCNT[i].bits.Priority;
 		r->bgType[i] = (u8)gpu->BGTypes[i];
-		if (gpu->BGTypes[i] == BGType_Text) {
+		if (gxDsBIsNoBg(gpu, d, i)) r->bgEnable &= (u8)~(1 << i);
+		if (gpu->BGTypes[i] == BGType_Text || (i == 0 && r->bg3d)) {   // (the 3D layer scrolls in mode 6 too)
 			r->hofs[i] = (u16)gpu->getHOFS(i);
 			r->vofs[i] = (u16)gpu->getVOFS(i);
 		}
@@ -1464,7 +1471,7 @@ static bool gxDsBScanlineOutOfScope(GPU *gpu)
 	for (int bg = 0; bg < 4; ++bg) {
 		bool enabled = (bg == 0) ? d.BG0_Enable : (bg == 1) ? d.BG1_Enable :
 		               (bg == 2) ? d.BG2_Enable : d.BG3_Enable;
-		if (!enabled) continue;
+		if (!enabled || gxDsBIsNoBg(gpu, d, bg)) continue;
 		const _BGxCNT &cnt = gpu->dispx_st->dispx_BGxCNT[bg].bits;
 		if (cnt.Mosaic_Enable && !(GXDS_CORE == 0 && bg == 0 && d.BG0_3D)) {   // (GPU.cpp doesn't mosaic the 3D layer)
 			const s16 size = (s16)(T1ReadWord((u8 *)&gpu->dispx_st->dispx_MISC.MOSAIC, 0) & 0xFF);
@@ -1482,12 +1489,11 @@ static bool gxDsBScanlineOutOfScope(GPU *gpu)
 			}
 		}
 #endif
-		// Task 8: text plus every affine flavour is in scope. Anything else
-		// (BGType_Invalid -- e.g. BG0/1 enabled in BG_Mode 6/7 -- or the
-		// unresolved BGType_AffineExt placeholder) has no reference behaviour
-		// worth reproducing here.
+		// Task 8: text plus every affine flavour is in scope; the 3D layer has no type
+		// of its own. Left: the unresolved BGType_AffineExt placeholder.
 		const BGType t = gpu->BGTypes[bg];
-		if (t != BGType_Text && !gxDsBIsAffineType((u8)t)) { DSB_WHY("bgtype"); return true; }
+		if (GXDS_CORE == 0 && bg == 0 && d.BG0_3D) {}
+		else if (t != BGType_Text && !gxDsBIsAffineType((u8)t)) { DSB_WHY("bgtype"); return true; }
 		// A non-wrapping affine plane is baked with a 1-texel transparent
 		// border padded to a power of two, and GX textures top out at 1024
 		// texels per side, so a non-wrapping 1024-wide/tall plane cannot

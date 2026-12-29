@@ -21,6 +21,7 @@
 #define _TEXCACHE_H_
 
 #include "common.h"
+#include "MMU.h"
 #include <map>
 
 enum TexCache_TexFormat
@@ -81,11 +82,21 @@ public:
 		u32 palGen; //TexCache::Palette::gen of the palette memory last found equal to it
 		//4x4: the part of palette memory its blocks use (bytes from the palette address) and its hash
 		u32 pal4x4Start, pal4x4End, pal4x4Hash;
+		//when (TexCache epoch) and under which mapping texture memory was last found equal to it
+		u32 checked;
+		MMU_struct::TextureInfo map;
 	} dump;
 };
 
 void TexCache_Invalidate();
 void TexCache_Reset();
+//VRAM is being written (offset into MMU.ARM9_LCD), by anyone: the epoch (remaps so far) of the last write to each 1 KB.
+enum { kTexVramPages = 0xA4000 >> 10 };
+extern u32 g_texVramWritten[kTexVramPages], g_texEpoch;
+static inline void TexCache_VramWritten(u32 ofs, u32 size)
+{
+	for(u32 p = ofs>>10; p <= (ofs+size-1)>>10 && p < kTexVramPages; ++p) g_texVramWritten[p] = g_texEpoch;
+}
 //Once per 3D frame, when nothing that SetTexture returned is needed any more: when the cache is too large, frees textures no
 //recent frame drew, a few per frame.
 void TexCache_EvictFrame();

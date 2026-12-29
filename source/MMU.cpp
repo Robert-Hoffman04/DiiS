@@ -42,6 +42,7 @@
 #include "gba_gpio.h"
 #include "render3D.h"
 #include "gfx3d.h"
+#include "texcache.h"
 #include "rtc.h"
 #include "mc.h"
 #include "addons.h"
@@ -520,6 +521,7 @@ static inline void MMU_VRAMmapRefreshBank(const int bank)
 				case 0:
 				case 1:
 					vram_arm7_map[ofs] = vram_bank_info[bank].page_addr;
+					TexCache_VramWritten(vram_bank_info[bank].page_addr << 14, 0x20000);   // (the ARM7's writes are not tracked)
 					break;
 				default:
 					PROGINFO("Unsupported ofs setting %d for arm7 vram bank %c\n", ofs, 'A'+bank);
@@ -2584,7 +2586,7 @@ void FASTCALL _MMU_ARM9_write08(u32 adr, u8 val)
 	// ARM9 code lives in ITCM (adr < 0x02000000) and shared WRAM (bank 0x03);
 	// bank 0x02 main-RAM writes are already hooked in MMU.h before dispatch.
 	// g_jitOn first: Interpreter mode skips the hook (see _MMU_write08, MMU.h).
-	if(g_jitOn && (adr < 0x02000000 || (adr >> 24) == 3)) jitCacheArm9.invalidateSMCTarget(adr);
+	if(g_jitOn && (adr < 0x02000000 || (adr >> 24) == 3)) jitCacheArm9.invalidateSMCTarget(adr, 1);
 #endif
 
 	if(adr < 0x02000000)
@@ -2849,7 +2851,7 @@ void FASTCALL _MMU_ARM9_write16(u32 adr, u16 val)
 	mmu_log_debug_ARM9(adr, "(write16) 0x%04X", val);
 
 #ifdef DIIS_JIT
-	if(g_jitOn && (adr < 0x02000000 || (adr >> 24) == 3)) jitCacheArm9.invalidateSMCTarget(adr);
+	if(g_jitOn && (adr < 0x02000000 || (adr >> 24) == 3)) jitCacheArm9.invalidateSMCTarget(adr, 2);
 #endif
 
 	if (adr < 0x02000000)
@@ -3485,7 +3487,7 @@ void FASTCALL _MMU_ARM9_write32(u32 adr, u32 val)
 	mmu_log_debug_ARM9(adr, "(write32) 0x%08X", val);
 
 #ifdef DIIS_JIT
-	if(g_jitOn && (adr < 0x02000000 || (adr >> 24) == 3)) jitCacheArm9.invalidateSMCTarget(adr);
+	if(g_jitOn && (adr < 0x02000000 || (adr >> 24) == 3)) jitCacheArm9.invalidateSMCTarget(adr, 4);
 #endif
 
 	if(adr<0x02000000)
@@ -4194,7 +4196,7 @@ void FASTCALL _MMU_ARM7_write08(u32 adr, u8 val)
 	// no-op for addresses no block was ever registered against --
 	// invalidateSMCTarget() just walks an empty page-registry bucket.
 	// Skipped outright in Interpreter mode (F1 -- see _MMU_write08, MMU.h).
-	if (g_jitOn) jitInvalidateSMC(adr);
+	if (g_jitOn) jitInvalidateSMC(adr, 1);
 #endif
 }
 
@@ -4512,7 +4514,7 @@ void FASTCALL _MMU_ARM7_write16(u32 adr, u16 val)
 	// Removed the &0xFF as they are implicit with the adr&0x0FFFFFFF [shash]
 	T1WriteWord(MMU.MMU_MEM[ARMCPU_ARM7][adr>>20], adr&MMU.MMU_MASK[ARMCPU_ARM7][adr>>20], val);
 #ifdef DIIS_JIT
-	if (g_jitOn) jitInvalidateSMC(adr); // see _MMU_ARM7_write08's comment
+	if (g_jitOn) jitInvalidateSMC(adr, 2); // see _MMU_ARM7_write08's comment
 #endif
 }
 //================================================= MMU ARM7 write 32
@@ -4687,7 +4689,7 @@ void FASTCALL _MMU_ARM7_write32(u32 adr, u32 val)
 	// Removed the &0xFF as they are implicit with the adr&0x0FFFFFFF [shash]
 	T1WriteLong(MMU.MMU_MEM[ARMCPU_ARM7][adr>>20], adr&MMU.MMU_MASK[ARMCPU_ARM7][adr>>20], val);
 #ifdef DIIS_JIT
-	if (g_jitOn) jitInvalidateSMC(adr); // see _MMU_ARM7_write08's comment
+	if (g_jitOn) jitInvalidateSMC(adr, 4); // see _MMU_ARM7_write08's comment
 #endif
 }
 
@@ -5029,13 +5031,13 @@ static inline void gxMarkGbaDirty(GBAMemRegion region, u32 offset, u32 size)
 // start before adr, so the page flags of adr's page and the one below decide,
 // at every EWRAM/IWRAM alias holding code (a compiled store's inline page test
 // only sees adr's own page; a mirror write reaches this call instead).
-static inline void gbaJitSmc(GBAMemRegion region, u32 adr)
+static inline void gbaJitSmc(GBAMemRegion region, u32 adr, u32 bytes)
 {
 #ifdef DIIS_JIT
 	if (!g_jitOn || (region != GBA_REGION_EWRAM && region != GBA_REGION_IWRAM)) return;
-	if (jitCacheArm7.smcAliasFlagged(adr)) jitCacheArm7.invalidateSMCTarget(adr);
+	if (jitCacheArm7.smcAliasFlagged(adr)) jitCacheArm7.invalidateSMCTarget(adr, bytes);
 #else
-	(void)region; (void)adr;
+	(void)region; (void)adr; (void)bytes;
 #endif
 }
 
@@ -5170,7 +5172,7 @@ void FASTCALL _MMU_ARM7GBA_write08(u32 adr, u8 val)
 	gxLazyGbaData(d.region);
 	T1WriteByte(buf, d.offset, val);
 	gxMarkGbaDirty(d.region, d.offset, 1);
-	gbaJitSmc(d.region, adr);
+	gbaJitSmc(d.region, adr, 1);
 }
 
 void FASTCALL _MMU_ARM7GBA_write16(u32 adr, u16 val)
@@ -5186,7 +5188,7 @@ void FASTCALL _MMU_ARM7GBA_write16(u32 adr, u16 val)
 	gxLazyGbaData(d.region);
 	T1WriteWord_guaranteedAligned(buf, d.offset, val);
 	gxMarkGbaDirty(d.region, d.offset, 2);
-	gbaJitSmc(d.region, adr);
+	gbaJitSmc(d.region, adr, 2);
 }
 
 void FASTCALL _MMU_ARM7GBA_write32(u32 adr, u32 val)
@@ -5206,7 +5208,7 @@ void FASTCALL _MMU_ARM7GBA_write32(u32 adr, u32 val)
 	gxLazyGbaData(d.region);
 	T1WriteLong_guaranteedAligned(buf, d.offset, val);
 	gxMarkGbaDirty(d.region, d.offset, 4);
-	gbaJitSmc(d.region, adr);
+	gbaJitSmc(d.region, adr, 4);
 }
 
 //=========================================================================================================

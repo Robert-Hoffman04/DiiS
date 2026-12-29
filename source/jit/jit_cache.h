@@ -278,7 +278,9 @@ class JITCache {
 		// keepStore: only the arena is full; what the code was compiled for has not
 		// changed, so jit_store.h may give it back.
 		void flushCache(bool keepStore = false);
-		void invalidateSMCTarget(u32 targetEA);
+		// `bytes` written at targetEA (a write hook: 1, 2, 4; at most 36, for a store whose length is not known).
+		// Not more than was written: games keep variables right in front of a function.
+		void invalidateSMCTarget(u32 targetEA, u32 bytes = 36);
 		// True if a write of `bytes` at ea touches the block [start, start + len).
 		inline bool smcOverlap(u32 ea, u32 bytes, u32 start, u32 len) const {
 			const SmcMirror* m = smcMirrorFor(start);
@@ -422,7 +424,7 @@ void jitEmitInterworkStubs(JITCache& cache, u32*& p);
 // SMC / coherency fan-out helpers. Shared regions (main RAM, shared WRAM) can
 // hold code for either core and can be written by either core or by DMA, so a
 // write there must invalidate in both caches. Safe to call before jitInit().
-void jitInvalidateSMC(u32 addr);   // -> both caches
+void jitInvalidateSMC(u32 addr, u32 bytes);   // -> both caches
 void jitFlushAllCaches();          // -> both caches (bulk memory overwrite / reset)
 
 #endif

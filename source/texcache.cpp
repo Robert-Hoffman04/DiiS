@@ -229,6 +229,35 @@ static u32 HashTexPalette(u32 start, u32 end)
 	return h;
 }
 
+u32 g_texVramWritten[kTexVramPages], g_texEpoch = 1;
+
+//nothing wrote these bytes since the mapping of that epoch was in place (unmapped memory: not known)
+static bool Unwritten(const u8* ptr, u32 len, u32 epoch)
+{
+	const u32 ofs = (u32)(ptr - MMU.ARM9_LCD);
+	if(ofs >= sizeof(MMU.ARM9_LCD) || ofs + len > sizeof(MMU.ARM9_LCD)) return false;
+	for(u32 p = ofs>>10; p <= (ofs+len-1)>>10; ++p)
+		if(g_texVramWritten[p] >= epoch) return false;
+	return true;
+}
+static bool Unwritten(const MemSpan& ms, u32 epoch)
+{
+	for(int i = 0; i < ms.numItems; i++)
+		if(!Unwritten(ms.items[i].ptr, ms.items[i].len, epoch)) return false;
+	return true;
+}
+static bool UnwrittenPalette(u32 start, u32 end, u32 epoch)
+{
+	if(end > 6*0x4000) end = 6*0x4000;
+	for(u32 a = start; a < end; )
+	{
+		const u32 n = min(end - a, 0x4000 - (a&0x3FFF));
+		if(!Unwritten(MMU.texInfo.texPalSlot[a>>14] + (a&0x3FFF), n, epoch)) return false;
+		a += n;
+	}
+	return true;
+}
+
 //notes on the cache:
 //I am really unhappy with the ref counting. this needs to be automatic.
 //We could do something better than a linear search through cache items, but it may not be worth it.
@@ -237,7 +266,7 @@ class TexCache
 {
 public:
 	TexCache()
-		: cache_size(0), trimming(false), trimAge(0), trimAgain(0), epoch(0), palGen(0)
+		: cache_size(0), trimming(false), trimAge(0), trimAgain(0), palGen(0)
 	{
 		memset(palettes, 0, sizeof(palettes));
 		memset(&stats, 0, sizeof(stats));
@@ -260,13 +289,13 @@ public:
 		int size;
 		u16 col[256];
 	} palettes[16];
-	u32 epoch, palGen;
+	u32 palGen;
 
 	const Palette& palette(u32 addr, int size)
 	{
 		Palette &p = palettes[((addr>>5) ^ (addr>>9)) & 15];
 		const bool same = p.gen && p.addr == addr && p.size == size;
-		if(same && p.epoch == epoch) return p;
+		if(same && p.epoch == g_texEpoch) return p;
 		u16 col[256];
 		MemSpan ms = MemSpan_TexPalette(addr,size);
 		#ifdef WORDS_BIGENDIAN
@@ -274,7 +303,7 @@ public:
 		#else
 			ms.dump(col);
 		#endif
-		p.epoch = epoch;
+		p.epoch = g_texEpoch;
 		if(same && !memcmp(p.col,col,size)) return p;
 		p.addr = addr; p.size = size; p.gen = ++palGen;
 		memcpy(p.col,col,size);
@@ -293,12 +322,16 @@ public:
 	bool stillValid(TexCacheItem* curr)
 	{
 		const u32 paletteAddress = palAddress(curr->mode,curr->texpal);
+		//games map texture memory out and in again every frame to change a part of it: with the banks back where they
+		//were, only what was written in between has to be compared
+		const u32 checked = memcmp(&curr->dump.map,&MMU.texInfo,sizeof(MMU.texInfo)) ? 0 : curr->dump.checked;
 
 		//when the palettes dont match:
 		//note that we are considering 4x4 textures to have a palette size of 0.
 		//they really have a potentially HUGE palette, too big for us to handle like a normal palette,
 		//so they go through a different system (a hash of the part their blocks use)
-		if(curr->mode == TEXMODE_4X4 && curr->dump.pal4x4Hash != HashTexPalette(paletteAddress + curr->dump.pal4x4Start, paletteAddress + curr->dump.pal4x4End)) return false;
+		if(curr->mode == TEXMODE_4X4 && !UnwrittenPalette(paletteAddress + curr->dump.pal4x4Start, paletteAddress + curr->dump.pal4x4End, checked)
+			&& curr->dump.pal4x4Hash != HashTexPalette(paletteAddress + curr->dump.pal4x4Start, paletteAddress + curr->dump.pal4x4End)) return false;
 		if(const int size = palSize(curr->mode)<<1)
 		{
 			const Palette &p = palette(paletteAddress,size);
@@ -311,12 +344,18 @@ public:
 
 		//when the texture data doesn't match
 		const u32 format = curr->texformat;
-		if(MemSpan_TexMem((format&0xFFFF)<<3,curr->dump.textureSize).memcmp(&curr->dump.texture[0])) return false;
+		MemSpan ms = MemSpan_TexMem((format&0xFFFF)<<3,curr->dump.textureSize);
+		if(!Unwritten(ms,checked) && ms.memcmp(&curr->dump.texture[0])) return false;
 
 		//if the texture is 4x4 then the index data must match
-		if(curr->mode == TEXMODE_4X4 &&
-			MemSpan_TexMem(((format&0x3FFF)<<2) + ((format & 0xc000) == 0x8000 ? 0x30000 : 0x20000),curr->dump.indexSize).memcmp(curr->dump.texture + curr->dump.textureSize)) return false;
+		if(curr->mode == TEXMODE_4X4)
+		{
+			ms = MemSpan_TexMem(((format&0x3FFF)<<2) + ((format & 0xc000) == 0x8000 ? 0x30000 : 0x20000),curr->dump.indexSize);
+			if(!Unwritten(ms,checked) && ms.memcmp(curr->dump.texture + curr->dump.textureSize)) return false;
+		}
 
+		curr->dump.checked = g_texEpoch;
+		curr->dump.map = MMU.texInfo;
 		curr->suspectedInvalid = false;
 		return true;
 	}
@@ -456,6 +495,8 @@ public:
 		//dump texture and 4x4 index data for cache keying
 		const int texsize = newitem->dump.textureSize = ms.size;
 		const int indexsize = newitem->dump.indexSize = msIndex.size;
+		newitem->dump.checked = g_texEpoch;
+		newitem->dump.map = MMU.texInfo;
 		newitem->dump.texture = new u8[texsize+indexsize];
 		ms.dump(&newitem->dump.texture[0]); //all of it: stillValid() compares it and the GX renderer converts it
 		if(textureMode == TEXMODE_4X4)
@@ -844,7 +885,7 @@ public:
 
 	void invalidate()
 	{
-		++epoch;
+		++g_texEpoch;
 		for(TTexCacheItemMultimap::iterator it(index.begin()); it != index.end(); ++it)
 			it->second->suspectedInvalid = true;
 	}
@@ -905,7 +946,7 @@ public:
 
 void TexCache_Reset()
 {
-	++texCache.epoch;
+	++g_texEpoch;
 	texCache.evict(0);
 	texCache.trimming = false;
 	texCache.stats.peak = texCache.stats.evicted = 0;
