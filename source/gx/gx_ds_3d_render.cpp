@@ -5048,18 +5048,27 @@ static void gxDs3dDeqCut(GxDs3dDeqLayer &L, const float (*tri)[4], const POLY &b
 	const int cull = (base.polyAttr >> 6) & 3;
 	if (det == 0.0f || !(cull & (det < 0.0f ? 1 : 2))) return;
 	const float sg = det < 0.0f ? -1.0f : 1.0f, inv = 1.0f / det;
+	// The depth difference to the base's plane at a point of the layer, times w: linear in the point, so the margin's
+	// two ends cut a piece as an edge does. (Phantom Hourglass: Link's shadow floats at the margin, a corner past it.)
+	const auto dev = [&](const float *v) {
+		float k[3];
+		for (int m = 0; m < 3; ++m) k[m] = (v[0] * e[m][0] + v[1] * e[m][1] + v[3] * e[m][2]) * inv;
+		return s_deqDevW * (k[0] + k[1] + k[2] - 1.0f) + s_deqDevZ * (k[0] * a[2] + k[1] * b[2] + k[2] * c[2] - v[2]);
+	};
+	const int planes = gxOldDraws() & kGxOldDeqMargin ? 3 : 5;
 	for (int i = 0; i < L.pieces; ) {
 		const int n0 = L.pieces;   // (pieces cut off below: dropped again if this base is none)
 		GxDs3dDeqPiece in = L.piece[i];
 		bool ok = true;
-		for (int k = 0; k < 3 && ok; ++k) {
+		for (int k = 0; k < planes && ok; ++k) {
 			// 1/50 pixel or less past an edge is not past it
-			const float tol = (fabsf(e[k][0]) + fabsf(e[k][1])) * (0.02f / 128.0f);
+			const float tol = k < 3 ? (fabsf(e[k][0]) + fabsf(e[k][1])) * (0.02f / 128.0f) : 0.001f * L.devMax;
 			float d[10];
 			bool anyIn = false, anyOut = false;
 			for (int j = 0; j < in.n; ++j) {
 				const float *const v = in.v[j];
-				d[j] = sg * (v[0] * e[k][0] + v[1] * e[k][1] + v[3] * e[k][2]);
+				if (k < 3) d[j] = sg * (v[0] * e[k][0] + v[1] * e[k][1] + v[3] * e[k][2]);
+				else d[j] = L.devMax * v[3] + (k == 3 ? 1.0f : -1.0f) * dev(v);
 				anyIn |= d[j] > tol * v[3];
 				anyOut |= d[j] < -tol * v[3];
 			}
@@ -5081,13 +5090,7 @@ static void gxDs3dDeqCut(GxDs3dDeqLayer &L, const float (*tri)[4], const POLY &b
 			}
 			in = keep;
 		}
-		for (int j = 0; j < in.n && ok; ++j) {
-			const float *const v = in.v[j];
-			float k[3];
-			for (int m = 0; m < 3; ++m) k[m] = (v[0] * e[m][0] + v[1] * e[m][1] + v[3] * e[m][2]) * inv;
-			const float dev = s_deqDevW * fabsf(k[0] + k[1] + k[2] - 1.0f) + s_deqDevZ * fabsf(k[0] * a[2] + k[1] * b[2] + k[2] * c[2] - v[2]);
-			ok = dev <= L.devMax * v[3];
-		}
+		if (planes == 3) for (int j = 0; j < in.n && ok; ++j) ok = fabsf(dev(in.v[j])) <= L.devMax * in.v[j][3];
 		ok = ok && !(gxDs3dTexFormat(base) != 0 && gxDs3dTexHoles(base.texParam, base.texPalette));
 		if (!ok) { L.pieces = n0; ++i; continue; }
 		if (L.parts) {

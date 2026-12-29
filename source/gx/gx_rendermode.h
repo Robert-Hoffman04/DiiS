@@ -106,6 +106,7 @@ enum {
 	kGxOldClearId = 134217728, // the rear plane's polygon ID only from the quad on the far plane, which a real Wii does not draw (gxDs3dClearDepth)
 	kGxOldPinholes = 268435456, // with edge marking, single undrawn pixels between polygons stay (gxDs3dPinholeFill)
 	kGxOldShade = 536870912, // vertex colours always through the rasterizer, linear on the screen (gxDs3dShadeTev)
+	kGxOldDeqMargin = 1073741824, // a depth-equal polygon with a part farther from the ground than the DS's margin allows is not cut there (gxDs3dDeqCut)
 };
 u32 gxOldDraws();
 void gxSetOldDraws(u32 mask);
