@@ -13,7 +13,7 @@
  *   DiiS/library.cache            path, size, mtime, id, titles, icon per ROM
  *   DiiS/games/<id> <title>/      one per game, found by its id prefix:
  *       game.ini                  id=, rom= (last seen), cpu= / render= / tv240= / timing= / skip3d= / res3d= / border= overrides only,
- *                                 layout= / layout240= / frameskip= / fps= / cursor= when not the default,
+ *                                 layout= / layout240= / frameskip= / fps= / cursor= / slot2= when not the default,
  *                                 buttons_<controller>= when the game has its own ("Default": which are the default ones)
  *       banner.ini, icon.png      GBA only, optional, user-written (line1=..line3=, 32x32)
  *       cheats.txt, cheats_on.txt DS only: the user's own cheats, and which ones are on (lib_cheats.h)
@@ -78,6 +78,7 @@ struct LibGameSettings {
 	int frameskip;      // frames left out after every drawn one
 	bool fps;           // FPS counter
 	bool cursor;        // touch cursor
+	std::string slot2;  // DS: the slot-2 accessory by its name (addonTable, addons.h). Empty, or a name nobody knows: the default one
 	BtnMap buttons;     // for the controllers in ownButtons; the others follow LibConfig
 	bool ownButtons[BK_N];
 	LibGameSettings() : cpu(LIB_CPU_DEFAULT), render(LIB_RENDER_DEFAULT), tv240(LIB_TV240_DEFAULT),

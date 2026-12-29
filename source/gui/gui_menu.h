@@ -61,6 +61,11 @@ struct ControlsFor {
 };
 GuiScreen *newControlsPage(const ControlsFor &g);
 
+// gui_ingame.cpp: the "Slot-2 accessory" row: what addonTable (addons.h) offers, a choice taken over, and a line about it.
+GuiChoice menuSlot2Choice(const LibGameSettings &g);
+void menuSlot2Set(LibGameSettings &g, int sel);
+const char *menuSlot2Hint(const LibGameSettings &g);
+
 // gui_settings.cpp.
 GuiScreen *newSettingsScreen();
 // The CPU choices (JIT if built in, Interpreter), for a GuiChoice.

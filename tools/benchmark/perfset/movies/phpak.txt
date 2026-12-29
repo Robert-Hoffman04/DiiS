@@ -1,0 +1,11 @@
+# The stick pushed to directions between the eight of the D-pad: Link runs in uneven circles over the beach and the grass
+pak gc
+60-1380 every 240 stick 26 97 30
+90-1380 every 240 stick 80 60 30
+120-1380 every 240 stick 94 -34 30
+150-1380 every 240 stick 42 -91 30
+180-1380 every 240 stick -34 -94 30
+210-1380 every 240 stick -87 -50 30
+240-1380 every 240 stick -97 26 30
+270-1380 every 240 stick -50 87 30
+end 1400

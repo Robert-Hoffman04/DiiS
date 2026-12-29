@@ -2560,6 +2560,12 @@ static INLINE void write_auxspicnt(const int proc, const int size, const int adr
 }
 
 
+// A slot-2 device of which only the CPU that has the slot sees anything (EXMEMCNT bit 7: 0 = ARM9, 1 = ARM7).
+template<int PROCNUM> static FORCEINLINE bool slot2Closed()
+{
+	return addon.ownerOnly && ((T1ReadByte(MMU.ARM9_REG, 0x204) >> 7) & 1) != PROCNUM;
+}
+
 //================================================================================================== ARM9 *
 //=========================================================================================================
 //=========================================================================================================
@@ -2589,7 +2595,7 @@ void FASTCALL _MMU_ARM9_write08(u32 adr, u8 val)
 
 	if ( (adr >= 0x08000000) && (adr < 0x0A010000) )
 	{
-		addon.write08(adr, val);
+		if (!slot2Closed<ARMCPU_ARM9>()) addon.write08(adr, val);
 		return;
 	}
 
@@ -2854,7 +2860,7 @@ void FASTCALL _MMU_ARM9_write16(u32 adr, u16 val)
 
 	if ( (adr >= 0x08000000) && (adr < 0x0A010000) )
 	{
-		addon.write16(adr, val);
+		if (!slot2Closed<ARMCPU_ARM9>()) addon.write16(adr, val);
 		return;
 	}
 
@@ -3490,7 +3496,7 @@ void FASTCALL _MMU_ARM9_write32(u32 adr, u32 val)
 
 	if ( (adr >= 0x08000000) && (adr < 0x0A010000) )
 	{
-		addon.write32(adr, val);
+		if (!slot2Closed<ARMCPU_ARM9>()) addon.write32(adr, val);
 		return;
 	}
 
@@ -3738,6 +3744,10 @@ void FASTCALL _MMU_ARM9_write32(u32 adr, u32 val)
 				break;
 
 			case REG_IME : arm9WriteIME32(val); return;
+			case REG_POWCNT1:   // (which screen is on top)
+				_MMU_ARM9_write16(adr, (u16)val);
+				_MMU_ARM9_write16(adr + 2, val >> 16);
+				return;
 			case REG_IE :  arm9WriteIE32(val);  return;
 			case REG_IF :  arm9WriteIF32(val);  return;
 
@@ -3875,7 +3885,7 @@ u8 FASTCALL _MMU_ARM9_read08(u32 adr)
 		return T1ReadByte(MMU.ARM9_ITCM, adr&0x7FFF);
 
 	if ( (adr >= 0x08000000) && (adr < 0x0A010000) )
-		return addon.read08(adr);
+		return slot2Closed<ARMCPU_ARM9>() ? 0 : addon.read08(adr);
 
 	adr &= 0x0FFFFFFF;
 
@@ -3914,7 +3924,7 @@ u16 FASTCALL _MMU_ARM9_read16(u32 adr)
 		return T1ReadWord_guaranteedAligned(MMU.ARM9_ITCM, adr & 0x7FFE);	
 
 	if ( (adr >= 0x08000000) && (adr < 0x0A010000) )
-		return addon.read16(adr);
+		return slot2Closed<ARMCPU_ARM9>() ? 0 : addon.read16(adr);
 
 	adr &= 0x0FFFFFFE;
 
@@ -3994,7 +4004,7 @@ u32 FASTCALL _MMU_ARM9_read32(u32 adr)
 		return T1ReadLong_guaranteedAligned(MMU.ARM9_ITCM, adr&0x7FFC);
 
 	if ( (adr >= 0x08000000) && (adr < 0x0A010000) )
-		return addon.read32(adr);
+		return slot2Closed<ARMCPU_ARM9>() ? 0 : addon.read32(adr);
 
 	adr &= 0x0FFFFFFC;
 
@@ -4105,7 +4115,7 @@ void FASTCALL _MMU_ARM7_write08(u32 adr, u8 val)
 
 	if ( (adr >= 0x08000000) && (adr < 0x0A010000) )
 	{
-		addon.write08(adr, val);
+		if (!slot2Closed<ARMCPU_ARM7>()) addon.write08(adr, val);
 		return;
 	}
 
@@ -4346,7 +4356,7 @@ void FASTCALL _MMU_ARM7_write16(u32 adr, u16 val)
 
 	if ( (adr >= 0x08000000) && (adr < 0x0A010000) )
 	{
-		addon.write16(adr, val);
+		if (!slot2Closed<ARMCPU_ARM7>()) addon.write16(adr, val);
 		return;
 	}
 
@@ -4601,7 +4611,7 @@ void FASTCALL _MMU_ARM7_write32(u32 adr, u32 val)
 
 	if ( (adr >= 0x08000000) && (adr < 0x0A010000) )
 	{
-		addon.write32(adr, val);
+		if (!slot2Closed<ARMCPU_ARM7>()) addon.write32(adr, val);
 		return;
 	}
 
@@ -4698,7 +4708,7 @@ u8 FASTCALL _MMU_ARM7_read08(u32 adr)
 	}
 
 	if ( (adr >= 0x08000000) && (adr < 0x0A010000) )
-		return addon.read08(adr);
+		return slot2Closed<ARMCPU_ARM7>() ? 0 : addon.read08(adr);
 
 	if (adr == REG_RTC) return (u8)rtcRead();
 
@@ -4735,7 +4745,7 @@ u16 FASTCALL _MMU_ARM7_read16(u32 adr)
 		return WIFI_read16(adr) ;
 
 	if ( (adr >= 0x08000000) && (adr < 0x0A010000) )
-		return addon.read16(adr);
+		return slot2Closed<ARMCPU_ARM7>() ? 0 : addon.read16(adr);
 
 	adr &= 0x0FFFFFFE;
 
@@ -4806,7 +4816,7 @@ u32 FASTCALL _MMU_ARM7_read32(u32 adr)
 		return (WIFI_read16(adr) | (WIFI_read16(adr+2) << 16));
 
 	if ( (adr >= 0x08000000) && (adr < 0x0A010000) )
-		return addon.read32(adr);
+		return slot2Closed<ARMCPU_ARM7>() ? 0 : addon.read32(adr);
 
 	adr &= 0x0FFFFFFC;
 

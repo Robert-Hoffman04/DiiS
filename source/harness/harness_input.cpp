@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "../NDSSystem.h"
+#include "../addons.h"
 
 #if defined(DIIS_HARNESS) && defined(HARNESS_INPUT)
 
@@ -94,7 +95,8 @@ unsigned harness_input_down(void) { return hi_down; }
 //
 // File: "DMOV" | u8 ver=1 | u8 rsv[3] | { u16 BE keypad } per frame.
 // ver=2 (tools/coldboot/mkmovie.py): { u16 BE keypad, u8 x, u8 y } per frame; keypad bit 15: the stylus is down at x,y.
-// Recording writes ver 1.
+// ver=3 (likewise): the 4 bytes of ver 2, then { u8 type, u8 0, s16 BE lx, ly, rx, ry, u16 BE lt, rt }: an ExtPad (addons.h).
+// Recording writes ver 1, or ver 3 (without the stylus) while a slot-2 device takes the sticks.
 // Deterministic when paired with a fixed start point (manifest autoload_slot
 // or a power-on ROM) and playback from frame 0.
 
@@ -105,7 +107,8 @@ enum { HI_MOV_OFF = 0, HI_MOV_RECORD, HI_MOV_PLAY };
 static int   hi_mov_mode = HI_MOV_OFF;
 static FILE *hi_mov_fp   = 0;
 static unsigned hi_mov_frames = 0;
-static bool  hi_mov_pen = false;   // ver 2
+static bool  hi_mov_pen = false;   // ver 2, 3
+static bool  hi_mov_pad = false;   // ver 3
 
 static void hi_movie_close(void)
 {
@@ -138,7 +141,8 @@ void harness_input_movie_cmd(const char *arg)
 	if (rec) {
 		hi_mov_fp = fopen(path, "wb");
 		if (!hi_mov_fp) { harness_profile_log("harness: movie record open failed"); return; }
-		unsigned char hdr[8] = { 'D','M','O','V', 1, 0, 0, 0 };
+		hi_mov_pad = addon.sticks;
+		unsigned char hdr[8] = { 'D','M','O','V', (unsigned char)(hi_mov_pad ? 3 : 1), 0, 0, 0 };
 		fwrite(hdr, 1, sizeof hdr, hi_mov_fp);
 		hi_mov_mode = HI_MOV_RECORD;
 		harness_profile_log("harness: movie recording");
@@ -152,7 +156,8 @@ void harness_input_movie_cmd(const char *arg)
 			hi_movie_close();
 			return;
 		}
-		hi_mov_pen = hdr[4] == 2;
+		hi_mov_pen = hdr[4] == 2 || hdr[4] == 3;
+		hi_mov_pad = hdr[4] == 3;
 		hi_mov_mode = HI_MOV_PLAY;
 		harness_profile_log("harness: movie playing");
 	}
@@ -160,15 +165,21 @@ void harness_input_movie_cmd(const char *arg)
 
 unsigned harness_input_movie_frames(void) { return hi_mov_frames; }
 
-void harness_input_movie_tick(u16 *keypad)
+void harness_input_movie_tick(u16 *keypad, ExtPad *pad)
 {
+	enum { PAD_AT = 4, PAD_VALUES = 6, LEN_PAD = PAD_AT + 2 + 2 * PAD_VALUES };
 	if (hi_mov_mode == HI_MOV_RECORD) {
-		unsigned char b[2] = { (unsigned char)(*keypad >> 8), (unsigned char)(*keypad & 0xFF) };
-		fwrite(b, 1, 2, hi_mov_fp);
+		unsigned char b[LEN_PAD] = { (unsigned char)(*keypad >> 8), (unsigned char)(*keypad & 0xFF) };
+		if (hi_mov_pad) {
+			const u16 v[PAD_VALUES] = { (u16)pad->lx, (u16)pad->ly, (u16)pad->rx, (u16)pad->ry, pad->lt, pad->rt };
+			b[PAD_AT] = (unsigned char)pad->type;
+			for (int i = 0; i < PAD_VALUES; i++) { b[PAD_AT + 2 + 2 * i] = v[i] >> 8; b[PAD_AT + 3 + 2 * i] = v[i] & 0xFF; }
+		}
+		fwrite(b, 1, hi_mov_pad ? LEN_PAD : 2, hi_mov_fp);
 		hi_mov_frames++;
 	} else if (hi_mov_mode == HI_MOV_PLAY) {
-		unsigned char b[4];
-		const size_t len = hi_mov_pen ? 4 : 2;
+		unsigned char b[LEN_PAD];
+		const size_t len = hi_mov_pad ? LEN_PAD : hi_mov_pen ? 4 : 2;
 		if (fread(b, 1, len, hi_mov_fp) != len) {
 			if (hi_mov_pen) NDS_releaseTouch();
 			char msg[64];
@@ -182,6 +193,13 @@ void harness_input_movie_tick(u16 *keypad)
 			if (*keypad & 0x8000) NDS_setTouchPos(b[2], b[3]);
 			else NDS_releaseTouch();
 			*keypad &= 0x7FFF;
+		}
+		if (hi_mov_pad) {
+			u16 v[PAD_VALUES];
+			for (int i = 0; i < PAD_VALUES; i++) v[i] = (u16)(b[PAD_AT + 2 + 2 * i] << 8 | b[PAD_AT + 3 + 2 * i]);
+			pad->type = b[PAD_AT];
+			pad->lx = v[0]; pad->ly = v[1]; pad->rx = v[2]; pad->ry = v[3];
+			pad->lt = v[4]; pad->rt = v[5];
 		}
 		hi_mov_frames++;
 	}

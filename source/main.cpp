@@ -86,15 +86,9 @@
 #define DIIS_USE_LIBRARY 1
 #endif
 #include "path.h"
+#include "addons.h"
 #include "library/library.h"
 #include "gui/gui_ingame.h"   // the menus: gui/gui_library.cpp, gui/gui_ingame.cpp
-
-#if defined(DIIS_FORCE_ROM) || defined(DIIS_AUTO_PLAYLIST)
-// Needed for the NDS_ADDON_NONE CFlash-boot-hang sidestep below. Declared here, ahead of the more specific probe blocks
-// below, since DIIS_FORCE_ROM alone (no other probe macro) is now a
-// valid, supported combination -- e.g. a plain single-ROM boot test.
-#include "addons.h"
-#endif
 
 #include "mem_track.h"
 #include "texcache.h"
@@ -127,6 +121,7 @@ struct AutoPlaylistEntry {
 	u32  tv;          // optional 18th field, a sum: 1 = 240p (layouts 5, 6 and 2 only), 2 = no game but the overscan ruler, for so many frames
 	u32  shots[6];    // optional 19th field, "300,900": after these frames (ascending) the finished TV picture is saved
 	                  // (shot_<frame>_704x480.yuy2 in the entry's folder), 0 = no more. Not for the sample and zones passes
+	char slot2[24];   // optional 20th field: the device in slot 2 by its name (addonTable, addons.cpp: "ControllerPak"), empty = an empty slot
 	bool skip;        // done, or crashed, in an earlier start of the same run (autoResume)
 };
 #define AUTO_MAX 64
@@ -259,6 +254,7 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	autoLayout(e.layout);
 	borderRequest(e.border);
 	gxSetOldDraws(e.gxOld);
+	addonsChangePak(e.slot2[0] ? e.slot2 : "Empty");
 	harness_input_movie_cmd("stop");   // (autoMovie())
 	g_gbaRomPreload = !(e.sound & 4);   // (unpaced there is no spare time to read ahead in: the frame times are those of a ROM in memory)
 	moRequest(e.memOpt >= 0 ? (u32)e.memOpt : DIIS_MEMOPT);
@@ -389,6 +385,9 @@ static void autoPlaylistLoad() {
 		char *p16 = p15 ? strchr(p15 + 1, '|') : 0;
 		char *p17 = p16 ? strchr(p16 + 1, '|') : 0;
 		char *p18 = p17 ? strchr(p17 + 1, '|') : 0;
+		char *p19 = p18 ? strchr(p18 + 1, '|') : 0;
+		if (p19) *p19 = 0;
+		snprintf(e.slot2, sizeof(e.slot2), "%s", p19 ? p19 + 1 : "");
 		memset(e.shots, 0, sizeof(e.shots));
 		for (u32 i = 0; p18 && i < sizeof(e.shots) / sizeof(e.shots[0]); i++) {
 			e.shots[i] = (u32)strtoul(p18 + 1, 0, 0);
@@ -876,15 +875,15 @@ int main(int argc, char **argv){
 	// single-ROM test build, GBA or DS, not merely the five GBA soaks below
 	// that each used to carry their own copy of this same sidestep). None
 	// of these automated single-ROM test/bench builds exercise slot-2 CFlash
-	// passthrough, so switch to NDS_ADDON_NONE unconditionally here, before
+	// passthrough, so switch to the empty slot unconditionally here, before
 	// MMU_Init()/addonsInit() runs, rather than gate it per soak macro.
-	addonsChangePak(NDS_ADDON_NONE);
+	addonsChangePak("Empty");
 #endif
 
 #ifdef DIIS_ARMWRESTLER_PROBE
 	// Slot-2 = flat host RAM (see armwrestler_probe_tick() below) instead of
 	// the default CFlash passthrough, before MMU_Init()/addonsInit() runs.
-	addonsChangePak(NDS_ADDON_EXPMEMORY);
+	addonsChangePak("MemoryExpansion");
 	// ExpMemory_reset() allocates expMemSize with `new` every NDS_Reset();
 	// left at its 8MB default, a build with the JIT subsystem compiled in
 	// (-DDIIS_JIT, i.e. any build without NOJIT=1 -- at the time this was
@@ -913,7 +912,7 @@ int main(int argc, char **argv){
 	// §18 arm7wrestler gate -- same slot-2 addon trick as §17's armwrestler
 	// probe (see the block above), same 8MB-vs-64KB MEM1 exhaustion fix
 	// applies here for the same reason.
-	addonsChangePak(NDS_ADDON_EXPMEMORY);
+	addonsChangePak("MemoryExpansion");
 	extern u32 expMemSize;
 	expMemSize = 64 * 1024;
 #if defined(DIIS_JIT)
@@ -933,7 +932,7 @@ int main(int argc, char **argv){
 #ifdef DIIS_ROCKWRESTLER_PROBE
 	// §19 rockwrestler gate -- same slot-2 addon trick as §17/§18, same
 	// 8MB-vs-64KB MEM1 exhaustion fix applies here for the same reason.
-	addonsChangePak(NDS_ADDON_EXPMEMORY);
+	addonsChangePak("MemoryExpansion");
 	extern u32 expMemSize;
 	expMemSize = 64 * 1024;
 	// Unlike §17/§18: both CPUs are real content here (IPCSYNC/IPCFIFO/
@@ -1976,9 +1975,9 @@ void Execute() {
 #endif
 		{	// what was really on, and why frames left GX or 2x (from the state on)
 			char why[400];
-			autoLogStatus("SET %s layout=%u border=%d hires=%d relaxed=%u skip3d=%d gxold=%u tv240=%d cheats=%d movie=%u label=%d", e.tag, (unsigned)screen_layout,
+			autoLogStatus("SET %s layout=%u border=%d hires=%d relaxed=%u skip3d=%d gxold=%u tv240=%d cheats=%d movie=%u label=%d slot2=%s", e.tag, (unsigned)screen_layout,
 			              borderOn(gameInfo.isGBA, (int)screen_layout) ? e.border : 0, g_gxHiMode, (unsigned)g_rtFlags, g_skip3dMode, (unsigned)gxOldDraws(), (int)g_tv240,
-			              (int)g_cheatsOn, harness_input_movie_frames(), e.label[0] != 0);
+			              (int)g_cheatsOn, harness_input_movie_frames(), e.label[0] != 0, addonTable[addon_index].key);
 			gxFallbackSum(why, sizeof(why));
 			autoLogStatus("FALLBACK %s %s", e.tag, why);
 		}
@@ -2023,6 +2022,7 @@ void Execute() {
 	//*/
 	
 
+	addonsPause(true);
 	abort_thread = true;
 	LWP_JoinThread(vidthread, NULL);
 	vidthread = LWP_THREAD_NULL;
@@ -2740,13 +2740,33 @@ static BorderAction borderTick()
 static bool s_menuDue;           // the menu opens as soon as there is one
 static int s_menuWait;           // frames; a DS that sleeps draws none
 static GameMenuPage s_menuPage;
+static const char *s_menuNote = "";   // the message it opens with
 static void __attribute__((cold, noinline)) openMenu(GameMenuPage page)
 {
 	if (!s_menuDue) s_menuWait = 0;
 	s_menuDue = s_boundHas != 3 && ++s_menuWait <= 60;
 	s_menuPage = page;
 	if (s_menuDue) ctrls_block_held();   // as when the menu closes: the frames until then do not see its buttons
-	else gameMenu("", page);
+	else {
+		const char *const note = s_menuNote;
+		s_menuNote = "";
+		gameMenu(note, page);
+	}
+}
+
+// What the player asked for did not happen: the menu opens at the next frame and says why.
+static void __attribute__((cold, noinline)) menuTell(const char *note)
+{
+#if !defined(DIIS_AUTO_PLAYLIST) && !defined(DIIS_HARNESS) && !defined(DIIS_BENCH)
+	if (!s_menuDue) { s_menuPage = GM_PAGE_MENU; s_menuWait = 0; s_menuDue = true; }
+	s_menuNote = note;
+#endif
+}
+
+static void quickSave()
+{
+	if (!savestate_room()) menuTell("Not saved: memory is full.");
+	else if (!savestate_slot(0)) menuTell("Not saved: card write failed.");
 }
 
 static void borderAction(BorderAction a)
@@ -2795,6 +2815,7 @@ void DSExec(){
 	// what is held then (gameMenu()).
 	{
 		const u32 down = acts | ctrlsWire(GECKO_ButtonsDown());
+		if (gxHiRefusedNow()) menuTell("Double 3D off: memory is full.");
 		const u32 chords = ACT_BIT(ACT_START) | ACT_BIT(ACT_L) | ACT_BIT(ACT_R);
 		const bool chord = (down & chords) && (ctrlsHeld() & ACT_BIT(ACT_HOLD));
 		if (chord) { ctrls_chord(); borderCancel(); }
@@ -2831,7 +2852,8 @@ void DSExec(){
 			NDS_releaseTouch();
 	}
 	
-	if(cursor.click){ 
+	// (nds.isTouch: a state saved with Z + L holds the touch of Z, and is loaded with the buttons already up.)
+	if(cursor.click || (!cursor.down && nds.isTouch)){
 		NDS_releaseTouch();
 		cursor.click = false;
 	}
@@ -2839,10 +2861,12 @@ void DSExec(){
 	// §3.5: deterministic keypad record/replay. Record appends this frame's
 	// keypad; replay overwrites it. No-op without -DDIIS_HARNESS -DHARNESS_INPUT
 	// or when no movie is active.
-	harness_input_movie_tick(&keypad);
+	ExtPad extPad = ctrlsExtPad();
+	harness_input_movie_tick(&keypad, &extPad);
 	RTD(rtdInput(&keypad);)
 
 	update_keypad(keypad);     /* Update keypad */
+	addonsInput(extPad);
 
 	if (acts & ACT_BIT(ACT_CONSOLE)){
 		show_console = !show_console;
@@ -2879,7 +2903,7 @@ void DSExec(){
 		pendingQuickState = 0;
 	else if (pendingQuickState && !(held & pendingQuickState) && (g_gxDsHas == 3 || nds.sleeping)) {
 		if (pendingQuickState == ACT_BIT(ACT_L))
-			savestate_slot(0);
+			quickSave();
 		else
 			loadstate_slot(0);
 		pendingQuickState = 0;
@@ -3446,6 +3470,11 @@ static bool menuApply(GameMenu &m)
 #endif
 	applyLaunchModes();
 	if (SkipFrame != m.frameskip) { SkipFrame = m.frameskip; SkipFrameTracker = 0; }
+	const int slot2 = addonsOffered(L.game.slot2.c_str());
+	if (!m.gba && s_launchOk && slot2 != addon_index) {   // plugged in while the game runs
+		addonsChangePak(addonTable[slot2].key);
+		addonsReset();
+	}
 	drawfps = m.fps;
 	drawcursor = m.cursor;
 	if (screen_layout != layoutAt(m.layout)) { want_screen_layout = layoutAt(m.layout); do_screen_layout(); }
@@ -3500,9 +3529,7 @@ static std::string menuStatePath(int slot)
 // failed allocation ends the program.
 static const char *menuSaveState(int slot)
 {
-	u32 fr, big;
-	memFreeInfo(&fr, &big);
-	if (big < 7 * 1024 * 1024 || fr < 9 * 1024 * 1024) return "Not enough free memory.";
+	if (!savestate_room()) return "Not enough free memory.";
 	guiRestoreGx();   // the renderers may still have to draw what the state holds
 	return savestate_save(menuStatePath(slot).c_str()) ? NULL : "Could not write the state.";
 }
@@ -3514,6 +3541,7 @@ static void gameMenu(const char *note, GameMenuPage page)
 {
 	const u64 t0 = gettime();
 	spuOutPause(true);
+	addonsPause(true);
 	presentPark();
 	log_console_enable_video(false);
 
@@ -3565,6 +3593,7 @@ static void gameMenu(const char *note, GameMenuPage page)
 #if !defined(DIIS_HARNESS) && !defined(DIIS_BENCH)
 	if (s_limiterDue) s_limiterDue += dt;
 #endif
+	addonsPause(false);
 	spuOutPause(false);
 }
 
@@ -3589,6 +3618,7 @@ static bool pickGame(std::string &rom, int &slot, const char *note)
 static void __attribute__((cold, noinline)) changeGame()
 {
 	spuOutPause(true);
+	addonsPause(true);
 	presentPark();
 	NDS_CloseROM();
 	for (int r = 0;;) {
@@ -3739,6 +3769,7 @@ static void ApplyLibrary(const char *rom)
 	drawfps = L.game.fps;
 	drawcursor = L.game.cursor;
 	ctrlsSetMap(libButtons(L.game));
+	addonsChangePak(addonTable[ok && !L.info.isGba ? addonsOffered(L.game.slot2.c_str()) : ADDON_DEFAULT].key);
 	if (ok) {
 		path.setGameDir(L.dir.c_str());
 		sdLogSetDir(L.dir.c_str());

@@ -20,7 +20,10 @@
 */
 
 #include "addons.h"
+#include "emufile.h"
 #include <string>
+#include <string.h>
+#include <strings.h>
 
 //this is the currently-configured cflash mode
 ADDON_CFLASH_MODE CFlash_Mode;
@@ -37,19 +40,23 @@ extern ADDONINTERFACE addonRumblePak;
 extern ADDONINTERFACE addonGBAgame;
 extern ADDONINTERFACE addonGuitarGrip;
 extern ADDONINTERFACE addonExpMemory;
-//extern ADDONINTERFACE addonExternalMic;
+extern ADDONINTERFACE addonExtController;
 
-ADDONINTERFACE addonList[NDS_ADDON_COUNT] = {
-		addonNone,
-		addonCFlash,
-		addonRumblePak,
-		addonGBAgame,
-		addonGuitarGrip,
-		addonExpMemory
+const AddonDevice addonTable[] = {
+	// A Compact Flash adapter without a card, which is what DiiS has always had in here: reads 0 everywhere.
+	{ "None", "None", "", &addonCFlash },
+	{ "ControllerPak", "Controller Pak", "Sticks for games made for it", &addonExtController },
+	// Not offered: see docs/ARCHITECTURE.md "Slot-2 accessories" for what each lacks.
+	{ "RumblePak", NULL, "", &addonRumblePak },
+	{ "MemoryExpansion", NULL, "", &addonExpMemory },
+	{ "GuitarGrip", NULL, "", &addonGuitarGrip },
+	{ "GBAGame", NULL, "", &addonGBAgame },
+	{ "Empty", NULL, "", &addonNone },		// reads 0xFF: the test builds
 };
+const int addonCount = sizeof(addonTable) / sizeof(addonTable[0]);
 
-ADDONINTERFACE	addon = addonCFlash;		// default none pak
-u8				addon_type = NDS_ADDON_CFLASH;
+ADDONINTERFACE	addon = addonCFlash;		// (addonTable[ADDON_DEFAULT])
+int				addon_index = ADDON_DEFAULT;
 
 bool addonsInit()
 {
@@ -66,13 +73,48 @@ void addonsReset()
 	addon.reset();
 }
 
-bool addonsChangePak(u8 type)
+int addonsFind(const char *key)
 {
-	printf("addonsChangePak\n");
-	if (type > NDS_ADDON_COUNT) return FALSE;
+	for (int i = 0; i < addonCount; i++)
+		if (!strcasecmp(addonTable[i].key, key)) return i;
+	return ADDON_DEFAULT;
+}
+
+int addonsOffered(const char *key)
+{
+	const int i = addonsFind(key);
+	return addonTable[i].label ? i : ADDON_DEFAULT;
+}
+
+bool addonsChangePak(const char *key)
+{
+	const int i = addonsFind(key);
+	if (i == addon_index) return true;
 	addon.close();
-	addon = addonList[type];
-	addon_type = type;
+	addon = *addonTable[i].dev;
+	addon_index = i;
 	return addon.init();
 }
 
+// The device's name, a 0, its own bytes.
+void addonsSavestate(EMUFILE *os)
+{
+	const char *key = addonTable[addon_index].key;
+	os->fwrite(key, strlen(key) + 1);
+	if (addon.savestate) addon.savestate(os);
+}
+
+bool addonsLoadstate(EMUFILE *is, int size)
+{
+	char key[32] = "";
+	for (u32 n = 0; size > 0; n++) {
+		const int c = is->fgetc();
+		size--;
+		if (n < sizeof(key) - 1) key[n] = (char)c;
+		if (c <= 0) break;
+	}
+	key[sizeof(key) - 1] = 0;
+	if (addon.loadstate && !strcasecmp(key, addonTable[addon_index].key)) return addon.loadstate(is, size);
+	while (size-- > 0) is->fgetc();
+	return !is->fail();
+}

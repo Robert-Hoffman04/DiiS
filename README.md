@@ -36,7 +36,7 @@ Most of the games tested so far reach full speed on a real Wii; very busy scenes
 - Better overall performance
 - ~~Enhanced 3D resolution options~~
 - Prebuilt Channel WAD
-- [Advance Input Expansion Pak](#advance-input-expansion-pak)
+- ~~[Controller Pak](#controller-pak)~~
 
 ## Installation
  
@@ -91,6 +91,8 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
   picture, a DS for DS games and a GBA for GBA games. **Dark grey** and **Purple** are other colours, **No outline** turns it
   off. See [Screen borders](#screen-borders).
 - **240p (CRT TV)** (Settings and per game): **Off** by default. See [240p for CRT TVs](#240p-for-crt-tvs).
+- **Slot-2 accessory** (per game, DS only): what is plugged into the GBA slot. **None** by default.
+  **Controller Pak** gives games made for it both sticks and analog triggers. See [Controller Pak](#controller-pak).
 - **Game settings** on a game's page overrides these settings for
   just that game; "Default" follows Settings.
 
@@ -158,7 +160,7 @@ pointer, A selects, B goes back.
 - **Screen layout** - DS games; the picture behind the menu changes at once.
   Top only and Bottom only show every DS pixel as 2x2 pixels, like GBA games
 - **Settings** - DS timing, 3D at 30 fps, 3D resolution, screen border, 240p, render mode, CPU,
-  frame skip, FPS display and touch cursor. They work at once, without a restart, and are kept for this game
+  frame skip, FPS display, touch cursor and slot-2 accessory. They work at once, without a restart, and are kept for this game
 - **Cheats** - DS games; see [Cheats](#cheats)
 - **Controls** - what every button does, and [changing it](#changing-the-buttons)
 - **Reset game**, **Quit to library** and **Quit DiiS** - ask first. If the game is writing its
@@ -257,6 +259,30 @@ DiiS stops a broken code that never ends, and says so below the list.
 
 CodeBreaker codes and cheats for GBA games are not supported.
 
+### Controller Pak
+
+The Extended Controller Pak is an accessory for the GBA slot that never existed: homebrew and modded DS games can read
+a modern controller through it. Set **Slot-2 accessory** to **Controller Pak** on the game's page, or in the menu during the game.
+Games that do not know it gain nothing from it, so leave it at **None** for them.
+
+| Controller | The game gets |
+|---|---|
+| GameCube | both sticks, analog triggers, rumble |
+| Classic Controller (also Pro) | both sticks, triggers that are either off or full, rumble in the Wiimote |
+| Wiimote + Nunchuk | the Nunchuk's stick, rumble |
+| Wiimote alone | rumble |
+
+If several are connected, the one you touched last counts. The buttons work as always, with your own choices from **Controls**.
+
+While it is plugged in, the sticks belong to the game:
+
+- The left stick is not the DS's Control Pad any more. A game that also needs the Control Pad needs buttons for it
+  (**Controls**).
+- To move the touch cursor, hold Z (ZL or ZR on a Classic Controller) and use the right stick. Push the stick first, or at once, and
+  it only moves; hold Z alone and it touches, and the stick then drags. The Wiimote's pointer works as always.
+
+A save state made with it does not load in DiiS v0.1.7 and older.
+
 ### Hotkeys
 
 These move with the buttons you choose: "Hold Z, tap L" is the button for "Hold for the hotkeys" with the one for L.
@@ -290,15 +316,6 @@ slot 0. What the hotkeys change is not kept; what the menu changes is.
 - Up to v0.1.5, DiiS stored EEPROM saves in a byte order of its own, as `save.sav`. The first start of such a game makes a
   `save.eeprom.sav` from it. The old `save.sav` stays as it was, as a backup; DiiS does not use it any more.
 
-
-## Advance Input Expansion Pak - TODO
-This addition was mostly for the sake of my own homebrew plans. It is an entirely fictional Slot-2 (GBA slot) accessory which gives full modern controller input for the Nintendo DS. That includes:
-- Controller type flags
-- All default DS inputs
-- Dual Analog Joysticks
-- Joystick presses
-- Analog Triggers
-- Rumble (through in-built compatability with RumblePak)
 
 ## License/Credations
  

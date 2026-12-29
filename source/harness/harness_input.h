@@ -39,6 +39,8 @@
 
 #include <gctypes.h>
 
+struct ExtPad;   // (addons.h)
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -75,14 +77,14 @@ void harness_input_movie_cmd(const char *arg);
 
 // Called once per emulated frame just before update_keypad(): in record mode
 // appends *keypad to the open movie; in play mode overwrites *keypad from it
-// (and stops at end-of-file).
-void harness_input_movie_tick(u16 *keypad);
+// (and stops at end-of-file). *pad (sticks and triggers) likewise, if the movie has them.
+void harness_input_movie_tick(u16 *keypad, struct ExtPad *pad);
 unsigned harness_input_movie_frames(void);   // played or recorded so far
 
 #else
 
 static inline void harness_input_movie_cmd(const char *a) { (void)a; }
-static inline void harness_input_movie_tick(u16 *k) { (void)k; }
+static inline void harness_input_movie_tick(u16 *k, struct ExtPad *p) { (void)k; (void)p; }
 
 #endif
 

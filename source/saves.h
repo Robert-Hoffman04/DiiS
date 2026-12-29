@@ -62,7 +62,8 @@ int sram_save (const char *file_name);
 bool savestate_load (const char *file_name);
 bool savestate_save (const char *file_name);
 
-void savestate_slot(int num);
+bool savestate_slot(int num);   // false: not saved
+bool savestate_room();           // enough free memory to save a state? (makes some)
 void loadstate_slot(int num);
 
 bool savestate_load(class EMUFILE* is);

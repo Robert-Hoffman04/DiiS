@@ -25,6 +25,10 @@ void gxHiSetLayout(int slot, float zx, float zy);   // main.cpp's do_screen_layo
 GxHiScale gxHiWant(int slot);                  // for the engine shown there
 void gxHiFrame(bool doubled);                  // once per Engine A frame, with what the last one was (log line "hires" every 300)
 bool gxHiCapMem();                             // memory for the 2x captures (1.2 MB) and Engine B's 2x picture (0.8 MB)?
+u32 gxHiRoom();                                // bytes to leave free for the 2x buffers while they are not all made
+bool gxHiRefused();                            // Double is on, but there is not enough memory for it
+bool gxHiEnlarged();                           // the layout shows a screen large enough for it
+bool gxHiRefusedNow();                         // once after each refusal: the player is told
 void gxHiReset();                              // ROM change: the buffers are freed
 
 #endif // GX_HIRES_H

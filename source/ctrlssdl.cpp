@@ -22,6 +22,7 @@
 #include <math.h>
 #include <ogc/lwp_watchdog.h>
 #include "ctrlssdl.h"
+#include "addons.h"
 #include "harness/harness.h"
 #include "saves.h"
 #include "SPU.h"
@@ -222,6 +223,90 @@ static void classicStick(const joystick_t &js, s32 &x, s32 &y)
 	if (abs(cy) > abs(y)) y = cy;
 }
 
+//---------------------------------------------------------------------------
+// The controller in use, as a device in slot 2 gets it (ExtPad)
+//---------------------------------------------------------------------------
+static ExtPad s_extPad;
+static bool s_padInUse;                   // the GameCube controller, else the Wiimote with what is on it
+static bool s_padLast;                    // it was touched last
+static bool s_rumble, s_rumblePad;        // the motor runs, and whose
+
+const ExtPad &ctrlsExtPad() { return s_extPad; }
+
+static void motor(bool pad, bool on)
+{
+	if (pad) PAD_ControlMotor(0, on ? PAD_MOTOR_RUMBLE : PAD_MOTOR_STOP);
+	else WPAD_Rumble(0, on);
+}
+void ctrlsRumble(bool on)
+{
+	if (s_rumble && (!on || s_rumblePad != s_padInUse)) motor(s_rumblePad, false);
+	else if (s_rumble == on) return;
+	s_rumble = on;
+	s_rumblePad = s_padInUse;
+	if (on) motor(s_rumblePad, true);
+}
+
+// The one touched last; the GameCube controller while there is no Wiimote (as ctrlsInHand()).
+static void findInUse(u32 pad_h, u32 wpad_h, s32 x, s32 y, s32 cx, s32 cy)
+{
+	u32 type;
+	if (pad_h || abs(x) > 20 || abs(y) > 20 || abs(cx) > 20 || abs(cy) > 20) s_padLast = true;
+	else if (wpad_h || (wpadKind() == BK_NUNCHUK && WPAD_Data(0)->exp.nunchuk.js.mag > 0.25f) ||
+	         (wpadKind() == BK_CLASSIC && (WPAD_Data(0)->exp.classic.ljs.mag > 0.25f || WPAD_Data(0)->exp.classic.rjs.mag > 0.25f))) s_padLast = false;
+	s_padInUse = s_padLast || WPAD_Probe(0, &type) != WPAD_ERR_NONE;
+	if (s_rumble) ctrlsRumble(true);       // (goes along)
+}
+
+// x right, y up, 1 = as far as every controller gets. Further out the direction stays; the device's y is positive downwards.
+static void extStick(float x, float y, s16 &ox, s16 &oy)
+{
+	const float kNoise = 0.06f;            // a stick at rest is a few units off
+	const float m = std::max(fabsf(x), fabsf(y));
+	ox = oy = 0;
+	if (!(m > 0.0f && m < 8.0f) || x * x + y * y < kNoise * kNoise) return;   // (NaN: no calibration yet)
+	const float k = m > 1.0f ? 32767.0f / m : 32767.0f;
+	ox = (s16)(x * k);
+	oy = (s16)(-y * k);
+}
+static void extStick(const joystick_t &js, s16 &ox, s16 &oy)
+{
+	const float kReach = 0.9f;             // of the calibrated range
+	const float a = js.ang * (float)M_PI / 180.0f, m = js.mag / kReach;
+	extStick(sinf(a) * m, cosf(a) * m, ox, oy);
+}
+// A trigger's click is at its end.
+static u16 extTrigger(int v, bool click)
+{
+	const int kNoise = 10, kReach = 150;
+	return click || v >= kReach ? 0x7FFF : v < kNoise ? 0 : v * 0x7FFF / kReach;
+}
+
+// left / right: false = that stick is not the game's now.
+static void fillExtPad(u32 pad_h, u32 wpad_h, BtnKind kind, bool left, bool right)
+{
+	ExtPad &e = s_extPad;
+	memset(&e, 0, sizeof(e));
+	if (s_padInUse) {
+		const float kStick = 80.0f, kSub = 70.0f;
+		e.type = 2;
+		if (left) extStick(PAD_StickX(0) / kStick, PAD_StickY(0) / kStick, e.lx, e.ly);
+		if (right) extStick(PAD_SubStickX(0) / kSub, PAD_SubStickY(0) / kSub, e.rx, e.ry);
+		e.lt = extTrigger(PAD_TriggerL(0), pad_h & PAD_TRIGGER_L);
+		e.rt = extTrigger(PAD_TriggerR(0), pad_h & PAD_TRIGGER_R);
+		return;
+	}
+	const expansion_t &x = WPAD_Data(0)->exp;
+	e.type = kind == BK_CLASSIC ? 5 : kind == BK_NUNCHUK ? 4 : 3;
+	if (kind == BK_NUNCHUK && left) extStick(x.nunchuk.js, e.lx, e.ly);
+	if (kind != BK_CLASSIC) return;
+	if (left) extStick(x.classic.ljs, e.lx, e.ly);
+	if (right) extStick(x.classic.rjs, e.rx, e.ry);
+	// Buttons on a Classic Controller Pro, so always off or full.
+	e.lt = (wpad_h & WPAD_CLASSIC_BUTTON_FULL_L) || x.classic.l_shoulder > 0.5f ? 0x7FFF : 0;
+	e.rt = (wpad_h & WPAD_CLASSIC_BUTTON_FULL_R) || x.classic.r_shoulder > 0.5f ? 0x7FFF : 0;
+}
+
 static bool blockHeld;                    // set: the next poll fills the masks
 static u32 blockW, blockP;                // WPAD / PAD buttons without effect until released
 static bool blockStickW, blockStickP;     // Nunchuk / GameCube stick, until it is back in the middle
@@ -287,11 +372,21 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 	// The buttons (lib_buttons.h), and the sticks as the Control Pad.
 	const u32 acts = btnHeld(s_map, pad_h, wpad_h, kind) | ctrlsWire(gecko_h);
 	u16 keys = acts & ACT_DS_KEYS;
+	if (addon.sticks) {
+		// They belong to the device in slot 2. Only while a hold or touch button is down the right one moves the stylus: pushed
+		// first, the button is no touch, so that the stylus can go somewhere and touch there with the next press.
+		const bool stylus = (acts & (ACT_BIT(ACT_HOLD) | ACT_BIT(ACT_TOUCH) | ACT_BIT(ACT_TOUCH_LATE))) != 0;
+		findInUse(pad_h | gecko_h, wpad_h, PAD_StickX(0), PAD_StickY(0), PAD_SubStickX(0), PAD_SubStickY(0));
+		fillExtPad(pad_h, wpad_h, kind, !(s_padInUse || classic ? blockStickP : blockStickW), !stylus);
+		if (stylus && (abs(pad_substickx) > 20 || abs(pad_substicky) > 20)) ctrls_chord();
+		if (!stylus) pad_substickx = pad_substicky = 0;
+		pad_stickx = pad_sticky = 0;
+	}
 	if (pad_stickx > 20)  keys |= KEYMASK_(KEY_RIGHT);
 	if (pad_stickx < -20) keys |= KEYMASK_(KEY_LEFT);
 	if (pad_sticky > 20)  keys |= KEYMASK_(KEY_UP);
 	if (pad_sticky < -20) keys |= KEYMASK_(KEY_DOWN);
-	if (nunchuk && !blockStickW) keys |= nunchukKeys(wd_one->exp.nunchuk.js);
+	if (nunchuk && !blockStickW && !addon.sticks) keys |= nunchukKeys(wd_one->exp.nunchuk.js);
 	*keypad = (*keypad & ~ACT_DS_KEYS) | keys;
 
 	Mic_Blow((acts & ACT_BIT(ACT_MIC)) != 0);

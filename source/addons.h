@@ -26,6 +26,17 @@
 #include "types.h"
 #include "debug.h"
 
+class EMUFILE;
+
+// A controller's sticks and triggers as a device in slot 2 sees them: taken once a frame with the DS keys (DSExec()), so that
+// input recordings and savestates repeat. The numbers are those of the Extended Controller Pak (addons/extController.cpp).
+struct ExtPad
+{
+	u16 type;				// 0 unknown, 2 GameCube, 3 Wiimote, 4 Wiimote + Nunchuk, 5 Classic Controller
+	s16 lx, ly, rx, ry;		// -32767..32767, right and down are positive
+	u16 lt, rt;				// 0..32767
+};
+
 struct ADDONINTERFACE
 {
 	// The name of the plugin, this name will appear in the plugins list
@@ -55,19 +66,38 @@ struct ADDONINTERFACE
 	
 	//called when the user get info about addon pak (description)
 	void (*info)(char *info);
+
+	// From here on a device may leave out what it does not need (0).
+
+	//only the CPU that has the slot (EXMEMCNT bit 7) reaches it: the other one reads 0
+	bool ownerOnly;
+
+	//the sticks belong to the device: they are no Control Pad and no stylus (ctrlssdl.cpp)
+	bool sticks;
+
+	//called once a frame, with the DS keys
+	void (*input)(const ExtPad &pad);
+
+	//called when the game stands still (menu, end of the game) and when it goes on: motors
+	void (*pause)(bool on);
+
+	//its part of a savestate; loadstate reads exactly size bytes, after a reset
+	void (*savestate)(EMUFILE *os);
+	bool (*loadstate)(EMUFILE *is, u32 size);
 }; 
 
-enum NDS_ADDON_TYPE
+// The devices (addons.cpp). A new one is a file in addons/ and a line in that table: the menus, game.ini, savestates and the
+// autotest's playlist know nothing else.
+struct AddonDevice
 {
-	NDS_ADDON_NONE,
-	NDS_ADDON_CFLASH,		// compact flash
-	NDS_ADDON_RUMBLEPAK,	// rumble pack
-	NDS_ADDON_GBAGAME,		// gba game in slot
-	NDS_ADDON_GUITARGRIP,	// Guitar Grip
-	NDS_ADDON_EXPMEMORY,	// Memory Expansion 
-	//NDS_ADDON_EXTERNALMIC,
-	NDS_ADDON_COUNT		// use for counter addons - MUST BE LAST!!!
+	const char *key;			// its name in game.ini, savestates and playlists: never change it
+	const char *label;			// its name in the menus, NULL: not offered there
+	const char *hint;			// what the menus say about it
+	const ADDONINTERFACE *dev;
 };
+extern const AddonDevice addonTable[];
+extern const int addonCount;
+#define ADDON_DEFAULT 0							// the first line: what is in the slot if nothing was chosen
 
 enum ADDON_CFLASH_MODE
 {
@@ -79,8 +109,7 @@ extern std::string CFlash_Path;
 inline bool CFlash_IsUsingPath() { return CFlash_Mode==ADDON_CFLASH_MODE_Path || CFlash_Mode==ADDON_CFLASH_MODE_RomPath; }
 
 extern ADDONINTERFACE addon;						// current pak
-extern ADDONINTERFACE addonList[NDS_ADDON_COUNT];	// lists pointer on paks
-extern u8 addon_type;								// current type pak
+extern int addon_index;								// its line in addonTable
 
 extern char GBAgameName[MAX_PATH];					// file name for GBA game (rom)
 extern void (*FeedbackON)(BOOL enable);				// feedback on/off
@@ -88,7 +117,13 @@ extern void (*FeedbackON)(BOOL enable);				// feedback on/off
 extern bool addonsInit();							// Init addons
 extern void addonsClose();							// Shutdown addons
 extern void addonsReset();							// Reset addon
-extern bool addonsChangePak(u8 type);				// change current adddon
+extern int addonsFind(const char *key);				// the line of a device, ADDON_DEFAULT if there is none of that name
+extern int addonsOffered(const char *key);			// likewise, of what the menus offer (a game's setting)
+extern bool addonsChangePak(const char *key);		// change the current addon; the same one again changes nothing
+extern void addonsSavestate(EMUFILE *os);			// which device is in, and its state
+extern bool addonsLoadstate(EMUFILE *is, int size);	// (another one is in now: that part is left out)
+static inline void addonsInput(const ExtPad &pad) { if (addon.input) addon.input(pad); }
+static inline void addonsPause(bool on) { if (addon.pause) addon.pause(on); }
 
 extern void guitarGrip_setKey(bool green, bool red, bool yellow, bool blue); // Guitar grip keys
 

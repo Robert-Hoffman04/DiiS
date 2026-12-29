@@ -332,6 +332,7 @@ bool libLoadGameSettings(const std::string &dir, LibGameSettings &out)
 	out.frameskip = atoi(ini.get("frameskip", "0").c_str());
 	out.fps = strcasecmp(ini.get("fps").c_str(), "Off") != 0;
 	out.cursor = strcasecmp(ini.get("cursor").c_str(), "Off") != 0;
+	out.slot2 = ini.get("slot2");
 	for (int k = 0; k < BK_N; k++)
 		if (const std::string *v = ini.find(btnIniKey((BtnKind)k)))
 			out.ownButtons[k] = btnFromIni(out.buttons, (BtnKind)k, *v) && !v->empty();   // (broken: as if it was not there)
@@ -359,6 +360,7 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 	if (s.frameskip) { snprintf(num, sizeof(num), "%d", s.frameskip); ini.set("frameskip", num); }
 	if (!s.fps) ini.set("fps", "Off");
 	if (!s.cursor) ini.set("cursor", "Off");
+	if (!s.slot2.empty()) ini.set("slot2", s.slot2);
 	for (int k = 0; k < BK_N; k++)
 		if (s.ownButtons[k]) ini.set(btnIniKey((BtnKind)k), btnToIni(s.buttons, (BtnKind)k));
 	return ini.save(join(dir, "game.ini").c_str(), "DiiS per-game settings (cpu/render/tv240/timing/skip3d/res3d/border only when not the global default)");

@@ -14,10 +14,13 @@
 #include <ogc/lwp_watchdog.h>
 
 #include "gui_ingame.h"
+#include "../addons.h"
 #include "gui_menu.h"
 #include "../safe_file.h"
 #include "../ctrlssdl.h"
 #include "../xfb.h"
+#include "../gx/gx_hires.h"
+#include "../gx/gx_rendermode.h"
 
 #define NUM_SLOTS 10
 
@@ -422,11 +425,32 @@ private:
 };
 
 //---------------------------------------------------------------------------
+// "Slot-2 accessory" (gui_menu.h)
+//---------------------------------------------------------------------------
+GuiChoice menuSlot2Choice(const LibGameSettings &g)
+{
+	GuiChoice c;
+	const int now = addonsOffered(g.slot2.c_str());
+	for (int i = 0; i < addonCount; i++) {
+		if (!addonTable[i].label) continue;
+		if (i == now) c.sel = (int)c.values.size();
+		c.add(addonTable[i].label);
+	}
+	return c;
+}
+void menuSlot2Set(LibGameSettings &g, int sel)
+{
+	for (int i = 0; i < addonCount; i++)
+		if (addonTable[i].label && sel-- == 0) g.slot2 = i == ADDON_DEFAULT ? "" : addonTable[i].key;
+}
+const char *menuSlot2Hint(const LibGameSettings &g) { return addonTable[addonsOffered(g.slot2.c_str())].hint; }
+
+//---------------------------------------------------------------------------
 // Settings: everything here takes effect when the game goes on.
 //---------------------------------------------------------------------------
 class SettingsPage : public MenuPage {
 public:
-	SettingsPage() : MenuPage("Settings for this game", 292), failed(false), hiresRow(-1), borderRow(-1), tvRow(-1) {}
+	SettingsPage() : MenuPage("Settings for this game", 292), failed(false), hiresRow(-1), borderRow(-1), tvRow(-1), slot2Row(-1) {}
 
 	void build()
 	{
@@ -461,14 +485,19 @@ public:
 		skip.sel = s_m->frameskip > 9 ? 9 : s_m->frameskip;
 		choice("Frame skip", skip, [this](int v) { s_m->frameskip = s_m->game->frameskip = v; apply(); }, g.frameskip != 0);
 		onOff("FPS display", s_m->fps, g.fps);
-		if (!s_m->gba)
+		if (!s_m->gba) {
 			onOff("Touch cursor", s_m->cursor, g.cursor);
+			const GuiChoice c = menuSlot2Choice(g);
+			slot2Row = (int)rows.size();
+			choice("Slot-2 accessory", c, [this](int v) { menuSlot2Set(*s_m->game, v); apply(); }, c.sel != 0);
+		}
 	}
 	std::string sub()
 	{
 		if (failed) return "Could not write game.ini.";
 		if (focus.isFocused(tvRow)) return "For CRT TVs. Many newer TVs cannot show it.";
-		if (hiresRow >= 0 && focus.isFocused(hiresRow)) return "Double needs a layout with an enlarged screen.";
+		if (slot2Row >= 0 && focus.isFocused(slot2Row)) return "Some games look for it only when they start.";
+		if (hiresRow >= 0 && focus.isFocused(hiresRow)) return hiresNote();
 		if (!s_m->gba && focus.isFocused(borderRow))
 			return !g_tv240 ? "Not in the big and full layouts." :
 			       s_m->layout == 2 ? "None now: \"1 next to 2\" fills the whole picture." : "Not in \"1 next to 2\", which fills the picture.";
@@ -477,7 +506,16 @@ public:
 
 private:
 	bool failed;
-	int hiresRow, borderRow, tvRow;
+	int hiresRow, borderRow, tvRow, slot2Row;
+	// Why Double does nothing now, if it does not.
+	static const char *hiresNote()
+	{
+		if (!g_gxHiMode) return "Double needs a layout with an enlarged screen.";
+		if (gxRenderMode() != RenderMode::GxFast) return "Off now: Double needs render mode GxFast.";
+		if (!gxHiEnlarged()) return "Off now: this layout enlarges no screen.";
+		if (gxHiRefused()) return "Off now: not enough free memory.";
+		return "Double is on.";
+	}
 	static void setTv240(bool on) { s_m->tv240(*s_m, on); }
 	void changeTv240(LibTv240 v)
 	{
@@ -584,11 +622,13 @@ public:
 			choice("Buttons for", o, [this](int v) { setOwn(v != 0); }, own());
 		}
 		const u32 *m = map().b[kind];
+		// The sticks may belong to the slot-2 accessory (ctrlssdl.cpp).
+		const bool taken = g.game && !g.gba && addonTable[addonsOffered(g.game->slot2.c_str())].dev->sticks;
 		for (const ControlRow &r : kControls) {
 			if (g.gba && r.dsOnly) continue;
 			const int a = r.act;
 			std::string v = btnNames(kind, m[a], " or ");
-			if (a >= ACT_RIGHT && a <= ACT_DOWN && kind != BK_WIIMOTE) {
+			if (a >= ACT_RIGHT && a <= ACT_DOWN && kind != BK_WIIMOTE && !taken) {
 				const char *stick = kind == BK_GC ? "Control Stick" : kind == BK_CLASSIC ? "Left stick" : "Nunchuk stick";
 				v = m[a] ? std::string(stick) + " or " + v : stick;
 			}
@@ -596,7 +636,7 @@ public:
 			acts.push_back(a);
 			button(r.what, [this, a]() { guiPush(new PressBox(kind, name(a), [this, a](u32 b) { pick(a, b); })); }, true, v.c_str());
 			if (a == ACT_TOUCH)
-				button("Move the cursor", 0, false, kind == BK_GC ? "C-Stick" : kind == BK_CLASSIC ? "Right stick" : (~btnUsed(map(), kind) & kWiiDpad) ? "Pointer or D-pad" : "Pointer");
+				button("Move the cursor", 0, false, kind == BK_GC ? taken ? "Hold and C-Stick" : "C-Stick" : kind == BK_CLASSIC ? taken ? "Hold and right stick" : "Right stick" : (~btnUsed(map(), kind) & kWiiDpad) ? "Pointer or D-pad" : "Pointer");
 		}
 		// The hotkeys, and the one way to the menu that is always there (btnDown()).
 		const std::string h = btnNames(kind, m[ACT_HOLD], "/"), l = btnNames(kind, m[ACT_L], "/"), r = btnNames(kind, m[ACT_R], "/");

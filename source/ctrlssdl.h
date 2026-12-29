@@ -120,6 +120,11 @@ u16 get_keypad( void);
 u16 lookup_key (u16 keyval);
 u16 lookup_joy_key (u16 keyval);
 void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio);
+// The controller in use, for a device in slot 2 (addons.h): sticks and triggers as of the last process_ctrls_event().
+struct ExtPad;
+const ExtPad &ctrlsExtPad();
+// The motor of the controller in use. Returns at once; stays as it is until the next call.
+void ctrlsRumble(bool on);
 // What is held now does not reach the game until it is let go (the in-game menu closed with it).
 void ctrls_block_held();
 // The hold button (Z) began a chord (+ Start / L / R): it is not a touch, if none has begun yet.

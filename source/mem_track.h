@@ -21,6 +21,8 @@
 #include "types.h"
 
 void memFreeInfo(u32 *freeBytes, u32 *largest);
+// Is that much free, in one piece of `largest`? If not, the store of compiled code (jit_store.h) is given back first.
+bool memMakeRoom(u32 freeBytes, u32 largest);
 
 // Map of the heap in MEM2, a line per call of out(): each free piece of 64 KB and more with the blocks in use before it.
 void memHeapMap(void (*out)(const char *fmt, ...));

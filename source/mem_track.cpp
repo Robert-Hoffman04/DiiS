@@ -11,6 +11,9 @@
 #include <string.h>
 #include <unistd.h>
 #include <reent.h>
+#ifdef DIIS_JIT
+#include "jit/jit_store.h"
+#endif
 
 void (*g_memReleasedHook)() = NULL;
 
@@ -25,6 +28,18 @@ void memFreeInfo(u32 *freeBytes, u32 *largest)
 		if (p) lo = mid; else hi = mid;
 	}
 	*largest = lo;
+}
+
+bool memMakeRoom(u32 freeBytes, u32 largest)
+{
+	u32 fr, big;
+	memFreeInfo(&fr, &big);
+	if (fr >= freeBytes && big >= largest) return true;
+#ifdef DIIS_JIT
+	jitStoreClose();   // (only speed: it opens again, as large as there is room then, when the arena is full)
+	memFreeInfo(&fr, &big);
+#endif
+	return fr >= freeBytes && big >= largest;
 }
 
 extern "C" void __malloc_lock(struct _reent *);

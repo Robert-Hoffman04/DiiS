@@ -1,7 +1,7 @@
 # The fixed performance set: one gameplay scene per game, the same in every autotest (docs/ARCHITECTURE.md "Measuring passes").
 # Do not change a scene that has results: a new number would not compare with the old ones. Add a line with a new name instead.
 # The state is tools/benchmark/states/perf_<name>.ds0 (not in git, made from the games), the buttons are movies/<name>.txt.
-# name|game|scene|ROM on the card|frames|measured from frame|TV pictures after frames|frames per second of the console|starts from its state or from power-on
+# name|game|scene|ROM on the card|frames|measured from frame|TV pictures after frames|frames per second of the console|starts from its state or from power-on|slot-2 accessory (may be left out)
 sm64|Super Mario 64 DS|Castle garden, running and swimming|autotest/roms/sm64.nds|1400|200|300,850,1400|59.83|state
 mkds|Mario Kart DS|Desert Hills, race start with the whole field|autotest/roms/mkds.nds|1120|200|300,700,1120|59.83|state
 nsmb|New Super Mario Bros.|World 1-1, jumping|autotest/roms/nsmb.nds|700|200|300,500,700|59.83|state
@@ -19,3 +19,4 @@ ruby|Pokémon Ruby (GBA)|Littleroot Town, walking|autotest/roms/ruby.gba|1400|20
 gta|GTA: Chinatown Wars|Streets of BOABO, on foot among cars and people|autotest/roms/gta.nds|1400|200|300,850,1400|59.83|state
 sonic|Sonic Rush|Leaf Storm, running and boosting, collecting rings|autotest/roms/sonic.nds|1400|200|300,850,1400|59.83|state
 bis|Mario & Luigi: Bowser's Inside Story|Castle garden, walking and jumping by the fountain|autotest/roms/bis.nds|1400|200|300,850,1400|59.83|state
+phpak|Zelda: Phantom Hourglass with sticks (mod)|Mercay Island, running with the stick of the Controller Pak|ROMS/DS/Modded Phantom.nds|1400|200|300,850,1400|59.83|state|ControllerPak

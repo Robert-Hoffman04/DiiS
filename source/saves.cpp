@@ -52,6 +52,8 @@
 #endif
 #include "gx/gx_ds_engineb_render.h"   // gxDsCapResolveAll (a display capture still in its GX copy)
 #include "mic.h"
+#include "addons.h"
+#include "mem_track.h"
 #include "MMU_timing.h"
 
 // GBA savestate support.
@@ -717,7 +719,7 @@ void scan_savestates()
   return ;
 }
 
-void savestate_slot(int num)
+bool savestate_slot(int num)
 {
    struct stat sbuf;
    char filename[MAX_PATH+1];
@@ -726,7 +728,7 @@ void savestate_slot(int num)
 
     path.getpathnoext(path.STATES, filename);
 
-   if (strlen(filename) + strlen(".dsx") + strlen("-2147483648") /* = biggest string for num */ >MAX_PATH) return ;
+   if (strlen(filename) + strlen(".dsx") + strlen("-2147483648") /* = biggest string for num */ >MAX_PATH) return false;
    path.getstatepath(num, filename);
 
    SSTRACE("savestate_slot(%d): enter, file=%s", num, filename);
@@ -741,7 +743,7 @@ void savestate_slot(int num)
 	   SSTRACE("savestate_slot(%d): savestate_save() returned FALSE", num);
 //	   osd->setLineColor(255, 0, 0);
 //	   osd->addLine("Error saving %i slot", num);
-	   return;
+	   return false;
    }
 
    if (num >= 0 && num < NB_STATES)
@@ -755,6 +757,7 @@ void savestate_slot(int num)
 	   }
 	   SSTRACE("savestate_slot(%d): after stat(), done", num);
    }
+   return true;
 }
 
 void loadstate_slot(int num)
@@ -1154,30 +1157,47 @@ bool savestate_save(EMUFILE* outstream, int compressionLevel)
 	u32 len = sizer.size();
 	SSTRACE("savestate_save(EMUFILE*): sized len=%u", (unsigned)len);
 
-	EMUFILE_MEMORY ms(len);
-	writechunks(&ms);
-	if((u32)ms.size() != len) {
-		SSTRACE("savestate_save(EMUFILE*): size mismatch %u vs %u", (unsigned)ms.size(), (unsigned)len);
-		len = ms.size();
-	}
+	// The image is gone before outstream grows, and the compressed data waits in small blocks: outstream growing by
+	// doubling beside the image needed 4 MB in one piece, and a failed allocation ends DiiS.
+	std::vector<u8*> blocks;
+	const u32 kBlock = 64 * 1024;
+	u32 comprlen = 0;
+	int error = Z_MEM_ERROR;
+	{
+		EMUFILE_MEMORY ms(len);
+		writechunks(&ms);
+		if((u32)ms.size() != len) {
+			SSTRACE("savestate_save(EMUFILE*): size mismatch %u vs %u", (unsigned)ms.size(), (unsigned)len);
+			len = ms.size();
+		}
 
-	z_stream zs;
-	memset(&zs, 0, sizeof zs);
-	if(deflateInit(&zs, compressionLevel) != Z_OK) return false;
-	std::vector<u8> chunk(16 * 1024);
-	zs.next_in = ms.buf();
-	zs.avail_in = len;
-	outstream->fseek(32,SEEK_SET); //skip the header
-	int error;
-	do {
-		zs.next_out = &chunk[0];
-		zs.avail_out = chunk.size();
-		error = deflate(&zs, Z_FINISH);
-		outstream->fwrite(&chunk[0], chunk.size() - zs.avail_out);
-	} while(error == Z_OK || (error == Z_BUF_ERROR && zs.avail_out == 0));
-	u32 comprlen = zs.total_out;
-	deflateEnd(&zs);
+		z_stream zs;
+		memset(&zs, 0, sizeof zs);
+		if(deflateInit(&zs, compressionLevel) != Z_OK) return false;
+		zs.next_in = ms.buf();
+		zs.avail_in = len;
+		do {
+			u8* const b = (u8*)malloc(kBlock);
+			if(!b) { error = Z_MEM_ERROR; break; }
+			blocks.push_back(b);
+			zs.next_out = b;
+			zs.avail_out = kBlock;
+			error = deflate(&zs, Z_FINISH);
+		} while(error == Z_OK || (error == Z_BUF_ERROR && zs.avail_out == 0));
+		comprlen = zs.total_out;
+		deflateEnd(&zs);
+	}
 	SSTRACE("savestate_save(EMUFILE*): deflate err=%d comprlen=%u", error, (unsigned)comprlen);
+	if(error == Z_STREAM_END) {
+		outstream->fseek(32+comprlen,SEEK_SET); //its full size at once
+		outstream->fseek(32,SEEK_SET); //skip the header
+	}
+	for(u32 i = 0, left = comprlen; i < blocks.size(); i++) {
+		const u32 n = std::min(left, kBlock);
+		if(error == Z_STREAM_END) outstream->fwrite(blocks[i], n);
+		left -= n;
+		free(blocks[i]);
+	}
 	if(error != Z_STREAM_END) return false;
 
 	//dump the header
@@ -1194,8 +1214,12 @@ bool savestate_save(EMUFILE* outstream, int compressionLevel)
 #endif
 }
 
+// The image is 6.5 MB in one piece, the compressed state and zlib come on top.
+bool savestate_room() { return memMakeRoom(9 * 1024 * 1024, 7 * 1024 * 1024); }
+
 bool savestate_save (const char *file_name)
 {
+	if (!savestate_room()) return false;
 	EMUFILE_MEMORY ms;
 	SSTRACE("savestate_save(\"%s\"): enter", file_name);
 #ifdef HAVE_LIBZ
@@ -1265,6 +1289,9 @@ static void writechunks(EMUFILE* os) {
 		WC(savestate_WriteChunk(os,200,SF_GBA_MEM));
 		WC(savestate_WriteChunk(os,201,gba_modules_savestate));
 	}
+	// Only with a slot-2 device the player chose: without one a state is what it always was, for older versions too.
+	else if (addonTable[addon_index].label && addon_index != ADDON_DEFAULT)
+		WC(savestate_WriteChunk(os,130,addonsSavestate));
 	savestate_WriteChunk(os,0xFFFFFFFF,(SFORMAT*)0);
 	SSTRACE("writechunks: done, terminator written");
 	#undef WC
@@ -1304,6 +1331,7 @@ static bool ReadStateChunks(EMUFILE* is, s32 totalsize)
 			//case 101: if(!mov_loadstate(is, size)) ret=false; break;
 			case 110: if(!ReadStateChunk(is,SF_WIFI,size)) ret=false; break;
 			case 120: if(!ReadStateChunk(is,SF_RTC,size)) ret=false; break;
+			case 130: if(!addonsLoadstate(is,size)) ret=false; break;
 			// GBA savestate support: only present when
 			// the chunk was written by a GBA session (see writechunks()).
 			case 200: if(!ReadStateChunk(is,SF_GBA_MEM,size)) ret=false; break;
