@@ -11,20 +11,23 @@ or more is full speed on average; the slowest frames can still cause brief dips.
 
 | Game | Scene | fps *(uncapped)* | ms/frame | Slowest 5 % of frames | Of full speed | Build |
 |---|---|--:|--:|--:|--:|---|
-| Super Mario 64 DS | Castle garden, running and swimming | 132.2 | 7.6 | 10.6 ms | 221 % | 3d0e3c3 |
-| Mario Kart DS | Desert Hills, race start with the whole field | 61.0 | 16.4 | 18.0 ms | 102 % | 3d0e3c3 |
-| New Super Mario Bros. | World 1-1, jumping | 134.2 | 7.5 | 8.4 ms | 224 % | 3d0e3c3 |
-| Kirby: Canvas Curse (demo) | Plant Plain, drawing lines | 183.3 | 5.5 | 12.4 ms | 306 % | 3d0e3c3 |
-| LEGO Indiana Jones | Jungle level, walking | 118.4 | 8.4 | 13.4 ms | 198 % | 3d0e3c3 |
-| Zelda: Spirit Tracks | Aboda Village, on foot | 98.1 | 10.2 | 16.1 ms | 164 % | 3d0e3c3 |
-| Zelda: Phantom Hourglass | Mercay Island, running | 93.4 | 10.7 | 15.0 ms | 156 % | 3d0e3c3 |
-| Pokémon HeartGold | New Bark Town, running | 77.0 | 13.0 | 19.4 ms | 129 % | 3d0e3c3 |
-| The Sims 2 | Strangetown street, walking | 54.7 | 18.3 | 29.8 ms | 91 % | 3d0e3c3 |
-| How to Train Your Dragon | Map of Berk, walking | 79.6 | 12.6 | 19.4 ms | 133 % | 3d0e3c3 |
-| Volumetric shadow demo | Figure with a shadow volume, turning | 77.1 | 13.0 | 13.2 ms | 129 % | 3d0e3c3 |
-| Zelda: The Minish Cap (GBA) | Hyrule Town, walking | 236.1 | 4.2 | 5.9 ms | 395 % | 3d0e3c3 |
-| Pokémon Black 2 | Aspertia City, walking | 71.0 | 14.1 | 19.1 ms | 119 % | 3d0e3c3 |
-| Pokémon Ruby (GBA) | Littleroot Town, walking | 329.4 | 3.0 | 5.5 ms | 551 % | 3d0e3c3 |
+| Super Mario 64 DS | Castle garden, running and swimming | 132.5 | 7.5 | 10.5 ms | 221 % | f58444d |
+| Mario Kart DS | Desert Hills, race start with the whole field | 60.8 | 16.5 | 18.1 ms | 102 % | f58444d |
+| New Super Mario Bros. | World 1-1, jumping | 134.0 | 7.5 | 8.4 ms | 224 % | f58444d |
+| Kirby: Canvas Curse (demo) | Plant Plain, drawing lines | 184.7 | 5.4 | 12.2 ms | 309 % | f58444d |
+| LEGO Indiana Jones | Jungle level, walking | 118.4 | 8.4 | 13.4 ms | 198 % | f58444d |
+| Zelda: Spirit Tracks | Aboda Village, on foot | 97.5 | 10.3 | 16.2 ms | 163 % | f58444d |
+| Zelda: Phantom Hourglass | Mercay Island, running | 92.7 | 10.8 | 15.1 ms | 155 % | f58444d |
+| Pokémon HeartGold | New Bark Town, running | 77.8 | 12.9 | 18.5 ms | 130 % | f58444d |
+| The Sims 2 | Strangetown street, walking | 55.8 | 17.9 | 27.3 ms | 93 % | f58444d |
+| How to Train Your Dragon | Map of Berk, walking | 79.6 | 12.6 | 19.3 ms | 133 % | f58444d |
+| Volumetric shadow demo | Figure with a shadow volume, turning | 77.5 | 12.9 | 13.1 ms | 129 % | f58444d |
+| Zelda: The Minish Cap (GBA) | Hyrule Town, walking | 235.8 | 4.2 | 6.0 ms | 395 % | f58444d |
+| Pokémon Black 2 | Aspertia City, walking | 86.9 | 11.5 | 12.0 ms | 145 % | f58444d |
+| Pokémon Ruby (GBA) | Littleroot Town, walking | 329.5 | 3.0 | 5.5 ms | 552 % | f58444d |
+| GTA: Chinatown Wars | Streets of BOABO, on foot among cars and people | 49.7 | 20.1 | 32.5 ms | 83 % | f58444d |
+| Sonic Rush | Leaf Storm, running and boosting, collecting rings | 57.7 | 17.3 | 21.8 ms | 96 % | f58444d |
+| Mario & Luigi: Bowser's Inside Story | Castle garden, walking and jumping by the fountain | 76.0 | 13.2 | 14.0 ms | 127 % | f58444d |
 
 Averages from frame 200 to the end of each scene (1194 frames; Mario Kart DS 914, New Super Mario
 Bros. 494). The scenes are listed in `tools/benchmark/perfset/perfset.txt`.
