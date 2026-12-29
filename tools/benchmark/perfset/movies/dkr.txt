@@ -1,0 +1,10 @@
+# Ancient Lake: from the grid with the whole field, gas held, through the first bends, the tunnel and along the wall to the bridge
+90 A 1310
+430 LT 45
+520 LT 25
+600 LT 20
+640 LT 50
+720 LT 20
+780 LT 45
+870 LT 25
+end 1400

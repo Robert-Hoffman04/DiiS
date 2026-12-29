@@ -7330,7 +7330,7 @@ static bool s_inVidLock;
 //   moves it into s_3d (Dolphin keeps the EFB's 6-bit colour in its GPU-side copy of a texture an
 //   EFB copy wrote); -DDSA_GXTEX_DIRECTCOPY copies straight into s_3d.texData.
 // Frames whose uncovered pixels decode to something other than the EFB (cover mode with a clear
-// image, or with a fogged clear fragment of alpha > 0) keep the CPU bakes.
+// image, or with a clear fragment of alpha > 0 that the pass did not fog itself) keep the CPU bakes.
 static bool gxDsA3dGpuTexBegin(bool tAlpha)
 {
 	const u32 needed = (u32)k3dW * k3dTexH * gxDsBScrArea();
@@ -7638,12 +7638,13 @@ bool gxDsEngineA3dReadback(bool *lazy)
 	const u32 cb32 = (u32)k3dW * k3dH * 4;
 	u8 cfrag[4];   // the uncovered pixels' fragment (fogged on the CPU when the CPU fogs it)
 	gxDs3dClearFrag(cfrag);
+	const bool fill = cover && (ci || (cfrag[0] && !gxDs3dClearFragInPass()));   // the CPU puts it in
 	// The RGBA8 buffer is needed unless this frame takes the GPU textures (mode wait); a frame that
 	// will need it allocates it here, before any state is touched, so a failed allocation bails cleanly.
 #if defined(DSA_A3DWAIT_OFF) || defined(DSA_A3DWAIT_VERIFY)
 	const bool rgbaLikely = alphaRb;
 #else
-	const bool rgbaLikely = alphaRb && (!s_3dFeed || (cover && (ci || cfrag[0])));
+	const bool rgbaLikely = alphaRb && (!s_3dFeed || fill);
 #endif
 	if (rgbaLikely && !s_3dRbAlpha) s_3dRbAlpha = (u8 *)memalign(32, cb32);
 	if (rgbaLikely && !s_3dRbAlpha) return false;
@@ -7654,7 +7655,7 @@ bool gxDsEngineA3dReadback(bool *lazy)
 
 	// gx_hires.h: the compositor's scale (s_hx, s_hy) only where the texels stay on the GPU, i.e. mode gpu below
 #if !defined(DSA_A3DWAIT_OFF) && !defined(DSA_A3DWAIT_VERIFY) && !defined(DSA_A3DGPU_VERIFY)
-	const bool hiOk = s_3dFeed && alphaRb && !(cover && (ci || cfrag[0])) && gxA3dMode() == A3dMode::Gpu;
+	const bool hiOk = s_3dFeed && alphaRb && !fill && gxA3dMode() == A3dMode::Gpu;
 #else
 	const bool hiOk = false;
 #endif
@@ -7668,7 +7669,7 @@ bool gxDsEngineA3dReadback(bool *lazy)
 	gxDsA3dWaitPass();
 	const bool feed = s_3dFeed && gxDsA3dFeedBegin();   // after the wait: s_3d's texels are rewritten below
 	// docs/3d-alpha-gx.md step 3: s_3d and the alpha texture from the EFB (gxDsA3dGpuTexBegin).
-	const bool gpuTex = feed && alphaRb && !(cover && (ci || cfrag[0])) && gxDsA3dGpuTexBegin(tAlpha);
+	const bool gpuTex = feed && alphaRb && !fill && gxDsA3dGpuTexBegin(tAlpha);
 	if (!gpuTex) s_hx = s_hy = 1;   // (no memory for the alpha texture)
 #if !defined(DSA_A3DWAIT_OFF) && !defined(DSA_A3DWAIT_VERIFY) && !defined(DSA_A3DGPU_VERIFY)
 	const bool gpuMode = gpuTex && gxA3dMode() == A3dMode::Gpu;   // mode gpu (step 6)

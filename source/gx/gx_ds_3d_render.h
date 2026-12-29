@@ -161,6 +161,9 @@ extern GxDs3dAlphaStats g_gxDs3dAlphaStats;
 // the last accepted frame fogs a rear plane of alpha < 31, that colour fogged on the CPU
 // (true then).
 bool gxDs3dClearFrag(u8 out[4]);
+// The last accepted frame's fog pass fogs the cleared pixels and their alpha itself: what the pass leaves
+// in the EFB is final, no pixel needs gxDs3dClearFrag's fragment put in afterwards.
+bool gxDs3dClearFragInPass();
 
 // Task clearimage (the .cpp's clear-image section): when this frame's gate took a rear-plane
 // clear image (DISP3DCNT bit 14, GxFast), its 256x192 texels as the CPU raster reads them

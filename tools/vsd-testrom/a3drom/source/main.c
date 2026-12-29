@@ -169,6 +169,11 @@
 //      so that alpha shows. 84: case 34 over a clear of alpha 0 (magenta: first fragments are written, not blended).
 //      85: case 34 over a clear of alpha 12. 86: case 34 with blending off (DISP3DCNT bit 3). 87: 86 over a clear of
 //      alpha 0. 88: case 46 (tagged same-ID runs) over a clear of alpha 0. 89: case 64 with the image's holes.
+//  99-101  translucent polygons over a fogged rear plane whose alpha stays < 31 (Diddy Kong Racing DS; GxFast), case 34, 2nd
+//      target backdrop. 99: clear alpha 0, fog alpha 31, every polygon fogged. 100: clear alpha 12, fog alpha 10, every
+//      polygon fogged. 101: 99 with no polygon fogged.
+//  102  case 56 with the left half's polygons writing depth (POLYGON_ATTR bit 11): a depth writer in a carried range
+//      (Diddy Kong Racing DS; was GxFast BAIL transid).
 //  90-93  matrices GxFast can't fold into GX's (Task gate-remaining). 90: case 31 with the clip matrix loaded as the
 //      modelview and an identity projection (non-affine modelview bottom row; depth still affine in w). 91: 90 with
 //      depth += x/32 (depth not affine in w). 92: 90 in W-buffer mode. 93: case 28 plus an opaque and a translucent
@@ -232,6 +237,20 @@
 #define A3_CASE 31
 #endif
 #endif
+// 99-101: the same with a fogged rear plane (see the header). A3_TCFOG: case - 98.
+#define A3_TCFOG 0
+#if A3_CASE >= 99 && A3_CASE <= 101
+#undef A3_TCFOG
+#if A3_CASE == 99
+#define A3_TCFOG 1
+#elif A3_CASE == 100
+#define A3_TCFOG 2
+#else
+#define A3_TCFOG 3
+#endif
+#undef A3_CASE
+#define A3_CASE 34
+#endif
 // 84-89: translucent polygons whose 3D alpha stays < 31 (see the header). A3_TRANSBC: case - 83.
 #define A3_TRANSBC 0
 #if A3_CASE >= 84 && A3_CASE <= 89
@@ -282,6 +301,13 @@
 // 56: interleaved same-ID runs (Task gxfast-transid): the translucent-ID stamp carried
 // across runs of other IDs, alpha-31 A5I3 polygons in a tagged run and in a carried range.
 #define A3_CARRY 0
+#define A3_CARRYZ 0
+#if A3_CASE == 102
+#undef A3_CARRYZ
+#define A3_CARRYZ T_ZW
+#undef A3_CASE
+#define A3_CASE 56
+#endif
 #if A3_CASE == 56
 #undef A3_CARRY
 #define A3_CARRY 1
@@ -320,7 +346,11 @@
 #define A3_CLIPGOURAUD 0
 // 65-72: fog edge cases (see the header). A3_FOGEDGE: the variant (1-8); A3_PFOG: POLY_FOG on case 28's triangles.
 #define A3_FOGEDGE 0
+#if A3_TCFOG == 1 || A3_TCFOG == 2
+#define A3_PFOG POLY_FOG
+#else
 #define A3_PFOG 0
+#endif
 #if A3_CASE >= 65 && A3_CASE <= 72
 #undef A3_FOGEDGE
 #if A3_CASE == 65
@@ -875,13 +905,13 @@ static void carryScene(void)
 	// left: ID 21 / 22 interleaved like SM64DS particle layers. P1 (21); Q1 (22) crossing
 	// the opaque quad's depth (its hidden part restamps nothing); P2 (21): drawn only where
 	// Q1 stamped 22 after P1, or P1 never was; Q2 (22) carries over P2's stamps.
-	glPolyFmt(POLY_ALPHA(12) | POLY_CULL_NONE | POLY_ID(21));
+	glPolyFmt(POLY_ALPHA(12) | POLY_CULL_NONE | POLY_ID(21) | A3_CARRYZ);
 	tagTri(-1.3f, 0.8f, -1.3f, -0.4f, -0.1f, 0.2f, 0.2f, 250, 40, 40);
-	glPolyFmt(POLY_ALPHA(14) | POLY_CULL_NONE | POLY_ID(22));
+	glPolyFmt(POLY_ALPHA(14) | POLY_CULL_NONE | POLY_ID(22) | A3_CARRYZ);
 	tagTri(-1.0f, 0.9f, -0.9f, -0.6f, 0.0f, 0.5f, -0.1f, 40, 250, 120);
-	glPolyFmt(POLY_ALPHA(18) | POLY_CULL_NONE | POLY_ID(21));
+	glPolyFmt(POLY_ALPHA(18) | POLY_CULL_NONE | POLY_ID(21) | A3_CARRYZ);
 	tagTri(-1.25f, 0.1f, -0.2f, -0.8f, -0.3f, 0.85f, 0.3f, 60, 60, 250);
-	glPolyFmt(POLY_ALPHA(16) | POLY_CULL_NONE | POLY_ID(22));
+	glPolyFmt(POLY_ALPHA(16) | POLY_CULL_NONE | POLY_ID(22) | A3_CARRYZ);
 	tagTri(-1.35f, -0.2f, -0.4f, -0.9f, -0.6f, 0.4f, 0.35f, 250, 250, 40);
 	// right top: ID 23 alpha-31 A5I3 quad (a == 31 texels: opaque writes, no stamp), ID 24
 	// over it, then ID 23 again over both (its carried range starts at the alpha-31 quad)
@@ -1724,6 +1754,15 @@ int main(void)
 	GFX_CLEAR_COLOR = cover ? (6 | (10 << 5) | (18 << 10) | 0x8000 | (31u << 16) | (63u << 24))
 	                        : (0x8000 | (63u << 24));
 #endif
+#endif
+#if A3_TCFOG
+	glEnable(GL_FOG);
+	glFogShift(0);
+	glFogOffset(0);
+	for (int i = 0; i < 32; i++) glFogDensity(i, i * 3);
+	glFogColor(2, 26, 24, A3_TCFOG == 2 ? 10 : 31);
+	M_BLDCNT = (L_BD << 8);   // 3D alpha blends with the backdrop
+	GFX_CLEAR_COLOR = 28 | (4 << 5) | (8 << 10) | 0x8000 | ((A3_TCFOG == 2 ? 12u : 0u) << 16) | (63u << 24);
 #endif
 	glClearDepth(0x7FFF);
 	glViewport(0, 0, 255, 191);
