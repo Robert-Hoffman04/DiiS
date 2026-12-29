@@ -4832,16 +4832,39 @@ static inline float gxDs3dDeqCoverBias(const POLY &p, bool wbuf) { return 2.0f *
 // parts cut out: at a crease of the ground Phantom Hourglass sends a shadow twice, once in the plane of
 // each side, and each quad stands off the ground on the other side.
 struct GxDs3dDeqPiece { float v[10][4]; int n; };
-static const int kDeqPieces = 12, kDeqLayers = 8, kDeqParts = 48;
+// A cave of Phantom Hourglass has 89 layers, most of them slivers: with room for 8 the others lost pixel rows. The large
+// tables (170 KB, MEM2) are made by the first frame with more than 8 and stay until the game ends.
+static const int kDeqPieces = 12, kDeqLayersMin = 8, kDeqPartsMin = 48, kDeqLayersMax = 64, kDeqPartsMax = 256;
 struct GxDs3dDeqLayer {
 	GxDs3dDeqPiece piece[kDeqPieces];   // not covered yet
 	int pieces, e;                      // e: s_deq entry
 	float devMax, box[4];               // box: x / w, y / w (min, max)
 	bool closed, parts;                 // closed: what follows is drawn after it; parts: may be drawn in parts
 };
-static GxDs3dDeqLayer s_deqLayer[kDeqLayers];
-static struct { GxDs3dDeqPiece g; int e; } s_deqPart[kDeqParts];
 static int s_deqParts = 0;
+struct GxDs3dDeqPart { GxDs3dDeqPiece g; int e; };
+static GxDs3dDeqLayer s_deqLayer0[kDeqLayersMin], *s_deqLayer = s_deqLayer0;
+static GxDs3dDeqPart s_deqPart0[kDeqPartsMin], *s_deqPart = s_deqPart0;
+static int s_deqLayers = kDeqLayersMin, s_deqPartCap = kDeqPartsMin;
+static bool s_deqGrown;   // tried in this game
+static void gxDs3dDeqGrow()
+{
+	if (s_deqGrown) return;
+	s_deqGrown = true;
+	GxDs3dDeqLayer *const l = (GxDs3dDeqLayer *)malloc(kDeqLayersMax * sizeof(GxDs3dDeqLayer));
+	GxDs3dDeqPart *const p = (GxDs3dDeqPart *)malloc(kDeqPartsMax * sizeof(GxDs3dDeqPart));
+	if (!l || !p) { free(l); free(p); return; }
+	s_deqLayer = l; s_deqLayers = kDeqLayersMax;
+	s_deqPart = p; s_deqPartCap = kDeqPartsMax;
+}
+static void gxDs3dDeqFree()
+{
+	if (s_deqLayer != s_deqLayer0) { free(s_deqLayer); free(s_deqPart); }
+	s_deqLayer = s_deqLayer0; s_deqLayers = kDeqLayersMin;
+	s_deqPart = s_deqPart0; s_deqPartCap = kDeqPartsMin;
+	s_deqParts = 0;
+	s_deqGrown = false;
+}
 static const int kDeqWork = 3000;   // base polygons looked at in a frame, for all layers together (a frame has 2048)
 static float s_deqDevW, s_deqDevZ;   // depth difference = devW |1 - w ratio| / w (W-buffer) or devZ |dz| / w
 
@@ -4902,7 +4925,7 @@ static void gxDs3dDeqCut(GxDs3dDeqLayer &L, const float (*tri)[4], const POLY &b
 		ok = ok && !(gxDs3dTexFormat(base) != 0 && gxDs3dTexHoles(base.texParam, base.texPalette));
 		if (!ok) { L.pieces = n0; ++i; continue; }
 		if (L.parts) {
-			if (s_deqParts < kDeqParts) { s_deqPart[s_deqParts].g = in; s_deqPart[s_deqParts++].e = L.e; }
+			if (s_deqParts < s_deqPartCap) { s_deqPart[s_deqParts].g = in; s_deqPart[s_deqParts++].e = L.e; }
 			else L.parts = false;
 		}
 		L.piece[i] = L.piece[--L.pieces];   // covered. (A piece cut off just now may come here: it is outside, one more look)
@@ -4957,8 +4980,15 @@ static void gxDs3dDeqCover(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, co
 	s_deqDevZ = wbuf ? 0.0f : 0.5f;
 	int nl = 0, open = 0;
 	float all[4] = { 1e30f, -1e30f, 1e30f, -1e30f };
-	for (int e = 0; e < s_deqN && nl < kDeqLayers; ++e) {
+	for (int e = 0; e < s_deqN; ++e) {
 		if (s_deq[e].how) continue;
+		if (nl == s_deqLayers) {
+			if (s_deqGrown) break;
+			nl = open = 0;   // (no pointer into the small table stays)
+			gxDs3dDeqGrow();
+			e = -1;
+			continue;
+		}
 		POLY &p = *s_deq[e].p;
 		GxDs3dDeqLayer &L = s_deqLayer[nl];
 		const VERT *cv[MAX_CLIPPED_VERTS];
@@ -7816,6 +7846,7 @@ void gxDs3dSetScale(int sx, int sy)
 // what they held.
 void gxDs3dRenderShutdown()
 {
+	gxDs3dDeqFree();
 	const auto drop = [](auto &p) { free(p); p = nullptr; };
 	while (s_texCount) gxDs3dTexFree(s_texCount - 1);
 	drop(s_tex); drop(s_texK); drop(s_texNext); s_texCap = 0;
