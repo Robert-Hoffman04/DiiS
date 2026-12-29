@@ -105,6 +105,7 @@ enum {
 	kGxOldEdgeRule = 67108864, // edge marking by the order of the polygon IDs alone, on the lower one's pixel (gxDs3dEdgePassOld)
 	kGxOldClearId = 134217728, // the rear plane's polygon ID only from the quad on the far plane, which a real Wii does not draw (gxDs3dClearDepth)
 	kGxOldPinholes = 268435456, // with edge marking, single undrawn pixels between polygons stay (gxDs3dPinholeFill)
+	kGxOldShade = 536870912, // vertex colours always through the rasterizer, linear on the screen (gxDs3dShadeTev)
 };
 u32 gxOldDraws();
 void gxSetOldDraws(u32 mask);

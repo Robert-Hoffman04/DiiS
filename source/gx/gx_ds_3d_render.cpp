@@ -41,11 +41,11 @@ static u32 s_tpRec, s_tpHit, s_tpShapes, s_tpPlanPolys, s_tpPlanClip, s_tpDPolys
 #ifdef DSA_GXGEOM_POLYSTATS
 enum { kPsCalls, kPsMain, kPsInvis, kPsCull, kPsClipDrawn, kPsDrawn, kPsQuad, kPsTrans, kPsSlot, kPsMtx, kPsVp,
        kPsDesc, kPsTex, kPsTev, kPsToonTev, kPsToonLut, kPsMixed, kPsVerts, kPsBegins, kPsTagged, kPsList, kPsVList,
-       kPsDl, kPsMtxCmp, kPsPasses, kPsClipAway, kPsAnyOut, kPsCount };
+       kPsDl, kPsMtxCmp, kPsPasses, kPsClipAway, kPsAnyOut, kPsShade, kPsLnRuns, kPsLnVerts, kPsShRuns, kPsShPolys, kPsShVerts, kPsShSwitch, kPsCount };
 static u32 s_ps[kPsCount], s_psRec;
 #define GXDS3D_PS(k) (++s_ps[k])
 #define GXDS3D_PSN(k, n) (s_ps[k] += (u32)(n))
-extern u32 g_gePs[8];   // gfx3d.cpp: cmds, vertices, normals, normal computes, matrix cmds, mtx mult cmds, begins, polys
+extern u32 g_gePs[10];   // gfx3d.cpp: cmds, vertices, normals, normal computes, matrix cmds, mtx mult cmds, begins, polys, ge_laneShade's vertices: w looked at, by polygon
 #else
 #define GXDS3D_PS(k) do {} while (0)
 #define GXDS3D_PSN(k, n) do {} while (0)
@@ -903,13 +903,15 @@ static bool gxDs3dTexColorExact(const POLY &p)
 // expansions).
 //
 // GxFast (Task gxfast-toon) draws every mode-2 polygon through the table as a texture
-// instead: a 32x4 RGBA8 LUT (s_toonLutTex, TEXMAP7) of the entries' 8-bit expansions,
+// instead: a 64x4 RGBA8 LUT (s_toonLutTex, TEXMAP7; each entry twice) of the entries' 8-bit expansions,
 // nearest-sampled at s = (r + 0.5) / 64 sent as a second texcoord (GX_VA_TEX1). GX's
 // perspective-correct texcoord interpolation then gives floor(s * 32) = floor((r + 0.5) / 2)
 // = rasterize.cpp's materialColor.r >> 1 per fragment (r perspective-interpolated, +0.5,
 // floor). One TEV stage after the others (gxDs3dToonTev): colour = CPREV * LUT, with the
 // vertex colour sent white, so it is texel * entry (textured) or the entry (untextured),
-// the same TEV multiply as the flat-index path; textured highlight sends (r, r, r) and
+// the same TEV multiply as the flat-index path; textured highlight multiplies by the LUT's alpha, the
+// grey (r, r, r) of the red (a real Wii would interpolate it linearly as a vertex colour, see
+// gxDs3dShadeTev; gxOldDraws() & kGxOldShade: so), and
 // adds the entry instead (8-bit clamp, not the 6-bit one: <= 1 6-bit step off). Exact for
 // one index per polygon; at an index boundary it can only move by the interpolation's
 // rounding. Mutation -DDSA_GXGEOM_MUTATE_TOONBAIL puts back the flat-index-only GxFast.
@@ -964,9 +966,9 @@ static bool s_toonLutValid = false;
 static bool gxDs3dToonLutEnsure()
 {
 	if (!s_toonLutBuf) {
-		s_toonLutBuf = memalign(32, 32 * 4 * 4);
+		s_toonLutBuf = memalign(32, 64 * 4 * 4);
 		if (!s_toonLutBuf) return false;
-		GX_InitTexObj(&s_toonLutTex, s_toonLutBuf, 32, 4, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+		GX_InitTexObj(&s_toonLutTex, s_toonLutBuf, 64, 4, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
 		GX_InitTexObjFilterMode(&s_toonLutTex, GX_NEAR, GX_NEAR);
 		s_toonLutValid = false;
 	}
@@ -975,27 +977,27 @@ static bool gxDs3dToonLutEnsure()
 	if (s_toonLutValid && !memcmp(key, s_toonLutKey, sizeof(key))) return true;
 	memcpy(s_toonLutKey, key, sizeof(key));
 	// RGBA8 tiles: 4x4 texels per 64-byte block (32 bytes of AR pairs, then 32 of GB);
-	// the 8 blocks cover x = 4b..4b+3, all four rows the same entry.
+	// the 16 blocks cover x = 4b..4b+3, all four rows the same entry.
 	u8 *d = (u8 *)s_toonLutBuf;
-	for (int i = 0; i < 32; ++i) {
+	for (int i = 0; i < 64; ++i) {
 		u8 rgb[3];
-		gxDs3dToonEntry(i, rgb);
+		gxDs3dToonEntry(i >> 1, rgb);
 		u8 *b = d + (i >> 2) * 64;
 		for (int y = 0; y < 4; ++y) {
 			const int t = (y * 4 + (i & 3)) * 2;
-			b[t] = 255; b[t + 1] = gxDs3d6To8Tex(rgb[0]);
+			b[t] = gxDs3d6To8Tex((u8)i); b[t + 1] = gxDs3d6To8Tex(rgb[0]);
 			b[32 + t] = gxDs3d6To8Tex(rgb[1]); b[32 + t + 1] = gxDs3d6To8Tex(rgb[2]);
 		}
 	}
-	DCFlushRange(s_toonLutBuf, 32 * 4 * 4);
+	DCFlushRange(s_toonLutBuf, 64 * 4 * 4);
 	s_texDirty = true;
 	s_toonLutValid = true;
 	return true;
 }
 
 // The LUT stage as TEV stage `stage`, its texcoord (GX_VA_TEX1) as texgen `texgens`.
-// hl: textured highlight, CPREV + entry; else CPREV * entry.
-static void gxDs3dToonTev(int stage, int texgens, bool hl)
+// hl: textured highlight, CPREV + entry, with grey CPREV * LUT alpha + entry; else CPREV * entry.
+static void gxDs3dToonTev(int stage, int texgens, bool hl, bool grey)
 {
 	const u8 tc = (u8)(GX_TEXCOORD0 + texgens), st = (u8)(GX_TEVSTAGE0 + stage);
 	GX_SetNumTexGens(texgens + 1);
@@ -1003,8 +1005,9 @@ static void gxDs3dToonTev(int stage, int texgens, bool hl)
 	GX_SetNumTevStages(stage + 1);
 	GX_SetTevDirect(st);
 	GX_SetTevOrder(st, tc, GX_TEXMAP7, GX_COLORNULL);
-	if (hl) GX_SetTevColorIn(st, GX_CC_TEXC, GX_CC_ZERO, GX_CC_ZERO, GX_CC_CPREV);
-	else    GX_SetTevColorIn(st, GX_CC_ZERO, GX_CC_TEXC, GX_CC_CPREV, GX_CC_ZERO);
+	if (grey)    GX_SetTevColorIn(st, GX_CC_ZERO, GX_CC_CPREV, GX_CC_TEXA, GX_CC_TEXC);
+	else if (hl) GX_SetTevColorIn(st, GX_CC_TEXC, GX_CC_ZERO, GX_CC_ZERO, GX_CC_CPREV);
+	else         GX_SetTevColorIn(st, GX_CC_ZERO, GX_CC_TEXC, GX_CC_CPREV, GX_CC_ZERO);
 	GX_SetTevColorOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
 	GX_SetTevAlphaIn(st, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV);
 	GX_SetTevAlphaOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
@@ -1044,11 +1047,102 @@ static void gxDs3dDecalTev(int stage, int texgens)
 	GX_SetTevAlphaOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
 }
 
-// The stage after the tag stages (toonKey: 1 toon multiply, 2 highlight add, 3 decal scale).
+// ---------------------------------------------------------------------------------
+// Vertex colours with perspective, GxFast only.
+//
+// GX interpolates texture coordinates with perspective, but vertex colours linearly on the screen (a real
+// Wii and Dolphin's Software Renderer; its OpenGL does both with perspective). The DS does both with
+// perspective: in a shaded polygon that comes close to the camera or goes behind it (SM64DS's ground) a real Wii was
+// up to 25 % too bright. Polygons where that is more than two of the DS's 63 colour steps (gfx3d_shadeRatio:
+// gfx3d.cpp ge_laneShade for the lane's runs, gxDs3dShadeBent for stored polygons) send the colour as two texture
+// coordinates, (red, green) and (blue, -), 0-255 (GX_VA_TEX1 and 2; GX_VA_TEX0 always too, GX counts the
+// coordinates of a vertex from 0), and white as the vertex colour. Two stages after the
+// others look them up in one texture of linear ramps and multiply: C0 = CPREV * (r, g, 0), then
+// CPREV * (0, 0, b) + C0. Same positions and matrices, so the same pixels and depths as any other pass.
+// Decal (stage 0 = vertex + (texel - vertex) * a) sends black, which leaves texel * a, and adds
+// colour * (1 - a), with a from the texture once more. gxOldDraws() & kGxOldShade: vertex colours always.
+static const int kShadeW = 64, kShadeH = 16;   // texel x, y = 17 x, 17 y, 0; from x = 32 on 0, 0, 17 (x - 32); bilinear
+
+static GXTexObj *gxDs3dShadeTex()
+{
+	static u8 px[kShadeW * kShadeH * 4] __attribute__((aligned(32)));
+	static GXTexObj obj;
+	static bool made = false;
+	if (!made) {
+		made = true;
+		for (int y = 0; y < kShadeH; ++y)
+			for (int x = 0; x < kShadeW; ++x) {
+				u8 *const b = px + ((y >> 2) * (kShadeW >> 2) + (x >> 2)) * 64 + ((y & 3) * 4 + (x & 3)) * 2;   // (RGBA8 tiles: gxDs3dToonLutEnsure)
+				const int k = x < 24 ? x : x < 32 ? 0 : x - 32;   // (a texel more at each end, for the filter)
+				const u8 v = (u8)(k > 15 ? 255 : 17 * k);
+				b[0] = 255; b[1] = x < 24 ? v : 0;
+				b[32] = x < 24 ? (u8)(17 * y) : 0; b[33] = x < 24 ? 0 : v;
+			}
+		DCFlushRange(px, sizeof(px));
+		GX_InitTexObj(&obj, px, kShadeW, kShadeH, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+		GX_InitTexObjFilterMode(&obj, GX_LINEAR, GX_LINEAR);
+	}
+	return &obj;
+}
+
+// The shade's stages from `stage` on, its two coordinates as texgens `texgens` and the next: 2 stages, decal 3.
+static void gxDs3dShadeTev(int stage, int texgens, bool decal)
+{
+	Mtx m;
+	memset(m, 0, sizeof(m));
+	m[0][0] = 1.0f / (17 * kShadeW); m[0][3] = 0.5f / kShadeW;
+	m[1][1] = 1.0f / (17 * kShadeH); m[1][3] = 0.5f / kShadeH;
+	GX_LoadTexMtxImm(m, GX_TEXMTX2, GX_MTX2x4);
+	m[0][3] = 32.5f / kShadeW; m[1][1] = 0; m[1][3] = 0.5f;
+	GX_LoadTexMtxImm(m, GX_TEXMTX3, GX_MTX2x4);
+	GX_LoadTexObj(gxDs3dShadeTex(), GX_TEXMAP3);
+	GX_SetNumTexGens(texgens + 2);
+	GX_SetNumTevStages(stage + (decal ? 3 : 2));
+	if (decal) {   // A0 = the texel's alpha
+		const u8 st = (u8)(GX_TEVSTAGE0 + stage++);
+		GX_SetTevDirect(st);
+		GX_SetTevOrder(st, GX_TEXCOORD0, GX_TEXMAP0, GX_COLORNULL);
+		GX_SetTevColorIn(st, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_CPREV);
+		GX_SetTevColorOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+		GX_SetTevAlphaIn(st, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA);
+		GX_SetTevAlphaOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVREG0);
+	}
+	for (int k = 0; k < 2; ++k) {
+		const u8 st = (u8)(GX_TEVSTAGE0 + stage + k), tc = (u8)(GX_TEXCOORD0 + texgens + k);
+		GX_SetTexCoordGen(tc, GX_TG_MTX2x4, k ? GX_TG_TEX2 : GX_TG_TEX1, k ? GX_TEXMTX3 : GX_TEXMTX2);
+		GX_SetTevDirect(st);
+		GX_SetTevOrder(st, tc, GX_TEXMAP3, GX_COLORNULL);
+		if (decal) GX_SetTevColorIn(st, GX_CC_TEXC, GX_CC_ZERO, GX_CC_A0, GX_CC_CPREV);
+		else       GX_SetTevColorIn(st, GX_CC_ZERO, GX_CC_CPREV, GX_CC_TEXC, k ? GX_CC_C0 : GX_CC_ZERO);
+		GX_SetTevColorOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, decal || k ? GX_TEVPREV : GX_TEVREG0);
+		GX_SetTevAlphaIn(st, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV);
+		GX_SetTevAlphaOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	}
+}
+
+// The stages after the tag stages (toonKey).
+enum { kPostNone = 0, kPostToon, kPostHighlightOld, kPostDecal, kPostShade, kPostDecalShade, kPostHighlight };
 static inline void gxDs3dPostTev(int stage, int texgens, int key)
 {
-	if (key == 3) gxDs3dDecalTev(stage, texgens);
-	else          gxDs3dToonTev(stage, texgens, key == 2);
+	if (key == kPostShade || key == kPostDecalShade) gxDs3dShadeTev(stage, texgens, key == kPostDecalShade);
+	if (key == kPostDecalShade) gxDs3dDecalTev(stage + 3, texgens + 2);
+	else if (key == kPostDecal) gxDs3dDecalTev(stage, texgens);
+	else if (key != kPostShade) gxDs3dToonTev(stage, texgens, key != kPostToon, key == kPostHighlight);
+}
+
+// Whether a stored polygon's colours need them: v its n vertices, clipped (fcolor) or not.
+static bool gxDs3dShadeBent(const VERT *const *v, int n, bool clipped)
+{
+	float lo = v[0]->coord[3], hi = lo;
+	for (int j = 1; j < n; ++j) { const float w = v[j]->coord[3]; if (w < lo) lo = w; else if (w > hi) hi = w; }
+	if (lo > 0.0f && hi <= lo * kShadeAnyRatio) return false;
+	float d = 0;
+	for (int c = 0; c < 3; ++c) {
+		float a = 1e30f, b = -1e30f;
+		for (int j = 0; j < n; ++j) { const float x = clipped ? v[j]->fcolor[c] : (float)v[j]->color[c]; a = x < a ? x : a; b = x > b ? x : b; }
+		d = b - a > d ? b - a : d;
+	}
+	return d > kShadeStep && (lo <= 0.0f || hi > lo * gfx3d_shadeRatio(d));
 }
 
 // ---------------------------------------------------------------------------------
@@ -3589,7 +3683,8 @@ static void gxDs3dSetupCommonState()
 	GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
 	GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_NRM, GX_NRM_XYZ, GX_F32, 0);
 	GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_TEX_ST, GX_F32, 0);
-	GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX1, GX_TEX_ST, GX_F32, 0);   // GxFast toon LUT coordinate
+	GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX1, GX_TEX_ST, GX_F32, 0);   // GxFast toon LUT coordinate, or the shade's
+	GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX2, GX_TEX_ST, GX_F32, 0);
 
 	// Textured polygons: a texel with alpha 0 makes the CPU's modulated fragment alpha 0,
 	// which rasterize.cpp drops before the depth write. Alpha compare > 0 with the Z test
@@ -3619,6 +3714,7 @@ struct GxDs3dTexState {
 	bool textured;
 	bool toonLut;   // GxFast toon LUT coordinate (GX_VA_TEX1) in the vertex format
 	bool decal;     // stage 0 is the decal lerp (gxDs3dDecalTex), not GX_MODULATE
+	bool shade;     // the colour as GX_VA_TEX1 and 2, and GX_VA_TEX0 even without a texture (gxDs3dShadeTev)
 	u8 lane;        // Task ge-lane: the lane format (GX_VTXFMT2, per-vertex matrix index; gxDs3dLaneDraw), its attributes GX_DIRECT or GX_INDEX16; 0: not
 	bool whiteTex;  // bind the all-opaque stand-in texture, once (gxDs3dLaneDraw)
 	bool noClr;     // Task mkds-shcull: no GX_VA_CLR0 (the lane's tag passes, gxDs3dLaneDraw)
@@ -3672,12 +3768,12 @@ static GXTexObj *gxDs3dWhiteTex()
 }
 
 static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, bool first, bool toonLut = false, u8 lane = 0,
-                           bool noClr = false)
+                           bool noClr = false, bool shade = false)
 {
 	const bool textured = gxDs3dTexFormat(p) != 0;
 	const bool decal = !accurate && gxDs3dDecalTex(p);
 	if (first) st.lut = NULL;
-	if (first || textured != st.textured || toonLut != st.toonLut || decal != st.decal || lane != st.lane || noClr != st.noClr) {
+	if (first || textured != st.textured || toonLut != st.toonLut || decal != st.decal || lane != st.lane || noClr != st.noClr || shade != st.shade) {
 		GXDS3D_PS(kPsDesc);
 		GX_ClearVtxDesc();
 		if (lane) GX_SetVtxDesc(GX_VA_PTNMTXIDX, GX_DIRECT);
@@ -3685,8 +3781,9 @@ static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, boo
 		GX_SetVtxDesc(GX_VA_POS, how);
 		if (textured && accurate) GX_SetVtxDesc(GX_VA_NRM, GX_DIRECT);
 		if (!noClr) GX_SetVtxDesc(GX_VA_CLR0, how);
-		if (textured && !accurate) GX_SetVtxDesc(GX_VA_TEX0, how);
+		if ((textured && !accurate) || shade) GX_SetVtxDesc(GX_VA_TEX0, how);
 		if (toonLut) GX_SetVtxDesc(GX_VA_TEX1, GX_DIRECT);
+		if (shade) { GX_SetVtxDesc(GX_VA_TEX1, how); GX_SetVtxDesc(GX_VA_TEX2, how); }
 		if (textured) {
 			GX_SetNumTexGens(1);
 			if (accurate) GX_SetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX3x4, GX_TG_NRM, GX_TEXMTX0);
@@ -3711,6 +3808,7 @@ static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, boo
 		st.decal = decal;
 		st.lane = lane;
 		st.noClr = noClr;
+		st.shade = shade;
 		st.texParam = 0xFFFFFFFF;
 	}
 	if (st.whiteTex) {
@@ -3786,8 +3884,17 @@ static inline void gxDs3dSendColor(const VERT &v, u8 alpha = 255)
 #endif
 }
 
+// A vertex's colour (0-63) as gxDs3dShadeTev's coordinates; pad: GX_VA_TEX0 as well, nothing reads it.
+static inline void gxDs3dSendShade(float r, float g, float b, bool pad)
+{
+	const float k = 255.0f / 63.0f;
+	if (pad) GX_TexCoord2f32(0, 0);
+	GX_TexCoord2f32(r * k, g * k);
+	GX_TexCoord2f32(b * k, 0);
+}
+
 // A GxFast toon-LUT vertex's colour (see the toon section): white (the LUT stage multiplies),
-// or for textured highlight the grey of its red, which stage 0 modulates the texel by.
+// or for textured highlight (hl: kGxOldShade) the grey of its red, which stage 0 modulates the texel by.
 static inline void gxDs3dToonColor(float r6, bool hl, u8 alpha)
 {
 	const u8 g = hl ? gxDs3dF6To8(r6) : 255;
@@ -4448,7 +4555,7 @@ struct GxDs3dFastCtx {
 	bool shId;             // the opaque-ID texture is built (gxDs3dShadowIdPass): shadow draws test it
 	bool shIdPass;         // drawing that texture: translucent polygons give their alpha-31 fragments only
 	bool toonLut;          // the toon LUT is loaded (gxDs3dToonLutEnsure): mode-2 polygons use it
-	int toonKey;           // stage installed after the tag stages: 0 none, 1 toon multiply, 2 highlight add, 3 decal scale
+	int toonKey;           // stages installed after the tag stages (kPost*)
 	bool zEqBase;          // every polygon draws with GX_EQUAL / no Z write (the fog redraw), not LESS / write
 	bool prefill;          // Task trans-blendclear: gxDs3dTransPrefill's draws (every fragment, no Z write)
 	bool shIdA;            // that texture holds the ID as the EFB alpha did (id << 2 | id >> 4), not ID + 1
@@ -5255,7 +5362,7 @@ static void gxDs3dDeqDrawParts(const POLY &p, int entry, bool ortho, bool textur
 // verdict known. They go into p's primitive, in their order; ones that draw nothing are passed over.
 // Returns how many to draw (out[], at most cap) and sets c.bTook to the positions done with. Only for a
 // polygon drawn in one pass from its own vertices.
-static int gxDs3dBatch(GxDs3dFastCtx &c, const POLY &p, bool trans, const POLY **out, int cap)
+static int gxDs3dBatch(GxDs3dFastCtx &c, const POLY &p, bool trans, bool shade, const POLY **out, int cap)
 {
 	if (!c.vis || (s_shRec && !c.shIdPass)) return 0;   // (s_shRec: every polygon records its box)
 	const POLY *const list = gfx3d.polylist->list;
@@ -5287,6 +5394,11 @@ static int gxDs3dBatch(GxDs3dFastCtx &c, const POLY &p, bool trans, const POLY *
 		const VERT *const v = gfx3d.vertlist->list;
 		const u8 ep = v[q.vertIndexes[0]].mtxEpoch;
 		if (v[q.vertIndexes[1]].mtxEpoch != ep || v[q.vertIndexes[2]].mtxEpoch != ep || (q.type == 4 && v[q.vertIndexes[3]].mtxEpoch != ep)) break;   // (gxDs3dMixedObj)
+		if (!c.shCount && !c.shIdPass && !(gxOldDraws() & kGxOldShade)) {
+			const VERT *cv[4];
+			for (int j = 0; j < q.type; ++j) cv[j] = &v[q.vertIndexes[j]];
+			if (gxDs3dShadeBent(cv, q.type, false) != shade) break;
+		}
 		out[cnt++] = &q;
 	}
 	c.bTook = (n - c.bFrom) * c.bStep;
@@ -5416,7 +5528,8 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 	}
 	gxDs3dToonBegin(p, toonLut);   // (after the culling: it loads vertex 0)
 	GXDS3D_TP_BEGIN(tpsu);
-	const bool tagWrite = tag < 0;
+	const bool tagWrite = tag < 0, oldShade = (gxOldDraws() & kGxOldShade) != 0;
+	const bool shade = !tagWrite && !toonLut && !s_toon.on && !c.shCount && !c.shIdPass && !oldShade && gxDs3dShadeBent(cv, nv, clipped);
 	u8 va = 255;
 	bool zw = true, twoPass = false;
 	if (trans) {
@@ -5541,16 +5654,20 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 	}
 
 	const bool textured = gxDs3dTexFormat(p) != 0;
-	const bool rebound = c.first || textured != c.st.textured || toonLut != c.st.toonLut || decal != c.st.decal;
-	gxDs3dBindPoly(p, false, c.st, c.first, toonLut);
+	const bool rebound = c.first || textured != c.st.textured || toonLut != c.st.toonLut || decal != c.st.decal || shade != c.st.shade;
+	gxDs3dBindPoly(p, false, c.st, c.first, toonLut, 0, false, shade);
 	c.first = false;
 	const int mode = c.shTest ? (tagWrite ? 4 : 3) : tag == 0 ? 0 : (tagWrite ? 1 : 2);
 	// Toon LUT stage (see the toon section) after the colour-passing stages: plain draws and
 	// tag tests; a tag write's colour is its tag, so none there.
 	const bool toonHl = toonLut && textured && gfx3d.shading == GFX3D::HIGHLIGHT;
-	const int toonKey = (mode != 0 && mode != 2) ? 0 : toonLut ? 1 + toonHl : decal ? 3 : 0;
-	const int toonStage = mode == 0 ? 1 : (c.tagTwo ? 3 : 2) + (c.tagCarry ? 1 : 0);
-	const int toonGens = (textured ? 1 : 0) + (mode == 2);
+	const int toonKey = mode == 3 ? (shade ? kPostShade : kPostNone) : (mode != 0 && mode != 2) ? kPostNone :
+	                    toonLut ? (!toonHl ? kPostToon : oldShade ? kPostHighlightOld : kPostHighlight) :
+	                    decal ? (shade ? kPostDecalShade : kPostDecal) : shade ? kPostShade : kPostNone;
+	const int toonStage = mode == 0 ? 1 : mode == 3 ? (c.shId ? 4 : 2) : (c.tagTwo ? 3 : 2) + (c.tagCarry ? 1 : 0);
+	const int toonGens = mode == 3 ? 1 : (textured ? 1 : 0) + (mode == 2);
+	const bool toonGrey = toonKey == kPostHighlightOld;
+	const u32 shadeClr = (toonKey == kPostDecalShade ? 0u : 0xFFFFFF00u) | va;
 	if (rebound || mode != c.tagMode || (mode && textured != c.tagTextured) || (c.toonKey && !toonKey)) {
 		gxDs3dTagTev(mode, textured, mode >= 3 ? c.shId : c.tagTwo, mode == 2 && c.tagCarry);
 		GXDS3D_PS(kPsTev);
@@ -5584,6 +5701,7 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 	if (p.type == 4) GXDS3D_PS(kPsQuad);
 	if (mixedObj) GXDS3D_PS(kPsMixed);
 	if (toonLut) GXDS3D_PS(kPsToonLut);
+	if (shade) GXDS3D_PS(kPsShade);
 	if (tag) GXDS3D_PS(kPsTagged);
 	if (deq && !trans) GX_SetZMode(GX_TRUE, deqZ, GX_FALSE);   // (translucent: per pass below)
 	// The alpha compare lets every pixel through: no tag / shadow test, and no texel of alpha 0.
@@ -5596,7 +5714,7 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 	enum { kBatch = 64 };
 	const POLY *more[kBatch];
 	const int nMore = c.bFrom != c.bTo && !clipped && !mixedObj && !twoPass && !deq && (tag == 0 || c.shCount || c.shIdPass) && gxDs3dPolyMode(p) != 2 &&
-	                  !(trans && s_transMode == kTransDstAlpha) ? gxDs3dBatch(c, p, trans, more, kBatch) : 0;
+	                  !(trans && s_transMode == kTransDstAlpha) ? gxDs3dBatch(c, p, trans, shade, more, kBatch) : 0;
 	for (int pass = twoPass ? 0 : 1; pass < (c.shIdPass && twoPass ? 1 : 2); ++pass) {   // ID pass: pass 0 only when there is one
 		// A tagged run's a == 31 fragments neither stamp (no tag written) nor test the ID
 		// (pass 0 without the tag stages; see gxDs3dTransIdPlan).
@@ -5658,9 +5776,10 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 					gxDs3dSendColor(v, va);
 #else
 					const float r6 = unclipXf ? (float)v.color[0] : v.fcolor[0];   // (as the unclipped draw below)
-					if (unclipXf && !toonLut) gxDs3dSendColor(v, va);
+					if (shade) GX_Color1u32(shadeClr);
+					else if (unclipXf && !toonLut) gxDs3dSendColor(v, va);
 					else if (s_toon.on) gxDs3dSendColor(v, va);
-					else if (toonLut) gxDs3dToonColor(r6, toonHl, va);
+					else if (toonLut) gxDs3dToonColor(r6, toonGrey, va);
 #ifndef DSA_GXGEOM_MUTATE_STATEDEDUP
 					else GX_Color1u32(((u32)gxDs3dF6To8(v.fcolor[0]) << 24) | ((u32)gxDs3dF6To8(v.fcolor[1]) << 16) |
 					                  ((u32)gxDs3dF6To8(v.fcolor[2]) << 8) | va);
@@ -5669,6 +5788,8 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 #endif
 #endif
 					if (c.st.textured) GX_TexCoord2f32(v.texcoord[0] + bs, v.texcoord[1] + bt);
+					if (shade) unclipXf ? gxDs3dSendShade(v.color[0], v.color[1], v.color[2], !c.st.textured)
+					                    : gxDs3dSendShade(v.fcolor[0], v.fcolor[1], v.fcolor[2], !c.st.textured);
 #ifdef DSA_GXGEOM_PROBE
 					if (toonLut) GX_TexCoord2f32((v.fcolor[0] + 0.5f) * (1.0f / 64.0f), 0.5f);
 #else
@@ -5687,12 +5808,14 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 				if (mixedObj) GX_Position3f32(mixedObj[j][0], mixedObj[j][1], mixedObj[j][2]);
 				else GX_Position3f32(v.objcoord[0], v.objcoord[1], v.objcoord[2]);
 #ifndef DSA_GXGEOM_PROBE
-				if (toonLut) gxDs3dToonColor((float)v.color[0], toonHl, va);
+				if (toonLut) gxDs3dToonColor((float)v.color[0], toonGrey, va);
+				else if (shade) GX_Color1u32(shadeClr);
 				else
 #endif
 				gxDs3dSendColor(v, va);
 				if (c.st.textured) GX_TexCoord2f32(v.texcoord[0] + bs, v.texcoord[1] + bt);
 				if (toonLut) GX_TexCoord2f32((float)(v.color[0] + 0.5f) * (1.0f / 64.0f), 0.5f);
+				if (shade) gxDs3dSendShade(v.color[0], v.color[1], v.color[2], !c.st.textured);
 			}
 			}
 			GX_End();
@@ -5737,11 +5860,12 @@ static Mtx s_lanePos[kLanePos];
 static u32 s_lanePosOk[kLanePos / 32];
 
 // n consecutive vertices from index i, all with matrix index m: (m, i[, i][, i]) each, attrs = the
-// number of indexed attributes (1-3). `two` holds i in both halves.
+// number of indexed attributes (1-4). `two` holds i in both halves.
 static inline void gxDs3dLaneIdx(u32 i, int n, u8 m, int attrs)
 {
 	u32 two = i * 0x00010001u;
-	if (attrs == 3)      do { wgPipe->U8 = m; wgPipe->U32 = two; wgPipe->U16 = (u16)two; two += 0x00010001u; } while (--n);
+	if (attrs == 4)      do { wgPipe->U8 = m; wgPipe->U32 = two; wgPipe->U32 = two; two += 0x00010001u; } while (--n);
+	else if (attrs == 3) do { wgPipe->U8 = m; wgPipe->U32 = two; wgPipe->U16 = (u16)two; two += 0x00010001u; } while (--n);
 	else if (attrs == 2) do { wgPipe->U8 = m; wgPipe->U32 = two; two += 0x00010001u; } while (--n);
 	else                 do { wgPipe->U8 = m; wgPipe->U16 = (u16)two; two += 0x00010001u; } while (--n);
 }
@@ -5792,6 +5916,21 @@ static bool gxDs3dLaneFlipDraw(const GxDs3dFastCtx &c, const GeLaneRun &r, const
 	return true;
 }
 
+// The lane's main pass from vertex colours to a shaded run or back, gxDs3dShadeTev's stages, matrices and
+// texture still set from the last one: only what differs.
+static void gxDs3dLaneShadeFlip(GxDs3dFastCtx &c, bool shade, bool textured, u8 attr)
+{
+	GX_SetVtxDesc(GX_VA_CLR0, shade ? GX_NONE : attr);
+	if (!textured) GX_SetVtxDesc(GX_VA_TEX0, shade ? attr : GX_NONE);
+	GX_SetVtxDesc(GX_VA_TEX1, shade ? attr : GX_NONE);
+	GX_SetVtxDesc(GX_VA_TEX2, shade ? attr : GX_NONE);
+	GX_SetNumTexGens((textured ? 1 : 0) + (shade ? 2 : 0));
+	GX_SetNumTevStages(shade ? 3 : 1);
+	GX_SetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, shade ? GX_SRC_REG : GX_SRC_VTX, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);
+	c.st.shade = c.st.noClr = shade;
+	c.toonKey = shade ? kPostShade : kPostNone;
+}
+
 static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 {
 	const GeLaneRun *lr;
@@ -5804,10 +5943,14 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 	GX_SetVtxAttrFmt(GX_VTXFMT2, GX_VA_POS, GX_POS_XYZ, GX_S16, 12);   // (VTX_* 4.12: exact)
 	GX_SetVtxAttrFmt(GX_VTXFMT2, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
 	GX_SetVtxAttrFmt(GX_VTXFMT2, GX_VA_TEX0, GX_TEX_ST, GX_F32, 0);
+	GX_SetVtxAttrFmt(GX_VTXFMT2, GX_VA_TEX1, GX_TEX_ST, GX_U8, 0);   // (a shaded run's colour once more: gxDs3dShadeTev)
+	GX_SetVtxAttrFmt(GX_VTXFMT2, GX_VA_TEX2, GX_TEX_ST, GX_U8, 0);
 	if (!inl) {
 		GX_SetArray(GX_VA_POS, (void *)&lv->x, sizeof(GeLaneVtx));
 		GX_SetArray(GX_VA_CLR0, (void *)lv->rgba, sizeof(GeLaneVtx));
 		GX_SetArray(GX_VA_TEX0, (void *)&lv->s, sizeof(GeLaneVtx));
+		GX_SetArray(GX_VA_TEX1, (void *)&lv->rgba[0], sizeof(GeLaneVtx));
+		GX_SetArray(GX_VA_TEX2, (void *)&lv->rgba[2], sizeof(GeLaneVtx));
 		GX_InvVtxCache();
 #ifdef GX_RACE_CHECK
 		for (int k = 0; k < nlr;) {   // (runs lie one behind the other)
@@ -5830,6 +5973,7 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 	p.type = 3;
 	p.viewport = 0xBFFF0000u;
 	const int mode = (kind == kLaneId || kind == kLaneFogMask) ? 1 : 0;
+	bool chanReg = mode != 0;           // the channel gives white, not the vertex colour
 	const bool clr = mode == 0, bare = (gxOldDraws() & kGxOldPosOnly) != 0;
 	const u32 pfDist = g_moLanePf;      // (mem_opt.h)
 	if (!clr) {
@@ -5839,6 +5983,7 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 	if (kind != kLaneMain) gxDs3dZLoc(true);   // (no depth write)
 	const GeLaneRun *last = NULL;       // the run the GX state is set for
 	bool white = false;                 // the stand-in texture is bound
+	int shadeGens = -1;                 // the shade's stages are set, its coordinates from this texgen on
 	int attrs = 0;                      // indexed attributes a vertex sends
 	const bool flips = !inl && !(gxOldDraws() & kGxOldFlip);   // look for flipped quads (orthographic runs only)
 	const bool edge = c.edge && kind == kLaneMain;
@@ -5848,9 +5993,19 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 		const u32 cm = (r.polyAttr >> 6) & 3;
 		if (!r.npolys || !cm) continue;   // (render neither side: nothing)
 		if ((kind == kLaneFogMask || kind == kLaneFogRedraw) && (r.polyAttr & 0x8000)) continue;
+		// (with the last one's texture it goes the last one's way: right for any run, and no state to change)
+		const bool shd = kind == kLaneMain && (r.shade || (last && c.st.shade && r.texParam == last->texParam && r.texPalette == last->texPalette));
+#ifdef DSA_GXGEOM_POLYSTATS
+		if (kind == kLaneMain) {
+			const int nv = gxDs3dLaneVertCount(r);
+			GXDS3D_PS(kPsLnRuns); GXDS3D_PSN(kPsLnVerts, nv);
+			if (shd) { GXDS3D_PS(kPsShRuns); GXDS3D_PSN(kPsShVerts, nv); GXDS3D_PSN(kPsShPolys, r.npolys); }
+			if (shd != (last && c.st.shade)) GXDS3D_PS(kPsShSwitch);
+		}
+#endif
 		// Most runs only go on with the last one's state (an object's strips: the same material and
 		// matrix): the primitive's header and the vertices are all there is to send.
-		if (last && !inl && r.texParam == last->texParam && r.texPalette == last->texPalette &&
+		if (last && !inl && shd == c.st.shade && r.texParam == last->texParam && r.texPalette == last->texPalette &&
 		    !((r.polyAttr ^ last->polyAttr) & attrBits) && r.slotLo == r.slotHi && last->slotLo == r.slotLo &&
 		    last->slotHi == r.slotLo && r.fmt != 3 && !(flips && r.fmt == 1 && c.st.textured && projKey[6] == GX_ORTHOGRAPHIC)) {
 			const int nv = r.fmt == 2 ? r.npolys + 2 : r.fmt == 0 ? 3 * r.npolys : 4 * r.npolys;
@@ -5861,22 +6016,34 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 			gxDs3dLaneIdx(r.v0, nv, (u8)(3 * (2 + (r.slotLo & 7))), attrs);
 			continue;
 		}
-		if (!last || r.texParam != last->texParam || r.texPalette != last->texPalette) {
+		if (!last || r.texParam != last->texParam || r.texPalette != last->texPalette || shd != c.st.shade) {
 			const bool textured = ((r.texParam >> 26) & 7) != 0;   // (gxDs3dTexFormat: lane runs are mode 0)
 			const bool wh = textured && kind == kLaneId && !inl && gxDs3dLaneOpaqueTex(r.texParam);
 			if (!wh || !white) {
 				p.polyAttr = r.polyAttr; p.texParam = r.texParam; p.texPalette = r.texPalette;
-				const bool rebound = c.first || textured != c.st.textured || c.st.toonLut || c.st.decal || c.st.lane != attr || c.st.noClr == (clr || (!textured && !bare));
+				const bool noClr = shd || (!clr && (textured || bare));
+				if (last && kind == kLaneMain && shd != c.st.shade && textured == c.st.textured && shadeGens == (int)textured) {
+					gxDs3dLaneShadeFlip(c, shd, textured, attr);
+					chanReg = shd;
+				}
+				if (textured && shadeGens == 0) shadeGens = -1;   // (texgen 0 becomes the texture's)
+				const bool rebound = c.first || textured != c.st.textured || c.st.toonLut || c.st.decal || c.st.lane != attr || c.st.noClr != noClr || c.st.shade != shd;
 				if (kind == kLaneMain) gxDs3dZLoc(!textured || gxDs3dLaneOpaqueTex(r.texParam));
 				if (wh) c.st.whiteTex = true;
-				gxDs3dBindPoly(p, false, c.st, c.first, false, attr, !clr && (textured || bare));
+				gxDs3dBindPoly(p, false, c.st, c.first, false, attr, noClr, shd);
 				white = wh;
 				c.first = false;
-				if (rebound || mode != c.tagMode || (mode && textured != c.tagTextured) || c.toonKey) {
+				if (rebound || mode != c.tagMode || (mode && textured != c.tagTextured) || c.toonKey != (shd ? kPostShade : kPostNone)) {
 					gxDs3dTagTev(mode, textured, false);
 					c.tagMode = mode;
 					c.tagTextured = textured;
-					c.toonKey = 0;
+					c.toonKey = shd ? kPostShade : kPostNone;
+					if (shd) { gxDs3dPostTev(1, textured, kPostShade); shadeGens = textured; }
+				}
+				if (clr && shd != chanReg) {
+					chanReg = shd;
+					GX_SetChanMatColor(GX_COLOR0A0, (GXColor){ 255, 255, 255, 255 });
+					GX_SetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, shd ? GX_SRC_REG : GX_SRC_VTX, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);
 				}
 			}
 		}
@@ -5914,7 +6081,7 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 		lastP = mtx[r.slotLo].proj;
 		const GeLaneVtx *const v = lv + r.v0;
 		const bool whole = r.slotHi - r.slotLo < 8, tex = c.st.textured;
-		attrs = 1 + !c.st.noClr + tex;
+		attrs = shd ? 4 : 1 + !c.st.noClr + tex;
 		static const u8 kQsOff[4] = { 0, 1, 3, 2 };   // (quad strip quad k: 2k + these, gxDs3dLanePolyVerts)
 		const int np = whole ? 1 : r.npolys;   // (more than 8 slots: a polygon at a time)
 		for (int i = 0; i < np; ++i) {
@@ -5953,7 +6120,8 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 					GX_MatrixIndex1x8((u8)(3 * (2 + (e.slot & 7))));
 					GX_Position3s16((s16)e.x, (s16)e.y, (s16)e.z);
 					if (!c.st.noClr) { u32 col; memcpy(&col, e.rgba, 4); GX_Color1u32(col); }
-					if (tex) GX_TexCoord2f32(e.s, e.t);
+					if (tex || shd) GX_TexCoord2f32(e.s, e.t);
+					if (shd) { GX_TexCoord2u8(e.rgba[0], e.rgba[1]); GX_TexCoord2u8(e.rgba[2], e.rgba[3]); }
 				}
 			} else if (whole && !qs) {
 				if (lo == hi) gxDs3dLaneIdx(r.v0, nv, (u8)(3 * (2 + (lo & 7))), attrs);
@@ -5975,7 +6143,7 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 		}
 	}
 	GX_SetCullMode(GX_CULL_NONE);
-	if (!clr) GX_SetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);   // (the pass's own)
+	if (chanReg) GX_SetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);   // (the pass's own)
 	c.first = true; c.haveLast = false; c.curMtx = -1;
 }
 
@@ -7589,6 +7757,8 @@ void gxDs3dRenderFast()
 			                      d * s_ps[kPsTagged], d * s_ps[kPsMixed], d * s_ps[kPsToonLut], d * s_ps[kPsMtxCmp], d * s_ps[kPsMtx], d * s_ps[kPsVp],
 			                      d * s_ps[kPsDesc], d * s_ps[kPsTex], d * s_ps[kPsTev], d * s_ps[kPsToonTev], d * s_ps[kPsAnyOut], d * s_ps[kPsClipAway], d * s_ps[kPsBegins], d * s_ps[kPsVerts],
 			                      d * s_ps[kPsDl], d * g_gePs[0], d * g_gePs[1], d * g_gePs[2], d * g_gePs[3], d * g_gePs[4], d * g_gePs[5], d * g_gePs[6], d * g_gePs[7]);
+			harness_profile_emitf("gxds3dshade rec=%u per rec: stored=%.1f of %.1f lane runs=%.1f of %.1f verts=%.1f of %.1f polys=%.1f switches=%.1f ge: w=%.1f bypoly=%.1f", (unsigned)s_psRec, d * s_ps[kPsShade], d * s_ps[kPsDrawn],
+			                      d * s_ps[kPsShRuns], d * s_ps[kPsLnRuns], d * s_ps[kPsShVerts], d * s_ps[kPsLnVerts], d * s_ps[kPsShPolys], d * s_ps[kPsShSwitch], d * g_gePs[8], d * g_gePs[9]);
 			memset(s_ps, 0, sizeof(s_ps)); memset(g_gePs, 0, sizeof(g_gePs)); s_psRec = 0;
 		}
 #endif

@@ -271,7 +271,19 @@ struct GeLaneRun {         // (32 bytes; the viewport is 0xBFFF0000)
 	u16 slotLo, slotHi;    // the POLYMTX entries its vertices use, contiguous (lo > hi: none)
 	u8 fmt;                // BEGIN_VTXS primitive type (0 tris, 1 quads, 2 tri strip, 3 quad strip)
 	bool ended;            // END_VTXS seen
+	u8 shade;              // GX's linear vertex colours would be visibly wrong in it (ge_laneShade)
 };
+// A real Wii interpolates vertex colours linearly on the screen, the DS (and Dolphin's OpenGL) with
+// perspective. In a polygon whose colours span d of the DS's 63 steps and whose w differ by a factor r the two
+// are at most d (sqrt r - 1) / (sqrt r + 1) apart. gfx3d_shadeRatio(d): the r where that is kShadeStep (one step
+// of a 5-bit colour, as the 3D picture is copied); polygons beyond it get their colour through texture
+// coordinates, which GX interpolates with perspective (gx_ds_3d_render.cpp gxDs3dShadeTev).
+static constexpr float kShadeStep = 2.0f;
+static constexpr float gfx3d_shadeRatio(float d)
+{
+	return d <= kShadeStep ? 1e30f : ((d + kShadeStep) / (d - kShadeStep)) * ((d + kShadeStep) / (d - kShadeStep));
+}
+static constexpr float kShadeAnyRatio = gfx3d_shadeRatio(63.0f);   // below it no colours matter
 static_assert(sizeof(GeLaneVtx) == 20 && sizeof(GeLaneRun) == 32, "lane record sizes (mem_opt.h MO_LANE_BYTES)");
 // Task polyrec: what the GxFast lane gate reads of a run (gx_ds_3d_render.cpp gxDs3dLaneGate),
 // 16 bytes per run beside GeLaneRun's 32 (gfx3d_laneKeys, same index). The GE keeps it equal to

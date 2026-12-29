@@ -966,6 +966,8 @@ static GeLaneKey *s_laneKeyCur;           // its GeLaneKey
 // the list (twiddle, savestate load).
 static struct { u32 proj[16]; u16 epoch, next; bool valid; } s_laneProj[GE_LISTS];
 static int s_laneSlot = -1;               // the POLYMTX entry holding the current matrices
+static int s_laneWSlot = -1;              // the one s_laneW is of (ge_laneShade)
+static float s_laneW[4] __attribute__((aligned(8)));   // w = these . (x, y, z, 1)
 static bool s_laneMtxDirty = true;        // a position / projection matrix command ran since (GE_MTX_CMD)
 static int s_laneBackoff = 0;             // lists left before the lane arms again
 static void ge_laneMaterialize(int which, bool building);
@@ -1347,7 +1349,7 @@ static FORCEINLINE u32 ge_rgba8(u32 c){
 }
 //Submit a vertex to the GE
 #ifdef DSA_GXGEOM_POLYSTATS
-u32 g_gePs[8];   // Task 3d-percost (measurement): see gx_ds_3d_render.cpp's gxds3dps line
+u32 g_gePs[10];   // Task 3d-percost (measurement): see gx_ds_3d_render.cpp's gxds3dps line
 #define GE_PS(k) (++g_gePs[k])
 #else
 #define GE_PS(k) do {} while (0)
@@ -1370,6 +1372,7 @@ static GE_NOINLINE bool ge_laneSlotNew(){
 		if (d) { memcpy(lp.proj, cur, sizeof(cur)); lp.epoch = lp.next++; lp.valid = true; }
 		polylist->mtxKey[polylist->mtxCount] = (u16)(lp.epoch | (gfx3d_mtxAffine(m.mv) ? 0 : 0x8000));
 	}
+	if (s_laneWSlot == polylist->mtxCount) s_laneWSlot = -1;
 	s_laneSlot = polylist->mtxCount++;
 	s_laneMtxDirty = false;
 	return true;
@@ -1417,6 +1420,131 @@ static void ge_laneSetEnd(){
 	s_laneEnd = s_ringW + room;
 }
 
+#if defined(DSA_GXGEOM_POLYSTATS)
+#define GE_PSN(k, n) (g_gePs[k] += (u32)(n))
+#else
+#define GE_PSN(k, n) do {} while (0)
+#endif
+// s_laneW for lane slot sl: the w row of its projection times its modelview, scaled as GQR7 reads a position.
+static GE_NOINLINE void ge_laneWRow(int sl){
+	const POLYMTX &m = polylist->mtx[sl];
+	if (m.proj[3] == 0.0f && m.proj[7] == 0.0f && m.proj[11] == -1.0f && m.proj[15] == 0.0f)   // (the usual one)
+		for (int c = 0; c < 4; ++c) s_laneW[c] = -m.mv[4 * c + 2];
+	else for (int c = 0; c < 4; ++c)
+		s_laneW[c] = m.proj[3] * m.mv[4 * c] + m.proj[7] * m.mv[4 * c + 1] + m.proj[11] * m.mv[4 * c + 2] + m.proj[15] * m.mv[4 * c + 3];
+	s_laneWSlot = sl;
+}
+// The smallest and largest w of n vertices of the open run, whose slots lie in its slotLo .. slotHi.
+static void ge_laneWRange(const GeLaneVtx *v, int n, float &lo, float &hi){
+	const bool one = s_laneCur->slotLo == s_laneCur->slotHi;
+	float l = 1e30f, h = -1e30f;
+	while (n > 0) {
+		if (v->slot != s_laneWSlot) ge_laneWRow(v->slot);
+		int k = n;
+		if (!one) for (k = 1; k < n && v[k].slot == v->slot; ++k) {}
+		n -= k;
+#if defined(__PPC__) && defined(ENABLE_PAIRED_SINGLE)
+		if (k > 1) {   // two at a time
+			float a, b, c, d, wa, wb;
+			__asm__("mtctr %9\n\t"
+			        "psq_l %6,0(%10),0,0\n\t"
+			        "psq_l %7,8(%10),0,0\n\t"
+			        "ps_merge00 %0,%0,%0\n\t"
+			        "ps_merge00 %1,%1,%1\n"
+			        "1:\tpsq_l %2,0(%8),0,7\n\t"    // x, y
+			        "psq_l %4,20(%8),0,7\n\t"
+			        "psq_l %3,4(%8),1,7\n\t"        // z, 1
+			        "psq_l %5,24(%8),1,7\n\t"
+			        "ps_mul %2,%2,%6\n\t"
+			        "ps_mul %4,%4,%6\n\t"
+			        "ps_madd %2,%3,%7,%2\n\t"
+			        "ps_madd %4,%5,%7,%4\n\t"
+			        "addi %8,%8,40\n\t"
+			        "ps_merge00 %3,%2,%4\n\t"
+			        "ps_merge11 %5,%2,%4\n\t"
+			        "ps_add %2,%3,%5\n\t"           // the two w
+			        "ps_sub %3,%2,%0\n\t"
+			        "ps_sub %5,%2,%1\n\t"
+			        "ps_sel %0,%3,%0,%2\n\t"
+			        "ps_sel %1,%5,%2,%1\n\t"
+			        "bdnz 1b\n\t"
+			        "ps_merge11 %3,%0,%0\n\t"
+			        "ps_merge11 %5,%1,%1\n\t"
+			        "fsubs %2,%3,%0\n\t"
+			        "fsubs %4,%5,%1\n\t"
+			        "fsel %0,%2,%0,%3\n\t"
+			        "fsel %1,%4,%5,%1\n\t"
+			        : "+f"(l), "+f"(h), "=&f"(a), "=&f"(b), "=&f"(c), "=&f"(d), "=&f"(wa), "=&f"(wb), "+b"(v)
+			        : "r"(k >> 1), "b"(s_laneW) : "ctr", "memory");
+			k &= 1;
+		}
+#endif
+		for (; k; --k, ++v) {
+			const float w = s_laneW[0] * ge_f16m(&v->x) + s_laneW[1] * ge_f16m(&v->y) + s_laneW[2] * ge_f16m(&v->z) + s_laneW[3];
+			l = w < l ? w : l; h = w > h ? w : h;
+		}
+	}
+	lo = l; hi = h;
+}
+// The widest range of a colour channel of n vertices, in the DS's 6-bit steps.
+static float ge_laneShadeRange(const GeLaneVtx *v, int n){
+	int d = 0;
+	for (int c = 0; c < 3; ++c) {
+		int lo = v->rgba[c], hi = lo;
+		for (int j = 1; j < n; ++j) { const int x = v[j].rgba[c]; if (x < lo) lo = x; else if (x > hi) hi = x; }
+		if (hi - lo > d) d = hi - lo;
+	}
+	return (float)d * (63.0f / 255.0f);
+}
+// GeLaneRun::shade of the run just recorded (its vertices are still in the cache): one of its polygons is
+// beyond gfx3d_shadeRatio. Most runs are done after a look at the w of their vertices, then their colours.
+static GE_NOINLINE void ge_laneShade(){
+	GeLaneRun &r = *s_laneCur;
+	if (!r.npolys || (gxOldDraws() & kGxOldShade)) return;
+	// gxDs3dLaneDraw keeps a shaded run's way as long as the texture stays: nothing to find out
+	if (&r != s_lane->run) {
+		const GeLaneRun &l = (&r)[-1];
+		if (l.shade && l.texParam == r.texParam && l.texPalette == r.texPalette && l.npolys && (l.polyAttr & 0xC0)) { r.shade = 1; return; }
+	}
+	const GeLaneVtx *const v = s_ring + r.v0;
+	const int nv = r.nv;
+	GE_PSN(8, nv);
+	float lo, hi;
+	ge_laneWRange(v, nv, lo, hi);
+	if (hi <= lo * kShadeAnyRatio || hi <= 0.0f) return;   // (all behind the eye: not seen)
+	u32 c0, x = 0;
+	memcpy(&c0, v->rgba, 4);
+	for (int j = 1; j < nv; ++j) { u32 c; memcpy(&c, v[j].rgba, 4); x |= c ^ c0; }
+	x = (x | x >> 8 | x >> 16 | x >> 24) & 0xFF;
+	if (x < 8) return;
+	// (colours that differ from bit b down span at most 2^(b+1) - 1 of 255)
+#define GE_BITRATIO(b) gfx3d_shadeRatio((float)((2 << (b)) - 1) * (63.0f / 255.0f))
+	static constexpr float kBitRatio[8] = { GE_BITRATIO(0), GE_BITRATIO(1), GE_BITRATIO(2), GE_BITRATIO(3), GE_BITRATIO(4), GE_BITRATIO(5), GE_BITRATIO(6), GE_BITRATIO(7) };
+#undef GE_BITRATIO
+	static_assert(kBitRatio[2] > 1e29f, "(x < 8 above)");
+	if (hi <= lo * kBitRatio[31 - __builtin_clz(x)]) return;
+	const float dRun = ge_laneShadeRange(v, nv), ratio = gfx3d_shadeRatio(dRun);
+	if (dRun <= kShadeStep || hi <= lo * ratio) return;
+	if (r.npolys <= 2) { r.shade = 1; return; }   // (as good as its polygons')
+	// polygon by polygon, the colours only where w alone does not settle it
+	GE_PSN(9, nv);
+	const int num = 3 + (r.fmt & 1);
+	float w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+	for (int j = 0, k = num; j < nv; ++j) {   // k: vertices up to the end of the next polygon
+		const GeLaneVtx &q = v[j];
+		if (q.slot != s_laneWSlot) ge_laneWRow(q.slot);
+		w3 = w2; w2 = w1; w1 = w0;
+		w0 = s_laneW[0] * ge_f16m(&q.x) + s_laneW[1] * ge_f16m(&q.y) + s_laneW[2] * ge_f16m(&q.z) + s_laneW[3];
+		if (--k) continue;
+		k = r.fmt == 2 ? 1 : r.fmt == 3 ? 2 : num;
+		lo = w0 < w1 ? w0 : w1; hi = w0 < w1 ? w1 : w0;
+		lo = w2 < lo ? w2 : lo; hi = w2 > hi ? w2 : hi;
+		if (num == 4) { lo = w3 < lo ? w3 : lo; hi = w3 > hi ? w3 : hi; }
+		if (hi <= lo * ratio || hi <= 0.0f) continue;
+		const float d = ge_laneShadeRange(&q - (num - 1), num);
+		if (d > kShadeStep && (lo <= 0.0f || hi > lo * gfx3d_shadeRatio(d))) { r.shade = 1; return; }
+	}
+}
 // SetVertex for a vertex of an open lane run: its inputs into the ring, without the transform or any
 // VERT / POLY store. The caller has checked that there is room and that s_laneSlot is current. The
 // run can't go on (ge_setVertexSlow) after END_VTXS (a vertex there DeSmuME restarts over the strip's
@@ -2567,7 +2695,7 @@ static FORCEINLINE bool ge_laneAttrOk(){
 	       viewport == 0xBFFF0000u;
 }
 static void ge_laneBegin(){
-	ge_laneSync();
+	if (s_laneRun) { ge_laneSync(); ge_laneShade(); }
 	s_laneRun = false;
 	GeLane &L = *s_lane;
 	if (!L.armed || L.nr >= GE_LANE_RCAP || L.nv >= GE_LANE_VCAP || !gxRenderModeIsFast() || !ge_laneAttrOk()) return;
@@ -2591,7 +2719,7 @@ static void ge_laneBegin(){
 	r.slotLo = 0xFFFF;
 	r.fmt = (u8)vtxFormat;
 #ifndef GE_ZEROFRESH
-	r.nv = r.npolys = r.slotHi = 0; r.ended = false;
+	r.nv = r.npolys = r.slotHi = 0; r.ended = false; r.shade = 0;
 #endif
 	s_laneCur = &r;
 	s_laneKeyCur = &k;
@@ -3961,7 +4089,7 @@ static void gfx3d_renderFlushed();
 
 static void gfx3d_doFlush(){
 #ifdef GE_LANE
-	ge_laneSync();   // (a run left open)
+	if (s_laneRun) { ge_laneSync(); ge_setGqr(); ge_laneShade(); }   // (a run left open)
 #endif
 #ifdef DIIS_PERFRUN
 	g_prSwaps++;
