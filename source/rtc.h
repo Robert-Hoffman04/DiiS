@@ -28,6 +28,13 @@
 
 extern	void rtcInit();
 extern	time_t rtcHostTime();   // the clock both RTCs show (fixed with -DDIIS_DETERMINISTIC_RTC)
+// The hour byte of both clocks (GBATEK): BCD 00-23, or 00-11 in 12-hour mode (12 o'clock is 00 there). The PM flag, bit 6
+// on the DS and bit 7 on the GBA cartridge, is set from noon on in both modes. Weekdays count from 0 = Sunday, as tm_wday.
+static inline u8 rtcHourByte(int hour, bool mode24, u8 pmFlag)
+{
+	const int h = mode24 ? hour : hour % 12;
+	return (u8)((hour >= 12 ? pmFlag : 0) | (h / 10) << 4 | (h % 10));
+}
 extern	u16 rtcRead();
 extern	void rtcWrite(u16 val);
 #endif

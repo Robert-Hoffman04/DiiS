@@ -104,8 +104,7 @@ static void rtcCommand()
 		{
 			time_t now = rtcHostTime();
 			const struct tm* t = localtime(&now);
-			u8 hour = bcd(t->tm_hour);
-			if (!(s_g.status & 0x40)) hour = bcd(t->tm_hour % 12) | (t->tm_hour >= 12 ? 0x80 : 0);
+			const u8 hour = rtcHourByte(t->tm_hour, s_g.status & 0x40, 0x80);
 			const u8 v[7] = { bcd(t->tm_year % 100), bcd(t->tm_mon + 1), bcd(t->tm_mday), (u8)t->tm_wday,
 			                  hour, bcd(t->tm_min), bcd(t->tm_sec) };
 			s_g.len = ((s_g.cmd >> 1) & 7) == RTC_TIME ? 3 : 7;
