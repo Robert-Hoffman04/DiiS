@@ -29,14 +29,19 @@ class EMUFILE;
 
 enum GbaBackupType { GBA_BACKUP_NONE, GBA_BACKUP_SRAM, GBA_BACKUP_EEPROM, GBA_BACKUP_FLASH };
 
-// Scans the just-loaded ROM image for the GBATEK-documented backup-type ID
+// Scans a piece of the ROM for the GBATEK-documented backup-type ID
 // strings ("EEPROM_Vnnn", "SRAM_Vnnn", "FLASH(512|1M)_Vnnn") that every
 // commercial cart's linker embeds verbatim -- the same technique every
 // other GBA emulator uses to pick a save type, since nothing in the ROM
-// header itself declares it. Sets the type gbaEepromAddrHit()/gbaDecodeAddr's
+// header itself declares it. Give it the result of the pieces before (first
+// GBA_BACKUP_IDS: none); pieces are word-aligned and overlap by 16 bytes.
+enum { GBA_BACKUP_IDS = 6 };
+int gbaBackupScan(const u8* p, u32 bytes, int found);
+
+// At ROM load, with the result. Sets the type gbaEepromAddrHit()/gbaDecodeAddr's
 // callers (MMU.cpp, gba_dma.cpp) consult to route 0x0E000000/0x0D000000
 // accesses.
-void gbaBackupDetect(const u8* rom, u32 romSize);
+void gbaBackupInit(int found);
 
 // The Flash chip's command state after a power-on (NDS_Reset()); the contents stay.
 void gbaBackupReset();
@@ -48,7 +53,7 @@ GbaBackupType gbaBackupType();
 
 // Loads existing save data from `path` into the backup's RAM-resident
 // buffer -- a missing file is a clean "no prior save", not an error. Call
-// once, right after gbaBackupDetect(), from the GBA ROM-load path only --
+// once, right after gbaBackupInit(), from the GBA ROM-load path only --
 // never from NDS_Reset()'s per-reset GBA block, or a soft reset would wipe
 // the player's save. `path` ends in ".sav"; an EEPROM game's file is
 // "<name>.eeprom.sav", made from "<name>.sav" if only that is there.

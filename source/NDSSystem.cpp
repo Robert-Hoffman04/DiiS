@@ -46,6 +46,7 @@
 #include "gba_dma.h"
 #include "gba_irq.h"
 #include "gba_backup.h"
+#include "gba_rom.h"
 #include "gba_gpio.h"
 #include "gba_apu.h"
 #include "debug.h"
@@ -597,7 +598,7 @@ static const u8 GBA_LOGO[156] = {
 };
 
 // ROM change: frees everything the last game made, so that the heap is back to what it was before the
-// first ROM and every game (a GBA ROM: up to 32 MB in one piece) finds the same memory. Each owner
+// first ROM and every game finds the same memory. Each owner
 // makes its buffers again on demand. Kept: what exists from boot on (main RAM, the two regular 3D
 // lists, the CPU rasterizer, sound, XFBs) and the JIT's static arenas.
 static void NDS_ReleaseGame()
@@ -625,26 +626,6 @@ static void NDS_ReleaseGame()
 	delete firmware;	// (NDS_Reset() makes the next one)
 	firmware = NULL;
 	if (g_memReleasedHook) g_memReleasedHook();
-}
-
-// The flat GBA ROM buffer (up to 32 MB), as high in the heap as it can go. A DS game played later
-// fills the heap from the bottom, and what it never frees (lazily made render buffers) then stays
-// below this buffer's place: the next GBA game still finds one piece that is large enough. NULL: no room.
-static u8* gbaAllocRom(size_t bytes)
-{
-	const s32 STEP = 2 * 1024 * 1024, KEEP = 8 * 1024 * 1024;   // KEEP: what the other threads can still allocate meanwhile
-	const s32 room = (s32)(SYS_GetArena2Size() + mallinfo().fordblks) - (s32)bytes - KEEP;
-	for (s32 below = room > 0 ? room / STEP * STEP : 0; below >= 0; below -= STEP)
-	{
-		void* volatile filler = below ? malloc(below) : NULL;       // (volatile: or GCC drops the pairs)
-		void* volatile probe = (filler || !below) ? malloc(bytes) : NULL;   // without exceptions a failing new[] would abort
-		const bool ok = probe != NULL;
-		free(probe);
-		u8* p = ok ? new u8[bytes] : NULL;
-		free(filler);
-		if (p) return p;
-	}
-	return NULL;
 }
 
 int NDS_LoadROM(const char *filename, const char *logicalFilename)
@@ -722,53 +703,21 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 			reader->DeInit(file);
 			free(noext);
 
-			// A real GBA cart is memory-mapped (unlike the DS card, which
-			// isn't) and small enough (32 MB max) to just load flat into
-			// one buffer -- DS's demand-paged Init_VMem()/MMU_CART_ROM()
-			// scheme exists for DS carts up to 512 MB+, not needed here.
 			if (MMU.CART_ROM != MMU.UNUSED_RAM)
 				NDS_FreeROM();
 			NDS_ReleaseGame();
 
-			u32 gbaMask = size - 1;
-			gbaMask |= gbaMask >> 1;
-			gbaMask |= gbaMask >> 2;
-			gbaMask |= gbaMask >> 4;
-			gbaMask |= gbaMask >> 8;
-			gbaMask |= gbaMask >> 16;
-
 			gameInfo.resize(size);   // (its 32 KB stay for good: at the bottom, before anything of this game)
-			u8* gbaData = gbaAllocRom((size_t)gbaMask + 1);
-			if (!gbaData)
-			{
-				printf("GBA ROM: no memory for %u KB\n", (unsigned)((gbaMask + 1) >> 10));
-				return NDS_LOAD_NOMEM;
-			}
-			for (u32 i = size; i <= gbaMask; i++)      // past the file's end: the open cartridge bus (MMU.cpp, gbaRomBeyond())
-				gbaData[i] = (u8)((i >> 1) >> ((i & 1) * 8));
+			// The CPU sees the cartridge as memory (the DS's card is a device): it is read from the file in pages (gba_rom.h).
+			const int opened = gbaRomOpen(filename, type == ROM_DSGBA ? DSGBA_LOADER_SIZE : 0, size);
+			if (opened < 0) return opened;
+			const u8* const gbaData = gbaRomHeader();
 
-			// Raw fopen, bypassing the ROMReader abstraction for this bulk
-			// read -- the same thing Init_VMem() below already does for
-			// DS's own full-ROM body (only the small header peek above
-			// goes through `reader`), so this isn't a new limitation.
-			FILE* gf = fopen(filename, "rb");
-			if (!gf) { delete[] gbaData; return -1; }
-			if (type == ROM_DSGBA) fseek(gf, DSGBA_LOADER_SIZE, SEEK_SET);
-			size_t gbaRead = fread(gbaData, 1, size, gf);
-			fclose(gf);
-			if (gbaRead != size) { delete[] gbaData; return -1; }
-
-			// Dual-purpose reuse: MMU.CART_ROM/CART_ROM_MASK is the DS
-			// card-controller's loaded-ROM storage everywhere else in this
-			// file, but nothing DS-specific can ever dereference it in GBA
-			// mode (every ARM7 memory access is intercepted by the isGBA
-			// guard in MMU.h before reaching any DS-only code path, slot-1
-			// controller emulation included) -- so it's also where
-			// _MMU_ARM7GBA_read/write* (MMU.cpp) source real cartridge-ROM
-			// reads for 0x08000000+, and setting it here is also what
+			// The DS card-controller's ROM: only the first page. No GBA
+			// access comes this way (the isGBA guard in MMU.h), but it
 			// keeps NDS_getROMHeader() (called from NDS_Reset()/
 			// GameInfo::populate()) from returning NULL and aborting reset.
-			NDS_SetROM(gbaData, gbaMask);
+			NDS_SetROM(gbaRomHeader(), GBA_ROM_PAGE - 1);
 
 			// gameInfo.isGBA/MMU.isGBA/the JIT profile swap -- see that
 			// function's own comments. This is the real-load call site its
@@ -776,9 +725,7 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 			NDS_DebugForceGBAMode(true);
 
 			// §4.3 step 4 (cartridge save memory): detect SRAM/EEPROM/Flash
-			// from the ID string the real cart's linker embeds (gbaData is
-			// the actual file content; gbaMask+1 may be larger, zero-padded
-			// out to the next power of two, so scan just `size` real bytes)
+			// from the ID string the real cart's linker embeds (kept in <name>.type)
 			// and load any existing save next to where DS .dsv saves already
 			// go (path.BATTERY), as <romname>.sav -- a flat raw dump, the
 			// same format real backup devices and other GBA emulators use.
@@ -786,16 +733,21 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 			// NDS_Reset()'s GBA block below, or a soft reset (or this
 			// function's own NDS_Reset() call two lines down) would wipe
 			// the player's save.
-			gbaRomMirrored = size == 0x100000 && gbaData[0xAC] == 'F';   // Classic NES Series
-			gbaBackupDetect(gbaData, size);
-			gbaGpioDetect(gbaData, size);
 			{
-				char savPath[MAX_PATH];
+				char savPath[MAX_PATH + 8];
 				memset(savPath, 0, sizeof(savPath));
 				path.getpathnoext(path.BATTERY, savPath);
-				strcat(savPath, ".sav");
+				const size_t stem = strlen(savPath);
+				int saveId;
+				bool rtc;
+				strcpy(savPath + stem, ".type");
+				if (!gbaRomIdentify(savPath, &saveId, &rtc)) { NDS_FreeROM(); return -1; }
+				gbaBackupInit(saveId);
+				gbaGpioInit(rtc);
+				strcpy(savPath + stem, ".sav");
 				gbaBackupLoadFile(savPath);
 			}
+			if (g_gbaRomPreload) gbaRomFillAll();
 
 			NDS_Reset();
 
@@ -809,7 +761,7 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 			memcpy(gameInfo.ROMserial, gbaData + 0xA0, 12);
 			memset(gameInfo.ROMname, 0, sizeof(gameInfo.ROMname));
 			memcpy(gameInfo.ROMname, gbaData + 0xAC, 4);
-			INFO("\nGBA ROM loaded (%u bytes, mask 0x%08X)\n", (unsigned)size, (unsigned)gbaMask);
+			INFO("\nGBA ROM loaded (%u bytes)\n", (unsigned)size);
 			INFO("ROM serial: %s\n", gameInfo.ROMserial);
 
 			return (int)size;
@@ -893,7 +845,9 @@ void NDS_FreeROM(void)
 	gbaBackupClose();
 	if ((u8*)MMU.CART_ROM == (u8*)gameInfo.romdata)
 		gameInfo.romdata = NULL;
-	if (MMU.CART_ROM != MMU.UNUSED_RAM)
+	if (gbaRomLoaded())
+		gbaRomClose();
+	else if (MMU.CART_ROM != MMU.UNUSED_RAM)
 		delete [] MMU.CART_ROM;
 
 	Free_VMem(); // Virtual ROM Memory
@@ -2473,6 +2427,7 @@ static void gbaExecFrame(bool jit)
 		gbaSioStep(GBA_HBLANK_TICKS / 2);
 	}
 	gbaPpuEndFrame();
+	gbaRomFrame();
 
 	// Diagnostic for the Minish Cap post-cutscene freeze: this file already documents one exact-match bug shape above
 	// (the sequencer.reschedule comment on this function) -- the outer

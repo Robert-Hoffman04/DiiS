@@ -13,6 +13,9 @@ static int g_bad;
 static std::string g_dir;
 static Bytes g_rom;
 static void ok(bool c, const char *what) { printf("  %-78s %s\n", what, c ? "ok" : "FAILED"); g_bad += !c; }
+u32 gbaRomSize() { return g_rom.size(); }
+u8 *gbaRomHeader() { return &g_rom[0]; }
+bool gbaRomRead(u32 at, u8 *to, u32 n) { if (at + n > g_rom.size()) return false; memcpy(to, &g_rom[at], n); return true; }
 static std::string file(const char *n) { return g_dir + "/" + n; }
 static void put(const char *n, const Bytes &d) { FILE *f = fopen(file(n).c_str(), "wb"); if (d.size()) fwrite(&d[0], 1, d.size(), f); fclose(f); }
 static Bytes get(const std::string &n)
@@ -27,7 +30,7 @@ static void clean()
 	for (int i = 0; i < 6; i++) unlink(file(n[i]).c_str());
 }
 static void bits(u16 *&p, u32 v, int n) { while (n--) *p++ = v >> n & 1; }
-static void start() { gbaBackupDetect(&g_rom[0], g_rom.size()); gbaBackupLoadFile(file("save.sav").c_str()); }
+static void start() { gbaBackupInit(gbaBackupScan(&g_rom[0], g_rom.size(), GBA_BACKUP_IDS)); gbaBackupLoadFile(file("save.sav").c_str()); }
 static int addrBits(u32 size) { return size == 512 ? 6 : 14; }
 // The game's side, as its library does it: a record's last byte goes over the bus first.
 static Bytes gameReads(u32 size)
@@ -67,7 +70,6 @@ int main(int argc, char **argv)
 	for (u32 i = 0x1000; i < g_rom.size(); i++) g_rom[i] = (i * 2654435761u) >> 23;
 	memcpy(&g_rom[0x200], "EEPROM_V124", 11);
 	memcpy(&g_rom[0x400], "AGBSOMETHING:A GAME WITH A NAME:", 32);
-	MMU.CART_ROM_MASK = 0x3FFFF;
 	for (u32 size = 512; size <= 8192; size *= 16) {
 		printf(" %u bytes\n", size);
 		Bytes a(size), b(size);
@@ -122,7 +124,6 @@ int main(int argc, char **argv)
 	if (argc > 4) {
 		const Bytes ours = get(argv[2]), mgba = get(argv[3]);
 		g_rom = get(argv[4]);
-		MMU.CART_ROM_MASK = 0xFFFFFF;
 		printf(" real files: %u and %u bytes, ROM %u\n", (unsigned)ours.size(), (unsigned)mgba.size(), (unsigned)g_rom.size());
 		for (int k = 0; k < 2; k++) {
 			clean(); put("save.sav", k ? mgba : ours); start();

@@ -707,7 +707,6 @@ u8  FASTCALL _MMU_ARM7GBA_read08(u32 adr);
 u16 FASTCALL _MMU_ARM7GBA_read16(u32 adr);
 u32 FASTCALL _MMU_ARM7GBA_read32(u32 adr);
 u32 gbaOpenBus();              // what a read finds that nothing answers
-extern bool gbaRomMirrored;    // the cartridge repeats past its end (Classic NES Series)
 
 extern u32 partie;
 

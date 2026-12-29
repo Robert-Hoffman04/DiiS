@@ -24,7 +24,7 @@
 //   080000C4 data (bit 0 SCK, bit 1 SIO, bit 2 CS), 080000C6 direction
 //   (1 = GBA drives the pin), 080000C8 bit 0: the registers can be read.
 //
-// While they can be read, their values are kept in the ROM image itself, so
+// While they can be read, their values are kept in the ROM's first page itself, which never goes, so
 // ROM reads need no extra test on any path (interpreter, JIT, DMA).
 //
 // A transfer: CS high, then one command byte 0110cccr sent bit 7 first (r = 1
@@ -32,6 +32,7 @@
 // edge of SCK and puts one out at the falling edge.
 
 #include "gba_gpio.h"
+#include "gba_rom.h"
 #include "MMU.h"
 #include "mem.h"
 #include "readwrite.h"
@@ -56,19 +57,24 @@ static struct
 static void publish()
 {
 	if (!s_present) return;
-	u8* p = MMU.CART_ROM + GPIO_DATA;
+	u8* p = gbaRomHeader() + GPIO_DATA;
 	if (!s_g.readable) { memcpy(p, s_romBytes, sizeof(s_romBytes)); return; }
 	const u8 v[6] = { s_g.pins, 0, s_g.dir, 0, 1, 0 };
 	memcpy(p, v, sizeof(v));
 }
 
-void gbaGpioDetect(const u8* rom, u32 romSize)
+bool gbaGpioScan(const u8* p, u32 bytes)
 {
 	static const char id[] = "SIIRTC_V";
-	s_present = false;
-	for (u32 i = 0; i + sizeof(id) <= romSize && !s_present; i += 4)
-		s_present = rom[i] == 'S' && memcmp(rom + i, id, sizeof(id) - 1) == 0;
-	if (s_present) memcpy(s_romBytes, rom + GPIO_DATA, sizeof(s_romBytes));
+	for (u32 i = 0; i + sizeof(id) <= bytes; i += 4)
+		if (p[i] == 'S' && memcmp(p + i, id, sizeof(id) - 1) == 0) return true;
+	return false;
+}
+
+void gbaGpioInit(bool present)
+{
+	s_present = present;
+	if (s_present) memcpy(s_romBytes, gbaRomHeader() + GPIO_DATA, sizeof(s_romBytes));
 }
 
 void gbaGpioReset()

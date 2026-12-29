@@ -38,6 +38,7 @@
 #include "gba_io.h"
 #include "gx/gx_frameplan.h"
 #include "gba_backup.h"
+#include "gba_rom.h"
 #include "gba_gpio.h"
 #include "render3D.h"
 #include "gfx3d.h"
@@ -4951,8 +4952,7 @@ static GBADecodedAddr gbaDecodeAddr(u32 addr)
 			// wait-state regions -- real hardware differs only in access
 			// timing there, not content, which this pass doesn't model
 			// (§12.3 step 7). This offset is only the window-relative
-			// address; wrapping a smaller-than-32MB cart within its own
-			// size (MMU.CART_ROM_MASK) is done by the caller, not here --
+			// address; what lies behind it is gbaRomAt()'s matter --
 			// keeps gbaDecodeAddr a pure function touching no globals,
 			// matching its existing verbatim-copy unit-test methodology.
 			return GBADecodedAddr{ GBA_REGION_CART_ROM, addr & 0x01FFFFFF };
@@ -5029,23 +5029,8 @@ static inline void gbaJitSmc(GBAMemRegion region, u32 adr)
 #endif
 }
 
-// Cartridge ROM reads source MMU.CART_ROM/CART_ROM_MASK -- the same fields
-// NDS_LoadROM (NDSSystem.cpp) fills for a real .gba load, dual-purposed
-// from their usual DS card-controller role (see that function's comment).
-// The final `& CART_ROM_MASK` wrap (not done in gbaDecodeAddr -- see its
-// own comment) re-mirrors a smaller-than-32MB cart across the rest of the
-// window, matching real mask-ROM hardware. MMU.CART_ROM defaults to
-// MMU.UNUSED_RAM (4 zero bytes) with CART_ROM_MASK 0 when nothing is
-// loaded, so this is safe (reads 0) even if ever reached with no cart --
-// which shouldn't happen, since MMU.isGBA only ever becomes true once
-// NDS_LoadROM has already set both.
-static u32 gbaCartRomOffset(u32 windowOffset) { return windowOffset & MMU.CART_ROM_MASK; }
-
-// Past the end of the cartridge the bus still holds the address: each halfword reads as its own number.
-// (NDS_LoadROM fills the buffer between the file's end and the mask the same way.) Classic NES Series
-// cartridges are mirrored instead, and check that they are (gbaRomMirrored, set at load).
-bool gbaRomMirrored = false;
-static inline bool gbaRomBeyond(u32 windowOffset) { return windowOffset > MMU.CART_ROM_MASK && !gbaRomMirrored; }
+// Cartridge ROM reads go through gbaRomAt() (gba_rom.h): the ROM is in memory in pages, as far as it is there. It also
+// answers past the end of the cartridge (the bus's own address, or the 1 MB again on Classic NES Series cartridges).
 
 // What a read finds that no device answers: the opcode the CPU has prefetched. In THUMB code the two halves of the
 // bus are two opcodes where memory is 32 bits wide (GBATEK, "Unpredictable Things").
@@ -5075,7 +5060,7 @@ u32 gbaOpenBus()
 // 8-/32-bit touch (never used by the real protocol) is just unmapped.
 static inline bool gbaEepromRegionHit(const GBADecodedAddr& d, u32 adr)
 {
-	return d.region == GBA_REGION_CART_ROM && gbaEepromAddrHit(adr);
+	return d.region == GBA_REGION_CART_ROM && (adr >> 24) == 0x0D && gbaEepromAddrHit(adr);
 }
 
 // The 16/32-bit accessors force-align the address (the bus ignores the low
@@ -5096,8 +5081,7 @@ u8 FASTCALL _MMU_ARM7GBA_read08(u32 adr)
 	if (d.region == GBA_REGION_CART_ROM)
 	{
 		if (gbaEepromRegionHit(d, adr)) return 0;
-		if (gbaRomBeyond(d.offset)) return (u8)((d.offset >> 1) >> ((adr & 1) * 8));
-		return T1ReadByte(MMU.CART_ROM, gbaCartRomOffset(d.offset));
+		return T1ReadByte(gbaRomAt(d.offset), d.offset);
 	}
 	if (d.region == GBA_REGION_IO) return (u8)(gbaIoRead16(d.offset & ~1u) >> ((adr & 1) * 8));
 	if (d.region == GBA_REGION_SRAM) return gbaSramRead8(d.offset);
@@ -5114,8 +5098,7 @@ u16 FASTCALL _MMU_ARM7GBA_read16(u32 adr)
 	if (d.region == GBA_REGION_CART_ROM)
 	{
 		if (gbaEepromRegionHit(d, adr)) return gbaEepromStatus();
-		if (gbaRomBeyond(d.offset)) return (u16)(d.offset >> 1);
-		return T1ReadWord_guaranteedAligned(MMU.CART_ROM, gbaCartRomOffset(d.offset));
+		return T1ReadWord_guaranteedAligned(gbaRomAt(d.offset), d.offset);
 	}
 	if (d.region == GBA_REGION_IO) return gbaIoRead16(d.offset);
 	if (d.region == GBA_REGION_SRAM) return gbaSramRead8(raw & 0xFFFF) * 0x0101;   // an 8-bit bus: the byte on every lane
@@ -5132,8 +5115,7 @@ u32 FASTCALL _MMU_ARM7GBA_read32(u32 adr)
 	if (d.region == GBA_REGION_CART_ROM)
 	{
 		if (gbaEepromRegionHit(d, adr)) return 0;
-		if (gbaRomBeyond(d.offset)) return ((d.offset >> 1) & 0xFFFF) | ((d.offset >> 1) + 1) << 16;
-		return T1ReadLong_guaranteedAligned(MMU.CART_ROM, gbaCartRomOffset(d.offset));
+		return T1ReadLong_guaranteedAligned(gbaRomAt(d.offset), d.offset);
 	}
 	if (d.region == GBA_REGION_IO) return gbaIoRead16(d.offset) | (u32)gbaIoRead16(d.offset + 2) << 16;
 	if (d.region == GBA_REGION_SRAM) return gbaSramRead8(raw & 0xFFFF) * 0x01010101u;

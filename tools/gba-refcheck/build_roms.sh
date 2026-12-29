@@ -89,4 +89,7 @@ build_c   biospark      "BIOSPARK"   "ABPK"
 build_c   eeprom512     "EEPROM512"  "AEE5"  eeprom -DBITS=6
 build_c   eeprom8k      "EEPROM8K"   "AEE8"  eeprom -DBITS=14
 
+build_c   bigrom        "BIGROM"     "ABGR"
+python3 mkbigrom.py bigrom.gba   # 32 MB
+
 echo "built: $(ls "$(pwd)"/*.gba | wc -l) ROMs in $(pwd)"

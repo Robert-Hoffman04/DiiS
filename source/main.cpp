@@ -50,6 +50,7 @@
 #include "version.h"
 #include "log_console.h"
 #include "gba_backup.h"
+#include "gba_rom.h"
 #include "cheats.h"
 #include "library/lib_cheats.h"
 #include "saves.h"
@@ -116,6 +117,7 @@ struct AutoPlaylistEntry {
 	char label[160];  // optional 10th field: text shown left of the DS screens, empty = none
 	u32  sound;       // optional 11th field, a sum: 2 = record what the
 	                  // audio DMA plays (aud_rec.h, the last 20 s), 4 = at most real speed, for listening
+	                  // and for what a GBA game waits for its ROM (gbaRomFill())
 	int  hires;       // optional 12th field: the 3D picture at 2x (gx_hires.h): 0 (or empty) no, 1 double (2: the same, older lists)
 	int  layout;      // optional 13th field: SCREEN_* layout, empty = the usual one
 	int  border;      // optional 14th field: the screen border (BORDER_*, screen_border.h): 0 (or empty) none, 1 silver, 2 dark grey, 3 purple
@@ -154,6 +156,11 @@ static void autoLogMem(int when) {
 	autoLogStatus("MEM %s %s free=%u largest=%u", when ? "carried-into" : "end-of", tag, (unsigned)fr, (unsigned)big);
 	if (!when) {
 		const TexCacheStats &t = TexCache_Stats();
+		if (gbaRomLoaded()) {
+			char st[320];
+			gbaRomStats(st, sizeof(st));
+			autoLogStatus("GBAROM %s %s", tag, st);
+		}
 		autoLogStatus("TEXCACHE %s bytes=%u items=%u peak=%u evicted=%u", tag, (unsigned)t.bytes, (unsigned)t.items, (unsigned)t.peak, (unsigned)t.evicted);
 	}
 #ifdef DIIS_MEMTRACK
@@ -176,6 +183,7 @@ static bool autoStart() {
 		autoLogStatus("START %s rom=%s", e.tag, e.rom);
 		autoPrepEntryDir(e);
 		const int r = NDS_LoadROM(e.rom, NULL);
+		if (r >= 0 && gbaRomLoaded() && !g_gbaRomPreload) gbaRomDrop();   // (the entry's folder is fresh: the pass over the ROM has read it all)
 		if (r >= 0) return true;
 #ifdef DIIS_PERFRUN
 		prEntryEnd();
@@ -252,6 +260,7 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	borderRequest(e.border);
 	gxSetOldDraws(e.gxOld);
 	harness_input_movie_cmd("stop");   // (autoMovie())
+	g_gbaRomPreload = !(e.sound & 4);   // (unpaced there is no spare time to read ahead in: the frame times are those of a ROM in memory)
 	moRequest(e.memOpt >= 0 ? (u32)e.memOpt : DIIS_MEMOPT);
 	autoMkdir("sd:/autotest");
 	autoMkdir(DIIS_AUTO_OUTDIR);
@@ -2533,7 +2542,9 @@ static void frameLimiterTick()
 	nextDue += frameTicks;
 
 	if ((s64)(nextDue - now) > 0) {
-		usleep((u32)ticks_to_microsecs(nextDue - now));
+		if (gameInfo.isGBA) gbaRomFill(nextDue);
+		const s64 left = (s64)(nextDue - gettime());
+		if (left > 0) usleep((u32)ticks_to_microsecs((u64)left));
 	} else if ((s64)(now - nextDue) > (s64)(kMaxDebtFrames * frameTicks)) {
 		// Fell far behind real time (a hitch, a load, turbo just released) --
 		// resync rather than bursting frames back-to-back to "catch up".

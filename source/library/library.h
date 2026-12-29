@@ -18,6 +18,7 @@
  *       banner.ini, icon.png      GBA only, optional, user-written (line1=..line3=, 32x32)
  *       cheats.txt, cheats_on.txt DS only: the user's own cheats, and which ones are on (lib_cheats.h)
  *       save.dsv | save.sav       backup memory (GBA EEPROM games: save.eeprom.sav, gba_backup.cpp)
+ *       save.type                 GBA: the save chip and clock the ROM names (gba_rom.cpp)
  *       state0.ds0 .. state9.ds9  savestates
  *       perfzones.log, gxstats.log
  *

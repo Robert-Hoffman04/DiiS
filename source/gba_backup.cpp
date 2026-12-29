@@ -77,11 +77,13 @@
 // gbaBackupLoadFile().
 
 #include "gba_backup.h"
+#include "gba_rom.h"
 #include "MMU.h"
 #include "NDSSystem.h"
 #include "readwrite.h"
 #include "safe_file.h"
 #include <stdio.h>
+#include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -123,45 +125,46 @@ static bool s_eepromHavePending = false;
 // whenever the player quits or saves a state.
 static const u32 EEPROM_WRITE_CYCLES = 115000;
 static u64 s_eepromReady = 0;         // nds_timer from which on it is done
-static const u8* s_rom = NULL;        // the cartridge, for savIsForeign()
-static u32 s_romSize = 0;
 
-void gbaBackupDetect(const u8* rom, u32 romSize)
+// The library strings are word-aligned; the first of the list that is there counts.
+static const struct { const char* id; GbaBackupType type; } s_ids[GBA_BACKUP_IDS] = {
+	{ "EEPROM_V",    GBA_BACKUP_EEPROM },
+	{ "SRAM_V",      GBA_BACKUP_SRAM   },
+	{ "SRAM_F_V",    GBA_BACKUP_SRAM   },
+	{ "FLASH1M_V",   GBA_BACKUP_FLASH  },
+	{ "FLASH512_V",  GBA_BACKUP_FLASH  },
+	{ "FLASH_V",     GBA_BACKUP_FLASH  },
+};
+
+int gbaBackupScan(const u8* p, u32 bytes, int found)
 {
+	for (u32 i = 0; i + 16 <= bytes && found > 0; i += 4)
+	{
+		if (p[i] != 'E' && p[i] != 'S' && p[i] != 'F') continue;
+		for (int t = 0; t < found; t++)
+			if (memcmp(p + i, s_ids[t].id, strlen(s_ids[t].id)) == 0) found = t;
+	}
+	return found;
+}
+
+void gbaBackupInit(int found)
+{
+	const u8* const rom = gbaRomHeader();
 	s_type = GBA_BACKUP_NONE;
-	s_rom = rom;
-	s_romSize = romSize;
 	s_eepromHavePending = false;
 	delete[] s_flash;
 	s_flash = NULL;
 	s_flashSize = 0;
 	s_eepromSize = 0;
 
-	// The library strings are word-aligned; the first of the list that is there counts.
-	static const struct { const char* id; GbaBackupType type; } table[] = {
-		{ "EEPROM_V",    GBA_BACKUP_EEPROM },
-		{ "SRAM_V",      GBA_BACKUP_SRAM   },
-		{ "SRAM_F_V",    GBA_BACKUP_SRAM   },
-		{ "FLASH1M_V",   GBA_BACKUP_FLASH  },
-		{ "FLASH512_V",  GBA_BACKUP_FLASH  },
-		{ "FLASH_V",     GBA_BACKUP_FLASH  },
-	};
-	static const size_t N = sizeof(table) / sizeof(table[0]);
-	size_t found = N;
-	for (u32 i = 0; i + 16 <= romSize && found > 0; i += 4)
+	if (found < GBA_BACKUP_IDS)
 	{
-		if (rom[i] != 'E' && rom[i] != 'S' && rom[i] != 'F') continue;
-		for (size_t t = 0; t < found; t++)
-			if (memcmp(rom + i, table[t].id, strlen(table[t].id)) == 0) found = t;
-	}
-	if (found < N)
-	{
-		s_type = table[found].type;
+		s_type = s_ids[found].type;
 		if (s_type == GBA_BACKUP_FLASH) s_flashSize = found == 3 ? 0x20000 : 0x10000;
 	}
 	// Homebrew (no game code in the header) rarely carries a string and mostly wants SRAM. A cartridge with a code
 	// and no string has no save memory, and some games check that nothing sticks there.
-	else if (romSize >= 0xC0 && !((rom[0xAC] >= 'A' && rom[0xAC] <= 'Z') || (rom[0xAC] >= '0' && rom[0xAC] <= '9')))
+	else if (!((rom[0xAC] >= 'A' && rom[0xAC] <= 'Z') || (rom[0xAC] >= '0' && rom[0xAC] <= '9')))
 		s_type = GBA_BACKUP_SRAM;
 
 	memset(s_eeprom, 0xFF, sizeof(s_eeprom));   // erased EEPROM reads as all-1 on real hardware
@@ -257,14 +260,19 @@ static bool savIsForeign(const u8* sav, u32 len)
 		for (int o = 0; o < 2; o++) { const u32 h = SEEN_HASH(key[o]); seen[h >> 3] |= 1 << (h & 7); }
 		rec[used++] = (u16)r;
 	}
-	for (u32 a = 0; used && a + 8 <= s_romSize; a += 4)
+	enum { PIECE = 32768 };
+	u8* const piece = used ? (u8*)memalign(32, PIECE + 32) : NULL;   // (32: the last records reach into the next piece)
+	const u32 romSize = piece ? gbaRomSize() : 0;
+	for (u32 a = 0; a + 8 <= romSize; a += 4)
 	{
-		const u32 h = SEEN_HASH(s_rom + a);
+		const u32 in = a % PIECE;
+		if (!in && !gbaRomRead(a, piece, romSize - a < PIECE + 32 ? romSize - a : PIECE + 32)) { hit[1] = 0; break; }   // (half a pass proves nothing)
+		const u32 h = SEEN_HASH(piece + in);
 		if (!(seen[h >> 3] & (1 << (h & 7)))) continue;
 		for (u32 k = 0; k < used; k++)
 		{
 			const u8* const s = sav + rec[k];
-			const u8* const m = s_rom + a;
+			const u8* const m = piece + in;
 			if (memcmp(s, m, 8) == 0) hit[0]++;
 			int i = 0;
 			while (i < 8 && s[i] == m[7 - i]) i++;
@@ -273,6 +281,7 @@ static bool savIsForeign(const u8* sav, u32 len)
 		if (hit[0]) break;
 	}
 	#undef SEEN_HASH
+	free(piece);
 	free(seen);
 	return hit[1] && !hit[0];
 }
@@ -441,8 +450,7 @@ bool gbaEepromAddrHit(u32 addr)
 	// across the whole bank (the cart's own address decode doesn't need
 	// the extra bits to disambiguate ROM from EEPROM once it knows the
 	// ROM itself never gets that large).
-	u32 romSize = MMU.CART_ROM_MASK + 1;
-	if (romSize > 0x01000000)
+	if (gbaRomSize() > 0x01000000)
 		return (addr & 0x00FFFFFF) >= 0x00FFFF00;
 	return true;
 }
