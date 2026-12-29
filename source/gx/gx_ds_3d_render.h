@@ -117,6 +117,13 @@ bool gxDs3dGeomFrameSupported();
 // polygons (A3I5/A5I3 baked to RGBA8), see the .cpp's translucent section.
 bool gxDs3dGeomFramePrepare();
 
+// For the GE (gfx3d.cpp ge_laneAttrOk): may the next list have lane runs of polygons with a texture of a translucent format but no
+// translucent texel (gxDs3dLateDraw), and the TEXIMAGE_PARAMs (masked) of such textures the last frames drew.
+extern bool g_gxDs3dSolidLane;
+extern u32 g_gxDs3dSolidTex[64];
+static inline u32 gfx3d_solidSlot(u32 key) { return (key ^ (key >> 6) ^ (key >> 20)) & 63; }
+bool gxDs3dLateRefused();   // Prepare refused the last list for such runs alone
+
 // True iff the last gxDs3dGeomFrameSupported() accepted a frame with translucent polygons
 // (GxFast only). They are blended over the EFB, so BG0's slot under the overlay must be the
 // clear colour, never the CPU raster (which already has them blended in): see gxDsA3dScan.

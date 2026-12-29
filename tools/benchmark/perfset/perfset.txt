@@ -22,3 +22,4 @@ bis|Mario & Luigi: Bowser's Inside Story|Castle garden, walking and jumping by t
 phpak|Zelda: Phantom Hourglass with sticks (mod)|Mercay Island, running with the stick of the Controller Pak|ROMS/DS/Modded Phantom.nds|1400|200|300,850,1400|59.83|state|ControllerPak
 dkr|Diddy Kong Racing DS|Ancient Lake, race start with the whole field, driving|autotest/roms/dkr.nds|1400|200|300,850,1400|59.83|state
 cop|C.O.P. The Recruit|City street, driving in traffic|autotest/roms/cop.nds|1400|200|300,850,1400|59.83|state
+aqua|Fantasy Aquarium|Full 90 cm tank (10 fish, 10 decorations), view turned, then feeding|autotest/roms/aqua.nds|1400|200|300,850,1400|59.83|state

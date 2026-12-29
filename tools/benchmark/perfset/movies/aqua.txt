@@ -1,0 +1,12 @@
+# rom: Fantasy*.nds
+# Full 90 cm tank (10 fish, 10 decorations): the view turned, tilted and zoomed, then food put in
+200 tap 20 125 100
+350 tap 67 125 180
+580 tap 44 100 60
+680 tap 44 150 60
+780 tap 24 172 60
+880 tap 63 172 60
+980 tap 118 94 8
+1100 tap 100 132 8
+1200-1400 every 50 tap 60 150 8
+end 1400

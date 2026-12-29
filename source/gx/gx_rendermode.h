@@ -107,6 +107,7 @@ enum {
 	kGxOldPinholes = 268435456, // with edge marking, single undrawn pixels between polygons stay (gxDs3dPinholeFill)
 	kGxOldShade = 536870912, // vertex colours always through the rasterizer, linear on the screen (gxDs3dShadeTev)
 	kGxOldDeqMargin = 1073741824, // a depth-equal polygon with a part farther from the ground than the DS's margin allows is not cut there (gxDs3dDeqCut)
+	kGxOldSolid = 2147483648u, // polygons with a texture of a translucent format but no translucent texel as translucent ones, and a fog pass where nothing is fogged (gxDs3dSolid)
 };
 u32 gxOldDraws();
 void gxSetOldDraws(u32 mask);

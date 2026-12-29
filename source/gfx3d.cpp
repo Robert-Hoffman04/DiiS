@@ -2691,8 +2691,10 @@ static void gfx3d_glPolygonAttrib (u32 val){
 // is a lane run (see the stream lane section), and opening it.
 static FORCEINLINE bool ge_laneAttrOk(){
 	const u32 a = polyAttr, fmt = (textureFormat >> 26) & 7;
-	return ((a >> 16) & 0x1F) == 31 && ((a >> 4) & 3) == 0 && !(a & (1 << 14)) && fmt != 1 && fmt != 6 &&
-	       viewport == 0xBFFF0000u;
+	if (((a >> 16) & 0x1F) != 31 || ((a >> 4) & 3) != 0 || (a & (1 << 14)) || viewport != 0xBFFF0000u) return false;
+	if (fmt != 1 && fmt != 6) return true;
+	const u32 key = textureFormat & 0x3FF0FFFF;   // (a late run: see gxDs3dLateDraw)
+	return g_gxDs3dSolidLane && g_gxDs3dSolidTex[gfx3d_solidSlot(key)] == key;
 }
 static void ge_laneBegin(){
 	if (s_laneRun) { ge_laneSync(); ge_laneShade(); }
@@ -4438,7 +4440,7 @@ static void gfx3d_renderFlushed(){
 	if (!geomPass && gfx3d.polylist && s_lanes[ge_listIdx(gfx3d.polylist)].nr) {
 		GE_LANE_STAT(0);
 		ge_laneMaterializeFlushed();
-		s_laneBackoff = GE_LANE_BACKOFF;
+		if (!gxDs3dLateRefused()) s_laneBackoff = GE_LANE_BACKOFF;   // (the opaque runs are not to blame)
 		GXFB(lane++);
 		geomPass = !gxRenderModeIsSoftware() && gxDs3dGeomFramePrepare();
 	}

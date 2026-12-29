@@ -174,6 +174,8 @@
 //      polygon fogged. 101: 99 with no polygon fogged.
 //  102  case 56 with the left half's polygons writing depth (POLYGON_ATTR bit 11): a depth writer in a carried range
 //      (Diddy Kong Racing DS; was GxFast BAIL transid).
+//  103  solid textures (Fantasy Aquarium, N37): A3I5/A5I3 quads of alpha 31 whose texels are all of alpha 31, or 31 and 0, sent
+//      between translucent polygons of the same and of other IDs, in front of and behind them; fog on, but nothing fogged.
 //  90-93  matrices GxFast can't fold into GX's (Task gate-remaining). 90: case 31 with the clip matrix loaded as the
 //      modelview and an identity projection (non-affine modelview bottom row; depth still affine in w). 91: 90 with
 //      depth += x/32 (depth not affine in w). 92: 90 in W-buffer mode. 93: case 28 plus an opaque and a translucent
@@ -316,6 +318,14 @@
 #endif
 // 60: alpha-31 polygons overlapped inside tagged runs (Task tidwhy-a31).
 #define A3_A31RUN 0
+// 103: solid textures of translucent formats (see the header).
+#define A3_SOLID 0
+#if A3_CASE == 103
+#undef A3_SOLID
+#define A3_SOLID 1
+#undef A3_CASE
+#define A3_CASE 34
+#endif
 #if A3_CASE == 60 || A3_CASE == 61
 #undef A3_A31RUN
 #if A3_CASE == 61
@@ -812,6 +822,10 @@ static void texSetup34(void)
 	for (int i = 0; i < 256; i++) c[0x0400 + i] = (u8)((hashb(i, 73) & 7) | ((hashb(i, 74) & 31) << 3));   // A5I3
 	for (int i = 0; i < 256; i++)
 		((u16 *)(c + 0x0800))[i] = (u16)((hashb(i, 75) | (hashb(i, 76) << 8)) & 0x7FFF) | ((hashb(i, 77) & 3) ? 0x8000 : 0);
+#if A3_SOLID
+	for (int i = 0; i < 256; i++) c[0x0C00 + i] = (u8)((hashb(i, 78) & 7) | ((((i >> 2) ^ (i >> 6)) & 1) ? 31 << 3 : 0));   // 4x4-texel checker of holes
+	for (int i = 0; i < 256; i++) c[0x1000 + i] = (u8)((hashb(i, 79) & 31) | (7 << 5));   // A3I5, no holes
+#endif
 #if A3_A31RUN
 	for (int i = 0; i < 256; i++)   // 2x2-texel checker of a == 31 / a in 4..27
 		c[0x0C00 + i] = (u8)((hashb(i, 78) & 7) | ((((i >> 1) ^ (i >> 5)) & 1) ? 31 << 3 : (4 + hashb(i, 79) % 24) << 3));
@@ -840,7 +854,7 @@ static void tQuad(u32 tex, float x0, float y0, float x1, float y1, float zl, flo
 	glEnd();
 }
 
-#if A3_TAGRUN || A3_CARRY || A3_A31RUN
+#if A3_TAGRUN || A3_CARRY || A3_A31RUN || A3_SOLID
 static void tagTri(float x0, float y0, float x1, float y1, float x2, float y2, float z, int r, int g, int b)
 {
 	glBegin(GL_TRIANGLES);
@@ -991,6 +1005,58 @@ static void a31Scene(void)
 }
 #endif
 
+#if A3_SOLID
+static const u32 texSolid = TEXP(0x1000, 1, 1, 1) | (1u << 16) | (1u << 17);   // 16x16 A3I5, repeat, every texel a == 31
+static void solidScene(void)
+{
+	GFX_TEX_FORMAT = 0;
+	glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(1));
+	glBegin(GL_QUADS);
+		glColor3b(200, 190, 70); glVertex3f(-1.4f,  0.9f, 0.0f);
+		glColor3b(200, 190, 70); glVertex3f(-1.4f, -0.9f, 0.0f);
+		glColor3b(200, 190, 70); glVertex3f(-0.6f, -0.9f, 0.0f);
+		glColor3b(200, 190, 70); glVertex3f(-0.6f,  0.9f, 0.0f);
+	glEnd();
+	// left: R (ID 21), a solid quad with holes of the same ID in front of it, T1 behind the quad (fails at its texels,
+	// rejected where R stamped), T2 in front of all (blends over the quad's texels, not where R's stamp stays: in the holes)
+	glPolyFmt(POLY_ALPHA(12) | POLY_CULL_NONE | POLY_ID(21));
+	tagTri(-1.3f, 0.8f, -1.3f, -0.5f, -0.4f, 0.1f, 0.1f, 250, 40, 40);
+	glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(21));
+	tQuad(texA5I3h, -1.0f, -0.6f, -0.1f, 0.6f, 0.2f, 0.2f, 16, 16);
+	GFX_TEX_FORMAT = 0;
+	glPolyFmt(POLY_ALPHA(16) | POLY_CULL_NONE | POLY_ID(21));
+	tagTri(-1.2f, -0.8f, -0.3f, -0.7f, -0.6f, 0.9f, 0.15f, 40, 250, 120);
+	glPolyFmt(POLY_ALPHA(18) | POLY_CULL_NONE | POLY_ID(21));
+	tagTri(-1.35f, 0.3f, 0.0f, 0.5f, -0.5f, -0.9f, 0.35f, 60, 60, 250);
+	// right top: a translucent triangle nearest of all, then a solid quad behind it: the quad covers it all the same
+	// (translucent polygons without bit 11 leave no depth); a translucent one with bit 11, which the next quad does not cover
+	glPolyFmt(POLY_ALPHA(15) | POLY_CULL_NONE | POLY_ID(24));
+	tagTri(0.1f, 0.9f, 0.2f, 0.1f, 1.1f, 0.5f, 0.6f, 250, 40, 160);
+	glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(23));
+	tQuad(texSolid, 0.3f, 0.35f, 0.8f, 0.85f, 0.2f, 0.25f, 16, 16);
+	GFX_TEX_FORMAT = 0;
+	glPolyFmt(POLY_ALPHA(19) | POLY_CULL_NONE | POLY_ID(25) | T_ZW);
+	tagTri(0.6f, 0.9f, 1.45f, 0.6f, 1.0f, 0.15f, 0.5f, 250, 250, 40);
+	glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(23));
+	tQuad(texSolid, 0.7f, 0.2f, 1.3f, 0.7f, 0.3f, 0.3f, 24, 24);
+	GFX_TEX_FORMAT = 0;
+	// right bottom: two crossing solid quads, one ID run of translucent ones before, between and after them
+	glPolyFmt(POLY_ALPHA(14) | POLY_CULL_NONE | POLY_ID(26));
+	tagTri(0.1f, -0.1f, 0.2f, -0.9f, 1.0f, -0.5f, 0.1f, 250, 120, 40);
+	glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(26));
+	tQuad(texSolid, 0.35f, -0.85f, 1.0f, -0.2f, 0.1f, 0.4f, 16, 16);
+	GFX_TEX_FORMAT = 0;
+	glPolyFmt(POLY_ALPHA(17) | POLY_CULL_NONE | POLY_ID(26));
+	tagTri(0.5f, -0.05f, 1.45f, -0.3f, 0.8f, -0.95f, 0.3f, 120, 250, 250);
+	glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(27));
+	tQuad(texA5I3h, 0.7f, -0.7f, 1.35f, -0.1f, 0.35f, 0.15f, 16, 16);
+	GFX_TEX_FORMAT = 0;
+	glPolyFmt(POLY_ALPHA(20) | POLY_CULL_NONE | POLY_ID(26));
+	tagTri(0.05f, -0.4f, 1.4f, -0.15f, 0.8f, -0.98f, 0.45f, 160, 250, 40);
+	glFlush(GL_TRANS_MANUALSORT | A3_WBUF);
+}
+#endif
+
 #if A3_DECAL
 // Cases 58/59 (see the header). The base plane z = 0.25x - 0.2y + 0.1; off: offset along z.
 #define T_DEQ (1u << 14)   // POLYGON_ATTR: depth test EQUAL
@@ -1071,6 +1137,10 @@ static void transScene(void)
 #endif
 #if A3_CARRY
 	carryScene();
+	return;
+#endif
+#if A3_SOLID
+	solidScene();
 	return;
 #endif
 #if A3_A31RUN
@@ -1734,6 +1804,13 @@ int main(void)
 	M_BLDCNT = (L_BD << 8);
 #endif
 	glClearPolyID(63);
+#if A3_SOLID
+	glEnable(GL_FOG);   // (no polygon has POLYGON_ATTR bit 15 and the rear plane is not fogged: nothing to see of it)
+	glFogShift(0);
+	glFogOffset(0);
+	for (int i = 0; i < 32; i++) glFogDensity(i, 127);
+	glFogColor(31, 0, 31, 31);
+#endif
 #if A3_FOGEDGE
 	// Task fog-edge (cases 65-72): fog colour (2, 6, 24), alpha per case; shift 0 / offset 0 as case 29.
 	glEnable(GL_FOG);
