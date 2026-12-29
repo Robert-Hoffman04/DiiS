@@ -75,6 +75,7 @@ public:
 		static const int maxTextureSize = 128*1024;
 		u8* texture;
 		u8 palette[256*2];
+		u32 palGen; //TexCache::Palette::gen of the palette memory last found equal to it
 		//4x4: the part of palette memory its blocks use (bytes from the palette address) and its hash
 		u32 pal4x4Start, pal4x4End, pal4x4Hash;
 	} dump;
@@ -84,6 +85,8 @@ void TexCache_Invalidate();
 void TexCache_Reset();
 void TexCache_EvictFrame();
 
+//Is an item TexCache_SetTexture returned (and not deleted since) still what texture memory holds?
+bool TexCache_StillValid(TexCacheItem* item);
 TexCacheItem* TexCache_SetTexture(TexCache_TexFormat TEXFORMAT, u32 format, u32 texpal);
 
 #endif

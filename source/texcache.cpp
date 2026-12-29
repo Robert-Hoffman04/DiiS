@@ -237,8 +237,10 @@ class TexCache
 {
 public:
 	TexCache()
-		: cache_size(0)
-	{}
+		: cache_size(0), epoch(0), palGen(0)
+	{
+		memset(palettes, 0, sizeof(palettes));
+	}
 
 	TTexCacheItemMultimap index;
 
@@ -246,6 +248,74 @@ public:
 	static const u32 kMaxCacheSize = 4*1024*1024; // 4MB, Lowered for Desmume Wii.
 	//this is not really precise, it is off by a constant factor
 	u32 cache_size;
+
+	//Palettes read since the last remap (epoch): hundreds of textures can share one (the map tiles of
+	//Bowser's Inside Story), and nothing can change it before the next remap. gen names what it holds.
+	struct Palette {
+		u32 epoch, gen, addr;
+		int size;
+		u16 col[256];
+	} palettes[16];
+	u32 epoch, palGen;
+
+	const Palette& palette(u32 addr, int size)
+	{
+		Palette &p = palettes[((addr>>5) ^ (addr>>9)) & 15];
+		const bool same = p.gen && p.addr == addr && p.size == size;
+		if(same && p.epoch == epoch) return p;
+		u16 col[256];
+		MemSpan ms = MemSpan_TexPalette(addr,size);
+		#ifdef WORDS_BIGENDIAN
+			ms.dump16(col);
+		#else
+			ms.dump(col);
+		#endif
+		p.epoch = epoch;
+		if(same && !memcmp(p.col,col,size)) return p;
+		p.addr = addr; p.size = size; p.gen = ++palGen;
+		memcpy(p.col,col,size);
+		return p;
+	}
+
+	//for each texformat, number of palette entries
+	static u32 palSize(u32 mode)
+	{
+		static const int palSizes[] = {0, 32, 4, 16, 256, 0, 8, 0};
+		return palSizes[mode];
+	}
+	static u32 palAddress(u32 mode, u32 texpal) { return mode == TEXMODE_I2 ? texpal<<3 : texpal<<4; }
+
+	//The mapping changed since the item was made or last looked at: compares it with texture memory.
+	bool stillValid(TexCacheItem* curr)
+	{
+		const u32 paletteAddress = palAddress(curr->mode,curr->texpal);
+
+		//when the palettes dont match:
+		//note that we are considering 4x4 textures to have a palette size of 0.
+		//they really have a potentially HUGE palette, too big for us to handle like a normal palette,
+		//so they go through a different system (a hash of the part their blocks use)
+		if(curr->mode == TEXMODE_4X4 && curr->dump.pal4x4Hash != HashTexPalette(paletteAddress + curr->dump.pal4x4Start, paletteAddress + curr->dump.pal4x4End)) return false;
+		if(const int size = palSize(curr->mode)<<1)
+		{
+			const Palette &p = palette(paletteAddress,size);
+			if(curr->dump.palGen != p.gen)
+			{
+				if(memcmp(curr->dump.palette,p.col,size)) return false;
+				curr->dump.palGen = p.gen;
+			}
+		}
+
+		//when the texture data doesn't match
+		const u32 format = curr->texformat;
+		if(MemSpan_TexMem((format&0xFFFF)<<3,curr->dump.textureSize).memcmp(&curr->dump.texture[0])) return false;
+
+		//if the texture is 4x4 then the index data must match
+		if(curr->mode == TEXMODE_4X4 &&
+			MemSpan_TexMem(((format&0x3FFF)<<2) + ((format & 0xc000) == 0x8000 ? 0x30000 : 0x20000),curr->dump.indexSize).memcmp(curr->dump.texture + curr->dump.textureSize)) return false;
+
+		curr->suspectedInvalid = false;
+		return true;
+	}
 
 	void list_remove(TexCacheItem* item)
 	{
@@ -262,14 +332,34 @@ public:
 	template<TexCache_TexFormat TEXFORMAT>
 	TexCacheItem* scan(u32 format, u32 texpal)
 	{
-		//for each texformat, number of palette entries
-		static const int palSizes[] = {0, 32, 4, 16, 256, 0, 8, 0};
+		for(std::pair<TTexCacheItemMultimap::iterator,TTexCacheItemMultimap::iterator>
+			iters = index.equal_range(format);
+			iters.first != iters.second;
+			++iters.first)
+		{
+			TexCacheItem* curr = iters.first->second;
+
+			//conditions where we reject matches:
+			//when the teximage or texpal params dont match
+			//(this is our key for identifying textures in the cache)
+			//NEW: due to using format as a key we dont need to check this anymore
+			//if(curr->texformat != format) continue;
+			if(curr->texpal != texpal) continue;
+
+			//the texture matches params, but may be asked for in a different format than what we had cached
+			//(TODO - this could be done at the entire cache level instead of checking repeatedly),
+			//or be suspected invalid
+			if(curr->cacheFormat == TEXFORMAT && (!curr->suspectedInvalid || stillValid(curr))) return curr;
+
+			//we found a cached item for the current address, but the data is stale.
+			//for a variety of complicated reasons, we need to throw it out right this instant.
+			list_remove(curr);
+			delete curr;
+			break;
+		}
 
 		//for each texformat, multiplier from numtexels to numbytes (fixed point 30.2)
 		static const int texSizes[] = {0, 4, 1, 2, 4, 1, 4, 8};
-
-		//used to hold a copy of the palette specified for this texture
-		u16 pal[256];
 
 		u32 textureMode = (unsigned short)((format>>26)&0x07);
 		u32 sizeX=(8 << ((format>>20)&0x07));
@@ -278,29 +368,12 @@ public:
 
 		u8 *adr;
 
-		u32 paletteAddress;
-
-		switch (textureMode)
-		{
-		case TEXMODE_I2:
-			paletteAddress = texpal<<3;
-			break;
-		case TEXMODE_A3I5: //a3i5
-		case TEXMODE_I4: //i4
-		case TEXMODE_I8: //i8
-		case TEXMODE_A5I3: //a5i3
-		case TEXMODE_16BPP: //16bpp
-		case TEXMODE_4X4: //4x4
-		default:
-			paletteAddress = texpal<<4;
-			break;
-		}
+		const u32 paletteAddress = palAddress(textureMode,texpal);
 
 		//analyze the texture memory mapping and the specifications of this texture
-		int palSize = palSizes[textureMode];
+		const int palSize = TexCache::palSize(textureMode);
 		int texSize = (imageSize*texSizes[textureMode])>>2; //shifted because the texSizes multiplier is fixed point
 		MemSpan ms = MemSpan_TexMem((format&0xFFFF)<<3,texSize);
-		MemSpan mspal = MemSpan_TexPalette(paletteAddress,palSize << 1);
 
 		//determine the location for 4x4 index data
 		u32 indexBase;
@@ -318,70 +391,11 @@ public:
 		}
 
 
-		//dump the palette to a temp buffer, so that we don't have to worry about memory mapping.
+		//the palette in a buffer, so that we don't have to worry about memory mapping.
 		//this isnt such a problem with texture memory, because we read sequentially from it.
 		//however, we read randomly from palette memory, so the mapping is more costly.
-		#ifdef WORDS_BIGENDIAN
-			mspal.dump16(pal);
-		#else
-			mspal.dump(pal);
-		#endif
-
-			//TODO - as a special optimization, keep the last item returned and check it first
-
-		for(std::pair<TTexCacheItemMultimap::iterator,TTexCacheItemMultimap::iterator>
-			iters = index.equal_range(format);
-			iters.first != iters.second;
-			++iters.first)
-		{
-			TexCacheItem* curr = iters.first->second;
-			
-			//conditions where we reject matches:
-			//when the teximage or texpal params dont match 
-			//(this is our key for identifying textures in the cache)
-			//NEW: due to using format as a key we dont need to check this anymore
-			//if(curr->texformat != format) continue;
-			if(curr->texpal != texpal) continue;
-
-			//we're being asked for a different format than what we had cached.
-			//TODO - this could be done at the entire cache level instead of checking repeatedly
-			if(curr->cacheFormat != TEXFORMAT) goto REJECT;
-
-			//the texture matches params, but isnt suspected invalid. accept it.
-			if (!curr->suspectedInvalid) return curr;
-
-			//we suspect the texture may be invalid. we need to do a byte-for-byte comparison to re-establish that it is valid:
-
-			//when the palettes dont match:
-			//note that we are considering 4x4 textures to have a palette size of 0.
-			//they really have a potentially HUGE palette, too big for us to handle like a normal palette,
-			//so they go through a different system (a hash of the part their blocks use)
-			if(textureMode == TEXMODE_4X4 && curr->dump.pal4x4Hash != HashTexPalette(paletteAddress + curr->dump.pal4x4Start, paletteAddress + curr->dump.pal4x4End)) goto REJECT;
-			if(mspal.size != 0 && memcmp(curr->dump.palette,pal,mspal.size)) goto REJECT;
-
-			//when the texture data doesn't match
-			if(ms.memcmp(&curr->dump.texture[0],curr->dump.textureSize)) goto REJECT;
-
-			//if the texture is 4x4 then the index data must match
-			if(textureMode == TEXMODE_4X4)
-			{
-				if(msIndex.memcmp(curr->dump.texture + curr->dump.textureSize,curr->dump.indexSize)) goto REJECT; 
-			}
-
-			//we found a match. just return it
-			//REMINDER to make it primary/newest when we have smarter code
-			//list_remove(curr);
-			//list_push_front(curr);
-			curr->suspectedInvalid = false;
-			return curr;
-
-		REJECT:
-			//we found a cached item for the current address, but the data is stale.
-			//for a variety of complicated reasons, we need to throw it out right this instant.
-			list_remove(curr);
-			delete curr;
-			break;
-		}
+		const Palette* const palEntry = palSize ? &palette(paletteAddress,palSize<<1) : NULL;
+		const u16* const pal = palEntry ? palEntry->col : NULL;
 
 		//item was not found. recruit an existing one (the oldest), or create a new one
 		//evict(); //reduce the size of the cache if necessary
@@ -430,6 +444,7 @@ public:
 		if(palSize)
 		{
 			memcpy(newitem->dump.palette, pal, palSize*2);
+			newitem->dump.palGen = palEntry->gen;
 		}
 
 		//dump texture and 4x4 index data for cache keying
@@ -823,6 +838,7 @@ public:
 
 	void invalidate()
 	{
+		++epoch;
 		for(TTexCacheItemMultimap::iterator it(index.begin()); it != index.end(); ++it)
 			it->second->suspectedInvalid = true;
 	}
@@ -851,6 +867,7 @@ public:
 
 void TexCache_Reset()
 {
+	++texCache.epoch;
 	texCache.evict(0);
 }
 
@@ -868,6 +885,11 @@ TexCacheItem* TexCache_SetTexture(TexCache_TexFormat TEXFORMAT, u32 format, u32 
 	case TexFormat_15bpp: return texCache.scan<TexFormat_15bpp>(format,texpal);
 	default: assert(false); return NULL;
 	}
+}
+
+bool TexCache_StillValid(TexCacheItem* item)
+{
+	return !item->suspectedInvalid || texCache.stillValid(item);
 }
 
 //call this periodically to keep the tex cache clean

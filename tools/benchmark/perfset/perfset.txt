@@ -18,3 +18,4 @@ b2|Pokémon Black 2|Aspertia City, walking|ROMS/DS/Pokemon - Black Version 2 (US
 ruby|Pokémon Ruby (GBA)|Littleroot Town, walking|autotest/roms/ruby.gba|1400|200|300,850,1400|59.73|state
 gta|GTA: Chinatown Wars|Streets of BOABO, on foot among cars and people|autotest/roms/gta.nds|1400|200|300,850,1400|59.83|state
 sonic|Sonic Rush|Leaf Storm, running and boosting, collecting rings|autotest/roms/sonic.nds|1400|200|300,850,1400|59.83|state
+bis|Mario & Luigi: Bowser's Inside Story|Castle garden, walking and jumping by the fountain|autotest/roms/bis.nds|1400|200|300,850,1400|59.83|state

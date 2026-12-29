@@ -1,0 +1,7 @@
+# Walking and jumping as Mario and Luigi between the hedges and the fountain of the castle garden; the map scrolls up and down
+120-1400 every 320 U 100
+180-1400 every 160 A 6
+230-1400 every 320 R 40
+280-1400 every 320 D 70
+360-1400 every 320 L 50
+end 1420

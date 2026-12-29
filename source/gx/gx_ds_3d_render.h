@@ -222,6 +222,8 @@ void gxDs3dApplyFogFast();
 // Engine A's scan, docs/3d-alpha-gx.md step 4) did not write gfx3d_convertedScreen; the raster
 // then stays deferred and the next gfx3d_ensureRendered calls this again for the full readback.
 bool gxDsEngineA3dReadback(bool *lazy);
+// It would work for the current 3D frame, so a deferred raster needs no CPU raster (and no texture VRAM) any more.
+bool gxDsEngineA3dReadbackOk();
 
 // Task sm64s-early (Engine A, gx_ds_engine_impl.inc): at VBlank end of a deferred GxFast 3D frame,
 // after a texture-mode compositor frame, draws the next frame's texture-form 3D pass now so the

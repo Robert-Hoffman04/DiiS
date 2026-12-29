@@ -754,6 +754,10 @@ static const POLYMTX s_polyMtxZero = {};
 // Task player-tris: bumped by every matrix command that can change mtxCurrent[0]/[1]
 // (not texture-mode ones); SetVertex stamps it into VERT::mtxEpoch.
 static u8 s_mtxEpoch = 0;
+// The position / vector stack entry the current matrices are a copy of, -1: none known. Restoring it again
+// changes nothing, so it is no matrix command to the polygons (Bowser's Inside Story restores the same entry
+// before each of its ~800 map tiles: they share one POLYMTX, and GX loads its matrix once).
+static int s_mtxIsEntry = -1;
 
 // Task gpu-ge: allocate the output lines of the lists being built with dcbz instead of a
 // read from memory. The two POLYLIST/VERTLISTs alternate per frame and together far exceed
@@ -1255,6 +1259,7 @@ void gfx3d_reset(){
 	MatrixInit (mtxCurrent[3]);
 	MatrixInit (mtxTemporal);
 	
+	s_mtxIsEntry = -1;
 	MatrixStackInit(&mtxStack[0]);
 	MatrixStackInit(&mtxStack[1]);
 	MatrixStackInit(&mtxStack[2]);
@@ -1878,6 +1883,7 @@ static GE_NOINLINE void gfx3d_glPopMatrix(u32 _i){
 		const u32 i = (st.position & 31) * 16;
 		MatrixCopy(mtxCurrent[2], &mtxStack[2].matrix[i]);
 		MatrixCopy(mtxCurrent[1], &mtxStack[1].matrix[i]);
+		s_mtxIsEntry = (int)(st.position & 31);
 	}
 
 	GFX_DELAY(36);
@@ -1896,6 +1902,7 @@ static GE_NOINLINE void gfx3d_glStoreMatrix(u32 v){
 			MMU_new.gxstat.se = 1;
 		MatrixCopy(&mtxStack[2].matrix[v * 16], mtxCurrent[2]);
 		MatrixCopy(&mtxStack[1].matrix[v * 16], mtxCurrent[1]);
+		s_mtxIsEntry = (int)v;
 	}
 
 	GFX_DELAY(17);
@@ -1913,6 +1920,7 @@ static GE_NOINLINE void gfx3d_glRestoreMatrix(u32 v){
 			MMU_new.gxstat.se = 1;
 		MatrixCopy(mtxCurrent[2], &mtxStack[2].matrix[v * 16]);
 		MatrixCopy(mtxCurrent[1], &mtxStack[1].matrix[v * 16]);
+		s_mtxIsEntry = (int)v;
 	}
 
 	GFX_DELAY(36);
@@ -2593,11 +2601,21 @@ static void ge_laneBegin(){
 	if (s_laneSlot != polylist->mtxCount - 1) s_laneMtxDirty = true;
 }
 // TEXIMAGE_PARAM / PLTT_BASE / VIEWPORT inside a lane run's BEGIN / END: the polygons recorded
-// so far keep the old value (materialized now); before any vertex, the run is decided again with
-// the new one. (After END_VTXS nothing of the run is drawn with it; a vertex there materializes.)
-#define GE_LANE_PRECHANGE(changed) do { if (s_laneRun && inBegin && (changed) && s_laneCur->nv) { \
+// so far keep the old value. Between two separate triangles or quads the run ends and the next one
+// starts as a BEGIN_VTXS would (Bowser's Inside Story draws a whole tile map in one BEGIN / END, a
+// texture per quad); inside a polygon or a strip the list is materialized now. Before any vertex, the
+// run is decided again with the new value. (After END_VTXS nothing of the run is drawn with it; a
+// vertex there materializes.)
+#ifndef GE_MUTATE_NORUNSPLIT
+static inline bool ge_laneCanSplit(){ return s_laneCur->fmt < 2 && s_laneCur->nv % (s_laneCur->fmt + 3u) == 0; }
+#else
+static inline bool ge_laneCanSplit(){ return s_laneCur->nv == 0; }
+#endif
+#define GE_LANE_PRECHANGE(changed) do { if (s_laneRun && inBegin && (changed) && s_laneCur->nv && !ge_laneCanSplit()) { \
 	ge_laneMaterialize(listTwiddle, true); GE_LANE_STAT(2); } } while (0)
-#define GE_LANE_POSTCHANGE(changed) do { if (s_laneRun && inBegin && (changed)) { --s_lane->nr; ge_laneBegin(); } } while (0)
+#define GE_LANE_POSTCHANGE(changed) do { if (s_laneRun && inBegin && (changed)) { \
+	if (s_laneCur->nv) s_laneCur->ended = true; else --s_lane->nr; \
+	ge_laneBegin(); } } while (0)
 #ifdef GE_LANESTATS
 #define GE_LANE_STAT(k) (++s_lsMat[k])
 #else
@@ -2998,9 +3016,9 @@ static void gfx3d_execute(u8 cmd, u32 param){
 #define GE_LANE_MTXDIRTY() ((void)0)
 #endif
 #ifndef GE_MUTATE_NRMEPOCH
-#define GE_MTX_CMD() do { s_polyMtxDirty = true; if (mode != 3) { ++s_mtxEpoch; GE_LANE_MTXDIRTY(); } if (mode - 1 <= 1u) s_dirMtxCheck = true; } while (0)
+#define GE_MTX_CMD() do { s_polyMtxDirty = true; if (mode != 3) { ++s_mtxEpoch; GE_LANE_MTXDIRTY(); } if (mode - 1 <= 1u) { s_dirMtxCheck = true; s_mtxIsEntry = -1; } } while (0)
 #else
-#define GE_MTX_CMD() do { s_polyMtxDirty = true; if (mode != 3) { ++s_mtxEpoch; GE_LANE_MTXDIRTY(); } if (mode - 1 <= 1u) { s_dirMtxCheck = true; gfx3d_normEpochBump(); } } while (0)
+#define GE_MTX_CMD() do { s_polyMtxDirty = true; if (mode != 3) { ++s_mtxEpoch; GE_LANE_MTXDIRTY(); } if (mode - 1 <= 1u) { s_dirMtxCheck = true; s_mtxIsEntry = -1; gfx3d_normEpochBump(); } } while (0)
 #endif
 
 	switch (cmd)
@@ -3020,6 +3038,13 @@ static void gfx3d_execute(u8 cmd, u32 param){
 			gfx3d_glStoreMatrix(param);
 		break;
 		case 0x14:		// MTX_RESTORE - Restore Current Matrix from Stack (W)
+#ifndef GE_MUTATE_RESTOREALWAYS
+			if (mode - 1 <= 1u && (int)(param & 31) == s_mtxIsEntry) {
+				if (s_mtxIsEntry == 31) MMU_new.gxstat.se = 1;
+				GFX_DELAY(36);
+				break;
+			}
+#endif
 			GE_MTX_CMD();
 			gfx3d_glRestoreMatrix(param);
 		break;
@@ -4134,10 +4159,13 @@ bool gfx3d_renderedByGx(){
 
 // Texture and palette VRAM can only change under the raster through a bank remap
 // (texture-mapped VRAM is not CPU-writable), so resolving here keeps a deferred
-// textured raster reading what the eager one at VBlank end would have read.
+// textured raster reading what the eager one at VBlank end would have read. Not needed while the GX
+// pass can still draw the frame: its textures are the VBlank end's snapshot, and nearly always nothing
+// asks for the raster at all. (Bowser's Inside Story remaps a bank for new tiles in most frames in which
+// the map scrolls or a text runs: each one waited for the GPU and read the 3D picture back.)
 void gfx3d_vramRemapBarrier(){
 	gfx3d_skipRelease(SKIP3D_R_REMAP);
-	RS_WHY(8); gfx3d_ensureRendered();
+	if (s_rasterDeferred && !gxDsEngineA3dReadbackOk()) { RS_WHY(8); gfx3d_ensureRendered(); }
 	++s_texVramGen;
 }
 
@@ -4733,6 +4761,7 @@ bool gfx3d_loadstate(EMUFILE* is, int size){
 		gxf_hardware.loadstate(is);
 	}
 
+	s_mtxIsEntry = -1;
 	gfx3d.polylist = polylists[listTwiddle^1];
 	gfx3d.vertlist = vertlists[listTwiddle^1];
 	gfx3d.polylist->count=0;

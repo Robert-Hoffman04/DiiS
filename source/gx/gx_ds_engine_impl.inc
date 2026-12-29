@@ -7600,6 +7600,17 @@ void gxDsEngineA3dEarlyTex()
 // never treats a band as covered), and s_3dTexFence makes the one CPU reader of the copy
 // (gxDsA3dLinearFromTex, for a fade bake) wait for it. -DDSA_A3DGPU_MUTATE_NOTRANS: mode gpu
 // flags no line translucent (a mutation; must change the output).
+// Would the readback below work now? (gfx3d_vramRemapBarrier. A clear image can still refuse: no.)
+bool gxDsEngineA3dReadbackOk()
+{
+#if defined(GXDS_FORCE_CPU) || defined(DSA_RASTER_NOGXREADBACK) || defined(DSA_REMAP_MUTATE_READBACK)
+	return false;
+#else
+	return gxRenderModeIsFast() && vidmutex != LWP_MUTEX_NULL && !gfx3d.enableClearImage && GXDS_API(RenderInit)() &&
+	       gxDs3dGeomFrameSupported() && gxDsA3dScratch();
+#endif
+}
+
 bool gxDsEngineA3dReadback(bool *lazy)
 {
 	*lazy = false;

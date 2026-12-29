@@ -99,6 +99,7 @@ enum {
 	kGxOldCap3d = 1048576,  // a capture of the 3D alone is always read back from a 3D pass of its own (gxDsACaptureOnGx)
 	kGxOldEdgeFog = 2097152, // with edge marking, the fog mask from a pass of its own (gxDs3dIdPairs), and five TEV stages per edge quad, not four (gxDs3dEdgePass)
 	kGxOldEdgeAlpha = 4194304, // the EFB alpha set by a quad after the polygon ID copy, not by its clear, and again after the blends (gxDs3dIdLastCopy, gxDs3dEdgeCopyId)
+	kGxOldFlip = 8388608,   // flipped quads of a 2D picture sampled past the texel edge (gxDs3dFlipBias)
 };
 u32 gxOldDraws();
 void gxSetOldDraws(u32 mask);

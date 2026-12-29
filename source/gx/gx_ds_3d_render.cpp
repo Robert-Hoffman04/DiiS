@@ -145,6 +145,11 @@ static const float kGxDs3dSampleOffset = 0.5f;
 // the DS's point. GxFast-only inexactness: coverage moves the same amount (the PH f900
 // sloped-edge cost above).
 static const float kGxDs3dFastSampleOffset = 7.0f / 16.0f;
+// Past the DS's point is the wrong side for a texture that runs backwards: a flipped tile of a 2D
+// picture drawn as quads (Mario & Luigi: Bowser's Inside Story's maps: s = 7 .. -1 over 8 px) has the
+// DS's samples exactly on whole texels, and each came out one texel further on. Such a quad's texcoords
+// are moved back by this many pixels' worth (gxDs3dFlipBias): 1/24 .. 1/8 px on the right side again.
+static const float kGxDs3dFlipBias = 3.0f / 16.0f;
 
 static inline u8 gxDs3d6To8Tex(u8 v6) { return (u8)((v6 << 2) | (v6 >> 4)); }
 
@@ -375,18 +380,22 @@ struct GxDs3dTex {
 	u32 amode;             // copy of s_texK[].amode (fixed for the slot's life), for the converters
 	TexCacheItem *src;     // texcache item this was converted from; NULL = stale
 	void *data;
-	void *tlutData;        // non-NULL for native CI4/CI8 textures (GX_TLUT0)
+	struct GxDs3dTlut *lut;   // non-NULL for native CI4/CI8 textures (GX_TLUT0)
 	u32 bytes;
 	u16 w, h;
 	u8 gxFmt;              // GX_TF_CI4 / GX_TF_CI8 / GX_TF_RGB5A3 / GX_TF_RGBA8
 	u8 holes;              // a transparent texel: 0 not looked for yet, 1 none, 2 some (gxDs3dTexHoles)
 	GXTexObj obj;          // wrap modes set per polygon, see gxDs3dBindTex
-	GXTlutObj tlutObj;
 };
-static const int kTexSlots = 256;
+// Mario & Luigi: Bowser's Inside Story draws the lower screen's map as 768 textured quads, each tile a texture of its
+// own. So the slots grow with what a frame uses (no frame has more polygons than kTexSlotsMax) and are found by hash.
+static const int kTexSlotsMin = 256, kTexSlotsMax = 2048, kTexHash = 1024;
 static const u32 kTexBudget = 1536 * 1024;   // heap is tight (Task ssload-hang)
-static GxDs3dTex s_tex[kTexSlots];
-static GxDs3dTexKey s_texK[kTexSlots] __attribute__((aligned(32)));
+static GxDs3dTex *s_tex = NULL;
+static GxDs3dTexKey *s_texK = NULL;
+static u16 *s_texNext = NULL;                // the next slot of the same hash + 1, 0: the last
+static u16 s_texHead[kTexHash];              // the first one + 1
+static int s_texCap = 0;
 static int s_texCount = 0;
 static u32 s_texBytes = 0;
 static u32 s_texPrepSeq = 0xFFFFFFFF;
@@ -468,36 +477,127 @@ static void gxDs3dTexItemDeleted(TexCacheItem *item)
 		if (s_tex[i].src == item) s_tex[i].src = NULL;
 }
 
+static inline u32 gxDs3dTexHash(u32 key, u32 pal, u32 amode) { return ((key ^ (pal << 13) ^ (amode << 5)) * 0x9E3779B1u) >> 22; }
+
 static int gxDs3dTexFind(u32 key, u32 pal, u32 amode)
 {
 	if (s_texLastHit < s_texCount && s_texK[s_texLastHit].key == key && s_texK[s_texLastHit].pal == pal &&
 	    s_texK[s_texLastHit].amode == amode)
 		return s_texLastHit;
-	for (int i = 0; i < s_texCount; ++i)
-		if (s_texK[i].key == key && s_texK[i].pal == pal && s_texK[i].amode == amode) return s_texLastHit = i;
+	for (int i = s_texHead[gxDs3dTexHash(key, pal, amode)]; i; i = s_texNext[i - 1])
+		if (s_texK[i - 1].key == key && s_texK[i - 1].pal == pal && s_texK[i - 1].amode == amode) return s_texLastHit = i - 1;
 	return -1;
+}
+
+static inline u16 &gxDs3dTexHeadOf(int i) { return s_texHead[gxDs3dTexHash(s_texK[i].key, s_texK[i].pal, s_texK[i].amode)]; }
+static void gxDs3dTexLink(int i)
+{
+	u16 &h = gxDs3dTexHeadOf(i);
+	s_texNext[i] = h;
+	h = (u16)(i + 1);
+}
+static void gxDs3dTexUnlink(int i)
+{
+	u16 *p = &gxDs3dTexHeadOf(i);
+	while (*p != i + 1) p = &s_texNext[*p - 1];
+	*p = s_texNext[i];
+}
+
+// More slots (the first ones too); false: at the limit, or no memory.
+static bool gxDs3dTexGrow()
+{
+	const int cap = s_texCap ? s_texCap * 2 : kTexSlotsMin;
+	if (cap > kTexSlotsMax) return false;
+	GxDs3dTex *const t = (GxDs3dTex *)memalign(32, cap * sizeof(GxDs3dTex));
+	GxDs3dTexKey *const k = (GxDs3dTexKey *)memalign(32, cap * sizeof(GxDs3dTexKey));
+	u16 *const n = (u16 *)memalign(32, cap * sizeof(u16));
+	if (!t || !k || !n) { free(t); free(k); free(n); return false; }
+	if (s_texCount) {
+		memcpy(t, s_tex, s_texCount * sizeof(GxDs3dTex));
+		memcpy(k, s_texK, s_texCount * sizeof(GxDs3dTexKey));
+		memcpy(n, s_texNext, s_texCount * sizeof(u16));
+	}
+	free(s_tex); free(s_texK); free(s_texNext);
+	s_tex = t; s_texK = k; s_texNext = n; s_texCap = cap;
+	return true;
+}
+
+// The palettes of the CI textures, one copy for all textures that use the same colours: a map's tiles then
+// load one TLUT together instead of one each.
+struct GxDs3dTlut {
+	GxDs3dTlut *next;
+	u32 hash;
+	u16 count, refs;
+	GXTlutObj obj;
+	u16 col[] __attribute__((aligned(32)));
+};
+static GxDs3dTlut *s_lutHead[64];
+
+static GxDs3dTlut *gxDs3dTlutGet(const u8 *palBytes, int count, bool color0Trans)
+{
+	u16 col[256];
+	u32 h = (u32)count;
+	for (int i = 0; i < count; ++i) {
+		const u16 c = ((const u16 *)palBytes)[i];
+		col[i] = i == 0 && color0Trans ? 0 : (u16)(0x8000 | ((c & 0x1F) << 10) | (((c >> 5) & 0x1F) << 5) | ((c >> 10) & 0x1F));
+		h = (h ^ col[i]) * 16777619u;
+	}
+	const u32 bytes = (u32)count * 2;
+	GxDs3dTlut *&head = s_lutHead[h >> 26];
+	for (GxDs3dTlut *l = head; l; l = l->next)
+		if (l->hash == h && l->count == count && !memcmp(l->col, col, bytes)) { ++l->refs; return l; }
+	GxDs3dTlut *const l = (GxDs3dTlut *)memalign(32, sizeof(GxDs3dTlut) + ((bytes + 31) & ~31u));   // (a load reads 32 bytes at least)
+	if (!l) return NULL;
+	gxDs3dGpuReuseWait();   // (it may be memory the last pass read)
+	l->next = head; l->hash = h; l->count = (u16)count; l->refs = 1;
+	head = l;
+	memcpy(l->col, col, bytes);
+	DCFlushRange(l->col, bytes);
+	GX_InitTlutObj(&l->obj, l->col, GX_TL_RGB5A3, count < 16 ? 16 : count);
+	return l;
+}
+
+static void gxDs3dTlutPut(GxDs3dTlut *l)
+{
+	if (!l || --l->refs) return;
+	GxDs3dTlut **p = &s_lutHead[l->hash >> 26];
+	while (*p != l) p = &(*p)->next;
+	*p = l->next;
+	gxDs3dGpuReuseWait();
+	free(l);
 }
 
 static void gxDs3dTexFree(int i)
 {
 	gxDs3dGpuReuseWait();
 	free(s_tex[i].data);
-	free(s_tex[i].tlutData);
+	gxDs3dTlutPut(s_tex[i].lut);
 	s_texBytes -= s_tex[i].bytes;
+	gxDs3dTexUnlink(i);
 	--s_texCount;
+	if (i == s_texCount) return;
+	gxDs3dTexUnlink(s_texCount);
 	s_tex[i] = s_tex[s_texCount];
 	s_texK[i] = s_texK[s_texCount];
+	gxDs3dTexLink(i);
 }
 
-// Frees every texture the current frame doesn't use until `need` more bytes and one more
-// slot fit. Slots count too: many small textures fill all kTexSlots well under the byte
-// budget, and nothing else ever frees one (HeartGold's overworld: every later frame failed
-// here and fell back to the CPU raster).
+// Frees textures until `need` more bytes and one more slot fit. Slots count too: many small
+// textures fill them all well under the byte budget, and nothing else ever frees one
+// (HeartGold's overworld: every later frame failed here and fell back to the CPU raster).
+// First those neither this frame nor the last one drew, some more slots than needed so that this
+// does not run for every new texture; if nearly all slots are in use, there are more of them;
+// then whatever this frame has not asked for yet.
 static bool gxDs3dTexMakeRoom(u32 need, u32 seq)
 {
-	for (int i = s_texCount - 1; i >= 0 && (s_texBytes + need > kTexBudget || s_texCount >= kTexSlots); --i)
+	if (s_texBytes + need <= kTexBudget && s_texCount < s_texCap) return true;
+	const int keep = s_texCap - s_texCap / 8;
+	for (int i = s_texCount - 1; i >= 0 && (s_texBytes + need > kTexBudget || s_texCount > keep); --i)
+		if (seq - s_texK[i].seq > 1) gxDs3dTexFree(i);
+	if (s_texCount >= keep) gxDs3dTexGrow();
+	for (int i = s_texCount - 1; i >= 0 && (s_texBytes + need > kTexBudget || s_texCount >= s_texCap); --i)
 		if (s_texK[i].seq != seq) gxDs3dTexFree(i);
-	return s_texBytes + need <= kTexBudget && s_texCount < kTexSlots;
+	return s_texBytes + need <= kTexBudget && s_texCount < s_texCap;
 }
 
 static void gxDs3dTexConvert(GxDs3dTex &t, const TexCacheItem *item)
@@ -520,17 +620,7 @@ static void gxDs3dTexConvert(GxDs3dTex &t, const TexCacheItem *item)
 	s_texDirty = true;
 }
 
-static void gxDs3dTexFillTlut(u16 *tlut, const u8 *palBytes, int count, bool color0Trans)
-{
-	for (int i = 0; i < count; ++i) {
-		if (i == 0 && color0Trans) { tlut[0] = 0; continue; }
-		const u16 c = ((const u16 *)palBytes)[i];
-		tlut[i] = (u16)(0x8000 | ((c & 0x1F) << 10) | (((c >> 5) & 0x1F) << 5) | ((c >> 10) & 0x1F));
-	}
-	DCFlushRange(tlut, (u32)count * 2);
-}
-
-static void gxDs3dTexConvertCI2(GxDs3dTex &t, const TexCacheItem *item, bool color0Trans)
+static void gxDs3dTexConvertCI2(GxDs3dTex &t, const TexCacheItem *item)
 {
 	const u8 *src = item->dump.texture;
 	u8 *dst = (u8 *)t.data;
@@ -546,11 +636,10 @@ static void gxDs3dTexConvertCI2(GxDs3dTex &t, const TexCacheItem *item, bool col
 				}
 		}
 	DCFlushRange(t.data, t.bytes);
-	gxDs3dTexFillTlut((u16 *)t.tlutData, item->dump.palette, 4, color0Trans);
 	s_texDirty = true;
 }
 
-static void gxDs3dTexConvertCI4(GxDs3dTex &t, const TexCacheItem *item, bool color0Trans)
+static void gxDs3dTexConvertCI4(GxDs3dTex &t, const TexCacheItem *item)
 {
 	const u8 *src = item->dump.texture;
 	u8 *dst = (u8 *)t.data;
@@ -565,11 +654,10 @@ static void gxDs3dTexConvertCI4(GxDs3dTex &t, const TexCacheItem *item, bool col
 				}
 		}
 	DCFlushRange(t.data, t.bytes);
-	gxDs3dTexFillTlut((u16 *)t.tlutData, item->dump.palette, 16, color0Trans);
 	s_texDirty = true;
 }
 
-static void gxDs3dTexConvertCI8(GxDs3dTex &t, const TexCacheItem *item, bool color0Trans)
+static void gxDs3dTexConvertCI8(GxDs3dTex &t, const TexCacheItem *item)
 {
 	const u8 *src = item->dump.texture;
 	u8 *dst = (u8 *)t.data;
@@ -581,7 +669,6 @@ static void gxDs3dTexConvertCI8(GxDs3dTex &t, const TexCacheItem *item, bool col
 				memcpy(dst, row, 8);
 		}
 	DCFlushRange(t.data, t.bytes);
-	gxDs3dTexFillTlut((u16 *)t.tlutData, item->dump.palette, 256, color0Trans);
 	s_texDirty = true;
 }
 
@@ -625,6 +712,7 @@ static bool gxDs3dPrepareTex(u32 texParam, u32 pal, u32 amode, u32 seq)
 	const u32 key = gxDs3dTexKey(texParam);
 	int k = gxDs3dTexFind(key, pal, amode);
 	if (k >= 0 && s_texK[k].seq == seq && s_tex[k].src) return true;   // done this frame
+	if (k >= 0 && s_tex[k].src && TexCache_StillValid(s_tex[k].src)) { s_texK[k].seq = seq; return true; }
 	TexCacheItem *item = TexCache_SetTexture(TexFormat_15bpp, texParam, pal);
 	if (!item || !item->decoded) return false;
 	item->deleteCallback = gxDs3dTexItemDeleted;
@@ -635,37 +723,34 @@ static bool gxDs3dPrepareTex(u32 texParam, u32 pal, u32 amode, u32 seq)
 	const bool useCI8 = !amode && item->mode == 4 && item->dump.texture && w >= 8 && h >= 4;
 	const u8 gxFmt = amode ? GX_TF_RGBA8 : ((useCI2 || useCI4) ? GX_TF_CI4 : (useCI8 ? GX_TF_CI8 : GX_TF_RGB5A3));
 	const u32 bytes = amode ? ((u32)w * h * 4) : ((useCI2 || useCI4) ? ((u32)w * h / 2) : (useCI8 ? ((u32)w * h) : ((u32)w * h * 2)));
-	const u32 tlutBytes = (useCI2 || useCI4) ? 32 : (useCI8 ? 512 : 0);
+	const int palN = useCI2 ? 4 : useCI4 ? 16 : useCI8 ? 256 : 0;
 	if (k >= 0 && (s_tex[k].bytes != bytes || s_tex[k].gxFmt != gxFmt)) { gxDs3dTexFree(k); k = -1; }
+	GxDs3dTlut *const lut = palN ? gxDs3dTlutGet(item->dump.palette, palN, (texParam & (1u << 29)) != 0) : NULL;
+	if (palN && !lut) return false;
 	if (k < 0) {
-		if (!gxDs3dTexMakeRoom(bytes, seq)) return false;
-		void *data = memalign(32, bytes);
-		if (!data) return false;
-		void *tlutData = tlutBytes ? memalign(32, tlutBytes) : NULL;
-		if (tlutBytes && !tlutData) { free(data); return false; }
+		void *const data = gxDs3dTexMakeRoom(bytes, seq) ? memalign(32, bytes) : NULL;
+		if (!data) { gxDs3dTlutPut(lut); return false; }
 		k = s_texCount++;
 		s_texK[k].key = key; s_texK[k].pal = pal; s_texK[k].amode = amode; s_tex[k].amode = amode;
-		s_tex[k].data = data; s_tex[k].tlutData = tlutData; s_tex[k].bytes = bytes; s_tex[k].gxFmt = gxFmt;
+		s_tex[k].data = data; s_tex[k].bytes = bytes; s_tex[k].gxFmt = gxFmt;
+		gxDs3dTexLink(k);
 		s_texBytes += bytes;
-	}
+	} else gxDs3dTlutPut(s_tex[k].lut);
+	s_tex[k].lut = lut;
 	GxDs3dTex &t = s_tex[k];
 	t.w = w; t.h = h; t.src = item; t.holes = 0; s_texK[k].seq = seq;
 	gxDs3dGpuReuseWait();   // (a reused slot's texels; a new one may be memory the pass read)
-	const bool color0Trans = (texParam & (1u << 29)) != 0;
 	if (amode) {
 		gxDs3dTexConvertTrans(t, item);
 		GX_InitTexObj(&t.obj, t.data, w, h, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	} else if (useCI2) {
-		gxDs3dTexConvertCI2(t, item, color0Trans);
-		GX_InitTlutObj(&t.tlutObj, t.tlutData, GX_TL_RGB5A3, 16);
+		gxDs3dTexConvertCI2(t, item);
 		GX_InitTexObjCI(&t.obj, t.data, w, h, GX_TF_CI4, GX_CLAMP, GX_CLAMP, GX_FALSE, GX_TLUT0);
 	} else if (useCI4) {
-		gxDs3dTexConvertCI4(t, item, color0Trans);
-		GX_InitTlutObj(&t.tlutObj, t.tlutData, GX_TL_RGB5A3, 16);
+		gxDs3dTexConvertCI4(t, item);
 		GX_InitTexObjCI(&t.obj, t.data, w, h, GX_TF_CI4, GX_CLAMP, GX_CLAMP, GX_FALSE, GX_TLUT0);
 	} else if (useCI8) {
-		gxDs3dTexConvertCI8(t, item, color0Trans);
-		GX_InitTlutObj(&t.tlutObj, t.tlutData, GX_TL_RGB5A3, 256);
+		gxDs3dTexConvertCI8(t, item);
 		GX_InitTexObjCI(&t.obj, t.data, w, h, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, GX_TLUT0);
 	} else {
 		gxDs3dTexConvert(t, item);
@@ -706,7 +791,7 @@ static bool gxDs3dTexHoles(u32 texParam, u32 pal)
 // gate walked to the end (s_texUseList / s_texUseCount); more than kTexUseCap entries: not used.
 // -DDSA_GXGEOM_MUTATE_TEXLIST: not built (the per-polygon walk).
 struct GxDs3dTexUse { u32 texParam, pal, amode; };
-static const int kTexUseCap = 512;           // 6 KB (.bss); SM64DS stage ~150-250
+static const int kTexUseCap = 1024;          // 12 KB (.bss); SM64DS stage ~150-250, Bowser's Inside Story 768
 static GxDs3dTexUse s_texUse[kTexUseCap];
 static int s_texUseN = 0;                    // entries, kTexUseCap + 1 = overflowed
 static const void *s_texUseList = NULL;
@@ -3503,9 +3588,39 @@ struct GxDs3dTexState {
 	bool whiteTex;  // bind the all-opaque stand-in texture, once (gxDs3dLaneDraw)
 	bool noClr;     // Task mkds-shcull: no GX_VA_CLR0 (the lane's tag passes, gxDs3dLaneDraw)
 	u32 texParam, texPal, amode;
-	const void *tlutData;
+	const GxDs3dTlut *lut;   // the one GX_TLUT0 holds
 	u16 mtxW, mtxH;   // Task rec-prep-opt: the texture size GX_TEXMTX0's scale was loaded for (0: none)
 };
+
+// What to add to the texcoords of a quad (corners in order: x, y in DS pixels, y down, and s, t in
+// texels) for kGxDs3dFlipBias. Only an upright rectangle with s along x and t along y, and only an axis
+// that runs backwards between whole texels: any other sample lies on an edge by chance at most, and a
+// game that moved its coordinates off the edges itself (15 15/16 .. -1/16) needs nothing.
+static bool gxDs3dFlipBias(const float (*q)[4], float &bs, float &bt)
+{
+	bs = bt = 0;
+	const float eps = 1.0f / 64.0f;
+	const int px = fabsf(q[1][0] - q[0][0]) < eps ? 1 : 3, py = 4 - px;   // the corners at corner 0's x / y
+	if (!(fabsf(q[px][0] - q[0][0]) < eps && fabsf(q[py][0] - q[2][0]) < eps &&
+	      fabsf(q[py][1] - q[0][1]) < eps && fabsf(q[px][1] - q[2][1]) < eps)) return false;
+	if (q[px][2] != q[0][2] || q[py][2] != q[2][2] || q[py][3] != q[0][3] || q[px][3] != q[2][3]) return false;
+	for (int k = 0; k < 2; ++k) {
+		const float a = q[0][2 + k], b = q[2][2 + k], d = q[2][k] - q[0][k];
+		if (fabsf(d) < eps || (b - a) * d >= 0 || a != (float)(int)a || b != (float)(int)b) continue;
+		const float g = fabsf((b - a) / d);   // texels a pixel
+		if (g <= 4.0f) (k ? bt : bs) = g * kGxDs3dFlipBias / (float)(k ? s_sy : s_sx);
+	}
+	return bs != 0 || bt != 0;
+}
+
+// GX_TEXMTX0 for the bound texture, with a bias in texels.
+static void gxDs3dLoadTexMtx(const GxDs3dTexState &st, float bs, float bt)
+{
+	Mtx m;
+	guMtxScale(m, 1.0f / (f32)st.mtxW, 1.0f / (f32)st.mtxH, 1.0f);
+	m[0][3] = bs / (f32)st.mtxW; m[1][3] = bt / (f32)st.mtxH;
+	GX_LoadTexMtxImm(m, GX_TEXMTX0, GX_MTX2x4);
+}
 
 // A 4x4 texture of opaque white, whatever the coordinate.
 static GXTexObj *gxDs3dWhiteTex()
@@ -3526,7 +3641,7 @@ static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, boo
 {
 	const bool textured = gxDs3dTexFormat(p) != 0;
 	const bool decal = !accurate && gxDs3dDecalTex(p);
-	if (first) st.tlutData = NULL;
+	if (first) st.lut = NULL;
 	if (first || textured != st.textured || toonLut != st.toonLut || decal != st.decal || lane != st.lane || noClr != st.noClr) {
 		GXDS3D_PS(kPsDesc);
 		GX_ClearVtxDesc();
@@ -3580,9 +3695,9 @@ static void gxDs3dBindPoly(const POLY &p, bool accurate, GxDs3dTexState &st, boo
 	const u8 ws = (p.texParam & (1 << 16)) ? ((p.texParam & (1 << 18)) ? GX_MIRROR : GX_REPEAT) : GX_CLAMP;
 	const u8 wt = (p.texParam & (1 << 17)) ? ((p.texParam & (1 << 19)) ? GX_MIRROR : GX_REPEAT) : GX_CLAMP;
 	GX_InitTexObjWrapMode(&t.obj, ws, wt);
-	if (t.tlutData && t.tlutData != st.tlutData) {
-		gxLoadTlut(&t.tlutObj, GX_TLUT0);
-		st.tlutData = t.tlutData;
+	if (t.lut && t.lut != st.lut) {
+		gxLoadTlut(&t.lut->obj, GX_TLUT0);
+		st.lut = t.lut;
 	}
 	GX_LoadTexObj(&t.obj, GX_TEXMAP0);
 	// Task rec-prep-opt: a texture of the same size needs the same scale, which GX_TEXMTX0 still
@@ -5071,6 +5186,20 @@ static int gxDs3dBatch(GxDs3dFastCtx &c, const POLY &p, bool trans, const POLY *
 	return cnt;
 }
 
+// gxDs3dFlipBias of a stored quad (its own corners: the clipper keeps their texcoord gradient).
+static void gxDs3dPolyFlipBias(const GxDs3dFastCtx &c, const POLY &p, float &bs, float &bt)
+{
+	float q[4][4];
+	for (int j = 0; j < 4; ++j) {
+		const VERT &v = gfx3d.vertlist->list[p.vertIndexes[j]];
+		if (v.coord[3] <= 0.0f) { bs = bt = 0; return; }
+		q[j][0] = v.coord[0] / v.coord[3] * 0.5f * c.vp.width;
+		q[j][1] = v.coord[1] / v.coord[3] * -0.5f * c.vp.height;
+		q[j][2] = v.texcoord[0]; q[j][3] = v.texcoord[1];
+	}
+	gxDs3dFlipBias(q, bs, bt);
+}
+
 static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 {
 	GXDS3D_PS(kPsCalls);
@@ -5353,6 +5482,10 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 	// The alpha compare lets every pixel through: no tag / shadow test, and no texel of alpha 0.
 	const bool aPass = mode == 0 && !twoPass && (!textured || decal || gxDs3dLaneOpaqueTex(p.texParam));
 	if (!trans) gxDs3dZLoc(aPass || deq || c.shIdPass || c.zEqBase || c.shCount);   // (all but the first: no depth write)
+	// (a 2D picture's flipped quads; `flat`: the polygons batched with this one are looked at too)
+	const bool flat = c.ortho && c.st.textured && p.type == 4 && !(gxOldDraws() & kGxOldFlip);
+	float bs = 0, bt = 0;
+	if (flat) gxDs3dPolyFlipBias(c, p, bs, bt);
 	enum { kBatch = 64 };
 	const POLY *more[kBatch];
 	const int nMore = c.bFrom != c.bTo && !clipped && !mixedObj && !twoPass && !deq && (tag == 0 || c.shCount || c.shIdPass) && gxDs3dPolyMode(p) != 2 &&
@@ -5428,7 +5561,7 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 					else GX_Color4u8(gxDs3dF6To8(v.fcolor[0]), gxDs3dF6To8(v.fcolor[1]), gxDs3dF6To8(v.fcolor[2]), va);
 #endif
 #endif
-					if (c.st.textured) GX_TexCoord2f32(v.texcoord[0], v.texcoord[1]);
+					if (c.st.textured) GX_TexCoord2f32(v.texcoord[0] + bs, v.texcoord[1] + bt);
 #ifdef DSA_GXGEOM_PROBE
 					if (toonLut) GX_TexCoord2f32((v.fcolor[0] + 0.5f) * (1.0f / 64.0f), 0.5f);
 #else
@@ -5440,7 +5573,8 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 			}
 			if (nMore) GXDS3D_PRIM(nMore * (p.type - 2), nMore * p.type);
 			GX_Begin(p.type == 4 ? GX_QUADS : GX_TRIANGLES, GX_VTXFMT0, (u16)(p.type * (1 + nMore)));
-			for (int b = 0; b <= nMore; ++b)
+			for (int b = 0; b <= nMore; ++b) {
+			if (flat && nMore) gxDs3dPolyFlipBias(c, b ? *more[b - 1] : p, bs, bt);
 			for (int j = 0; j < p.type; ++j) {
 				const VERT &v = gfx3d.vertlist->list[(b ? *more[b - 1] : p).vertIndexes[j]];
 				if (mixedObj) GX_Position3f32(mixedObj[j][0], mixedObj[j][1], mixedObj[j][2]);
@@ -5450,8 +5584,9 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 				else
 #endif
 				gxDs3dSendColor(v, va);
-				if (c.st.textured) GX_TexCoord2f32(v.texcoord[0], v.texcoord[1]);
+				if (c.st.textured) GX_TexCoord2f32(v.texcoord[0] + bs, v.texcoord[1] + bt);
 				if (toonLut) GX_TexCoord2f32((float)(v.color[0] + 0.5f) * (1.0f / 64.0f), 0.5f);
+			}
 			}
 			GX_End();
 		}
@@ -5504,6 +5639,52 @@ static inline void gxDs3dLaneIdx(u32 i, int n, u8 m, int attrs)
 	else                 do { wgPipe->U8 = m; wgPipe->U16 = (u16)two; two += 0x00010001u; } while (--n);
 }
 
+// gxDs3dFlipBias of the lane quad at ring vertices v[o[0..3]], all with the matrix `pos` (its x and y
+// rows give -1 .. 1 across the screen under an orthographic projection, gxDs3dFastXformBuild).
+static bool gxDs3dLaneFlipBias(const GeLaneVtx *v, const u8 *o, float &bs, float &bt)
+{
+	bs = bt = 0;
+	const u32 sl = v[0].slot;
+	if (sl >= kLanePos) return false;
+	const Mtx &pos = s_lanePos[sl];
+	float q[4][4];
+	for (int j = 0; j < 4; ++j) {
+		const GeLaneVtx &e = v[o[j]];
+		if (e.slot != sl) return false;
+		const float x = (float)(s16)e.x, y = (float)(s16)e.y, z = (float)(s16)e.z, k = 1.0f / 4096.0f;
+		q[j][0] = ((pos[0][0] * x + pos[0][1] * y + pos[0][2] * z) * k + pos[0][3]) * (0.5f * kScreenW);
+		q[j][1] = ((pos[1][0] * x + pos[1][1] * y + pos[1][2] * z) * k + pos[1][3]) * (-0.5f * kScreenH);
+		q[j][2] = e.s; q[j][3] = e.t;
+	}
+	return gxDs3dFlipBias(q, bs, bt);
+}
+
+// The quads of a lane run (GX_QUADS or, strip, a quad strip) with a flipped one among them: a texture
+// matrix with the bias before each one whose bias is not the last one's. False: none, nothing drawn.
+static bool gxDs3dLaneFlipDraw(const GxDs3dFastCtx &c, const GeLaneRun &r, const GeLaneVtx *lv, bool strip, int attrs)
+{
+	static const u8 kOrder[2][4] = { { 0, 1, 2, 3 }, { 0, 1, 3, 2 } };
+	const u8 *const o = kOrder[strip];
+	const int step = strip ? 2 : 4;
+	float bs, bt;
+	int k = 0;
+	while (k < r.npolys && !gxDs3dLaneFlipBias(lv + r.v0 + k * step, o, bs, bt)) ++k;
+	if (k == r.npolys) return false;
+	float ls = 0, lt = 0;
+	for (k = 0; k < r.npolys; ++k) {
+		const u32 i0 = r.v0 + k * step;
+		gxDs3dLaneFlipBias(lv + i0, o, bs, bt);
+		if (bs != ls || bt != lt) gxDs3dLoadTexMtx(c.st, bs, bt);
+		ls = bs; lt = bt;
+		GXDS3D_PRIM(2, 4);
+		GX_Begin(GX_QUADS, GX_VTXFMT2, 4);
+		for (int j = 0; j < 4; ++j) gxDs3dLaneIdx(i0 + o[j], 1, (u8)(3 * (2 + (lv[i0 + o[j]].slot & 7))), attrs);
+		GX_End();
+	}
+	if (ls != 0 || lt != 0) gxDs3dLoadTexMtx(c.st, 0, 0);
+	return true;
+}
+
 static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 {
 	const GeLaneRun *lr;
@@ -5552,6 +5733,7 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 	const GeLaneRun *last = NULL;       // the run the GX state is set for
 	bool white = false;                 // the stand-in texture is bound
 	int attrs = 0;                      // indexed attributes a vertex sends
+	const bool flips = !inl && !(gxOldDraws() & kGxOldFlip);   // look for flipped quads (orthographic runs only)
 	const bool edge = c.edge && kind == kLaneMain;
 	const u32 attrBits = 0xC0u | (kind == kLaneId || edge ? 0x3Fu << 24 : 0) | (edge && s_idFog ? 0x8000 : 0);   // POLYGON_ATTR bits the pass's state depends on
 	for (int kk = 0; kk < nlr; ++kk) {
@@ -5563,7 +5745,7 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 		// matrix): the primitive's header and the vertices are all there is to send.
 		if (last && !inl && r.texParam == last->texParam && r.texPalette == last->texPalette &&
 		    !((r.polyAttr ^ last->polyAttr) & attrBits) && r.slotLo == r.slotHi && last->slotLo == r.slotLo &&
-		    last->slotHi == r.slotLo && r.fmt != 3) {
+		    last->slotHi == r.slotLo && r.fmt != 3 && !(flips && r.fmt == 1 && c.st.textured && projKey[6] == GX_ORTHOGRAPHIC)) {
 			const int nv = r.fmt == 2 ? r.npolys + 2 : r.fmt == 0 ? 3 * r.npolys : 4 * r.npolys;
 			const u8 prim = r.fmt == 2 ? GX_TRIANGLESTRIP : r.fmt == 0 ? GX_TRIANGLES : GX_QUADS;
 			GXDS3D_PRIM(prim == GX_TRIANGLES ? nv / 3 : prim == GX_QUADS ? nv / 2 : nv - 2, nv);
@@ -5652,6 +5834,8 @@ static void gxDs3dLaneDraw(GxDs3dFastCtx &c, int kind)
 				GX_LoadPosMtxImm(x.pos, (u32)(3 * (2 + (sl & 7))));
 				if (sl < kLanePos) { memcpy(s_lanePos[sl], x.pos, sizeof(Mtx)); s_lanePosOk[sl >> 5] |= 1u << (sl & 31); }
 			}
+			if (whole && (r.fmt & 1) && flips && tex && !white && projKey[6] == GX_ORTHOGRAPHIC &&
+			    gxDs3dLaneFlipDraw(c, r, lv, qs, attrs)) continue;
 			const u8 prim = whole ? (r.fmt == 0 ? GX_TRIANGLES : r.fmt == 2 ? GX_TRIANGLESTRIP : GX_QUADS) : (nv == 4 ? GX_QUADS : GX_TRIANGLES);
 			GXDS3D_PRIM(prim == GX_TRIANGLES ? nv / 3 : prim == GX_QUADS ? nv / 2 : nv - 2, nv);
 			GX_Begin(prim, GX_VTXFMT2, (u16)nv);
@@ -7616,6 +7800,7 @@ void gxDs3dRenderShutdown()
 {
 	const auto drop = [](auto &p) { free(p); p = nullptr; };
 	while (s_texCount) gxDs3dTexFree(s_texCount - 1);
+	drop(s_tex); drop(s_texK); drop(s_texNext); s_texCap = 0;
 	s_texLastHit = 0; s_texPrepSeq = s_prepSeq = 0xFFFFFFFF; s_prepOk = false;
 	s_texUseList = NULL; s_texUseCount = -1; s_visKey.valid = false;
 	drop(s_toonLutBuf); s_toonLutValid = false;
