@@ -3,7 +3,35 @@
 How much faster DiiS runs than the DeSmuMEWii code it started from, measured on the
 same in-game savestates where the table shows both.
 
-## Results
+## Speed per game (fixed test set)
+
+One gameplay scene per game, always the same scene with the same button presses, on a real Wii with
+default settings and without the frame limiter. A real DS runs at 59.8 fps and a GBA at 59.7, so 100 %
+or more is full speed on average; the slowest frames can still cause brief dips.
+
+| Game | Scene | fps *(uncapped)* | ms/frame | Slowest 5 % of frames | Of full speed | Build |
+|---|---|--:|--:|--:|--:|---|
+| Super Mario 64 DS | Castle garden, running and swimming | 132.2 | 7.6 | 10.6 ms | 221 % | 3d0e3c3 |
+| Mario Kart DS | Desert Hills, race start with the whole field | 61.0 | 16.4 | 18.0 ms | 102 % | 3d0e3c3 |
+| New Super Mario Bros. | World 1-1, jumping | 134.2 | 7.5 | 8.4 ms | 224 % | 3d0e3c3 |
+| Kirby: Canvas Curse (demo) | Plant Plain, drawing lines | 183.3 | 5.5 | 12.4 ms | 306 % | 3d0e3c3 |
+| LEGO Indiana Jones | Jungle level, walking | 118.4 | 8.4 | 13.4 ms | 198 % | 3d0e3c3 |
+| Zelda: Spirit Tracks | Aboda Village, on foot | 98.1 | 10.2 | 16.1 ms | 164 % | 3d0e3c3 |
+| Zelda: Phantom Hourglass | Mercay Island, running | 93.4 | 10.7 | 15.0 ms | 156 % | 3d0e3c3 |
+| Pokémon HeartGold | New Bark Town, running | 77.0 | 13.0 | 19.4 ms | 129 % | 3d0e3c3 |
+| The Sims 2 | Strangetown street, walking | 54.7 | 18.3 | 29.8 ms | 91 % | 3d0e3c3 |
+| How to Train Your Dragon | Map of Berk, walking | 79.6 | 12.6 | 19.4 ms | 133 % | 3d0e3c3 |
+| Volumetric shadow demo | Figure with a shadow volume, turning | 77.1 | 13.0 | 13.2 ms | 129 % | 3d0e3c3 |
+| Zelda: The Minish Cap (GBA) | Hyrule Town, walking | 236.1 | 4.2 | 5.9 ms | 395 % | 3d0e3c3 |
+| Pokémon Black 2 | Aspertia City, walking | 71.0 | 14.1 | 19.1 ms | 119 % | 3d0e3c3 |
+| Pokémon Ruby (GBA) | Littleroot Town, walking | 329.4 | 3.0 | 5.5 ms | 551 % | 3d0e3c3 |
+
+Averages from frame 200 to the end of each scene (1194 frames; Mario Kart DS 914, New Super Mario
+Bros. 494). The scenes are listed in `tools/benchmark/perfset/perfset.txt`.
+
+## Before and after
+
+Older measurements, partly in other scenes than the table above.
 
 | Game | Before: fps | Before: ms/frame | DiiS: fps *(uncapped)* | DiiS: ms/frame | Speed-up |
 |---|--:|--:|--:|--:|--:|
@@ -44,12 +72,15 @@ The optional **3D resolution: Double**, on a real Wii with one screen shown at 5
 
 | Game | Normal: fps | Double: fps | Graphics chip per 3D picture |
 |---|--:|--:|--:|
-| Mario Kart DS, crowded race | 59.5 | 39.1 | 8.6 → 25.4 ms |
-| Zelda: Spirit Tracks | 94.6 | 70.5 | 10.9 → 30.7 ms |
-| Super Mario 64 DS | 107.0 | 104.7 | 5.4 → 14.6 ms |
+| Mario Kart DS, race start | 67.3 | 66.7 | 4.3 → 9.6 ms |
+| Zelda: Spirit Tracks | 98.3 | 70.8 | 10.3 → 30.4 ms |
+| Super Mario 64 DS | 108.7 | 106.5 | 4.0 → 10.3 ms |
+| Zelda: Phantom Hourglass | 94.0 | 93.7 | 5.1 → 12.1 ms |
+
+Measured with commit 3d0e3c3, frames 200 to 1000.
 
 Games that draw a new 3D picture only every second frame, such as Super Mario 64 DS and Spirit Tracks,
-have twice as long for each one, so they cope much better than Mario Kart DS.
+have twice as long for each one.
 
 ## What still holds games back
 
