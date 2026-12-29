@@ -186,8 +186,8 @@ struct Fragment
 	u8 stencil;
 
 	struct {
-		u8 isTranslucentPoly:1;
 		u8 fogged:1;
+		u8 edge:1;	//the opaque polygon's border went through this pixel (edge marking)
 	};
 };
 
@@ -485,6 +485,7 @@ public:
 	VERT* verts[MAX_CLIPPED_VERTS];
 
 	PolyAttr polyAttr;
+	int polyTop, polyBottom;	//its first line and the one after its last
 
 
 	struct Sampler
@@ -665,7 +666,7 @@ public:
 
 	} shader;
 
-	FORCEINLINE void pixel(int adr,float r, float g, float b, float invu, float invv, float w, float z)
+	FORCEINLINE void pixel(int adr,float r, float g, float b, float invu, float invv, float w, float z, bool edge)
 	{
 		Fragment &destFragment = screen[adr];
 		FragmentColor &destFragmentColor = screenColor[adr];
@@ -767,8 +768,8 @@ public:
 			if(isOpaquePixel)
 			{
 				destFragment.polyid.opaque = polyAttr.polyid;
-				destFragment.isTranslucentPoly = polyAttr.translucent?1:0;
 				destFragment.fogged = polyAttr.fogged;
+				destFragment.edge = edge;
 				destFragmentColor = shaderOutput;
 			}
 			else
@@ -837,13 +838,19 @@ public:
 
 		int x = XStart;
 
+		//the pixels that count as the polygon's border for edge marking (melonDS): its first and last line, and on the
+		//others those its left and right edge pass through before the next line
+		const bool wholeLine = pLeft->Y == polyTop || pLeft->Y == polyBottom - 1;
+		const int leftEnd = max<int>(XStart, XStart + pLeft->XStep - 1);
+		const int rightStart = min<int>(XStart + width - 1, pRight->X + pRight->XStep);
+
 		while(width-- > 0)
 		{
 			if(x<0 || x>255) {
 				printf("rasterizer rendering at x=%d! oops!\n",x);
 				return;
 			}
-			pixel(adr,color[0],color[1],color[2],u,v,1.0f/invw,z);
+			pixel(adr,color[0],color[1],color[2],u,v,1.0f/invw,z,wholeLine || x <= leftEnd || x >= rightStart);
 			adr++;
 			x++;
 
@@ -917,6 +924,10 @@ public:
 			return;
 		}
 		sort_verts(type, backwards);
+		polyTop = Ceil28_4((fixed28_4)verts[0]->y);
+		polyBottom = polyTop;
+		for(int i=1;i<type;i++)
+			polyBottom = max(polyBottom, Ceil28_4((fixed28_4)verts[i]->y));
 
 		//we are going to step around the polygon in both directions starting from vert 0.
 		//right edges will be stepped over clockwise and left edges stepped over counterclockwise.
@@ -1145,62 +1156,42 @@ static void SoftRastFramebufferProcess()
 		for(int i=0;i<8;i++)
 		{
 			u16 col = T1ReadWord(MMU.MMU_MEM[ARMCPU_ARM9][0x40], 0x330+i*2);
-			edgeMarkColors[i].color = RGB15TO5555(col,0x0F);
+			edgeMarkColors[i].color = RGB15TO6665(col,0x0F);
 
 			// this seems to be the only thing that selectively disables edge marking
 			edgeMarkDisabled[i] = (col == 0x7FFF);
 		}
 
+		// As melonDS (ScanlineFinalPass): a pixel on its polygon's border takes the edge colour itself when a straight
+		// neighbour has another opaque polygon ID and lies behind it. So a line belongs to the nearer polygon and never
+		// covers what stands in front. With antialiasing the colour is half transparent; the DS shows the pixel
+		// below there, we the polygon's own colour.
+		// Not done: the DS compares the screen's border with the rear plane, which frames the picture.
 		for(int i=0,y=0;y<192;y++)
 		{
 			for(int x=0;x<256;x++,i++)
 			{
-				Fragment destFragment = screen[i];
-				u8 self = destFragment.polyid.opaque;
-				if(edgeMarkDisabled[self>>3]) continue;
-				if(destFragment.isTranslucentPoly) continue;
+				const Fragment &self = screen[i];
+				if(!self.edge || edgeMarkDisabled[self.polyid.opaque>>3]) continue;
 
-				// > is used instead of != to prevent double edges
-				// between overlapping polys of different IDs.
-				// also note that the edge generally goes on the outside, not the inside, (maybe needs to change later)
-				// and that polys with the same edge color can make edges against each other.
-
-				FragmentColor edgeColor = edgeMarkColors[self>>3];
-
-#define PIXOFFSET(dx,dy) ((dx)+(256*(dy)))
-#define ISEDGE(dx,dy) ((x+(dx)!=256) && (x+(dx)!=-1) && (y+(dy)!=192) && (y+(dy)!=-1) && self > screen[i+PIXOFFSET(dx,dy)].polyid.opaque)
-#define DRAWEDGE(dx,dy) alphaBlend(screenColor[i+PIXOFFSET(dx,dy)], edgeColor)
-
-				bool upleft    = ISEDGE(-1,-1);
-				bool up        = ISEDGE( 0,-1);
-				bool upright   = ISEDGE( 1,-1);
-				bool left      = ISEDGE(-1, 0);
-				bool right     = ISEDGE( 1, 0);
-				bool downleft  = ISEDGE(-1, 1);
-				bool down      = ISEDGE( 0, 1);
-				bool downright = ISEDGE( 1, 1);
-
-				if(upleft && upright && downleft && !downright)
-					DRAWEDGE(-1,-1);
-				if(up && !down)
-					DRAWEDGE(0,-1);
-				if(upleft && upright && !downleft && downright)
-					DRAWEDGE(1,-1);
-				if(left && !right)
-					DRAWEDGE(-1,0);
-				if(right && !left)
-					DRAWEDGE(1,0);
-				if(upleft && !upright && downleft && downright)
-					DRAWEDGE(-1,1);
-				if(down && !up)
-					DRAWEDGE(0,1);
-				if(!upleft && upright && downleft && downright)
-					DRAWEDGE(1,1);
-
-#undef PIXOFFSET
+#define ISEDGE(in,ofs) ((in) && self.polyid.opaque != screen[i+(ofs)].polyid.opaque && self.depth < screen[i+(ofs)].depth)
+				if(!(ISEDGE(x>0,-1) || ISEDGE(x<255,1) || ISEDGE(y>0,-256) || ISEDGE(y<191,256))) continue;
 #undef ISEDGE
-#undef DRAWEDGE
 
+				const FragmentColor &c = edgeMarkColors[self.polyid.opaque>>3];
+				FragmentColor &dst = screenColor[i];
+				if(gfx3d.enableAntialiasing)
+				{
+					dst.r = (17*c.r + 15*dst.r)>>5;
+					dst.g = (17*c.g + 15*dst.g)>>5;
+					dst.b = (17*c.b + 15*dst.b)>>5;
+				}
+				else
+				{
+					dst.r = c.r;
+					dst.g = c.g;
+					dst.b = c.b;
+				}
 			}
 		}
 	}
@@ -1240,7 +1231,6 @@ static void SoftRastRender()
 {
 	Fragment clearFragment;
 	FragmentColor clearFragmentColor;
-	clearFragment.isTranslucentPoly = 0;
 	clearFragmentColor.r = GFX3D_5TO6(gfx3d.clearColor&0x1F);
 	clearFragmentColor.g = GFX3D_5TO6((gfx3d.clearColor>>5)&0x1F);
 	clearFragmentColor.b = GFX3D_5TO6((gfx3d.clearColor>>10)&0x1F);
@@ -1252,8 +1242,8 @@ static void SoftRastRender()
 	clearFragment.polyid.translucent = kUnsetTranslucentPolyID; 
 	clearFragment.depth = gfx3d.clearDepth;
 	clearFragment.stencil = 0;
-	clearFragment.isTranslucentPoly = 0;
 	clearFragment.fogged = BIT15(gfx3d.clearColor);
+	clearFragment.edge = 0;
 	for(int i=0;i<256*192;i++)
 		screen[i] = clearFragment;
 

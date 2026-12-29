@@ -97,11 +97,14 @@ enum {
 	kGxOldShadowMarks = 262144, // a frame where a shadow crosses overlapping ones of another polygon ID falls back to the CPU (gxDs3dShadowPlan)
 	kGxOldGbaWait = 524288, // not a draw: the GBA's CPU without the wait states of its buses and cartridge (gba_timing.h)
 	kGxOldCap3d = 1048576,  // a capture of the 3D alone is always read back from a 3D pass of its own (gxDsACaptureOnGx)
-	kGxOldEdgeFog = 2097152, // with edge marking, the fog mask from a pass of its own (gxDs3dIdPairs), and five TEV stages per edge quad, not four (gxDs3dEdgePass)
+	kGxOldEdgeFog = 2097152, // with edge marking, the fog mask from a pass of its own (gxDs3dIdPairs)
 	kGxOldEdgeAlpha = 4194304, // the EFB alpha set by a quad after the polygon ID copy, not by its clear, and again after the blends (gxDs3dIdLastCopy, gxDs3dEdgeCopyId)
 	kGxOldFlip = 8388608,   // flipped quads of a 2D picture sampled past the texel edge (gxDs3dFlipBias)
 	kGxOldObjBlend = 16777216, // sprites blended with EVA+EVB != 16 over others, a 2D blend over a mix of the 3D and other layers, and a sprite behind a blended one with a BG between them fall back to the CPU (gxDsBPlanBand, gxDsBObjBeneathExact)
 	kGxOldJitStore = 33554432, // not a draw: a full code arena is compiled again, no copies in MEM2 (jit_store.h)
+	kGxOldEdgeRule = 67108864, // edge marking by the order of the polygon IDs alone, on the lower one's pixel (gxDs3dEdgePassOld)
+	kGxOldClearId = 134217728, // the rear plane's polygon ID only from the quad on the far plane, which a real Wii does not draw (gxDs3dClearDepth)
+	kGxOldPinholes = 268435456, // with edge marking, single undrawn pixels between polygons stay (gxDs3dPinholeFill)
 };
 u32 gxOldDraws();
 void gxSetOldDraws(u32 mask);
