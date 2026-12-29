@@ -39,6 +39,8 @@ class TexCacheItem
 public:
 	TexCacheItem() 
 		: decode_len(0)
+		, bytes(0)
+		, lastUse(0)
 		, decoded(NULL)
 		, suspectedInvalid(false)
 		, deleteCallback(NULL)
@@ -52,6 +54,8 @@ public:
 		if(deleteCallback) deleteCallback(this);
 	}
 	u32 decode_len;
+	u32 bytes; //all the memory it takes
+	u32 lastUse; //g_gfx3dRenderSeq of the last frame that drew it, as of the last trim
 	u32 mode;
 	u8* decoded; //decoded texture data
 	bool suspectedInvalid;
@@ -72,7 +76,6 @@ public:
 			delete[] texture;
 		}
 		int textureSize, indexSize;
-		static const int maxTextureSize = 128*1024;
 		u8* texture;
 		u8 palette[256*2];
 		u32 palGen; //TexCache::Palette::gen of the palette memory last found equal to it
@@ -83,7 +86,13 @@ public:
 
 void TexCache_Invalidate();
 void TexCache_Reset();
+//Once per 3D frame, when nothing that SetTexture returned is needed any more: when the cache is too large, frees textures no
+//recent frame drew, a few per frame.
 void TexCache_EvictFrame();
+//The GX renderer keeps its own table of what it drew, and asks here only for new textures: writes the items' lastUse from it.
+extern void (*g_texCacheStamp)();
+struct TexCacheStats { u32 bytes, items, peak, evicted; };
+const TexCacheStats& TexCache_Stats(); //peak, evicted: since the last TexCache_Reset()
 
 //Is an item TexCache_SetTexture returned (and not deleted since) still what texture memory holds?
 bool TexCache_StillValid(TexCacheItem* item);

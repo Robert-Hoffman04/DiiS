@@ -1175,9 +1175,11 @@ bool gxGbaRenderInit()
 
 void gxGbaRenderShutdown()
 {
-	if (!s_initDone)
-		return;
+	// (also after an init that ran out of memory half-way)
 	gxCopyBackWait();
+	free(s_winTex); s_winTex = nullptr;
+	free(s_winTlut); s_winTlut = nullptr;
+	s_winBuiltValid = false; s_winTlutLoaded = -1;
 	for (int i = 0; i < 8; ++i) { free(s_bgPlane[i].texData); s_bgPlane[i].texData = nullptr; free(s_bgPlane[i].tlutData); s_bgPlane[i].tlutData = nullptr; }
 	free(s_bgBakeScratch); s_bgBakeScratch = nullptr;
 	free(s_bgBakeIdxScratch); s_bgBakeIdxScratch = nullptr;

@@ -371,6 +371,8 @@ void NDS_suspendProcessingInput(bool suspend);
 
 
 
+// < 0: not loaded, and the last game may be gone already (NDS_LOAD_NOMEM: no room for a GBA ROM). Another one can be loaded.
+enum { NDS_LOAD_NOMEM = -2 };
 int NDS_LoadROM(const char *filename, const char* logicalFilename=0);
 void NDS_FreeROM(void);
 void NDS_CloseROM();

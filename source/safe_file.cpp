@@ -194,6 +194,24 @@ bool SafeSave::journal(bool writing)
 	return put(chk.c_str(), &part, 1, true);
 }
 
+// (as after a cut: only the backup is incomplete)
+void SafeSave::dropBackup()
+{
+	if (cp.in >= 0) close(cp.in);
+	if (cp.out >= 0) close(cp.out);
+	cp.in = cp.out = -1;
+}
+
+void SafeSave::end()
+{
+	dropBackup();
+	std::string().swap(path);
+	std::string().swap(bak);
+	std::string().swap(chk);
+	phase = 0;
+	good = backed = noBackup = false;
+}
+
 bool SafeSave::begin(const char *name)
 {
 	path = name;
@@ -201,9 +219,7 @@ bool SafeSave::begin(const char *name)
 	chk = path + ".chk";
 	phase = 0;
 	backed = noBackup = false;
-	if (cp.in >= 0) close(cp.in);
-	if (cp.out >= 0) close(cp.out);   // (as after a cut: only the backup is incomplete)
-	cp.in = cp.out = -1;
+	dropBackup();
 	const int fd = open(chk.c_str(), O_RDONLY);
 	bool known = false;
 	if (fd >= 0) {

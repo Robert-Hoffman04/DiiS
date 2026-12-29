@@ -439,6 +439,7 @@ bool BackupDevice::frame()
 void BackupDevice::release()
 {
 	close_rom();
+	file.end();
 	//the reset before the next load_rom() must not open this game's save with the next ROM in the
 	//slot: another save type (apply_known_game_save_type()) would put a blank one in its place
 	std::string().swap(filename);

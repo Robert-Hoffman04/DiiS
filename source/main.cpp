@@ -96,6 +96,7 @@
 #endif
 
 #include "mem_track.h"
+#include "texcache.h"
 #ifdef DIIS_AUTO_PLAYLIST
 #include <sys/stat.h>
 #include <stdarg.h>
@@ -151,7 +152,12 @@ static void autoLogMem(int when) {
 	memFreeInfo(&fr, &big);
 	const char *tag = s_autoIdx < s_autoCount ? s_autoList[s_autoIdx].tag : "?";
 	autoLogStatus("MEM %s %s free=%u largest=%u", when ? "carried-into" : "end-of", tag, (unsigned)fr, (unsigned)big);
+	if (!when) {
+		const TexCacheStats &t = TexCache_Stats();
+		autoLogStatus("TEXCACHE %s bytes=%u items=%u peak=%u evicted=%u", tag, (unsigned)t.bytes, (unsigned)t.items, (unsigned)t.peak, (unsigned)t.evicted);
+	}
 #ifdef DIIS_MEMTRACK
+	if (when) memHeapMap(autoLogStatus);
 	char path[256];
 	snprintf(path, sizeof(path), "%smem.log", DIIS_AUTO_OUTDIR);
 	FILE *f = fopen(path, "a");
@@ -160,6 +166,24 @@ static void autoLogMem(int when) {
 	memTrackDump(f, 1024);
 	fclose(f);
 #endif
+}
+// Starts entry s_autoIdx, or the next one whose game loads (tried again by a later start of the app). False: none left.
+static void autoPrepEntryDir(const AutoPlaylistEntry &e);
+static int autoNext(int i);
+static bool autoStart() {
+	for (; s_autoIdx < s_autoCount; s_autoIdx = autoNext(s_autoIdx + 1)) {
+		const AutoPlaylistEntry &e = s_autoList[s_autoIdx];
+		autoLogStatus("START %s rom=%s", e.tag, e.rom);
+		autoPrepEntryDir(e);
+		const int r = NDS_LoadROM(e.rom, NULL);
+		if (r >= 0) return true;
+#ifdef DIIS_PERFRUN
+		prEntryEnd();
+#endif
+		autoLogStatus("ERROR %s load failed%s", e.tag, r == NDS_LOAD_NOMEM ? " (no memory)" : "");
+		memHeapMap(autoLogStatus);
+	}
+	return false;
 }
 static void frameLimiterTick();
 static void autoLayout(int l);
@@ -201,6 +225,14 @@ static void autoPrepSave(const AutoPlaylistEntry &e, const char *dir) {
 	autoLogStatus("SAVE %s ok=%d bytes=%u path=%s", e.tag, ok && all ? 1 : 0, (unsigned)all, e.save);
 }
 
+// Once the ROM is loaded: its file's buffer (32 KB) would split the memory the last game gives back.
+static void autoMovie(const AutoPlaylistEntry &e) {
+	if (!e.movie[0]) return;
+	char movie[136];
+	snprintf(movie, sizeof(movie), "play %s", e.movie);
+	harness_input_movie_cmd(movie);
+}
+
 // Once the ROM is loaded (which forgets the last game's).
 static void autoCheats(const AutoPlaylistEntry &e) {
 	if (!e.cheats[0]) return;
@@ -219,9 +251,7 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	autoLayout(e.layout);
 	borderRequest(e.border);
 	gxSetOldDraws(e.gxOld);
-	char movie[136];
-	snprintf(movie, sizeof(movie), e.movie[0] ? "play %s" : "stop", e.movie);
-	harness_input_movie_cmd(movie);
+	harness_input_movie_cmd("stop");   // (autoMovie())
 	moRequest(e.memOpt >= 0 ? (u32)e.memOpt : DIIS_MEMOPT);
 	autoMkdir("sd:/autotest");
 	autoMkdir(DIIS_AUTO_OUTDIR);
@@ -248,11 +278,11 @@ static void autoResume() {
 	FILE *f = fopen(path, "r");
 	if (!f) return;
 	char line[600], verb[16], tag[64];
-	char last[AUTO_MAX] = {0};   // per entry: S(tart), D(one), Q(uit), C(rashed)
+	char last[AUTO_MAX] = {0};   // per entry: S(tart), D(one), Q(uit), C(rashed), E(rror: not loaded)
 	while (fgets(line, sizeof(line), f)) {
 		if (!strncmp(line, "ALL DONE", 8)) { memset(last, 0, sizeof(last)); continue; }
 		if (sscanf(line, "%15s %63s", verb, tag) != 2) continue;
-		if (strcmp(verb, "START") && strcmp(verb, "DONE") && strcmp(verb, "QUIT") && strcmp(verb, "CRASHED")) continue;
+		if (strcmp(verb, "START") && strcmp(verb, "DONE") && strcmp(verb, "QUIT") && strcmp(verb, "CRASHED") && strcmp(verb, "ERROR")) continue;
 		for (int i = 0; i < s_autoCount; i++)
 			if (!strcmp(s_autoList[i].tag, tag)) last[i] = verb[0];
 	}
@@ -550,7 +580,8 @@ static void presentRetraceCb(u32)
 static int drawcursor = 1;
 static volatile bool s_borderCursor;   // with a screen border: the cursor is shown (borderTick())
 static bool drawfps = true;
-static lwp_t vidthread = LWP_THREAD_NULL;
+static lwp_t vidthread = LWP_THREAD_NULL;    // once Execute() has let it go
+static volatile bool s_presentGo;
 mutex_t vidmutex = LWP_MUTEX_NULL;
 static bool abort_thread = false;
 
@@ -606,6 +637,8 @@ void init();
 #ifdef DIIS_USE_LIBRARY
 static void ApplyLibrary(const char *rom);
 static void launchCheats();
+static bool pickGame(std::string &rom, int &slot, const char *note);
+static const char *loadError(int r);
 #else
 bool PickDevice();
 #endif
@@ -619,6 +652,7 @@ static bool s_saving;              // the game is writing its save, as of this f
 static int s_settle;               // ... frames it still gets after the menu ended it ("Saving..." is up before the first byte)
 static bool s_noGame;              // left the library without a new game: about to quit
 static void *draw_thread(void*);
+static void startThreads();
 void Execute();
 void create_dummy_firmware();
 bool CheckBios(bool);
@@ -950,17 +984,28 @@ int main(int argc, char **argv){
 		LWP_CreateThread(&dog, autoWatchdog, NULL, NULL, 32 * 1024, 80);
 	}
 #endif
-	autoLogStatus("START %s rom=%s", s_autoList[s_autoIdx].tag, s_autoList[s_autoIdx].rom);
-	autoPrepEntryDir(s_autoList[s_autoIdx]);
-	strncpy(rom_filename, s_autoList[s_autoIdx].rom, MAXPATHLEN - 1);
-	rom_filename[MAXPATHLEN - 1] = 0;
 #endif
+	startThreads();
 	printf("Placing ROM into virtual NDS...\n");
+#if defined(DIIS_AUTO_PLAYLIST)
+	if (!autoStart()) {
+		autoLogStatus("ALL DONE");
+		exit(0);
+	}
+#elif defined(DIIS_USE_LIBRARY)
+	for (int r; (r = NDS_LoadROM(rom_filename, cflash_disk_image_file)) < 0; ) {
+		std::string rom;
+		if (!pickGame(rom, bootStateSlot, loadError(r))) sys_exit();
+		strncpy(rom_filename, rom.c_str(), MAXPATHLEN - 1);
+		rom_filename[MAXPATHLEN - 1] = 0;
+	}
+#else
 	if (NDS_LoadROM(rom_filename, cflash_disk_image_file) < 0) {
 		printf("Error loading ROM\n");
 		tvMode240(false);
 		exit(0);
 	}
+#endif
 
 #if defined(DIIS_HARNESS) && defined(HARNESS_BOOT)
 	// §3.4: manifest-driven savestate jump for the first playlist ROM (later
@@ -1700,6 +1745,7 @@ static void drawWithBorder()
 }
 
 static void *draw_thread(void*){
+	while (!s_presentGo) LWP_ThreadSleep(s_presentQueue);   // made before the first game (startThreads), needed with it
 	u32 lastSeq = s_presentSeq, lastRetrace = s_presentRetraces;
 	prThreadIs("present");
 	hangWatchThread("present");
@@ -1829,7 +1875,19 @@ static void *draw_thread(void*){
 	return NULL;
 }
 
-void Execute() {
+// Before the first game: what these threads take stays for good, and in the middle of a game's memory it would split
+// what the game gives back (a GBA ROM needs up to 32 MB in one piece). draw_thread sleeps until Execute().
+static lwp_t s_drawThread = LWP_THREAD_NULL;
+static ssize_t noRead(void *, char *, size_t) { return 0; }
+static void startThreads()
+{
+	LWP_InitQueue(&s_presentQueue);
+	LWP_CreateThread(&s_drawThread, lwpEntry<draw_thread>, NULL, NULL, 0, 67);
+	// newlib's FILEs: more of them when all are open, and those are never freed either. The most a game has open: the
+	// ROM (8), a movie, logs.
+	FILE *f[12];
+	for (int i = 0; i < 12; i++) f[i] = funopen(f, noRead, NULL, NULL, NULL);
+	for (int i = 0; i < 12; i++) if (f[i]) fclose(f[i]);
 #ifdef DIIS_USE_LIBRARY
 	hangWatchStart(libRoot().c_str());
 #else
@@ -1839,13 +1897,16 @@ void Execute() {
 	hangWatchStart("sd:/");
 #endif
 #endif
+}
+
+void Execute() {
 	if(vidthread == LWP_THREAD_NULL) {
-		if (s_presentQueue == LWP_TQUEUE_NULL)
-			LWP_InitQueue(&s_presentQueue);
 		s_presentDispFb = currfb;   // the menu's last flip (gui_draw.cpp) is on screen
 		s_presentReadyFb = -1;
 		VIDEO_SetPreRetraceCallback(presentRetraceCb);
-		LWP_CreateThread(&vidthread, lwpEntry<draw_thread>, NULL, NULL, 0, 67);
+		vidthread = s_drawThread;
+		s_presentGo = true;
+		LWP_ThreadBroadcast(s_presentQueue);
 	}
 
 #if defined(DIIS_HARNESS) && defined(HARNESS_BOOT)
@@ -1874,6 +1935,7 @@ void Execute() {
 		u32 romFrame = 0, shot = 0;
 		bool stateLoaded = false;
 		autoCheats(e);
+		autoMovie(e);
 		gxFallbackSum(NULL, 0);
 		if (e.tv & 2) { autoRuler(e); romFrame = e.frames; }
 		while (!quit_game && romFrame < e.frames) {
@@ -1920,15 +1982,7 @@ void Execute() {
 		if (gxOldDraws()) autoLogStatus("DONE %s frames=%u gxold=%u", e.tag, (unsigned)romFrame, (unsigned)gxOldDraws());
 		else autoLogStatus("DONE %s frames=%u", e.tag, (unsigned)romFrame);
 		s_autoIdx = autoNext(s_autoIdx + 1);
-		if (!quit_game && s_autoIdx < s_autoCount) {
-			const AutoPlaylistEntry &next = s_autoList[s_autoIdx];
-			autoLogStatus("START %s rom=%s", next.tag, next.rom);
-			autoPrepEntryDir(next);
-			if (NDS_LoadROM(next.rom, NULL) < 0) {
-				autoLogStatus("ERROR %s load failed", next.tag);
-				break;
-			}
-		}
+		if (!quit_game && !autoStart()) break;
 	}
 	if (s_autoIdx == s_autoCount) { autoLogStatus("ALL DONE"); autoFinished(); }
 #else
@@ -3504,20 +3558,34 @@ static void gameMenu(const char *note, GameMenuPage page)
 }
 
 #ifdef DIIS_USE_LIBRARY
+static const char *loadError(int r)
+{
+	return r == NDS_LOAD_NOMEM ? "Not enough free memory for this game. Quit DiiS, start it again and open this game first."
+	                           : "This game could not be loaded.";
+}
+
+// The library again, note (or NULL) over it: the next game and its settings. False: the user quits.
+static bool pickGame(std::string &rom, int &slot, const char *note)
+{
+	tvMode240(libTv240On(LIB_TV240_DEFAULT));   // the library's; ApplyLibrary() sets the next game's
+	if (guiLibraryRun(rom, slot, note) == GUI_EXIT) { tvMode240(false); return false; }
+	ApplyLibrary(rom.c_str());
+	sdLogSetRom(rom.c_str());
+	return true;
+}
+
 // Ends the game, runs the library, starts the game picked there. The core stays up, as between the entries of an autotest.
 static void __attribute__((cold, noinline)) changeGame()
 {
 	spuOutPause(true);
 	presentPark();
 	NDS_CloseROM();
-	for (;;) {
+	for (int r = 0;;) {
 		std::string rom;
 		int slot = -1;
-		tvMode240(libTv240On(LIB_TV240_DEFAULT));   // the library's; ApplyLibrary() sets the next game's
-		if (guiLibraryRun(rom, slot) == GUI_EXIT) { quit_game = true; break; }
-		ApplyLibrary(rom.c_str());
-		sdLogSetRom(rom.c_str());
-		if (NDS_LoadROM(rom.c_str(), NULL) < 0) continue;
+		if (!pickGame(rom, slot, r < 0 ? loadError(r) : NULL)) { quit_game = true; break; }
+		r = NDS_LoadROM(rom.c_str(), NULL);
+		if (r < 0) continue;
 		launchCheats();
 		if (slot >= 0) loadstate_slot(slot);
 		break;

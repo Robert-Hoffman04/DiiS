@@ -157,7 +157,7 @@ static void *watch(void *)
 
 void hangWatchStart(const char *dir)
 {
-	static lwp_t t = LWP_THREAD_NULL;
+	static lwp_t t = LWP_THREAD_NULL;   // (its stack stays for good: started before the first game takes its memory)
 	hangWatchThread("emulation");
 	if (t != LWP_THREAD_NULL) return;
 	snprintf(s_path, sizeof(s_path), "%s%scrash.txt", dir, dir[strlen(dir) - 1] == '/' ? "" : "/");

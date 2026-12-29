@@ -349,7 +349,7 @@ void gbaPpuReset()
 	g_gbaFramePlan.oam.init(sizeof(MMU.GBA_OAM), 32);
 	g_gbaFramePlan.beginFrame();
 
-	gxGbaRenderInit();
+	if (!gxGbaRenderInit()) gxGbaRenderShutdown();   // no room for all of it: the CPU draws
 	gbaPpuMarkAllDirty();
 }
 

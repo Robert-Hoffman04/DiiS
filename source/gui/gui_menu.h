@@ -45,6 +45,9 @@ std::string cheatsLabel(const CheatsFor &g);   // "3 on", or ""
 // so it also says how to get out when a later start shows nothing.
 GuiScreen *newTv240Question(bool stay, std::function<void(bool)> set, std::function<void()> yes, bool global = false);
 
+// gui_ingame.cpp: a message with an OK button.
+GuiScreen *newMessageBox(const char *text);
+
 // gui_library.cpp: the way out. 480 lines, and the global setting off.
 void menuTv240Off();
 

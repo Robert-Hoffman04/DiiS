@@ -31,6 +31,10 @@ class PathInfo
 {
 public:
 
+	// Room for any name from the start: a string that grew while a game ran would stay in the middle of the
+	// memory the game gives back (docs/ARCHITECTURE.md "Memory over a session").
+	PathInfo() { path.reserve(MAX_PATH); RomName.reserve(256); }
+
 	std::string path;
 	std::string RomName;
 
@@ -81,7 +85,7 @@ public:
 
 	void init(const char * filename) {
 
-		path = std::string(filename);
+		path.assign(filename);
 
 		//extract the internal part of the logical rom name
 		std::vector<std::string> parts = tokenize_str(filename,"|");

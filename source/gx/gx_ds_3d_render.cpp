@@ -477,6 +477,13 @@ static void gxDs3dTexItemDeleted(TexCacheItem *item)
 		if (s_tex[i].src == item) s_tex[i].src = NULL;
 }
 
+static void gxDs3dTexStamp()
+{
+	for (int i = 0; i < s_texCount; ++i)
+		if (TexCacheItem *const item = s_tex[i].src)   // (several slots can share one)
+			if ((s32)(s_texK[i].seq - item->lastUse) > 0) item->lastUse = s_texK[i].seq;
+}
+
 static inline u32 gxDs3dTexHash(u32 key, u32 pal, u32 amode) { return ((key ^ (pal << 13) ^ (amode << 5)) * 0x9E3779B1u) >> 22; }
 
 static int gxDs3dTexFind(u32 key, u32 pal, u32 amode)
@@ -716,6 +723,7 @@ static bool gxDs3dPrepareTex(u32 texParam, u32 pal, u32 amode, u32 seq)
 	TexCacheItem *item = TexCache_SetTexture(TexFormat_15bpp, texParam, pal);
 	if (!item || !item->decoded) return false;
 	item->deleteCallback = gxDs3dTexItemDeleted;
+	g_texCacheStamp = gxDs3dTexStamp;
 	if (k >= 0 && s_tex[k].src == item) { s_texK[k].seq = seq; return true; }
 	const u16 w = (u16)item->sizeX, h = (u16)item->sizeY;
 	const bool useCI2 = !amode && item->mode == 2 && item->dump.texture && w >= 8 && h >= 8;
@@ -797,9 +805,8 @@ static int s_texUseN = 0;                    // entries, kTexUseCap + 1 = overfl
 static const void *s_texUseList = NULL;
 static int s_texUseCount = -1;
 
-bool gxDs3dPrepareTextures()
+static bool gxDs3dPrepareTexList()
 {
-	PZ_SUB_SCOPE(PZ_GX3D_TEX);
 	const u32 seq = g_gfx3dRenderSeq;
 	s_texPrepSeq = 0xFFFFFFFF;
 	const int polycount = gfx3d.polylist->count;
@@ -825,6 +832,17 @@ bool gxDs3dPrepareTextures()
 			if (((lr[k].texParam >> 26) & 7) && !gxDs3dPrepareTex(lr[k].texParam, lr[k].texPalette, 0, seq)) return false;
 	}
 	s_texPrepSeq = seq;
+	return true;
+}
+
+// The texels are in the slots' own memory by then, so the texture cache's copies can go (a slot
+// whose copy went makes it again before it is next drawn: gxDs3dTexItemDeleted). When this fails the
+// frame is the CPU rasterizer's, which trims too.
+bool gxDs3dPrepareTextures()
+{
+	PZ_SUB_SCOPE(PZ_GX3D_TEX);
+	if (!gxDs3dPrepareTexList()) return false;
+	TexCache_EvictFrame();
 	return true;
 }
 

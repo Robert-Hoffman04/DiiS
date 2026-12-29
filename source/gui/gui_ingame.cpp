@@ -165,6 +165,7 @@ private:
 
 //---------------------------------------------------------------------------
 // Yes / no, over the page that asks. No has the focus. With a second action the right button does that, and B is the no.
+// Without a yes: a message, and `no` is its only button.
 //---------------------------------------------------------------------------
 class ConfirmBox : public GuiScreen {
 public:
@@ -174,15 +175,15 @@ public:
 	{
 		focus.clear();
 		const int g = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
-		focus.add(g, 1, GuiRect(kBox.x + 16, kBox.y + 62, 96, 20));
-		focus.add(g, 0, GuiRect(kBox.x + kBox.w - 112, kBox.y + 62, 96, 20));
+		if (!yes.empty()) focus.add(g, 1, GuiRect(kBox.x + 16, kBox.y + 62, 96, 20));
+		focus.add(g, 0, GuiRect(yes.empty() ? kBox.x + (kBox.w - 96) / 2 : kBox.x + kBox.w - 112, kBox.y + 62, 96, 20));
 		focus.setFocus(0, true);
 	}
 	void draw()
 	{
 		guiDialogBox(kBox);
 		guiTextWrap(GUI_FONT_BODY, GuiRect(kBox.x + 16, kBox.y + 12, kBox.w - 32, 48), text.c_str(), GUI_COL_TEXT_LIGHT);
-		guiButton(focus.screenRect(1), yes.c_str(), true);
+		if (!yes.empty()) guiButton(focus.screenRect(1), yes.c_str(), true);
 		guiButton(focus.screenRect(0), no.c_str(), false);
 		guiFocusFrame(focus.highlight());
 	}
@@ -198,6 +199,7 @@ private:
 	std::function<void()> act, act2;
 };
 const GuiRect ConfirmBox::kBox(42, 72, 236, 96);
+GuiScreen *newMessageBox(const char *text) { return new ConfirmBox(text, "", 0, "OK"); }
 
 //---------------------------------------------------------------------------
 // 240p was switched on (gui_menu.h).

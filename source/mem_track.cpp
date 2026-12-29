@@ -3,11 +3,14 @@
  ***************************************************************************/
 #include "mem_track.h"
 #include "MMU.h"
+#include "NDSSystem.h"
 #include <gccore.h>
 #include <stdio.h>
 #include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <reent.h>
 
 void (*g_memReleasedHook)() = NULL;
 
@@ -22,6 +25,48 @@ void memFreeInfo(u32 *freeBytes, u32 *largest)
 		if (p) lo = mid; else hi = mid;
 	}
 	*largest = lo;
+}
+
+extern "C" void __malloc_lock(struct _reent *);
+extern "C" void __malloc_unlock(struct _reent *);
+
+// newlib's chunks lie one after the other: the size at p - 4 with the bit "the one before is in use", the memory at p.
+void memHeapMap(void (*out)(const char *fmt, ...))
+{
+	struct Run { u32 first, last, blocks, bytes, free; } run[40];   // blocks in use, then a free piece
+	int n = 0;
+	const u32 rom = (u32)gameInfo.romdata, from = rom >= 0x90000000u ? rom : (u32)MMU.ARM9_REG;   // the first game's first block, kept for good
+	if (from < 0x90000000u) return;
+	memset(run, 0, sizeof(run));
+	__malloc_lock(_REENT);
+	const u32 end = (u32)sbrk(0);
+	u32 p = from;
+	while (p < end && n < 40) {
+		const u32 size = *(u32 *)(p - 4) & ~3u;
+		if (size < 16) break;   // (a fence: something else took memory from the arena behind it)
+		const u32 next = p + size;
+		const bool top = next + 8 >= end;
+		Run &r = run[n];
+		if (!top && (*(u32 *)(next - 4) & 1)) {
+			if (!r.blocks) r.first = p;
+			r.last = p; ++r.blocks; r.bytes += size;
+		} else if (top || size >= 64 * 1024) {
+			r.free = size + (top ? SYS_GetArena2Size() : 0);
+			++n;
+		}
+		p = next;
+		if (top) break;
+	}
+	__malloc_unlock(_REENT);
+	out("HEAP from %08x, read to %08x of %08x", (unsigned)from, (unsigned)p, (unsigned)end);
+	for (int i = 0; i < n; ++i) {
+		const Run &r = run[i];
+		out("HEAP %u blocks in use, %u bytes, then %u free", (unsigned)r.blocks, (unsigned)r.bytes, (unsigned)r.free);
+		for (int k = 0; k < (r.blocks > 1 ? 2 : (int)r.blocks); ++k) {
+			const u32 *const w = (const u32 *)(k ? r.last : r.first);
+			out("HEAP   %s %08x size %u: %08x %08x %08x %08x", k ? "last " : "first", (unsigned)(u32)w, (unsigned)(w[-1] & ~3u), (unsigned)w[0], (unsigned)w[1], (unsigned)w[2], (unsigned)w[3]);
+		}
+	}
 }
 
 #ifdef DIIS_MEMTRACK
@@ -117,10 +162,11 @@ void memTrackDump(FILE *f, u32 minBytes)
 		if ((u32)r.p > sum[k].hi) sum[k].hi = (u32)r.p;
 	}
 	// The highest blocks one by one: a small survivor up there is what cuts the free memory in two.
-	for (u32 k = 0, below = 0xFFFFFFFFu; k < 8; ++k) {
+	for (u32 k = 0, below = 0xFFFFFFFFu; k < 64; ++k) {
 		MtRec m = {};
 		for (u32 i = 0; s_mt && i < MT_SLOTS; ++i)
 			if ((u32)s_mt[i].p < below && s_mt[i].p > m.p) m = s_mt[i];
+		if (!m.p) break;
 		below = (u32)m.p;
 		fprintf(f, "%9u top    %08x..%08x %08x %08x %08x\n", (unsigned)m.size, (unsigned)below, (unsigned)below, (unsigned)m.ra[0], (unsigned)m.ra[1], (unsigned)m.ra[2]);
 	}

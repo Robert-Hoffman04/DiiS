@@ -624,9 +624,6 @@ static void NDS_ReleaseGame()
 	cheatsClear();
 	delete firmware;	// (NDS_Reset() makes the next one)
 	firmware = NULL;
-	// The new ROM's name was taken while the last game still filled the heap: copies further down.
-	path.path = std::string(path.path.c_str());
-	path.RomName = std::string(path.RomName.c_str());
 	if (g_memReleasedHook) g_memReleasedHook();
 }
 
@@ -740,11 +737,12 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 			gbaMask |= gbaMask >> 8;
 			gbaMask |= gbaMask >> 16;
 
+			gameInfo.resize(size);   // (its 32 KB stay for good: at the bottom, before anything of this game)
 			u8* gbaData = gbaAllocRom((size_t)gbaMask + 1);
 			if (!gbaData)
 			{
 				printf("GBA ROM: no memory for %u KB\n", (unsigned)((gbaMask + 1) >> 10));
-				return -1;
+				return NDS_LOAD_NOMEM;
 			}
 			for (u32 i = size; i <= gbaMask; i++)      // past the file's end: the open cartridge bus (MMU.cpp, gbaRomBeyond())
 				gbaData[i] = (u8)((i >> 1) >> ((i & 1) * 8));
@@ -759,8 +757,6 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 			size_t gbaRead = fread(gbaData, 1, size, gf);
 			fclose(gf);
 			if (gbaRead != size) { delete[] gbaData; return -1; }
-
-			gameInfo.resize(size);
 
 			// Dual-purpose reuse: MMU.CART_ROM/CART_ROM_MASK is the DS
 			// card-controller's loaded-ROM storage everywhere else in this

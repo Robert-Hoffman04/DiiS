@@ -341,6 +341,7 @@ extern u32 (*g_guiTestInput)();  // scripted buttons (GUI_BTN_*), polled once pe
 
 // gui_library.cpp: the menu (Library / Game screens). 0: the user picked
 // `rom` to boot, then load savestate `stateSlot` (-1: none); GUI_EXIT: leave.
-int guiLibraryRun(std::string &rom, int &stateSlot);
+// note: a message over it at the start (why the last pick did not start).
+int guiLibraryRun(std::string &rom, int &stateSlot, const char *note = 0);
 
 #endif // DIIS_GUI_H

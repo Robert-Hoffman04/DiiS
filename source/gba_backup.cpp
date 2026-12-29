@@ -206,6 +206,7 @@ void gbaBackupClose()
 		s_file.writeAll(&p, 1);
 	}
 	s_file.finish();
+	s_file.end();
 	s_dirty = false;
 	s_flushDelay = 0;
 	s_pending = 0;

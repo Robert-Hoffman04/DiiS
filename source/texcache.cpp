@@ -57,7 +57,7 @@ using std::max;
 class MemSpan
 {
 public:
-	static const int MAXSIZE = 8;
+	static const int MAXSIZE = 17; //1024x1024 direct colour: 2 MB (texture memory repeats) in 128 KB slots, from inside the first one
 
 	MemSpan() 
 		: numItems(0), size(0)
@@ -237,17 +237,21 @@ class TexCache
 {
 public:
 	TexCache()
-		: cache_size(0), epoch(0), palGen(0)
+		: cache_size(0), trimming(false), trimAge(0), trimAgain(0), epoch(0), palGen(0)
 	{
 		memset(palettes, 0, sizeof(palettes));
+		memset(&stats, 0, sizeof(stats));
 	}
 
 	TTexCacheItemMultimap index;
 
 	//this ought to be enough for anyone
 	static const u32 kMaxCacheSize = 4*1024*1024; // 4MB, Lowered for Desmume Wii.
-	//this is not really precise, it is off by a constant factor
 	u32 cache_size;
+	TexCacheStats stats;
+
+	bool trimming;
+	u32 trimAge, trimAgain;
 
 	//Palettes read since the last remap (epoch): hundreds of textures can share one (the map tiles of
 	//Bowser's Inside Story), and nothing can change it before the next remap. gen names what it holds.
@@ -320,13 +324,14 @@ public:
 	void list_remove(TexCacheItem* item)
 	{
 		index.erase(item->iterator);
-		cache_size -= item->decode_len;
+		cache_size -= item->bytes;
 	}
 
 	void list_push_front(TexCacheItem* item)
 	{
 		item->iterator = index.insert(std::make_pair(item->texformat,item));
-		cache_size += item->decode_len;
+		cache_size += item->bytes;
+		if(cache_size > stats.peak) stats.peak = cache_size;
 	}
 
 	template<TexCache_TexFormat TEXFORMAT>
@@ -412,6 +417,7 @@ public:
 		newitem->invSizeY=1.0f/((float)(sizeY));
 		newitem->decode_len = sizeX*sizeY*4;
 		newitem->mode = textureMode;
+		newitem->bytes = newitem->decode_len + ms.size + indexSize + sizeof(TexCacheItem);
 		newitem->decoded = (u8*)memalign(32,newitem->decode_len);
 		list_push_front(newitem);
 		//printf("allocating: up to %d with %d items\n",cache_size,index.size());
@@ -451,7 +457,7 @@ public:
 		const int texsize = newitem->dump.textureSize = ms.size;
 		const int indexsize = newitem->dump.indexSize = msIndex.size;
 		newitem->dump.texture = new u8[texsize+indexsize];
-		ms.dump(&newitem->dump.texture[0],newitem->dump.maxTextureSize); //dump texture
+		ms.dump(&newitem->dump.texture[0]); //all of it: stillValid() compares it and the GX renderer converts it
 		if(textureMode == TEXMODE_4X4)
 			msIndex.dump(newitem->dump.texture+newitem->dump.textureSize,newitem->dump.indexSize); //dump 4x4
 
@@ -843,7 +849,39 @@ public:
 			it->second->suspectedInvalid = true;
 	}
 
-	void evict(u32 target = kMaxCacheSize)
+	//Over the limit: down to 3/4 of it, the textures not drawn for the longest time first. What one of the last frames drew stays
+	//even above the limit, or a scene with that many textures would convert them all again and again. At most kTrimItems
+	//a frame, and one look through the cache: no frame gets long.
+	void trim()
+	{
+		static const int kTrimItems = 32;
+		static const u32 kRecent = 16;
+		const u32 seq = g_gfx3dRenderSeq;
+		const bool huge = cache_size > 2*kMaxCacheSize;
+		if(cache_size <= (trimming ? kMaxCacheSize/4*3 : kMaxCacheSize)) { trimming = false; return; }
+		if(!trimming)
+		{
+			if(!huge && (s32)(seq - trimAgain) < 0) return;
+			trimming = true;
+			trimAge = 1024;
+		}
+		if(g_texCacheStamp) g_texCacheStamp();
+		int n = 0;
+		for(TTexCacheItemMultimap::iterator it(index.begin()); it != index.end(); )
+		{
+			TexCacheItem* item = (it++)->second;
+			if(seq - item->lastUse <= trimAge) continue;
+			list_remove(item);
+			delete item;
+			++stats.evicted;
+			if(++n == kTrimItems && !huge) return;
+		}
+		if(trimAge > (huge ? 1 : kRecent)) { trimAge /= 4; return; }
+		trimming = false; //the rest is in use
+		trimAgain = seq + 60;
+	}
+
+	void evict(u32 target)
 	{
 		//Don't do anything unless we're over the target
 		if(cache_size < target) return;
@@ -869,6 +907,17 @@ void TexCache_Reset()
 {
 	++texCache.epoch;
 	texCache.evict(0);
+	texCache.trimming = false;
+	texCache.stats.peak = texCache.stats.evicted = 0;
+}
+
+void (*g_texCacheStamp)() = NULL;
+
+const TexCacheStats& TexCache_Stats()
+{
+	texCache.stats.bytes = texCache.cache_size;
+	texCache.stats.items = texCache.index.size();
+	return texCache.stats;
 }
 
 void TexCache_Invalidate()
@@ -879,12 +928,15 @@ void TexCache_Invalidate()
 
 TexCacheItem* TexCache_SetTexture(TexCache_TexFormat TEXFORMAT, u32 format, u32 texpal)
 {
+	TexCacheItem* item;
 	switch(TEXFORMAT)
 	{
-	case TexFormat_32bpp: return texCache.scan<TexFormat_32bpp>(format,texpal);
-	case TexFormat_15bpp: return texCache.scan<TexFormat_15bpp>(format,texpal);
+	case TexFormat_32bpp: item = texCache.scan<TexFormat_32bpp>(format,texpal); break;
+	case TexFormat_15bpp: item = texCache.scan<TexFormat_15bpp>(format,texpal); break;
 	default: assert(false); return NULL;
 	}
+	item->lastUse = g_gfx3dRenderSeq;
+	return item;
 }
 
 bool TexCache_StillValid(TexCacheItem* item)
@@ -895,5 +947,5 @@ bool TexCache_StillValid(TexCacheItem* item)
 //call this periodically to keep the tex cache clean
 void TexCache_EvictFrame()
 {
-	texCache.evict();
+	texCache.trim();
 }

@@ -30,6 +30,7 @@
 // What the user picked (guiLibraryRun's result).
 static std::string s_pickRom;
 static int s_pickSlot;
+static const char *s_note;   // guiLibraryRun's message, until it is shown
 
 struct LibEntry {
 	const LibGame *game;
@@ -447,6 +448,8 @@ public:
 			focus.add(grid, shown[n], GuiRect((n % GRID_COLS) * CELL_W + BOX_ART, (n / GRID_COLS) * CELL_H + BOX_ART, BOX_SIZE, BOX_SIZE));
 		if (!focus.has(focus.focused()))
 			focus.setFocus(shown.empty() ? TAB_BASE + filter : shown[0], true);
+		if (s_note) guiPush(newMessageBox(s_note));
+		s_note = NULL;
 	}
 
 	void update(const GuiInput &in)
@@ -557,7 +560,7 @@ void menuTv240Off()
 	libSaveConfig();
 }
 
-int guiLibraryRun(std::string &rom, int &stateSlot)
+int guiLibraryRun(std::string &rom, int &stateSlot, const char *note)
 {
 #ifdef DIIS_GUI_TEST
 	// The Dolphin screenshot setup's own folder, if it's there.
@@ -571,6 +574,7 @@ int guiLibraryRun(std::string &rom, int &stateSlot)
 #endif
 	s_pickRom.clear();
 	s_pickSlot = -1;
+	s_note = note;
 	const int r = guiRun(new LibraryScreen);
 	if (r == GUI_EXIT || s_pickRom.empty())
 		return GUI_EXIT;
