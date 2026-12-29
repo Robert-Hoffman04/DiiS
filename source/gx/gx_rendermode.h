@@ -100,6 +100,8 @@ enum {
 	kGxOldEdgeFog = 2097152, // with edge marking, the fog mask from a pass of its own (gxDs3dIdPairs), and five TEV stages per edge quad, not four (gxDs3dEdgePass)
 	kGxOldEdgeAlpha = 4194304, // the EFB alpha set by a quad after the polygon ID copy, not by its clear, and again after the blends (gxDs3dIdLastCopy, gxDs3dEdgeCopyId)
 	kGxOldFlip = 8388608,   // flipped quads of a 2D picture sampled past the texel edge (gxDs3dFlipBias)
+	kGxOldObjBlend = 16777216, // sprites blended with EVA+EVB != 16 over others, a 2D blend over a mix of the 3D and other layers, and a sprite behind a blended one with a BG between them fall back to the CPU (gxDsBPlanBand, gxDsBObjBeneathExact)
+	kGxOldJitStore = 33554432, // not a draw: a full code arena is compiled again, no copies in MEM2 (jit_store.h)
 };
 u32 gxOldDraws();
 void gxSetOldDraws(u32 mask);

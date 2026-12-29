@@ -5033,14 +5033,13 @@ static bool gxDsBObjBgBetween(const GxDsBBandRegs &r, int prioLo, int prioHi)   
 		if (((r.bgEnable >> bg) & 1) && r.bgPrio[bg] >= prioLo && r.bgPrio[bg] < prioHi) return true;
 	return false;
 }
+static inline bool gxDsBOldObjBlend() { return (gxOldDraws() & kGxOldObjBlend) != 0; }
 static bool gxDsBObjBeneathExact(const GxDsBBandRegs &r, const GxDsBBandPlan &p, const GxDsBObjDraw &a, const GxDsBObjDraw &o)
 {
 #ifdef DSB_MUTATE_OBJOVERLAPBAIL   // mutation: the old bail on every such pair
 	return false;
 #endif
-#ifdef DSB_MUTATE_OBJABBAIL   // mutation: the old bail with EVA+EVB != 16
-	if (!a.bmp && gxDsBAlphaNeedsAB(p)) return false;
-#endif
+	if (!a.bmp && gxDsBAlphaNeedsAB(p) && gxDsBOldObjBlend()) return false;
 	if (o.priority != a.priority && gxDsBObjBgBetween(r, a.priority, o.priority)) return false;
 	const int eva = a.bmp ? a.palIndex + 1 : p.eva;
 	if (eva >= 16) return true;   // (the plain draw)
@@ -5215,7 +5214,7 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 					// ones are the unmasked draw's (gxDsBTevAlphaExact; the inexact premultiplied form for
 					// EVA+EVB != 16). GxFast only: it was the +-1 LSB SRCALPHA draw (fx_c6/fxa_c6).
 					// The 3D layer counts like any other. Not with the OBJ window split (same mask stage).
-					if ((under & ~p.t2) && gxRenderModeIsFast() && !p.objWin) {
+					if ((under & ~p.t2) && gxRenderModeIsFast() && !(r.bg3d && (under & 1) && gxDsBOldObjBlend()) && !p.objWin) {
 						p.maskBg[c] |= (u8)(1 << bg);
 						p.blendLive[c] |= (u8)(1 << bg);
 						anyLive = true;
@@ -5250,7 +5249,7 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 #else
 					// a mixed set: per pixel, as maskBg above (sprites themselves never count: GPU.cpp's
 					// sprite-vs-sprite winner is the only sprite its pixel sees)
-					const bool canMask = gxRenderModeIsFast() && !p.objWin;
+					const bool canMask = gxRenderModeIsFast() && !(r.bg3d && (u & 1) && gxDsBOldObjBlend()) && !p.objWin;
 #endif
 					if (u & ~p.t2) {
 						if (!canMask) {
@@ -5315,16 +5314,14 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 				if (gxRenderModeIsFast() && (o.priority < a.priority || (o.priority == a.priority && o.oamIndex < a.oamIndex))) continue;
 				if (gxDsBObjBeneathExact(r, p, a, o)) continue;
 				if (gxDsBBoxOverlap(a, o) && (!gxRenderModeIsFast() || gxDsBObjOpaqueOverlap(a, o, y0, y1))) {
-#ifndef DSB_MUTATE_OBJHIDE   // mutation: the old bail
 					// A BG lies between them: the copy is taken after `o` was drawn, so `o` is drawn without
 					// the pixels it loses. Not where its draw needs the mask stage for something else.
 					const u8 ob = (u8)(1 << o.priority);
-					if (gxRenderModeIsFast() && o.priority > a.priority && !p.objWin && !(p.hideObj & ~ob) &&
+					if (gxRenderModeIsFast() && !gxDsBOldObjBlend() && o.priority > a.priority && !p.objWin && !(p.hideObj & ~ob) &&
 					    !((p.maskObj[0] | p.maskObj[1] | p.maskObj[2] | p.maskObj[3]) & ob)) {
 						p.hideObj = ob;
 						continue;
 					}
-#endif
 					DSB_WHY("blendobjoverlap");
 #ifdef DSB_STATS
 					snprintf(s_dsbNote, sizeof(s_dsbNote), "bo a=%d(%d,%d %dx%d s%d p%d) o=%d(%d,%d %dx%d s%d p%d) mode=%d t1=%02x t2=%02x eva=%d evb=%d", a.oamIndex, a.x, a.y, a.boxW, a.boxH, a.semi, a.priority, o.oamIndex, o.x, o.y, o.boxW, o.boxH, o.semi, o.priority, p.mode, p.t1, p.t2, p.eva, p.evb);
@@ -5944,7 +5941,8 @@ static bool gxDsBObjCopyTier(int prio, const GxDsBBandRegs &r, const GxDsBBandPl
 		if (!live) continue;
 		for (int i = 0; i < s_objDrawCount; ++i) {
 			const GxDsBObjDraw &d = s_objDraws[i];
-			if (d.priority == q && d.y < y1 && d.y + d.boxH > y0 && gxDsBObjBlends(d, p)) return true;
+			if (d.priority == q && d.y < y1 && d.y + d.boxH > y0 && gxDsBObjBlends(d, p) &&
+			    (d.bmp || !gxDsBAlphaNeedsAB(p) || !gxDsBOldObjBlend())) return true;
 		}
 	}
 	return false;
@@ -6001,7 +5999,7 @@ static void gxDsBDrawObjLayer(int b, int prio, const GxDsBBandRegs &r, const GxD
 					const int eva = d.bmp ? d.palIndex + 1 : p.eva;
 #endif
 					const bool ab = alpha && !d.bmp && gxDsBAlphaNeedsAB(p);
-					const bool ex = alpha && (ab || gxDsBAlphaExact(p, cv[v], 4 + prio, eva)) && (copied || (copied = gxDsBCopyBeneath(y0, y1)));
+					const bool ex = alpha && (ab ? !gxDsBOldObjBlend() : gxDsBAlphaExact(p, cv[v], 4 + prio, eva)) && (copied || (copied = gxDsBCopyBeneath(y0, y1)));
 					const int ns = ex ? (int)(ab ? kABCopyStages : kExactStages) : ab ? 2 : 1;
 					const auto draw = [&]() { gxDsBDrawObjPlain(d, slot); };
 					if (slot.ci) gxDsBBindTlut(const_cast<GXTlutObj *>(&slot.tlutObj), gxDsBObjSlotFor());

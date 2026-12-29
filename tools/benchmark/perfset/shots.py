@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """shots.py <run folder> [-o out] [--pairs]: the saved TV pictures of an autotest run (<entry>/shot_<frame>_<w>x<h>.yuy2) as PNG
-in <out> (default <run folder>/png). --pairs compares every entry X_new with each X_old...: pixels different and the largest difference (0 to 255)."""
+in <out> (default <run folder>/png). --pairs compares every entry X_new (or perf_X) with each X_old...: pixels different and the largest difference (0 to 255)."""
 import argparse, glob, os, re, sys
 import numpy as np
 from PIL import Image
@@ -36,9 +36,9 @@ if __name__ == "__main__":
     print("%d entries, pictures in %s" % (len(tags), out))
     if a.pairs:
         for t in tags:
-            if "_new" not in t: continue
+            old = t.replace("_new", "_old") if "_new" in t else t[5:] + "_old" if t.startswith("perf_") else None
             for o in tags:
-                if not o.startswith(t.replace("_new", "_old")): continue
+                if not old or not o.startswith(old): continue
                 x, y = shots(a.run, t), shots(a.run, o)
                 if sorted(x) != sorted(y): print("%-24s DIFFERENT FRAMES %s %s" % (o, sorted(x), sorted(y)))
                 for f in sorted(set(x) & set(y)):

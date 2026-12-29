@@ -20,6 +20,7 @@
 #include <gccore.h>
 #include <ogc/cache.h>
 #include "../MMU.h"
+#include "../gx/gx_rendermode.h"
 
 struct StoreRec {
 	u32 key;            // pc | thumb
@@ -58,6 +59,7 @@ void jitStoreOpen()
 {
 	if (s_tried) return;
 	s_tried = true;
+	if (gxOldDraws() & kGxOldJitStore) return;
 	const s32 room = (s32)SYS_GetArena2Size() + mallinfo().fordblks - JIT_STORE_KEEP;
 	for (s32 bytes = room < JIT_STORE_MAX ? room & ~0xFFFF : JIT_STORE_MAX; bytes >= JIT_STORE_MIN; bytes -= 1024 * 1024) {
 		s_mem = (u32*)memalign(32, bytes);
