@@ -177,9 +177,11 @@ static void rtcSend()
 	{
 		case 0:				// status register 1
 			//INFO("RTC: write regstatus1 0x%02X\n", rtc.data[0]);
-		//	rtc.regStatus1 &= 0xF1;
-		//	rtc.regStatus1 |= (rtc.data[0] | 0x0E);
-			rtc.regStatus1 = rtc.data[0];
+			// GBATEK: bits 1-3 are stored, 4-7 (interrupt and power flags) are read-only, bit 0 resets the chip and reads 0.
+			// (the date and time go on: they are the host's)
+			if (rtc.data[0] & 0x01)
+				rtc.regStatus1 = rtc.regStatus2 = rtc.regAdjustment = rtc.regFree = 0;
+			rtc.regStatus1 = (rtc.regStatus1 & 0xF0) | (rtc.data[0] & 0x0E);
 			break;
 		case 1:				// status register 2
 			//INFO("RTC: write regstatus2 0x%02X\n", rtc.data[0]);
@@ -290,6 +292,7 @@ void rtcWrite(u16 val)
 					else
 					{
 						rtc.cmdStat = 3;
+						memset(&rtc.data[0], 0, sizeof(rtc.data));   // (the bits are ORed in; a read leaves its answer there)
 					}
 				}
 			}

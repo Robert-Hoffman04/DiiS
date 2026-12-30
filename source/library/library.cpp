@@ -104,7 +104,7 @@ const char *libHiresName(LibHires h)
 {
 	switch (h) {
 	case LIB_HIRES_NORMAL: return "Normal";
-	case LIB_HIRES_DOUBLE: return "Double (big layouts)";
+	case LIB_HIRES_DOUBLE: return "Double";
 	default:               return "Default";
 	}
 }

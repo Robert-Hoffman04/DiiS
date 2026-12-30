@@ -106,6 +106,7 @@ bool gxHiCapMem()
 u32 gxHiRoom() { return g_gxHiMode && s_doubled < 60 ? HIRES_BUFFERS : 0; }
 bool gxHiRefused() { return g_gxHiMode && s_mem < 0; }
 bool gxHiEnlarged() { return s_layout[0] || s_layout[1]; }
+bool gxHiEnlarged(int slot) { return s_layout[slot] != 0; }
 
 bool gxHiRefusedNow()
 {

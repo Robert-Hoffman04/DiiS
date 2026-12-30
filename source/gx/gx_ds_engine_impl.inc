@@ -9336,6 +9336,9 @@ bool GXDS_API(RenderFrame)()
 #endif
 	const bool handled = gxDsBRenderFrameImpl();
 #if GXDS_CORE == 0
+#ifdef GX_FALLBACK_LOG
+	if (g_gxHiMode && !gxHiEnlarged(GXDS_SCREEN.offset ? 1 : 0)) GXFB(why1x = "layout");   // 2x was not wanted there, whoever drew the 3D (gxHiNote skips it)
+#endif
 	if (seen) gxHiNote(GXDS_SCREEN.offset ? 1 : 0, s_hiPx, !s_hiAny3d ? NULL : !handled ? (s_whyCpu ? s_whyCpu : "cpu") : s_hiPx == 1 ? (s_why1x ? s_why1x : "other") : NULL);
 	s_whyCpu = NULL;
 #endif

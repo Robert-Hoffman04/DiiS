@@ -39,6 +39,7 @@ bool gxHiCapMem();                             // memory for the 2x captures (1.
 u32 gxHiRoom();                                // bytes to leave free for the 2x buffers while they are not all made
 bool gxHiRefused();                            // Double is on, but there is not enough memory for it
 bool gxHiEnlarged();                           // the layout shows a screen large enough for it
+bool gxHiEnlarged(int slot);                   // this one is
 bool gxHiRefusedNow();                         // once after each refusal: the player is told
 void gxHiReset();                              // ROM change: the buffers are freed
 
