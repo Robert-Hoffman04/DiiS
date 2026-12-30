@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="res/logo.svg" alt="DiiS logo" width="480">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="res/logo.svg">
+    <img src="res/logo-light-theme.svg" alt="DiiS logo" width="480">
+  </picture>
 </p>
 
 <p align="center">
