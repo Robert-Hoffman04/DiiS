@@ -73,7 +73,7 @@ struct LibGameSettings {
 	LibHires hires;
 	LibBorder border;
 	// No global value: 0 / on is the default, and not written. Set in the in-game menu only.
-	int layout240;      // the layout in 240p (main.cpp kLayouts240), 2: both screens, which leaves no room for a border
+	int layout240;      // the layout in 240p (main.cpp kLayouts240), from 2 on: both screens, which leaves no room for a border
 	int layout;         // screen layout (main.cpp SCREEN_*)
 	int frameskip;      // frames left out after every drawn one
 	bool fps;           // FPS counter

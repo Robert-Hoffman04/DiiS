@@ -509,7 +509,7 @@ public:
 		if (hiresRow >= 0 && focus.isFocused(hiresRow)) return hiresNote();
 		if (!s_m->gba && focus.isFocused(borderRow))
 			return !g_tv240 ? "Not in the big, full, small and inset layouts." :
-			       s_m->layout == 2 ? "None now: \"1 next to 2\" fills the whole picture." : "Not in \"1 next to 2\", which fills the picture.";
+			       s_m->layout >= 2 ? "None now: with both screens there is no room." : "Only in the layouts Screen 1 and Screen 2.";
 		return "Changes work at once and are kept for this game.";
 	}
 

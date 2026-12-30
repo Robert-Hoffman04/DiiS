@@ -273,8 +273,8 @@ public:
 		guiText(GUI_FONT_BODY, rowsV.x, ty, "Load state", GUI_COL_TEXT_LIGHT);
 		if (!error.empty())
 			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, error.c_str(), GUI_COL_ACCENT, GUI_ALIGN_RIGHT);
-		else if (focus.isFocused(GP_BORDER) && libTv240On(ov.tv240) && ov.layout240 == 2 && !entry.game->info.isGba)
-			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, "None in \"1 next to 2\"", kDlgDim, GUI_ALIGN_RIGHT);
+		else if (focus.isFocused(GP_BORDER) && libTv240On(ov.tv240) && ov.layout240 >= 2 && !entry.game->info.isGba)
+			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, "None with both screens", kDlgDim, GUI_ALIGN_RIGHT);
 		else if (focus.isFocused(GP_SLOT2))
 			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, menuSlot2Hint(ov), kDlgDim, GUI_ALIGN_RIGHT);
 		if (!nslots)

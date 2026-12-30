@@ -118,7 +118,7 @@ struct AutoPlaylistEntry {
 	char movie[128];  // optional 15th field: buttons and stylus from power-on (a DMOV file, harness_input.cpp), empty = none
 	char save[128];   // optional 16th field: the .sav the game starts with, empty = none (each entry has its saves in its own folder)
 	char cheats[128]; // optional 17th field: a cheats.txt (library/lib_cheats.h), all of it on from power-on, empty = none
-	u32  tv;          // optional 18th field, a sum: 1 = 240p (layouts 5, 6 and 2 only), 2 = no game but the overscan ruler, for so many frames
+	u32  tv;          // optional 18th field, a sum: 1 = 240p (layouts 5, 6, 2 and 9-12 only), 2 = no game but the overscan ruler, for so many frames
 	u32  shots[6];    // optional 19th field, "300,900": after these frames (ascending) the finished TV picture is saved
 	                  // (shot_<frame>_704x480.yuy2 in the entry's folder), 0 = no more. Not for the sample and zones passes
 	char slot2[24];   // optional 20th field: the device in slot 2 by its name (addonTable, addons.cpp: "ControllerPak"), empty = an empty slot
@@ -1442,11 +1442,17 @@ static void Draw(void) {
 
 static volatile bool change_screen_layout = true;
 static volatile u32 want_screen_layout = SCREEN_VERT_NORMAL;
-// 240p (docs/240p.md) has its own three: a screen at 512x192, or both next to each other at 320x192, every DS line on one TV line.
-static const u8 kLayouts240[] = { SCREEN_MAIN_NORMAL, SCREEN_SUB_NORMAL, SCREEN_HORI_NORMAL };
+// 240p (docs/240p.md) has its own: a screen at 512x192, both next to each other at 320x192, or a large one with a small one
+// (layoutPlaces()). Every DS line of a screen is one TV line, but for the small one over a corner. game.ini has the index: new ones go last.
+static const u8 kLayouts240[] = { SCREEN_MAIN_NORMAL, SCREEN_SUB_NORMAL, SCREEN_HORI_NORMAL,
+	SCREEN_MAIN_SIDE, SCREEN_SUB_SIDE, SCREEN_MAIN_INSET, SCREEN_SUB_INSET };
 static u32 s_otherLayout = SCREEN_MAIN_NORMAL;   // the layout of the TV mode that is not in use
-static int layoutCount() { return g_tv240 ? (int)sizeof(kLayouts240) : (int)SCREEN_MAX; }
-static u32 layoutAt(int i) { return i < 0 || i >= layoutCount() ? layoutAt(0) : g_tv240 ? kLayouts240[i] : (u32)i; }
+static int layoutCount(bool tv240 = g_tv240) { return tv240 ? (int)sizeof(kLayouts240) : (int)SCREEN_MAX; }
+static u32 layoutAt(int i, bool tv240 = g_tv240)
+{
+	if (i < 0 || i >= layoutCount(tv240)) i = 0;
+	return tv240 ? kLayouts240[i] : (u32)i;
+}
 static int layoutIndex(u32 l)
 {
 	if (!g_tv240) return l;
@@ -1469,6 +1475,9 @@ static bool layoutReady(u32 l) { return !(layoutSlots(l) & ~s_boundHas); }
 // 0.75x. Over a corner, the small one lies where games keep least: for the top screen at the bottom right (lap, time and lives are
 // at the top), for the bottom one at the top right (its buttons are at the bottom). 24 lines from the edge, as the screen
 // borders: TVs cut some off.
+// 240p: beside a large screen of 448 dots the other one has 192, and all its 192 lines: squeezed, but the text stays. The one over a
+// corner is 256x96, each line the mean of two, and lies half beside the large screen (512 dots, moved to the left edge): it hides 128x84
+// dots of it. With fewer dots or lines text cannot be read.
 static void layoutPlaces(u32 l, ScreenPlace p[2])
 {
 	const int W = rmode->viWidth, H = rmode->viHeight;
@@ -1542,16 +1551,18 @@ static void layoutPlaces(u32 l, ScreenPlace p[2])
 		case SCREEN_MAIN_SIDE:
 		case SCREEN_SUB_SIDE: {
 			const ScreenPlace large = { 0, 72, 1.75f, 1.75f }, small = { 448, 168, 0.75f, 0.75f };   // 448x336, 192x144
-			p[big] = large;
-			p[!big] = small;
+			const ScreenPlace large240 = { 0, 48, 1.75f, 2.0f }, small240 = { 448, 48, 0.75f, 2.0f };
+			p[big] = g_tv240 ? large240 : large;
+			p[!big] = g_tv240 ? small240 : small;
 			return;
 		}
 
 		case SCREEN_MAIN_INSET:
 		case SCREEN_SUB_INSET: {
 			const ScreenPlace large = { 0, 0, 2.5f, 2.5f }, small = { 640 - 192 - 16, big ? 24 : 480 - 144 - 24, 0.75f, 0.75f };
-			p[big] = large;
-			p[!big] = small;
+			const ScreenPlace large240 = { 0, 48, 2.0f, 2.0f }, small240 = { 640 - 256, big ? 24 : 480 - 192 - 24, 1.0f, 1.0f };
+			p[big] = g_tv240 ? large240 : large;
+			p[!big] = g_tv240 ? small240 : small;
 			return;
 		}
 	}
@@ -1619,13 +1630,15 @@ static void drawScreen(GXTexObj tex, const ScreenPlace &p)
 	// 1-pixel edge got a ghost on its right / lower side (NSMB pipe rims, the goal flag looked
 	// ~1 px off). Nearest picks the right texel for any sample point within the texel. So do the
 	// single-screen layouts, exactly 2x (every DS pixel 2x2, or a 2x 3D picture 1:1). The
-	// other scales keep bilinear (non-integer).
-	const u8 filter = p.sx == p.sy && (p.sx == 1.0f || p.sx == 2.0f) ? GX_NEAR : GX_LINEAR;
-	// 240p, both screens: bilinear for the 1.25 sideways, but no line may mix with the next one: up by that 1/12, each
-	// sample lies in the middle of its texel row. A screen made smaller: by it both ways, or thin strokes lean to one side.
-	const bool small = p.sx < 1.0f;
+	// other scales keep bilinear (non-integer), and so does 1x in 240p, where a line is two DS lines.
+	const f32 lines = g_tv240 ? p.sy * 0.5f : p.sy;   // per DS line
+	const u8 filter = p.sx == p.sy && ((p.sx == 1.0f && !g_tv240) || p.sx == 2.0f) ? GX_NEAR : GX_LINEAR;
+	// 240p, bilinear for the scale sideways: no line may mix with the next one, so up by that 1/12: each sample lies in the
+	// middle of its texel row (or, two DS lines on one, right between them). A screen made smaller: by it both ways, or thin
+	// strokes lean to one side.
+	const bool small = filter == GX_LINEAR && p.sx <= 1.0f;
 	const f32 s0 = small ? -1.0f / (12 * 256 * p.sx) : 0.0f, s1 = 1.0f + s0;
-	const f32 t0 = small ? -1.0f / (12 * 192 * p.sy) : g_tv240 && filter == GX_LINEAR ? -1.0f / (12 * 192) : 0.0f, t1 = 1.0f + t0;
+	const f32 t0 = small || (g_tv240 && filter == GX_LINEAR) ? -1.0f / (12 * 192 * lines) : 0.0f, t1 = 1.0f + t0;
 	const f32 x0 = p.x, y0 = p.y, x1 = x0 + width * p.sx, y1 = y0 + height * p.sy;
 	GX_InitTexObjFilterMode(&tex, filter, filter);
 	GX_LoadTexObj(&tex, GX_TEXMAP0);
@@ -3479,7 +3492,7 @@ static const char *menuLayoutName(int l)
 {
 	static const char *const n[SCREEN_MAX] = { "Stacked", "Stacked, gap", "Side by side", "Stacked, big", "Side, big",
 		"Top only", "Bottom only", "Top, full", "Bottom, full", "Top + small", "Bottom + small", "Top, inset", "Bottom, inset" };
-	static const char *const n240[] = { "Screen 1", "Screen 2", "1 next to 2" };
+	static const char *const n240[] = { "Screen 1", "Screen 2", "1 next to 2", "1 + narrow 2", "2 + narrow 1", "1, inset 2", "2, inset 1" };
 	return g_tv240 ? n240[l] : n[l];
 }
 
@@ -3753,7 +3766,7 @@ static void ApplyLibrary(const char *rom)
 	applyLaunchModes();
 	tvMode240(L.tv240 == LIB_TV240_ON);
 	want_screen_layout = layoutAt(g_tv240 ? L.game.layout240 : L.game.layout);
-	s_otherLayout = !g_tv240 ? kLayouts240[L.game.layout240 < 3 ? L.game.layout240 : 0] : L.game.layout < SCREEN_MAX ? L.game.layout : 0;
+	s_otherLayout = layoutAt(g_tv240 ? L.game.layout : L.game.layout240, !g_tv240);
 	change_screen_layout = true;
 	SkipFrame = L.game.frameskip;
 	SkipFrameTracker = 0;

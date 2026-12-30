@@ -186,10 +186,14 @@ library. That turns 240p off in Settings. A game that is set to **On** itself st
 
 About the games:
 
-- DS games have three layouts there, and D-pad Up (Wiimote: 2) goes through them: **Screen 1** (top), **Screen 2** (bottom), and both
-  next to each other, where each screen is narrower than its right shape. GBA games have one. Your normal layout is kept for when 240p is off.
-- [Screen borders](#screen-borders) work with Screen 1, Screen 2 and GBA games. Both screens next to each other fill the whole
-  width, so there is no room for one.
+- DS games have seven layouts there, and D-pad Up (Wiimote: 2) goes through them. GBA games have one. Your normal layout is kept for when 240p is off.
+  - **Screen 1** (top) and **Screen 2** (bottom): one screen in its right shape.
+  - **1 next to 2**: both, the same size, each narrower than its right shape.
+  - **1 + narrow 2** and **2 + narrow 1**: one large screen, a little narrower than its right shape, and the other one beside it, squeezed
+    sideways. Both have all their lines, so text stays readable.
+  - **1, inset 2** and **2, inset 1**: one large screen in its right shape, and the other one small over its corner, half beside it. The small one
+    has half its lines, each the mean of two; fine text on it is hard to read.
+- [Screen borders](#screen-borders) work with Screen 1, Screen 2 and GBA games. The layouts with both screens leave no room for one.
 - Double 3D resolution does nothing in 240p. Its setting is grey, and comes back when 240p is off.
 - It is always 60 Hz, also on European Wiis.
 - It has not been tested on a real CRT yet. If you have one, please report what you see.
