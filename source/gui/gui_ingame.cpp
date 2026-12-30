@@ -19,6 +19,7 @@
 #include "../safe_file.h"
 #include "../ctrlssdl.h"
 #include "../xfb.h"
+#include "../screen_layouts.h"
 #include "../gx/gx_hires.h"
 #include "../gx/gx_rendermode.h"
 
@@ -377,7 +378,8 @@ private:
 };
 
 //---------------------------------------------------------------------------
-// Screen layout: a small picture of each, scrolling past ROWS rows; A applies it at once, behind the menu.
+// Screen layout: a small picture of each, scrolling past ROWS rows; A applies it at once, behind the menu. The check marks: which
+// ones the "next layout" button goes through (screen_layouts.h).
 //---------------------------------------------------------------------------
 class LayoutPage : public GuiScreen {
 public:
@@ -385,11 +387,12 @@ public:
 	{
 		focus.clear();
 		const int all = (s_m->layouts + COLS - 1) / COLS, rows = all < ROWS ? all : ROWS;
-		box = GuiRect(20, (GUI_H - (32 + rows * CELL_H)) / 2 & ~1, 280, 32 + rows * CELL_H + 6);
-		list = focus.addGroup(GuiRect(box.x + 14, box.y + 24, COLS * CELL_W - GUI_GAP, rows * CELL_H - GUI_GAP), CELL_H);
+		box = GuiRect(20, (GUI_H - (44 + rows * CELL_H)) / 2 & ~1, 280, 44 + rows * CELL_H);
+		list = focus.addGroup(GuiRect(box.x + 14, box.y + 23, COLS * CELL_W - GUI_GAP, rows * CELL_H - GUI_GAP), CELL_H);
 		for (int i = 0; i < s_m->layouts; i++)
 			focus.add(list, i, GuiRect((i % COLS) * CELL_W, (i / COLS) * CELL_H, CELL_W - GUI_GAP, CELL_H - GUI_GAP));
 		focus.setFocus(s_m->layout, true);
+		note = "";
 	}
 	void draw()
 	{
@@ -418,13 +421,28 @@ public:
 					         k ? GUI_COL_ACCENT : guiRgba(138, 162, 178), guiRgba(248, 248, 248), 1);
 			}
 			guiTextBox(GUI_FONT_BODY, GuiRect(r.x + 1, r.y + 37, r.w - 2, 12), s_m->layoutName(i), GUI_COL_TEXT, GUI_ALIGN_CENTER);
+			checkMark(checkBox(r), in(i));
 		}
 		guiPopClip();
 		menuScrollBar(focus, list);
+		const BtnKind hand = ctrlsInHand();
+		const std::string hint = !note.empty() ? note : std::string("A: use it    ") + (hand == BK_WIIMOTE || hand == BK_NUNCHUK ? "1" : "X") +
+			(in(focus.focused()) ? ": layout button skips it" : ": layout button shows it");
+		guiTextBox(GUI_FONT_BODY, GuiRect(box.x + 14, box.y + box.h - 20, box.w - 28, 12), hint.c_str(), GUI_COL_TEXT_LIGHT);
 		guiFocusFrame(focus.highlight());
+	}
+	void focusChanged(int) { note = ""; }
+	void update(const GuiInput &in)
+	{
+		// With the pointer shown, what it points at, as for A.
+		const int id = in.pointerOn ? focus.hitTest(in.px, in.py) : focus.focused();
+		if ((in.down & GUI_BTN_X) && id >= 0) toggle(id);
 	}
 	void activate(int id)
 	{
+		const GuiInput &p = guiInput();
+		if (p.pointerOn && checkBox(focus.screenRect(id)).inset(-2).contains(p.px, p.py)) { toggle(id); return; }
+		note = "";
 		s_m->layout = (g_tv240 ? s_m->game->layout240 : s_m->game->layout) = id;
 		s_m->apply(*s_m);
 	}
@@ -432,6 +450,25 @@ private:
 	enum { COLS = 3, ROWS = 3, CELL_W = 81 + GUI_GAP, CELL_H = 53 + GUI_GAP };
 	GuiRect box;
 	int list;
+	std::string note;                // the last line, until the focus moves
+
+	static bool in(int i) { return layoutIn(s_m->game->layoutsOff, i, s_m->layouts, g_tv240); }
+	void toggle(int id)
+	{
+		focus.setFocus(id, false, false);
+		note = !layoutToggle(s_m->game->layoutsOff, id, s_m->layouts, g_tv240) ? "The layout button needs at least one." :
+		       !s_m->apply(*s_m) ? "Could not write game.ini." : "";
+	}
+	// Beside the small TV, under the focus corner.
+	static GuiRect checkBox(const GuiRect &r) { return GuiRect(r.x + r.w - 12, r.y + 14, 9, 9); }
+	static void checkMark(const GuiRect &b, bool on)
+	{
+		guiPanel(b, 0, GUI_COL_PANEL, on ? GUI_COL_TEXT : guiRgba(160, 160, 160), 1);
+		if (!on) return;
+		static const u8 y[] = { 4, 5, 6, 5, 4, 3, 2 };   // of a stroke 2 high
+		for (int i = 0; i < 7; i++)
+			guiRect(GuiRect(b.x + 1 + i, b.y + y[i] - 1, 1, 2), GUI_COL_ACCENT);
+	}
 };
 
 //---------------------------------------------------------------------------

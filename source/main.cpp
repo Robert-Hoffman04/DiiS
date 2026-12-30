@@ -1488,6 +1488,8 @@ static volatile u32 want_screen_layout = SCREEN_VERT_NORMAL;
 // (layoutPlaces()). Every DS line of a screen is one TV line, but for the small one over a corner. game.ini has the index: new ones go last.
 static const u8 kLayouts240[] = { SCREEN_MAIN_NORMAL, SCREEN_SUB_NORMAL, SCREEN_HORI_NORMAL,
 	SCREEN_MAIN_SIDE, SCREEN_SUB_SIDE, SCREEN_MAIN_INSET, SCREEN_SUB_INSET };
+static LibLaunch s_launch;         // the running game's folder and settings
+static bool s_launchOk;            // ... it has a folder
 static u32 s_otherLayout = SCREEN_MAIN_NORMAL;   // the layout of the TV mode that is not in use
 static int layoutCount(bool tv240 = g_tv240) { return tv240 ? (int)sizeof(kLayouts240) : (int)SCREEN_MAX; }
 static u32 layoutAt(int i, bool tv240 = g_tv240)
@@ -2960,7 +2962,7 @@ void DSExec(){
 	}
 	
 	if (acts & ACT_BIT(ACT_LAYOUT)){
-		want_screen_layout = layoutAt((layoutIndex(screen_layout) + 1) % layoutCount());
+		want_screen_layout = layoutAt(layoutNext(s_launch.game.layoutsOff, layoutIndex(screen_layout), layoutCount(), g_tv240));   // (GBA: none are off)
 		change_screen_layout = true;
 	}
 	
@@ -3370,9 +3372,6 @@ void DSExec(){
 //---------------------------------------------------------------------------
 // The menu during a game (docs/ARCHITECTURE.md "In-game menu"; its pages: gui/gui_ingame.cpp).
 //---------------------------------------------------------------------------
-static LibLaunch s_launch;         // the running game's folder and settings
-static bool s_launchOk;            // ... it has a folder
-
 // Both on the emulation thread, between two frames.
 static void presentPark()
 {

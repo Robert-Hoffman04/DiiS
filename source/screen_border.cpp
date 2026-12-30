@@ -325,7 +325,9 @@ static void quad(f32 x, f32 y, f32 w, f32 h, f32 sx, f32 sy)
 static void drawShell(const u8 *btn)
 {
 	const f32 x = -s_view.x0 / s_view.zx;
-	quad(x, 0, (f32)CANVAS_W / s_view.zx, (f32)CANVAS_H / s_view.zy, (XFB_PAD + x) / s_scale, 0);
+	const f32 w = (f32)CANVAS_W / s_view.zx, h = (f32)CANVAS_H / s_view.zy, last = s_view.zy != 1 ? 1 / s_view.zy : 0;
+	quad(x, 0, w, h - last, (XFB_PAD + x) / s_scale, 0);
+	if (last) quad(x, h - last, w, last, (XFB_PAD + x) / s_scale, (h - last) / s_scale - 1);   // bilinear down: the buttons' strip would show in the last line
 	if (s_view.zx != 1) {   // beside a squeezed picture the desk goes on (from its 4th column out: the shadow's right end came round to there)
 		const f32 s = 0.5f / s_w, t = (s_deskRow + 0.5f) / s_h;
 		const f32 at[2][2] = { { 0, s_view.x0 + (3 * s_scale - XFB_PAD) * s_view.zx }, { s_view.x0 + (XFB_W - XFB_PAD) * s_view.zx, CANVAS_W } };

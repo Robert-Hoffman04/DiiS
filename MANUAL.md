@@ -83,7 +83,7 @@ These move with the buttons you choose: "Hold Z, tap L" is the button for "Hold 
 |---|---|---|
 | Quick-save state (slot 0) | Hold Z, tap L | - |
 | Quick-load state (slot 0) | Hold Z, tap R | - |
-| Next screen layout | D-pad Up | 2 |
+| Next screen layout (of those checked in the menu, **Screen layout**) | D-pad Up | 2 |
 | Show / hide the touch cursor | D-pad Right (also Select) | in the menu |
 | More / less frame skip | in the menu | Plus / Minus |
 | Debug console | D-pad Left | 1 |
@@ -126,6 +126,8 @@ pointer, A selects, B goes back.
 - **Resume**
 - **Save state** / **Load state** - ten slots, with their dates
 - **Screen layout** - DS games; the picture behind the menu changes at once.
+  The check marks say which layouts the button for the next layout goes through. X (Wiimote: 1, or a click on the mark) changes one.
+  Each game has its own, and 240p too. A shows any layout, checked or not. At least one stays checked.
   Top only and Bottom only show every DS pixel as 2x2 pixels, like GBA games.
   **Top + small** and **Bottom + small** show that screen large and the other one small beside it. **Top, inset** and **Bottom, inset**
   fill the picture with that screen and put the other one small over a corner. The pointer works on the bottom screen in all four, large or small.

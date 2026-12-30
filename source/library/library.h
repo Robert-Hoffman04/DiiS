@@ -13,7 +13,7 @@
  *   DiiS/library.cache            path, size, mtime, id, titles, icon per ROM
  *   DiiS/games/<id> <title>/      one per game, found by its id prefix:
  *       game.ini                  id=, rom= (last seen), cpu= / render= / tv240= / timing= / skip3d= / res3d= / border= overrides only,
- *                                 layout= / layout240= / frameskip= / fps= / cursor= / slot2= when not the default,
+ *                                 layout= / layout240= / layouts_off= / frameskip= / fps= / cursor= / slot2= when not the default,
  *                                 buttons_<controller>= when the game has its own ("Default": which are the default ones)
  *       banner.ini, icon.png      GBA only, optional, user-written (line1=..line3=, 32x32)
  *       cheats.txt, cheats_on.txt DS only: the user's own cheats, and which ones are on (lib_cheats.h)
@@ -76,6 +76,7 @@ struct LibGameSettings {
 	// No global value: 0 / on is the default, and not written. Set in the in-game menu only.
 	int layout240;      // the layout in 240p (main.cpp kLayouts240), from 2 on: both screens, which leaves no room for a border
 	int layout;         // screen layout (main.cpp SCREEN_*)
+	uint32_t layoutsOff; // what the "next layout" button leaves out, a bit each (screen_layouts.h layoutBit()). Layouts added later are in
 	int frameskip;      // frames left out after every drawn one
 	bool fps;           // FPS counter
 	bool cursor;        // touch cursor
@@ -83,7 +84,7 @@ struct LibGameSettings {
 	BtnMap buttons;     // for the controllers in ownButtons; the others follow LibConfig
 	bool ownButtons[BK_N];
 	LibGameSettings() : cpu(LIB_CPU_DEFAULT), render(LIB_RENDER_DEFAULT), tv240(LIB_TV240_DEFAULT),
-		timing(LIB_TIMING_DEFAULT), skip3d(LIB_SKIP3D_DEFAULT), hires(LIB_HIRES_DEFAULT), border(LIB_BORDER_DEFAULT), layout240(0), layout(0), frameskip(0), fps(true), cursor(true), ownButtons() {}
+		timing(LIB_TIMING_DEFAULT), skip3d(LIB_SKIP3D_DEFAULT), hires(LIB_HIRES_DEFAULT), border(LIB_BORDER_DEFAULT), layout240(0), layout(0), layoutsOff(0), frameskip(0), fps(true), cursor(true), ownButtons() {}
 };
 
 struct LibGame {

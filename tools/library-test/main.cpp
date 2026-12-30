@@ -24,6 +24,7 @@
 #include "library/lib_ini.h"
 #include "library/library.h"
 #include "skip3d_pace.h"
+#include "screen_layouts.h"
 
 static int g_failures = 0;
 
@@ -386,6 +387,60 @@ static void test_buttons()
 	(void)UP;
 }
 
+// Which layouts the "next layout" button goes through (screen_layouts.h): against a list walked by hand.
+static void check_mask(uint32_t off, int n, bool tv)
+{
+	const uint32_t all = layoutBits(n, tv);
+	std::vector<int> in;
+	for (int i = 0; i < n; i++)
+		if (!(off >> (i + (tv ? 16 : 0)) & 1)) in.push_back(i);
+	const bool none = in.empty();                         // damaged: as if none were off
+	for (int i = 0; none && i < n; i++) in.push_back(i);
+	bool ok = true;
+	for (int i = 0; i < n; i++) {
+		const bool has = std::find(in.begin(), in.end(), i) != in.end();
+		size_t k = 0;
+		while (k < in.size() && in[k] <= i) k++;
+		ok &= layoutIn(off, i, n, tv) == has && layoutNext(off, i, n, tv) == in[k % in.size()];
+		uint32_t t = off;
+		const bool did = layoutToggle(t, i, n, tv);
+		ok &= did == !(has && in.size() == 1) && (did ? layoutIn(t, i, n, tv) != has : t == off);
+		ok &= (t & ~all) == (off & ~all) && (!did || (t & all) != all);   // the other list is untouched
+		for (int j = 0; j < n; j++) ok &= j == i || layoutIn(t, j, n, tv) == layoutIn(off, j, n, tv);
+	}
+	CHECK(ok);
+}
+static void test_layouts_off(const std::string &root)
+{
+	uint32_t r = 1;
+	for (uint32_t m = 0; m < 128; m++) check_mask(m << 16 | (r = r * 1103515245 + 12345) >> 16, 7, true);
+	for (int i = 0; i < 2000; i++) check_mask((r = r * 1103515245 + 12345) ^ r >> 15, SCREEN_MAX, false);
+	for (int i = 0; i < SCREEN_MAX; i++) check_mask(~(1u << i), SCREEN_MAX, false);
+	check_mask(~0u, SCREEN_MAX, false);
+	check_mask(~0u, 7, true);
+
+	const std::string dir = root + "/games/LOFF/", ini = dir + "game.ini";
+	mkdir(dir.c_str(), 0777);
+	LibGameSettings g, h;
+	LibRomInfo info;
+	info.id = "LOFF";
+	LibIni f;
+	CHECK(libSaveGameSettings(dir, info, "x", g) && f.load(ini.c_str()) && !f.find("layouts_off"));
+	CHECK(libLoadGameSettings(dir, h) && h.layoutsOff == 0);
+	static const struct { const char *v; uint32_t n; } T[] = { { "8095", 8095 }, { "4294967295", ~0u }, { "4294967296", 0 }, { "99999999999", 0 },
+		{ "-1", 0 }, { "12abc", 0 }, { "", 0 }, { "0x10", 0 }, { "On", 0 } };
+	for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+		f.set("layouts_off", T[i].v);
+		CHECK(f.save(ini.c_str(), 0) && libLoadGameSettings(dir, h) && h.layoutsOff == T[i].n);
+	}
+	g.layoutsOff = 0x80000003u;
+	CHECK(libSaveGameSettings(dir, info, "x", g) && libLoadGameSettings(dir, h) && h.layoutsOff == 0x80000003u);
+	h.layout = 5; h.border = LIB_BORDER_NONE;               // another setting changes: it stays
+	CHECK(libSaveGameSettings(dir, info, "x", h) && libLoadGameSettings(dir, h) && h.layoutsOff == 0x80000003u && h.layout == 5);
+	remove(ini.c_str());
+	rmdir(dir.c_str());
+}
+
 // config.ini / game.ini. Leaves the config as it was.
 static void test_button_files(const std::string &root, const std::string &legacy)
 {
@@ -445,6 +500,7 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 	CHECK(libSaveConfig());
 	libInit((sd + "/DiiS").c_str(), saves.c_str());   // reload from disk
 	test_button_files(sd + "/DiiS", saves);
+	test_layouts_off(sd + "/DiiS");
 	CHECK(libConfig().folders.size() == 1 && libConfig().render == LIB_RENDER_GXACCURATE && libConfig().tv240 == LIB_TV240_OFF);
 	CHECK(libScan(false).size() == 1);
 

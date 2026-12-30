@@ -321,6 +321,14 @@ std::string libEnsureGameDir(const LibRomInfo &info)
 	return p + "/";
 }
 
+// A number of 32 bits, digits only; anything else: 0.
+static uint32_t parse_bits(const std::string &v)
+{
+	if (v.empty() || v.size() > 10 || v.find_first_not_of("0123456789") != std::string::npos) return 0;
+	const unsigned long long n = strtoull(v.c_str(), 0, 10);
+	return n > 0xFFFFFFFFull ? 0 : (uint32_t)n;
+}
+
 bool libLoadGameSettings(const std::string &dir, LibGameSettings &out)
 {
 	out = LibGameSettings();
@@ -335,6 +343,7 @@ bool libLoadGameSettings(const std::string &dir, LibGameSettings &out)
 	out.border = parse_border(ini.get("border"));
 	out.layout240 = atoi(ini.get("layout240", "0").c_str());
 	out.layout = atoi(ini.get("layout", "0").c_str());
+	out.layoutsOff = parse_bits(ini.get("layouts_off"));
 	out.frameskip = atoi(ini.get("frameskip", "0").c_str());
 	out.fps = strcasecmp(ini.get("fps").c_str(), "Off") != 0;
 	out.cursor = strcasecmp(ini.get("cursor").c_str(), "Off") != 0;
@@ -363,6 +372,7 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 	char num[16];
 	if (s.layout240) { snprintf(num, sizeof(num), "%d", s.layout240); ini.set("layout240", num); }
 	if (s.layout) { snprintf(num, sizeof(num), "%d", s.layout); ini.set("layout", num); }
+	if (s.layoutsOff) { snprintf(num, sizeof(num), "%lu", (unsigned long)s.layoutsOff); ini.set("layouts_off", num); }
 	if (s.frameskip) { snprintf(num, sizeof(num), "%d", s.frameskip); ini.set("frameskip", num); }
 	if (!s.fps) ini.set("fps", "Off");
 	if (!s.cursor) ini.set("cursor", "Off");
