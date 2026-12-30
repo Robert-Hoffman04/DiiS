@@ -141,6 +141,8 @@ u32 ctrlsDown();
 u32 ctrlsWire(u32 pad);
 // The GameCube controller's buttons held (PAD_*), a Classic Controller's among them. For DiiS's menus, whose buttons are fixed.
 u32 ctrlsPadHeld();
+// The Nunchuk's stick: x right, y up, 1 = full deflection (stick.h). Only while a Nunchuk is plugged in.
+void ctrlsNunchuk(float &x, float &y);
 // For the Controls page: the controller a button is held on, and the button just pressed on one of a kind (0: none).
 BtnKind ctrlsInHand();
 u32 ctrlsPressed(BtnKind k);

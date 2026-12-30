@@ -13,6 +13,7 @@
 
 #include "gui_internal.h"
 #include "../ctrlssdl.h"
+#include "../stick.h"
 #include "../gekko_utils/geckoinput.h"
 #include "../xfb.h"
 #include "../log_console.h"
@@ -38,17 +39,12 @@ u32 (*g_guiTestInput)();
 
 const GuiInput &guiInput() { return s_in; }
 
-// Analog stick (angle in degrees, 0 = up, clockwise; magnitude 0..1) -> direction bits.
-static u32 stickDirs(float ang, float mag)
+// Stick (x right, y up, 1 = full deflection) -> direction bits; a diagonal is 30 degrees wide.
+static u32 stickBits(float x, float y)
 {
-	if (mag < 0.5f)
-		return 0;
-	u32 d = 0;
-	if (ang >= 300 || ang <= 60) d |= GUI_BTN_UP;
-	if (ang >= 30 && ang <= 150) d |= GUI_BTN_RIGHT;
-	if (ang >= 120 && ang <= 240) d |= GUI_BTN_DOWN;
-	if (ang >= 210 && ang <= 330) d |= GUI_BTN_LEFT;
-	return d;
+	const unsigned d = stickDirs(x, y, 0.5774f);
+	return (d & STICK_UP ? GUI_BTN_UP : 0) | (d & STICK_DOWN ? GUI_BTN_DOWN : 0) |
+	       (d & STICK_LEFT ? GUI_BTN_LEFT : 0) | (d & STICK_RIGHT ? GUI_BTN_RIGHT : 0);
 }
 
 static float axisSpeed(int v)   // GC stick units -> pointer px/frame
@@ -98,10 +94,12 @@ void guiPollInput()
 	if (sx < -40) dirs |= GUI_BTN_LEFT;
 	if (sy > 40) dirs |= GUI_BTN_UP;
 	if (sy < -40) dirs |= GUI_BTN_DOWN;
+	float jx = 0, jy = 0;
 	if (wd->exp.type == WPAD_EXP_NUNCHUK)
-		dirs |= stickDirs(wd->exp.nunchuk.js.ang, wd->exp.nunchuk.js.mag);
+		ctrlsNunchuk(jx, jy);
 	if (wd->exp.type == WPAD_EXP_CLASSIC)
-		dirs |= stickDirs(wd->exp.classic.ljs.ang, wd->exp.classic.ljs.mag);
+		stickPolar(wd->exp.classic.ljs.ang, wd->exp.classic.ljs.mag, jx, jy);
+	dirs |= stickBits(jx, jy);
 	held |= dirs;
 #ifdef DIIS_MENU_TEST
 	if (g_guiTestInput) {

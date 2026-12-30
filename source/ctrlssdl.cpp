@@ -22,6 +22,7 @@
 #include <math.h>
 #include <ogc/lwp_watchdog.h>
 #include "ctrlssdl.h"
+#include "stick.h"
 #include "addons.h"
 #include "harness/harness.h"
 #include "saves.h"
@@ -124,22 +125,24 @@ u16 get_keypad( void)
   return keypad;
 }
 
-/* Nunchuk specific: its stick as the DS's Control Pad, in KEYMASK_ bits */
-static u16 nunchukKeys(const joystick_t &js)
+/* Nunchuk specific: its stick, x right, y up, 1 = full deflection */
+void ctrlsNunchuk(float &x, float &y)
 {
-	u16 k = 0;
-	if (js.mag >= 0.9)
-	{
-		if (js.ang >= 270-45 && js.ang <= 270+45) k |= KEYMASK_(KEY_LEFT);
-		if (js.ang >= 90-45 && js.ang <= 90+45)   k |= KEYMASK_(KEY_RIGHT);
-		if (js.ang >= 360-45 || js.ang <= 45)     k |= KEYMASK_(KEY_UP);
-		if (js.ang >= 180-45 && js.ang <= 180+45) k |= KEYMASK_(KEY_DOWN);
-		if (js.ang >= 315-20 && js.ang <= 315+20) k |= KEYMASK_(KEY_LEFT) | KEYMASK_(KEY_UP);
-		if (js.ang >= 45-20 && js.ang <= 45+20)   k |= KEYMASK_(KEY_RIGHT) | KEYMASK_(KEY_UP);
-		if (js.ang >= 135-20 && js.ang <= 135+20) k |= KEYMASK_(KEY_RIGHT) | KEYMASK_(KEY_DOWN);
-		if (js.ang >= 225-20 && js.ang <= 225+20) k |= KEYMASK_(KEY_LEFT) | KEYMASK_(KEY_DOWN);
-	}
-	return k;
+	const joystick_t &js = WPAD_Data(0)->exp.nunchuk.js;
+	x = y = 0;
+	if (!js.pos.x && !js.pos.y) return;    // nothing received yet
+	x = stickAxis(js.pos.x, js.min.x, js.center.x, js.max.x);
+	y = stickAxis(js.pos.y, js.min.y, js.center.y, js.max.y);
+}
+static bool nunchukOut(float m) { float x, y; ctrlsNunchuk(x, y); return x * x + y * y > m * m; }
+/* and as the DS's Control Pad, in KEYMASK_ bits: a diagonal is 40 degrees wide */
+static u16 nunchukKeys()
+{
+	float x, y;
+	ctrlsNunchuk(x, y);
+	const unsigned d = stickDirs(x, y, 0.4663f);
+	return (d & STICK_LEFT ? KEYMASK_(KEY_LEFT) : 0) | (d & STICK_RIGHT ? KEYMASK_(KEY_RIGHT) : 0) |
+	       (d & STICK_UP ? KEYMASK_(KEY_UP) : 0) | (d & STICK_DOWN ? KEYMASK_(KEY_DOWN) : 0);
 }
 
 // lib_buttons.h has libogc's bits and the order of ds_keys, without their headers.
@@ -271,7 +274,7 @@ static void findInUse(u32 pad_h, u32 wpad_h, s32 x, s32 y, s32 cx, s32 cy)
 {
 	u32 type;
 	if (pad_h || abs(x) > 20 || abs(y) > 20 || abs(cx) > 20 || abs(cy) > 20) s_padLast = true;
-	else if (wpad_h || (wpadKind() == BK_NUNCHUK && WPAD_Data(0)->exp.nunchuk.js.mag > 0.25f) ||
+	else if (wpad_h || (wpadKind() == BK_NUNCHUK && nunchukOut(0.25f)) ||
 	         (wpadKind() == BK_CLASSIC && (WPAD_Data(0)->exp.classic.ljs.mag > 0.25f || WPAD_Data(0)->exp.classic.rjs.mag > 0.25f))) s_padLast = false;
 	s_padInUse = s_padLast || WPAD_Probe(0, &type) != WPAD_ERR_NONE;
 	if (s_rumble) ctrlsRumble(true);       // (goes along)
@@ -288,9 +291,9 @@ static void extStick(float x, float y, s16 &ox, s16 &oy)
 	ox = (s16)(x * k);
 	oy = (s16)(-y * k);
 }
+static const float kReach = 0.9f;             // of the calibrated range
 static void extStick(const joystick_t &js, s16 &ox, s16 &oy)
 {
-	const float kReach = 0.9f;             // of the calibrated range
 	const float a = js.ang * (float)M_PI / 180.0f, m = js.mag / kReach;
 	extStick(sinf(a) * m, cosf(a) * m, ox, oy);
 }
@@ -317,7 +320,11 @@ static void fillExtPad(u32 pad_h, u32 wpad_h, BtnKind kind, bool left, bool righ
 	}
 	const expansion_t &x = WPAD_Data(0)->exp;
 	e.type = kind == BK_CLASSIC ? 5 : kind == BK_NUNCHUK ? 4 : 3;
-	if (kind == BK_NUNCHUK && left) extStick(x.nunchuk.js, e.lx, e.ly);
+	if (kind == BK_NUNCHUK && left) {
+		float nx, ny;
+		ctrlsNunchuk(nx, ny);
+		extStick(nx / kReach, ny / kReach, e.lx, e.ly);
+	}
 	if (kind != BK_CLASSIC) return;
 	if (left) extStick(x.classic.ljs, e.lx, e.ly);
 	if (right) extStick(x.classic.rjs, e.rx, e.ry);
@@ -381,7 +388,7 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 	}
 	blockW &= wpad_h; wpad_h &= ~blockW;
 	blockP &= pad_h | gecko_h; pad_h &= ~blockP; gecko_h &= ~blockP;
-	blockStickW = blockStickW && nunchuk && wd_one->exp.nunchuk.js.mag >= 0.5f;
+	blockStickW = blockStickW && nunchuk && nunchukOut(0.45f);
 	blockStickP = blockStickP && (abs(pad_stickx) > 20 || abs(pad_sticky) > 20);
 	if (blockStickP) pad_stickx = pad_sticky = 0;
 	s32 pad_substickx = PAD_SubStickX(0);
@@ -405,7 +412,7 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 	if (pad_stickx < -20) keys |= KEYMASK_(KEY_LEFT);
 	if (pad_sticky > 20)  keys |= KEYMASK_(KEY_UP);
 	if (pad_sticky < -20) keys |= KEYMASK_(KEY_DOWN);
-	if (nunchuk && !blockStickW && !addon.sticks) keys |= nunchukKeys(wd_one->exp.nunchuk.js);
+	if (nunchuk && !blockStickW && !addon.sticks) keys |= nunchukKeys();
 	*keypad = (*keypad & ~ACT_DS_KEYS) | keys;
 
 	Mic_Blow((acts & ACT_BIT(ACT_MIC)) != 0);
