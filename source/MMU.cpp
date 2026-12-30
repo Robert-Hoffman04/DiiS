@@ -3942,13 +3942,9 @@ u16 FASTCALL _MMU_ARM9_read16(u32 adr)
 
 			// ============================================= 3D
 			case eng_3D_RAM_COUNT:
-				return 0;
-				//almost worthless for now
-				//return (gfx3d_GetNumPolys());
+				return (gfx3d_GetNumPolys());   // low half: polygons in the list being built (12 bits used)
 			case eng_3D_RAM_COUNT+2:
-				return 0;
-				//almost worthless for now
-				//return (gfx3d_GetNumVertex());
+				return (gfx3d_GetNumVertex());  // high half: vertices in the list being built (13 bits used)
 			// ============================================= 3D end
 			case REG_IME :
 				return (u16)MMU.reg_IME[ARMCPU_ARM9];

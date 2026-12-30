@@ -3030,9 +3030,14 @@ static GE_NOINLINE void gfx3d_glVecTest(u32 v){
 									1};
 	MatrixMultVec4x4(mtxCurrent[2], normal);
 	
-	s16 x = (s16)(normal[0]);
-	s16 y = (s16)(normal[1]);
-	s16 z = (s16)(normal[2]);
+	// The result is 1.0.12 fixed point (the hardware's arithmetic shift: floor, not truncation toward zero).
+	auto vt16 = [](float f) -> s16 {
+		f = floorf(f * 4096.0f);
+		return (s16)(f > 32767.f ? 32767.f : f < -32768.f ? -32768.f : f);
+	};
+	s16 x = vt16(normal[0]);
+	s16 y = vt16(normal[1]);
+	s16 z = vt16(normal[2]);
 
 	MMU_new.gxstat.tb = 0;		// clear busy
 	T1WriteWord(MMU.MMU_MEM[0][0x40], 0x630, x);
