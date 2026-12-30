@@ -377,25 +377,28 @@ private:
 };
 
 //---------------------------------------------------------------------------
-// Screen layout: a small picture of each; A applies it at once, behind the menu.
+// Screen layout: a small picture of each, scrolling past ROWS rows; A applies it at once, behind the menu.
 //---------------------------------------------------------------------------
 class LayoutPage : public GuiScreen {
 public:
 	void enter()
 	{
 		focus.clear();
-		const int rows = (s_m->layouts + COLS - 1) / COLS;
+		const int all = (s_m->layouts + COLS - 1) / COLS, rows = all < ROWS ? all : ROWS;
 		box = GuiRect(20, (GUI_H - (32 + rows * CELL_H)) / 2 & ~1, 280, 32 + rows * CELL_H + 6);
-		const int g = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
+		list = focus.addGroup(GuiRect(box.x + 14, box.y + 24, COLS * CELL_W - GUI_GAP, rows * CELL_H - GUI_GAP), CELL_H);
 		for (int i = 0; i < s_m->layouts; i++)
-			focus.add(g, i, GuiRect(box.x + 14 + (i % COLS) * CELL_W, box.y + 24 + (i / COLS) * CELL_H, CELL_W - GUI_GAP, CELL_H - GUI_GAP));
+			focus.add(list, i, GuiRect((i % COLS) * CELL_W, (i / COLS) * CELL_H, CELL_W - GUI_GAP, CELL_H - GUI_GAP));
 		focus.setFocus(s_m->layout, true);
 	}
 	void draw()
 	{
 		guiDialogBox(box);
 		guiTextBox(GUI_FONT_BODY, GuiRect(box.x + 14, box.y + 8, 200, 12), g_tv240 ? "Screen layout in 240p" : "Screen layout", GUI_COL_TEXT_LIGHT);
+		guiPushClip(focus.view(list));
 		for (int i = 0; i < s_m->layouts; i++) {
+			if (!focus.visible(i))
+				continue;
 			const GuiRect r = focus.screenRect(i);
 			guiButton(r, "", false);
 			if (i == s_m->layout)
@@ -406,12 +409,17 @@ public:
 			guiRect(tv, guiRgba(0, 0, 0));
 			GuiRect s[2];
 			s_m->layoutRects(i, s[0], s[1]);
-			for (int k = 0; k < 2; k++)
+			const int first = s[0].w < s[1].w;   // (the small one may lie over the large one)
+			for (int n = 0; n < 2; n++) {
+				const int k = n ^ first;
 				if (!s[k].empty())
 					guiPanel(GuiRect(tv.x + s[k].x / 16, tv.y + s[k].y / 16, (s[k].w + 8) / 16, (s[k].h + 8) / 16).intersect(tv), 0,
 					         k ? GUI_COL_ACCENT : guiRgba(138, 162, 178), guiRgba(248, 248, 248), 1);
+			}
 			guiTextBox(GUI_FONT_BODY, GuiRect(r.x + 1, r.y + 37, r.w - 2, 12), s_m->layoutName(i), GUI_COL_TEXT, GUI_ALIGN_CENTER);
 		}
+		guiPopClip();
+		menuScrollBar(focus, list);
 		guiFocusFrame(focus.highlight());
 	}
 	void activate(int id)
@@ -420,8 +428,9 @@ public:
 		s_m->apply(*s_m);
 	}
 private:
-	enum { COLS = 3, CELL_W = 81 + GUI_GAP, CELL_H = 53 + GUI_GAP };
+	enum { COLS = 3, ROWS = 3, CELL_W = 81 + GUI_GAP, CELL_H = 53 + GUI_GAP };
 	GuiRect box;
+	int list;
 };
 
 //---------------------------------------------------------------------------
@@ -499,7 +508,7 @@ public:
 		if (slot2Row >= 0 && focus.isFocused(slot2Row)) return "Some games look for it only when they start.";
 		if (hiresRow >= 0 && focus.isFocused(hiresRow)) return hiresNote();
 		if (!s_m->gba && focus.isFocused(borderRow))
-			return !g_tv240 ? "Not in the big and full layouts." :
+			return !g_tv240 ? "Not in the big, full, small and inset layouts." :
 			       s_m->layout == 2 ? "None now: \"1 next to 2\" fills the whole picture." : "Not in \"1 next to 2\", which fills the picture.";
 		return "Changes work at once and are kept for this game.";
 	}

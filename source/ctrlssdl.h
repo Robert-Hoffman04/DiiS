@@ -105,7 +105,7 @@ struct cursor_status{
 extern cursor_status cursor;
 
 // The cursor's pixels (DS touch-screen pixels from its top left corner) on the 640x480 canvas:
-// canvas = (origin + cursor) * scale. GBA games have no touch screen: 2x2 canvas pixels from the canvas's corner.
+// canvas = origin + cursor * scale. GBA games have no touch screen: 2x2 canvas pixels from the canvas's corner.
 void cursorSpace(int &ox, int &oy, float &sx, float &sy);
 
 #endif // !GTK_UI

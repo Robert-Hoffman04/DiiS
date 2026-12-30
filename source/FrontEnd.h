@@ -41,11 +41,9 @@ const char *cflash_disk_image_file;
 u32 screen_layout = SCREEN_MAX;
 
 // positioning screen vars.
-int bottomX, bottomY, topX, topY;
-float scalex, scaley;
+ScreenPlace g_screenPlace[2];
 float width = 256;
 float height = 192;
-float rotate_angle = 0.0f;
 
 void DoConfig();
 

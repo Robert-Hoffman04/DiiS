@@ -1441,12 +1441,11 @@ static void Draw(void) {
 }
 
 static volatile bool change_screen_layout = true;
-enum { LAYOUTS = SCREEN_VERT_SEPARATED_ROT_90 };   // (the 90 degree one never turned anything)
 static volatile u32 want_screen_layout = SCREEN_VERT_NORMAL;
 // 240p (docs/240p.md) has its own three: a screen at 512x192, or both next to each other at 320x192, every DS line on one TV line.
 static const u8 kLayouts240[] = { SCREEN_MAIN_NORMAL, SCREEN_SUB_NORMAL, SCREEN_HORI_NORMAL };
 static u32 s_otherLayout = SCREEN_MAIN_NORMAL;   // the layout of the TV mode that is not in use
-static int layoutCount() { return g_tv240 ? (int)sizeof(kLayouts240) : (int)LAYOUTS; }
+static int layoutCount() { return g_tv240 ? (int)sizeof(kLayouts240) : (int)SCREEN_MAX; }
 static u32 layoutAt(int i) { return i < 0 || i >= layoutCount() ? layoutAt(0) : g_tv240 ? kLayouts240[i] : (u32)i; }
 static int layoutIndex(u32 l)
 {
@@ -1466,100 +1465,112 @@ static u8 layoutSlots(u32 l)
 }
 static bool layoutReady(u32 l) { return !(layoutSlots(l) & ~s_boundHas); }
 
-static void do_screen_layout()
+// Side by side a screen of 128x96 beside one of exactly 2x cannot be read, and beside one of 1.5x there is no double 3D: so 1.75x and
+// 0.75x. Over a corner, the small one lies where games keep least: for the top screen at the bottom right (lap, time and lives are
+// at the top), for the bottom one at the top right (its buttons are at the bottom). 24 lines from the edge, as the screen
+// borders: TVs cut some off.
+static void layoutPlaces(u32 l, ScreenPlace p[2])
 {
-	change_screen_layout = false;
+	const int W = rmode->viWidth, H = rmode->viHeight;
+	const int big = l == SCREEN_SUB_SIDE || l == SCREEN_SUB_INSET ? 1 : 0;   // of the last four
+	ScreenPlace &t = p[0], &b = p[1];
+	t.sx = t.sy = 1.0f;
 
-	screen_layout = want_screen_layout < LAYOUTS ? want_screen_layout : SCREEN_VERT_NORMAL;
-
-	switch(screen_layout) 
+	switch (l)
 	{
 		case SCREEN_HORI_NORMAL:
 			if (g_tv240) {      // 320x384 of the canvas each: 192 lines
-				scalex = 1.25f;
-				scaley = 2.0f;
-				topX = 0;
-				bottomX = width;
-				topY = bottomY = (480 / 2 - height) / 2;
+				t.sx = 1.25f;
+				t.sy = 2.0f;
+				t.x = 0;
+				t.y = b.y = 48;
+				b.x = 320;
 				break;
 			}
 			// not scaled
-
-			topX = 	int((rmode->viWidth /2) - ((width*2) / 2));
-			topY = 	int((rmode->viHeight /2) - (height / 2));
-			bottomX = topX + width;
-			bottomY = topY;
-			scaley = scalex = 1.0;
+			t.x = W / 2 - 256;
+			b.x = W / 2;
+			t.y = b.y = H / 2 - 96;
 			break;
 
 		case SCREEN_HORI_STRETCH:
 			//scaled
-
-			scalex = float(rmode->viWidth / (width*2.0f));
-			scaley = float(rmode->viHeight / height);
-			topX = topY = 0;
-			bottomY = 0;
-			bottomX = topX + width;
+			t.sx = W / 512.0f;
+			t.sy = H / 192.0f;
+			t.x = t.y = b.y = 0;
+			b.x = W / 2;
 			break;
 
 		case SCREEN_VERT_NORMAL:
+		default:
 			// normal
-			topX = 	int((rmode->viWidth / 2) - (width / 2.0f));
-			topY = 	int((rmode->viHeight / 2) - ((height * 2.0f) / 2));
-			bottomX = topX;
-			bottomY = topY+height;
-			scaley = scalex = 1.0;
+			t.x = b.x = W / 2 - 128;
+			t.y = H / 2 - 192;
+			b.y = H / 2;
 			break;
 
-        case SCREEN_VERT_SEPARATED:
+		case SCREEN_VERT_SEPARATED:
 			// normal
-			topX =     int((rmode->viWidth / 2) - (width / 2.0f));
-			topY =     int((rmode->viHeight / 2) - ((height * 2.0f) / 2) - 16);   // 32 lines above and below: room for the screen border's edge
-			bottomX = topX;
-			bottomY = topY+height+32;
-			scaley = scalex = 1.0;
+			t.x = b.x = W / 2 - 128;
+			t.y = H / 2 - 192 - 16;   // 32 lines above and below: room for the screen border's edge
+			b.y = H / 2 + 16;
 			break;
 
 		case SCREEN_VERT_STRETCH:
 			// stretched
-			topX = topY = 0;
-			bottomX = 0;
-			scalex = float(rmode->viWidth / (width));
-			scaley = float(rmode->viHeight / (height*2));
-			bottomY = height;
+			t.sx = W / 256.0f;
+			t.sy = H / 384.0f;
+			t.x = t.y = b.x = 0;
+			b.y = H / 2;
 			break;
 
 		case SCREEN_MAIN_STRETCH:
 		case SCREEN_SUB_STRETCH:
-			topX = topY = 0;
-			bottomX = bottomY = 0;
-			scalex = float(rmode->viWidth / (width));
-			scaley = float(rmode->viHeight / (height));
+			t.sx = W / 256.0f;
+			t.sy = H / 192.0f;
+			t.x = t.y = b.x = b.y = 0;
 			break;
 
-		case SCREEN_MAIN_NORMAL: 
+		case SCREEN_MAIN_NORMAL:
 		case SCREEN_SUB_NORMAL:
 			// exactly 2x, as GBA games: 512x384 at (64, 48) of the 640x480 canvas
-			scaley = scalex = 2.0;
-			topX = bottomX = (640 / 2 - width) / 2;
-			topY = bottomY = (480 / 2 - height) / 2;
+			t.sx = t.sy = 2.0f;
+			t.x = b.x = 64;
+			t.y = b.y = 48;
 			break;
 
-		case SCREEN_VERT_SEPARATED_ROT_90:
-			topX =    int((rmode->viWidth / 2) - (width / 2.0f));
-			topY =    int((rmode->viHeight / 2) - ((height * 2.0f) / 2) - 24);
-			bottomX = topX;
-			bottomY = topY+height+48;
-			scaley = scalex = 1.0;
-			break;
+		case SCREEN_MAIN_SIDE:
+		case SCREEN_SUB_SIDE: {
+			const ScreenPlace large = { 0, 72, 1.75f, 1.75f }, small = { 448, 168, 0.75f, 0.75f };   // 448x336, 192x144
+			p[big] = large;
+			p[!big] = small;
+			return;
+		}
+
+		case SCREEN_MAIN_INSET:
+		case SCREEN_SUB_INSET: {
+			const ScreenPlace large = { 0, 0, 2.5f, 2.5f }, small = { 640 - 192 - 16, big ? 24 : 480 - 144 - 24, 0.75f, 0.75f };
+			p[big] = large;
+			p[!big] = small;
+			return;
+		}
 	}
+	b.sx = t.sx;
+	b.sy = t.sy;
+}
+
+static void do_screen_layout()
+{
+	change_screen_layout = false;
+
+	screen_layout = want_screen_layout < SCREEN_MAX ? want_screen_layout : SCREEN_VERT_NORMAL;
+	layoutPlaces(screen_layout, g_screenPlace);
 	// Where the 3D picture is worth drawing at 2x (gx_hires.h).
-	const bool top = screen_layout != SCREEN_SUB_NORMAL && screen_layout != SCREEN_SUB_STRETCH;
-	const bool bottom = screen_layout != SCREEN_MAIN_NORMAL && screen_layout != SCREEN_MAIN_STRETCH;
-	const float hx = g_tv240 ? 1.0f : scalex, hy = g_tv240 ? 1.0f : scaley;   // (240p: no line to show it on)
-	gxHiSetLayout(0, top ? hx : 0, top ? hy : 0);
-	gxHiSetLayout(1, bottom ? hx : 0, bottom ? hy : 0);
-};
+	for (int i = 0; i < 2; i++) {
+		const bool shown = layoutSlots(screen_layout) >> i & 1;
+		gxHiSetLayout(i, !shown ? 0 : g_tv240 ? 1.0f : g_screenPlace[i].sx, !shown ? 0 : g_tv240 ? 1.0f : g_screenPlace[i].sy);   // (240p: no line to show it on)
+	}
+}
 
 // The pointing hand, its fingertip at canvas pixel (px, py), blue while over a shell button. Shadow first, offset (+1,+2).
 static void drawCursor(f32 px, f32 py, bool hover)
@@ -1589,28 +1600,52 @@ static void drawCursor(f32 px, f32 py, bool hover)
 	if (hover) GX_SetTevOp(GX_TEVSTAGE0, GX_REPLACE);
 }
 
+static void cursorCanvas(int &x, int &y)
+{
+	int ox, oy;
+	float sx, sy;
+	cursorSpace(ox, oy, sx, sy);
+	x = (int)roundf(ox + cursor.x * sx);
+	y = (int)roundf(oy + cursor.y * sy);
+}
+
+// A DS screen's texture on its place.
+static void drawScreen(GXTexObj tex, const ScreenPlace &p)
+{
+	// Nearest sampling in the unscaled layouts, where the quads sit on whole pixels
+	// and map one texel to one pixel. GX's pixel centre is 7/12 of a pixel, not 1/2 (Dolphin
+	// models the same), so bilinear there mixed 1/12 of the texel to the right and 1/12 of the
+	// one below into every pixel (Dolphin XFB dump: 0.85 own + 0.07 right + 0.07 below): each
+	// 1-pixel edge got a ghost on its right / lower side (NSMB pipe rims, the goal flag looked
+	// ~1 px off). Nearest picks the right texel for any sample point within the texel. So do the
+	// single-screen layouts, exactly 2x (every DS pixel 2x2, or a 2x 3D picture 1:1). The
+	// other scales keep bilinear (non-integer).
+	const u8 filter = p.sx == p.sy && (p.sx == 1.0f || p.sx == 2.0f) ? GX_NEAR : GX_LINEAR;
+	// 240p, both screens: bilinear for the 1.25 sideways, but no line may mix with the next one: up by that 1/12, each
+	// sample lies in the middle of its texel row. A screen made smaller: by it both ways, or thin strokes lean to one side.
+	const bool small = p.sx < 1.0f;
+	const f32 s0 = small ? -1.0f / (12 * 256 * p.sx) : 0.0f, s1 = 1.0f + s0;
+	const f32 t0 = small ? -1.0f / (12 * 192 * p.sy) : g_tv240 && filter == GX_LINEAR ? -1.0f / (12 * 192) : 0.0f, t1 = 1.0f + t0;
+	const f32 x0 = p.x, y0 = p.y, x1 = x0 + width * p.sx, y1 = y0 + height * p.sy;
+	GX_InitTexObjFilterMode(&tex, filter, filter);
+	GX_LoadTexObj(&tex, GX_TEXMAP0);
+	GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
+		GX_Position2f32(x0, y0);
+		GX_TexCoord2f32(s0, t0);
+		GX_Position2f32(x0, y1);
+		GX_TexCoord2f32(s0, t1);
+		GX_Position2f32(x1, y1);
+		GX_TexCoord2f32(s1, t1);
+		GX_Position2f32(x1, y0);
+		GX_TexCoord2f32(s1, t0);
+	GX_End();
+}
+
 // The game's picture as its last Draw() bound it, on the 640x480 canvas in the present state. Under vidmutex, or
 // with draw_thread parked. Leaves the Z test off.
 static void drawPicture(bool withCursor)
 {
-	// Transform for scaling and rotate
-
-	Mtx m, m1, m2, mv;
-
-	guMtxIdentity (m1);
-	guMtxScaleApply(m1, m1, scalex, scaley, 1.0f);
-	
-	guVector axis =(guVector){0, 0, 1};
-	guMtxRotAxisDeg (m2, &axis, rotate_angle);
-	// (c_: libogc's ps_guMtxConcat takes a 0.0 constant from the wrong address in a program this size (a small-data
-	// offset cut to 12 bits): from VRAM bank A here. A texel pair that reads as NaN or infinity there made
-	// the matrix's z column NaN: the quads' depth, and the cursor's position, so it vanished.)
-	c_guMtxConcat(m2, m1, m);
-
-	guMtxTransApply(m, m, 0, 0, 0);
-	c_guMtxConcat (GXmodelView2D, m, mv);
-
-	GX_LoadPosMtxImm (mv, GX_PNMTX0);
+	GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
 
 	// No depth test for the screen/cursor/FPS quads. The compositors draw their 3D into the
 	// EFB corner (0,0)-(256,192), which the top screen overlaps on the TV (its left 64
@@ -1633,7 +1668,6 @@ static void drawPicture(bool withCursor)
 	if (gbaPresent) {
 		const f32 gx0 = (640 - 2 * 240) / 2, gy0 = (480 - 2 * 160) / 2;
 		const f32 gs1 = 240.0f / 256.0f, gt1 = 160.0f / 192.0f;
-		GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
 		GX_LoadTexObj(GbaUseDirectTopTex ? &GbaTopTex : &GbaCpuTopTex, GX_TEXMAP0);
 		GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 			GX_Position2f32(gx0, gy0);
@@ -1647,81 +1681,29 @@ static void drawPicture(bool withCursor)
 		GX_End();
 	}
 
-	// DS screens: nearest sampling in the unscaled layouts, where the quads sit on whole pixels
-	// and map one texel to one pixel. GX's pixel centre is 7/12 of a pixel, not 1/2 (Dolphin
-	// models the same), so bilinear there mixed 1/12 of the texel to the right and 1/12 of the
-	// one below into every pixel (Dolphin XFB dump: 0.85 own + 0.07 right + 0.07 below): each
-	// 1-pixel edge got a ghost on its right / lower side (NSMB pipe rims, the goal flag looked
-	// ~1 px off). Nearest picks the right texel for any sample point within the texel. So do the
-	// single-screen layouts, exactly 2x (every DS pixel 2x2, or a 2x 3D picture 1:1). The
-	// stretched layouts keep bilinear (non-integer scale).
-	const u8 dsFilter = (scalex == scaley && (scalex == 1.0f || scalex == 2.0f) && rotate_angle == 0.0f) ? GX_NEAR : GX_LINEAR;
-	// 240p, both screens: bilinear for the 1.25 sideways, but no line may mix with the next one: up by that 1/12, each
-	// sample lies in the middle of its texel row.
-	const f32 t0 = g_tv240 && dsFilter == GX_LINEAR ? -1.0f / (12 * 192) : 0.0f, t1 = 1.0f + t0;
-
-	// TOP SCREEN
-	if (!gbaPresent && (screen_layout != SCREEN_SUB_NORMAL) && (screen_layout != SCREEN_SUB_STRETCH)){
-		GXDBG_MAIN("draw_thread: top screen quad start");
+	const u8 slots = gbaPresent ? 0 : layoutSlots(screen_layout);
+	for (int n = 0; n < 2; n++) {
+		const int i = screen_layout == SCREEN_SUB_INSET ? !n : n;   // the small one over the large one
+		if (!(slots >> i & 1)) continue;
+		GXDBG_MAIN("draw_thread: screen quad start");
 		// GbaUseDirectTopTex was set by
 		// Draw() under this same vidmutex critical section, strictly
 		// before draw_thread could observe it (Draw() runs on the
 		// emulation thread and always unlocks vidmutex before
 		// draw_thread's next lock can succeed) -- see Draw()'s comment.
-		GXTexObj tex = *(GbaUseDirectTopTex ? &GbaTopTex : DsUseDirectTex[0] ? &DsDirectTex[0] : &TopTex);
-		GX_InitTexObjFilterMode(&tex, dsFilter, dsFilter);
-		GX_LoadTexObj(&tex, GX_TEXMAP0);
-		GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
-			GX_Position2f32(topX, topY);
-			GX_TexCoord2f32(0, t0);
-			GX_Position2f32(topX, topY+height);
-			GX_TexCoord2f32(0, t1);
-			GX_Position2f32(topX+width, topY+height);
-			GX_TexCoord2f32(1, t1);
-			GX_Position2f32(topX+width, topY);
-			GX_TexCoord2f32(1, t0);
-		GX_End();
-		GXDBG_MAIN("draw_thread: top screen quad end");
+		drawScreen(DsUseDirectTex[i] && !(i == 0 && GbaUseDirectTopTex) ? DsDirectTex[i] : i ? BottomTex : GbaUseDirectTopTex ? GbaTopTex : TopTex, g_screenPlace[i]);
+		GXDBG_MAIN("draw_thread: screen quad end");
 	}
-	// BOTTOM SCREEN
-	if (!gbaPresent && screen_layout != SCREEN_MAIN_NORMAL && (screen_layout != SCREEN_MAIN_STRETCH)){
-		GXDBG_MAIN("draw_thread: bottom screen quad start");
-		GXTexObj tex = *(DsUseDirectTex[1] ? &DsDirectTex[1] : &BottomTex);
-		GX_InitTexObjFilterMode(&tex, dsFilter, dsFilter);
-		GX_LoadTexObj(&tex, GX_TEXMAP0);
-		GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
-			GX_Position2f32(bottomX, bottomY);
-			GX_TexCoord2f32(0, t0);
-			GX_Position2f32(bottomX, bottomY+height);
-			GX_TexCoord2f32(0, t1);
-			GX_Position2f32(bottomX+width, bottomY+height);
-			GX_TexCoord2f32(1, t1);
-			GX_Position2f32(bottomX+width, bottomY);
-			GX_TexCoord2f32(1, t0);
-		GX_End();
-		GXDBG_MAIN("draw_thread: bottom screen quad end");
 
-		// CURSOR: drawn in 640x480 canvas space at native resolution (one texel per
-		// canvas pixel), not through the DS screen scale/rotate. Only the hotspot
-		// position goes through the screen matrix.
-		if (withCursor){
-			GXDBG_MAIN("draw_thread: cursor quad start");
-			guVector hot = { bottomX + cursor.x, bottomY + cursor.y, 0.0f }, hc;
-			guVecMultiply(mv, &hot, &hc);
-			drawCursor(roundf(hc.x), roundf(hc.y), false);
-			GX_LoadPosMtxImm(mv, GX_PNMTX0);
-			GXDBG_MAIN("draw_thread: cursor quad end");
-		}
+	// CURSOR: at native resolution (one texel per canvas pixel); only its
+	// hotspot goes by the bottom screen's place and scale.
+	if (withCursor && (slots & 2)) {
+		GXDBG_MAIN("draw_thread: cursor quad start");
+		int cx, cy;
+		cursorCanvas(cx, cy);
+		drawCursor(cx, cy, false);
+		GXDBG_MAIN("draw_thread: cursor quad end");
 	}
-}
-
-static void cursorCanvas(int &x, int &y)
-{
-	int ox, oy;
-	float sx, sy;
-	cursorSpace(ox, oy, sx, sy);
-	x = (int)roundf((ox + cursor.x) * sx);
-	y = (int)roundf((oy + cursor.y) * sy);
 }
 
 // The game's picture inside the screen border, with everything that lies over both, for XFB currfb. Under vidmutex.
@@ -2732,7 +2714,7 @@ static BorderAction borderTick()
 	else if (idle < BORDER_CURSOR_IDLE && !cursor.down) idle++;
 	// Always there where it is the stylus. Elsewhere (a GBA game, no bottom screen, touch cursor off) it is only for the
 	// buttons, and shows while it is used.
-	const bool bottom = !gba && screen_layout != SCREEN_MAIN_NORMAL && screen_layout != SCREEN_MAIN_STRETCH;
+	const bool bottom = !gba && (layoutSlots(screen_layout) & 2);
 	const bool shown = on && (bottom && drawcursor ? !s_cursorIdle : idle < BORDER_CURSOR_IDLE);
 	s_borderCursor = shown;
 	if (cursor.down && !bottom)
@@ -3495,8 +3477,8 @@ static bool menuApply(GameMenu &m)
 
 static const char *menuLayoutName(int l)
 {
-	static const char *const n[LAYOUTS] = { "Stacked", "Stacked, gap", "Side by side", "Stacked, big", "Side, big",
-		"Top only", "Bottom only", "Top, full", "Bottom, full" };
+	static const char *const n[SCREEN_MAX] = { "Stacked", "Stacked, gap", "Side by side", "Stacked, big", "Side, big",
+		"Top only", "Bottom only", "Top, full", "Bottom, full", "Top + small", "Bottom + small", "Top, inset", "Bottom, inset" };
 	static const char *const n240[] = { "Screen 1", "Screen 2", "1 next to 2" };
 	return g_tv240 ? n240[l] : n[l];
 }
@@ -3514,14 +3496,11 @@ static void menuTv240(GameMenu &m, bool on)
 
 static void menuLayoutRects(int i, GuiRect &top, GuiRect &bottom)
 {
-	const u32 old = want_screen_layout, l = layoutAt(i);
-	want_screen_layout = l;
-	do_screen_layout();
-	const int w = (int)(width * scalex), h = (int)(height * scaley);
-	if (l != SCREEN_SUB_NORMAL && l != SCREEN_SUB_STRETCH) top = GuiRect((int)(topX * scalex), (int)(topY * scaley), w, h);
-	if (l != SCREEN_MAIN_NORMAL && l != SCREEN_MAIN_STRETCH) bottom = GuiRect((int)(bottomX * scalex), (int)(bottomY * scaley), w, h);
-	want_screen_layout = old;
-	do_screen_layout();
+	const u32 l = layoutAt(i);
+	ScreenPlace p[2];
+	layoutPlaces(l, p);
+	for (int k = 0; k < 2; k++)
+		if (layoutSlots(l) >> k & 1) (k ? bottom : top) = GuiRect(p[k].x, p[k].y, (int)(width * p[k].sx), (int)(height * p[k].sy));
 }
 
 static void menuPicture()
@@ -3774,7 +3753,7 @@ static void ApplyLibrary(const char *rom)
 	applyLaunchModes();
 	tvMode240(L.tv240 == LIB_TV240_ON);
 	want_screen_layout = layoutAt(g_tv240 ? L.game.layout240 : L.game.layout);
-	s_otherLayout = !g_tv240 ? kLayouts240[L.game.layout240 < 3 ? L.game.layout240 : 0] : L.game.layout < LAYOUTS ? L.game.layout : 0;
+	s_otherLayout = !g_tv240 ? kLayouts240[L.game.layout240 < 3 ? L.game.layout240 : 0] : L.game.layout < SCREEN_MAX ? L.game.layout : 0;
 	change_screen_layout = true;
 	SkipFrame = L.game.frameskip;
 	SkipFrameTracker = 0;

@@ -29,15 +29,9 @@
 #include "NDSSystem.h"
 #include "mic.h"
 #include "xfb.h"
+#include "screen_layouts.h"
 
 cursor_status cursor;
-
-// Bottom (touch) screen quad geometry, set by do_screen_layout() in main.cpp
-// (FrontEnd.h). WPAD_SetVRes() reports the IR pointer in full Wii video-mode
-// pixel space, not DS touch-screen space, so the IR override below has to
-// invert the same transform draw_thread() uses to place the quad.
-extern int bottomX, bottomY;
-extern float scalex, scaley;
 
 /* Keypad key names */
 const char *key_names[NB_KEYS] =
@@ -51,8 +45,9 @@ const char *key_names[NB_KEYS] =
 void cursorSpace(int &ox, int &oy, float &sx, float &sy)
 {
   const bool gba = gameInfo.isGBA;
-  ox = gba ? 0 : bottomX; oy = gba ? 0 : bottomY;
-  sx = gba ? 2.0f : scalex; sy = gba ? 2.0f : scaley;
+  const ScreenPlace &b = g_screenPlace[1];
+  ox = gba ? 0 : b.x; oy = gba ? 0 : b.y;
+  sx = gba ? 2.0f : b.sx; sy = gba ? 2.0f : b.sy;
 }
 
 /* Set cursor coordinates */
@@ -64,9 +59,9 @@ static void set_cursor_coord(signed long x,signed long y)
   int ox, oy;
   float sx, sy;
   cursorSpace(ox, oy, sx, sy);
-  long xmin = -ox, xmax = 255, ymin = -oy, ymax = 191;
-  if (sx > 0.0f) xmax = (long)(640.0f / sx) - ox - 1;
-  if (sy > 0.0f) ymax = (long)(480.0f / sy) - oy - 1;
+  long xmin = 0, xmax = 255, ymin = 0, ymax = 191;
+  if (sx > 0.0f) { xmin = -(long)(ox / sx); xmax = (long)((640 - ox) / sx) - 1; }
+  if (sy > 0.0f) { ymin = -(long)(oy / sy); ymax = (long)((480 - oy) / sy) - 1; }
   if (xmax < 255) xmax = 255;
   if (ymax < 191) ymax = 191;
   if (xmin > 0) xmin = 0;
@@ -474,8 +469,8 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 	cursorSpace(ox, oy, sx, sy);
 	if (wd_one->ir.valid && sx != 0.0f && sy != 0.0f){
 		// The pointer spans the XFB_W-wide line, the canvas is its middle 640 (as in gui_screen.cpp).
-		signed long ir_x = (signed long)((wd_one->ir.x - XFB_PAD) / sx) - ox;
-		signed long ir_y = (signed long)(wd_one->ir.y / sy) - oy;
+		signed long ir_x = (signed long)floorf((wd_one->ir.x - XFB_PAD - ox) / sx);
+		signed long ir_y = (signed long)floorf((wd_one->ir.y - oy) / sy);
 		// It trembles by a pixel or so: that is no movement.
 		static float hx, hy;
 		if (fabsf(wd_one->ir.x - hx) + fabsf(wd_one->ir.y - hy) >= 5.0f) {

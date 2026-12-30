@@ -394,7 +394,7 @@ public:
 		guiText(GUI_FONT_BODY, 20, 187, scanPending ? "Scanning..." :
 		        focus.isFocused(SET_TV240) ? "For CRT TVs. Many newer TVs cannot show it." :
 		        focus.isFocused(SET_HIRES) ? g_tv240 ? "Only for games that are not in 240p." : "Double needs a screen layout with an enlarged screen." :
-		        focus.isFocused(SET_BORDER) ? "There is none in the big and full layouts." : status.c_str(), GUI_COL_DIM, GUI_ALIGN_LEFT, 280);
+		        focus.isFocused(SET_BORDER) ? "There is none in the big, full, small and inset layouts." : status.c_str(), GUI_COL_DIM, GUI_ALIGN_LEFT, 280);
 		if (scanPending)
 			scanDrawn = true;
 

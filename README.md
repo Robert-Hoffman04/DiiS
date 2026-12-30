@@ -20,7 +20,7 @@ Most of the games tested so far reach full speed on a real Wii; very busy scenes
 - Hardware-accelerated 3D rendering on the Wii GPU
 - GBA games, tested in depth with The Minish Cap and Pokémon Ruby
 - Save states, and battery saves that survive a power cut
-- Nine screen layouts, from both screens to one screen at twice the size
+- Thirteen screen layouts: both screens, one at twice the size, or a large one with the other small beside it or over a corner
 - Wiimote, Nunchuk, Classic Controller, and GameCube controller input
 - A menu during the game: save states, screen layout, settings, reset, quit
 - A button that blows into the DS microphone
@@ -85,7 +85,7 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
 - **3D resolution** (Settings and per game): **Normal** by default. **Double** draws the 3D
   picture of DS games with up to twice the pixels in each direction. It needs the GxFast render
   mode and a screen layout with an enlarged screen (Top only, Bottom only, Stacked big, Side big,
-  Top full, Bottom full); in the others nothing changes. 2D graphics stay as they are. It costs
+  Top full, Bottom full, and the large screen of the small and inset layouts); in the others nothing changes. 2D graphics stay as they are. It costs
   graphics chip time, so heavy scenes, such as crowded Mario Kart DS races, run slower with it.
 - **Screen border** (Settings and per game): **Silver** (light grey) by default. It draws a console around the
   picture, a DS for DS games and a GBA for GBA games. **Dark grey** and **Purple** are other colours, **No outline** turns it
@@ -158,7 +158,10 @@ pointer, A selects, B goes back.
 - **Resume**
 - **Save state** / **Load state** - ten slots, with their dates
 - **Screen layout** - DS games; the picture behind the menu changes at once.
-  Top only and Bottom only show every DS pixel as 2x2 pixels, like GBA games
+  Top only and Bottom only show every DS pixel as 2x2 pixels, like GBA games.
+  **Top + small** and **Bottom + small** show that screen large and the other one small beside it. **Top, inset** and **Bottom, inset**
+  fill the picture with that screen and put the other one small over a corner. The pointer works on the bottom screen in all four, large or small.
+  In Bottom, inset you can also touch what lies under the small picture
 - **Settings** - DS timing, 3D at 30 fps, 3D resolution, screen border, 240p, render mode, CPU,
   frame skip, FPS display, touch cursor and slot-2 accessory. They work at once, without a restart, and are kept for this game
 - **Cheats** - DS games; see [Cheats](#cheats)
@@ -195,7 +198,7 @@ About the games:
 
 With **Screen border** set to a colour, the black area around the game shows a console. DS games have one in the layouts
 Stacked, Stacked gap, Side by side, Top only and Bottom only, and in Screen 1 and Screen 2 of [240p](#240p-for-crt-tvs).
-The big and full layouts leave no room for one.
+The big, full, small and inset layouts leave no room for one.
 The game's own picture does not change. The FPS display is smaller, so that it stays off the picture.
 
 Two buttons on the console work: **SAVE** and **LOAD**. They use slot 0, like the hotkeys. Loading always asks first, and
