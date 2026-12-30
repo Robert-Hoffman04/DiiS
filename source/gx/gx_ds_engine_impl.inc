@@ -6674,7 +6674,7 @@ static void gxDsHiWatch()
 {
 	static u32 hist[2], gen;
 	static u8 quiet;
-	if (gen != g_gxHiGen) { gen = g_gxHiGen; hist[0] = hist[1] = 0; s_hiLatch = false; }
+	if (gen != g_gxHiGen) { gen = g_gxHiGen; hist[0] = hist[1] = 0; s_hiLatch = false; if (s_hiCapMem < 0) s_hiCapMem = 0; }
 	const bool dual = gxDsADual();
 	if (!dual && quiet < 64) ++quiet; else if (dual) quiet = 0;
 	if (quiet >= 64) s_hiLatch = false;
@@ -6692,7 +6692,11 @@ static void gxDsAPickScale()
 	s_hx = s_hy = 1;
 #if !defined(DSA_GXTEX_DIRECTCOPY) && !defined(DSA_GXGEOM_A3DDIAG) && !defined(DSB_ABCMP)
 	if (!g_gxHiMode || !gxRenderModeIsFast() || rmode->aa || s_frameSplit) { HI_WHY(s_frameSplit ? "split" : "off"); return; }
-	if (((gxOldDraws() & kGxOldHiCap) || s_hiLatch || s_hiCapMem < 0) && gxDsADual()) { HI_WHY(s_hiCapMem < 0 ? "dualmem" : "dual"); return; }
+	if (((gxOldDraws() & kGxOldHiCap) || s_hiLatch || s_hiCapMem < 0) && gxDsADual()) {
+		if (s_hiCapMem < 0) gxHiCapMissed();
+		HI_WHY(s_hiCapMem < 0 ? "dualmem" : "dual");
+		return;
+	}
 	const GxHiScale h = gxHiWant(GXDS_SCREEN.offset ? 1 : 0);
 	s_hx = h.x; s_hy = h.y;
 	if (gxHiRefused()) HI_WHY("memory");
@@ -9110,7 +9114,7 @@ static int gxDsHiCapNew()
 	if (!s_hiCapMem) {   // all at once, so that a scene has them all or none
 		s_hiCapMem = gxHiCapMem() ? 1 : -1;
 		for (int i = 0; i < kGxDsHiCaps && s_hiCapMem > 0; ++i) {
-			g_gxDsHiCap[i].buf = memalign(32, 4 * kCapBytes);
+			if (!g_gxDsHiCap[i].buf) g_gxDsHiCap[i].buf = memalign(32, 4 * kCapBytes);   // (there: an earlier try got only some)
 			if (g_gxDsHiCap[i].buf) DCInvalidateRange(g_gxDsHiCap[i].buf, 4 * kCapBytes);
 			else s_hiCapMem = -1;
 		}

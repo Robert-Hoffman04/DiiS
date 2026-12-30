@@ -2821,7 +2821,7 @@ void DSExec(){
 	// what is held then (gameMenu()).
 	{
 		const u32 down = acts | ctrlsWire(GECKO_ButtonsDown());
-		if (gxHiRefusedNow()) menuTell("Double 3D off: memory is full.");
+		if (const char *const note = gxHiRefusedNow()) menuTell(note);
 		const u32 chords = ACT_BIT(ACT_START) | ACT_BIT(ACT_L) | ACT_BIT(ACT_R);
 		const bool chord = (down & chords) && (ctrlsHeld() & ACT_BIT(ACT_HOLD));
 		if (chord || ctrlsDpadChord()) { ctrls_chord(); borderCancel(); }

@@ -19,7 +19,8 @@ u32 g_gxHiGen;
 GxHiStat g_gxHiStat;
 static volatile u8 s_layout[2] = { 0, 0 };   // bit 0: 2x across, bit 1: 2x down
 static int s_mem;                            // 0 not looked at, 1 enough, -1 not
-static bool s_tell;                          // refused, and the player does not know yet
+static const char *s_tell;                   // refused, and the player does not know yet: the message
+static bool s_capTell;                       // the 2x captures were refused, and no scene has stayed at 1x for it yet
 static u32 s_doubled;                        // frames at 2x in this game: after a second its buffers are there
 
 void gxHiRequest(int mode)
@@ -45,7 +46,7 @@ GxHiScale gxHiWant(int slot)
 	if (!g_gxHiMode || !l) return s;
 	if (!s_mem) {
 		s_mem = memMakeRoom(HIRES_MIN_FREE, HIRES_MIN_LARGEST) ? 1 : -1;
-		s_tell = s_mem < 0;
+		s_tell = s_mem < 0 ? "Double 3D off: memory is full." : NULL;
 		u32 fr, big;
 		memFreeInfo(&fr, &big);
 		harness_profile_emitf("hires mem free=%u largest=%u ok=%d", (unsigned)fr, (unsigned)big, s_mem);
@@ -96,11 +97,18 @@ const char *gxHiWhyNow()
 
 bool gxHiCapMem()
 {
+	const bool ok = memMakeRoom(HICAP_MIN_FREE, HICAP_MIN_LARGEST);
+	s_capTell = !ok;
 	u32 fr, big;
 	memFreeInfo(&fr, &big);
-	const bool ok = fr >= HICAP_MIN_FREE && big >= HICAP_MIN_LARGEST;
 	harness_profile_emitf("hires cap mem free=%u largest=%u ok=%d", (unsigned)fr, (unsigned)big, (int)ok);
 	return ok;
+}
+
+void gxHiCapMissed()
+{
+	if (s_capTell) s_tell = "Double 3D off here: memory full.";
+	s_capTell = false;
 }
 
 u32 gxHiRoom() { return g_gxHiMode && s_doubled < 60 ? HIRES_BUFFERS : 0; }
@@ -108,11 +116,11 @@ bool gxHiRefused() { return g_gxHiMode && s_mem < 0; }
 bool gxHiEnlarged() { return s_layout[0] || s_layout[1]; }
 bool gxHiEnlarged(int slot) { return s_layout[slot] != 0; }
 
-bool gxHiRefusedNow()
+const char *gxHiRefusedNow()
 {
-	const bool r = s_tell && gxHiRefused();
-	s_tell = false;
-	return r;
+	const char *const note = g_gxHiMode ? s_tell : NULL;
+	s_tell = NULL;
+	return note;
 }
 
 void gxHiReset()
@@ -120,5 +128,6 @@ void gxHiReset()
 	s_mem = 0;
 	s_doubled = 0;
 	memset(&g_gxHiStat, 0, sizeof(g_gxHiStat));
-	s_tell = false;
+	s_tell = NULL;
+	s_capTell = false;
 }

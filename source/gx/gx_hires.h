@@ -35,12 +35,13 @@ struct GxHiStat {
 	const char *ring[64];                      // the last ones with 3D, NULL: 2x (tools: live.py reads it from a running release)
 };
 extern GxHiStat g_gxHiStat;
-bool gxHiCapMem();                             // memory for the 2x captures (1.2 MB) and Engine B's 2x picture (0.8 MB)?
+bool gxHiCapMem();                             // memory for the 2x captures (1.2 MB) and Engine B's 2x picture (0.8 MB)? The store of compiled code makes way
+void gxHiCapMissed();                          // a scene stays at 1x because of that answer: the player is told, once
 u32 gxHiRoom();                                // bytes to leave free for the 2x buffers while they are not all made
 bool gxHiRefused();                            // Double is on, but there is not enough memory for it
 bool gxHiEnlarged();                           // the layout shows a screen large enough for it
 bool gxHiEnlarged(int slot);                   // this one is
-bool gxHiRefusedNow();                         // once after each refusal: the player is told
+const char *gxHiRefusedNow();                  // once after each refusal (also gxHiCapMissed's): what the player is told, else NULL
 void gxHiReset();                              // ROM change: the buffers are freed
 
 #endif // GX_HIRES_H
