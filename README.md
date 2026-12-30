@@ -81,7 +81,8 @@ You need a Wii with the Homebrew Channel, an SD card, and your own legally dumpe
 **Optional:** your own DS BIOS dumps make some games work better. Name them `biosnds7.rom` and `biosnds9.rom` and put them in
 `sd:/DS/BIOS/`.
 
-**In Dolphin:** open the `.dol` directly, with a Wii SD card set up in Dolphin.
+**In Dolphin:** open the `.dol` directly, with a Wii SD card set up in Dolphin. Turn off **Graphics > Hacks > Store EFB Copies to Texture
+Only**: with it, GBA games are black and some DS 3D scenes are one colour.
 
 ## Controls
 

@@ -721,6 +721,31 @@ static bool FindIOS(u32 ios)
 #endif
 
 #ifdef DIIS_USE_LIBRARY
+// Dolphin's default "Store EFB Copies to Texture Only" keeps what the GPU copies out of memory. DiiS reads such copies: GBA games
+// are black without them and DS 3D is one colour (SM64's letter scene). True if one does not arrive; never on a Wii.
+static bool dolphinDropsCopies()
+{
+	const s32 fd = IOS_Open("/dev/dolphin", 0);
+	if (fd < 0) return false;
+	IOS_Close(fd);
+	const GXColor c = { 0x28, 0xC0, 0x58, 0xFF }, black = { 0, 0, 0, 0 };
+	const u32 cb = 32 * 32 * sizeof(u16);
+	u16 *const buf = (u16 *)memalign(32, cb);   // (not static: MEM1 is short)
+	if (!buf) return false;
+	DCInvalidateRange(buf, cb);
+	GX_SetTexCopySrc(0, 0, 32, 32);
+	GX_SetTexCopyDst(32, 32, GX_TF_RGB565, GX_FALSE);
+	GX_SetCopyClear(c, GX_MAX_Z24);
+	GX_CopyTex(buf, GX_TRUE);
+	GX_SetCopyClear(black, GX_MAX_Z24);   // (init()'s)
+	GX_CopyTex(buf, GX_TRUE);
+	GX_DrawDone();
+	DCInvalidateRange(buf, cb);
+	const bool drops = buf[32 * 16] != ((0x28 >> 3) << 11 | (0xC0 >> 2) << 5 | 0x58 >> 3);   // a texel in the middle
+	free(buf);
+	return drops;
+}
+
 // The way out of 240p for everything, for who sees nothing. (A Wiimote mostly connects later: LibraryScreen::update().)
 static bool startHeldB()
 {
@@ -784,7 +809,8 @@ int main(int argc, char **argv){
 	// Home, Reset or Power there leave the app.
 	{
 		std::string rom;
-		if (guiLibraryRun(rom, bootStateSlot) == GUI_EXIT) {
+		if (guiLibraryRun(rom, bootStateSlot, dolphinDropsCopies() ? "Games will look wrong with this Dolphin setting: Graphics, Hacks, "
+		                  "Store EFB Copies to Texture Only. Turn it off." : NULL) == GUI_EXIT) {
 			tvMode240(false);
 			sys_exit();
 		}
