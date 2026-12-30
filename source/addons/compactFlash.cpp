@@ -104,9 +104,15 @@ BOOT_RECORD MBR;
 static DIR_ENT *files,*dirEntries,**dirEntryPtr;
 static FILE_INFO *fileLink,*dirEntryLink;
 static u32 filesysFAT,filesysRootDir,filesysData;
-static u16 FAT16[SECPERFAT*256];
-static u16 numExtraEntries[SECPERFAT*256];
-static DIR_ENT *extraDirEntries[SECPERFAT*256];
+// 256 KB, only while the card is in the slot: as static data they would push the 3D's vertex ring out of MEM1 (mem_opt.cpp)
+static struct CfTables {
+	u16 fat[SECPERFAT*256];
+	u16 numExtra[SECPERFAT*256];
+	DIR_ENT *extraDir[SECPERFAT*256];
+} *s_cf;
+#define FAT16			(s_cf->fat)
+#define numExtraEntries	(s_cf->numExtra)
+#define extraDirEntries	(s_cf->extraDir)
 static int numFiles,maxLevel,numRootFiles;
 static int *dirEntriesInCluster, clusterNum, firstDirEntCluster,
   lastDirEntCluster, lastFileDataCluster;
@@ -310,6 +316,9 @@ static BOOL cflash_build_fat()
 
 	numFiles  = 0;
 	maxLevel  = -1;
+
+	if (!s_cf) s_cf = (CfTables *) calloc(1, sizeof(CfTables));
+	if (!s_cf) return FALSE;
 
 	files = (DIR_ENT *) malloc(MAXFILES*sizeof(DIR_ENT));
 	if (files == NULL) return FALSE;
@@ -764,8 +773,7 @@ static unsigned int cflash_read(unsigned int address)
 					else
 						if (((u32)currLBA >= filesysFAT*512) && ((u32)currLBA < filesysRootDir*512))
 						{
-							p = (unsigned char*)&FAT16[0];
-							ret_value = T1ReadWord(p, currLBA - filesysFAT * 512);
+							ret_value = s_cf ? T1ReadWord((unsigned char*)&FAT16[0], currLBA - filesysFAT * 512) : 0;
 
 							// Reading directory entries 
 						}
@@ -951,6 +959,8 @@ static void cflash_close( void)
 				if (extraDirEntries[i] != NULL)
 					free(extraDirEntries[i]);
 			}
+			free(s_cf);
+			s_cf = NULL;
 
 			if (dirEntries != NULL) 
 				free(dirEntries);
