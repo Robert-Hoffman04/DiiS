@@ -18,6 +18,9 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <utime.h>
+#include <sys/wait.h>
 #include <zlib.h>
 #include "library/lib_rom.h"
 #include "library/lib_png.h"
@@ -25,6 +28,7 @@
 #include "library/library.h"
 #include "skip3d_pace.h"
 #include "screen_layouts.h"
+#include "safe_file.h"
 
 static int g_failures = 0;
 
@@ -692,6 +696,235 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 	printf("\nscan ok: %u ROMs, cache %s\n", (unsigned)first.size(), (sd + "/DiiS/library.cache").c_str());
 }
 
+// ---------------------------------------------------------------------
+// A new version of a modded ROM (libPrepareLaunch(), libTakeOldSettings())
+// ---------------------------------------------------------------------
+static int s_cutAt = -1, s_ops;          // the power goes before this call (safe_file_test.h)
+static std::vector<int> s_growing;       // files emptied, not closed: 0 bytes on the card
+static void op()
+{
+	if (s_ops++ != s_cutAt) return;
+	for (size_t i = 0; i < s_growing.size(); i++) if (ftruncate(s_growing[i], 0)) {}
+	_exit(77);
+}
+int c_open(const char *path, int flags, int mode)
+{
+	if (flags & (O_CREAT | O_WRONLY)) op();
+	const int fd = open(path, flags, mode);
+	if (fd >= 0 && (flags & O_TRUNC)) s_growing.push_back(fd);
+	return fd;
+}
+ssize_t c_write(int fd, const void *p, size_t n) { op(); return write(fd, p, n); }
+int c_close(int fd)
+{
+	std::vector<int>::iterator i = std::find(s_growing.begin(), s_growing.end(), fd);
+	if (i != s_growing.end()) { op(); s_growing.erase(i); }
+	return close(fd);
+}
+int c_unlink(const char *path) { op(); return unlink(path); }
+
+static std::string slurp(const std::string &p)
+{
+	std::string s;
+	if (FILE *f = fopen(p.c_str(), "rb")) { char b[4096]; size_t n; while ((n = fread(b, 1, sizeof(b), f)) > 0) s.append(b, n); fclose(f); }
+	return s;
+}
+// Everything in a folder: names, contents, dates.
+static std::string snapshot(const std::string &dir)
+{
+	std::vector<std::string> v;
+	DIR *d = opendir(dir.c_str());
+	while (struct dirent *e = d ? readdir(d) : 0) {
+		struct stat st;
+		if (e->d_name[0] == '.') continue;
+		stat((dir + e->d_name).c_str(), &st);
+		v.push_back(std::string(e->d_name) + "|" + std::to_string((long long)st.st_mtime) + "|" + slurp(dir + e->d_name) + "\n");
+	}
+	if (d) closedir(d);
+	std::sort(v.begin(), v.end());
+	std::string s;
+	for (size_t i = 0; i < v.size(); i++) s += v[i];
+	return s;
+}
+static void put(const std::string &p, const std::string &data, long t = 1000000000)
+{
+	write_file(p, std::vector<uint8_t>(data.begin(), data.end()));
+	const struct utimbuf u = { t, t };
+	utime(p.c_str(), &u);
+}
+static void put_ds(const std::string &p, const char *code, unsigned crc)
+{
+	std::string h(0x200, 0);
+	h.replace(0, 4, "TEST"); h.replace(0x0C, 4, code);
+	h[0x15E] = crc; h[0x15F] = crc >> 8;
+	put(p, h);
+}
+static void put_gba(const std::string &p, const char *code, unsigned sum)
+{
+	std::string h(0x10000, 0);
+	h.replace(0xA0, 4, "TEST"); h.replace(0xAC, 4, code); h[0xB2] = (char)0x96; h[0xBD] = sum;
+	put(p, h);
+}
+// A journal as SafeSave writes it.
+static std::string chk(bool writing, const std::string &save, const std::string &bak, unsigned t)
+{
+	unsigned j[128] = { 0x44695331, writing, (unsigned)save.size(), (unsigned)crc32(0, (const Bytef *)save.data(), save.size()),
+		(unsigned)bak.size(), (unsigned)crc32(0, (const Bytef *)bak.data(), bak.size()), t, t };
+	j[127] = crc32(0, (const Bytef *)j, 127 * 4);
+	return std::string((const char *)j, sizeof(j));
+}
+
+static void test_new_version(const std::string &outDir)
+{
+	const std::string sd = outDir + "/newver", games = sd + "/DiiS/games/", ds = sd + "/mod.nds", gba = sd + "/mod.gba";
+	const std::string A = games + "AZEE-1111 Old/", B = games + "AZEE-2222 mod/", ini = "rom=" + ds + "\n";
+	const std::string save(70000, 'S'), other(70000, 'O');
+	auto fresh = [&]() { rm_rf(sd); mkdir(sd.c_str(), 0777); libInit((sd + "/DiiS").c_str(), ""); };
+	auto old = [&](const char *id, const std::string &s, long t, const std::string &extra = "") {
+		const std::string d = games + id + "/";
+		mkdir(d.c_str(), 0777);
+		put(d + "game.ini", "id=x\n" + ini + extra, t);
+		if (!s.empty()) put(d + "save.dsv", s, t);
+		return d;
+	};
+	LibLaunch L;
+	auto said = [&](const char *t) { for (size_t i = 0; i < L.messages.size(); i++) if (L.messages[i].find(t) != std::string::npos) return true; return false; };
+
+	// The usual case: save, settings, buttons and cheats go along, states stay, the old folder is not touched.
+	auto setup = [&]() {
+		fresh();
+		old("AZEE-1111 Old", save, 1000000000, "layout=3\nlayouts_off=6\nslot2=ControllerPak\nbuttons_gamecube=A:B B:A\ntiming=Relaxed\nold_version=None\n");
+		put(A + "cheats.txt", "my cheat"); put(A + "cheats_on.txt", "on"); put(A + "state0.ds0", "state");
+		put(A + "save.dsv.bak", other); put(A + "save.dsv.chk", chk(false, save, other, 1));
+		put_ds(ds, "AZEE", 0x2222);
+	};
+	auto taken = [&]() {
+		LibGameSettings s;
+		return slurp(B + "save.dsv") == save && libLoadGameSettings(B, s) && s.layout == 3 && s.layoutsOff == 6 && s.slot2 == "ControllerPak" &&
+		       s.timing == LIB_TIMING_RELAXED && s.ownButtons[BK_GC] && slurp(B + "cheats.txt") == "my cheat" && slurp(B + "cheats_on.txt") == "on" && !exists(B + "state0.ds0");
+	};
+	setup();
+	const std::string before = snapshot(A);
+	CHECK(libPrepareLaunch(ds.c_str(), L) && L.dir == B && taken() && L.game.layout == 3 && L.timing == LIB_TIMING_RELAXED);
+	CHECK(L.messages.size() == 1 && said("save and settings copied") && said("Save states stay"));
+	CHECK(L.game.oldVersion == "AZEE-1111" && slurp(B + "game.ini").find("id=AZEE-2222") != std::string::npos && !exists(B + "save.dsv.bak"));
+	SafeSave ss;
+	CHECK(ss.begin((B + "save.dsv").c_str()) && ss.wrote(save.data(), save.size()));
+	CHECK(snapshot(A) == before);
+	// The second start does nothing, also after the player deleted the save to start again, and after a change in the menu.
+	put(B + "save.dsv", other);
+	CHECK(libPrepareLaunch(ds.c_str(), L) && L.messages.empty() && slurp(B + "save.dsv") == other);
+	L.game.layout = 1;
+	CHECK(libSaveGameSettings(L.dir, L.info, ds.c_str(), L.game));
+	remove((B + "save.dsv").c_str()); remove((B + "save.dsv.chk").c_str());
+	CHECK(libPrepareLaunch(ds.c_str(), L) && L.messages.empty() && !exists(B + "save.dsv") && L.game.layout == 1);
+	CHECK(snapshot(A) == before);
+
+	// The power goes at every step; the next start ends the same.
+	int cuts = 0;
+	for (;; cuts++) {
+		setup();
+		fflush(stdout);
+		const pid_t p = fork();
+		if (!p) { s_ops = 0; s_cutAt = cuts; libPrepareLaunch(ds.c_str(), L); _exit(0); }
+		int st;
+		waitpid(p, &st, 0);
+		CHECK(snapshot(A) == before);
+		const std::string half = slurp(B + "save.dsv");
+		CHECK(half.empty() || half == save);
+		CHECK(libPrepareLaunch(ds.c_str(), L) && taken() && snapshot(A) == before);
+		CHECK(libPrepareLaunch(ds.c_str(), L) && L.messages.empty() && taken());
+		if (WEXITSTATUS(st) != 77) break;
+	}
+	CHECK(cuts > 15);
+	printf("new version: %d power cuts\n", cuts);
+
+	// The game's page opened before the first start: settings at once, the save at the start. A setting changed there stays.
+	setup();
+	libConfig().folders.clear();
+	LibFolder f = { sd, false };
+	libConfig().folders.push_back(f);
+	libScan(true);
+	CHECK(libGames().size() == 1 && libGames()[0].dir.empty());
+	libTakeOldSettings(libGames()[0]);
+	LibGameSettings s;
+	CHECK(libGames()[0].dir == B && libLoadGameSettings(B, s) && s.layout == 3 && !exists(B + "save.dsv"));
+	s.timing = LIB_TIMING_EXACT; s.layout = 2;
+	CHECK(libSaveGameOverrides(libGames()[0], s));
+	libTakeOldSettings(libGames()[0]);
+	CHECK(libPrepareLaunch(ds.c_str(), L) && L.game.layout == 2 && L.timing == LIB_TIMING_EXACT && slurp(B + "save.dsv") == save && slurp(B + "cheats_on.txt") == "on");
+	CHECK(L.messages.size() == 1 && said(": save and settings copied") && snapshot(A) == before);
+
+	// A save, its backup alone, or a savestate is there: nothing is taken over.
+	const char *const have[] = { "save.dsv", "save.dsv.bak", "state3.ds3" };
+	for (int i = 0; i < 3; i++) {
+		setup();
+		mkdir(B.c_str(), 0777);
+		put(B + have[i], other);
+		put(B + "game.ini", ini + "layout=1\n");
+		CHECK(libPrepareLaunch(ds.c_str(), L) && L.messages.empty() && L.game.layout == 1 && slurp(B + have[i]) == other && L.game.oldVersion == "None");
+		CHECK(i == 0 || !exists(B + "save.dsv"));
+	}
+	// A folder with settings only, and one with an empty save: they get the save.
+	setup();
+	mkdir(B.c_str(), 0777);
+	put(B + "game.ini", ini + "layout=1\n"); put(B + "save.dsv", "");
+	CHECK(libPrepareLaunch(ds.c_str(), L) && said(": save copied") && L.game.layout == 1 && slurp(B + "save.dsv") == save);
+
+	// Another path, another game code, no game code: nothing.
+	setup();
+	const std::string renamed = sd + "/mod2.nds";
+	rename(ds.c_str(), renamed.c_str());
+	CHECK(libPrepareLaunch(renamed.c_str(), L) && L.messages.empty() && L.game.layout == 0 && !exists(B + "save.dsv"));
+	setup();
+	put_ds(ds, "AZEP", 0x2222);
+	CHECK(libPrepareLaunch(ds.c_str(), L) && L.messages.empty() && !exists(L.dir + "save.dsv"));
+	fresh();
+	old("####-1111", save, 1);
+	put_ds(ds, "####", 0x2222);
+	CHECK(libPrepareLaunch(ds.c_str(), L) && L.messages.empty() && !exists(L.dir + "save.dsv"));
+
+	// Several: the one used last (by any file of it), but one without a save only if none has any.
+	fresh();
+	old("AZEE-1111", other, 1000000000); old("AZEE-3333", save, 1000000010); old("AZEE-4444", other, 1000000005); old("AZEE-5555", "", 1000000020);
+	put_ds(ds, "AZEE", 0x2222);
+	CHECK(libPrepareLaunch(ds.c_str(), L) && slurp(B + "save.dsv") == save && L.game.oldVersion == "AZEE-3333" && !said("states"));
+	fresh();
+	old("AZEE-1111", "", 1000000000, "layout=1\n"); old("AZEE-3333", "", 1000000010, "layout=2\n");
+	put_ds(ds, "AZEE", 0x2222);
+	CHECK(libPrepareLaunch(ds.c_str(), L) && L.game.layout == 2 && said(": settings copied") && !exists(B + "save.dsv"));
+
+	// The old version's save was cut while it was written: its backup, and the old folder stays as it is.
+	setup();
+	put(A + "save.dsv", std::string(70000, '?'), 1000000000); put(A + "save.dsv.chk", chk(true, save, other, 1000000000));
+	const std::string broken = snapshot(A);
+	CHECK(libPrepareLaunch(ds.c_str(), L) && slurp(B + "save.dsv") == other && snapshot(A) == broken);
+	CHECK(ss.begin((B + "save.dsv").c_str()) && slurp(B + "save.dsv") == other);
+	// and its game.ini
+	setup();
+	rename((A + "game.ini").c_str(), (A + "game.ini.tmp").c_str()); put(A + "game.ini", "");
+	const std::string brokenIni = snapshot(A);
+	CHECK(libPrepareLaunch(ds.c_str(), L) && taken() && snapshot(A) == brokenIni);
+
+	// GBA: the file the game reads. A DS game with the same code is not it.
+	const char *const names[] = { "save.eeprom.sav", "save.sav" };
+	for (int i = 0; i < 2; i++) {
+		fresh();
+		old("AZEE-1111", other, 2000000000);
+		const std::string d = old("AZEE-7C Old", "", 1000000000, "tv240=On\n");
+		put(d + "game.ini", "rom=" + gba + "\ntv240=On\n");
+		put(d + names[i], save); put(d + names[i] + ".chk", chk(false, save, "", 1));
+		if (i == 0) put(d + "save.sav", other);
+		put_gba(gba, "AZEE", 0x55);
+		const std::string b4 = snapshot(d);
+		CHECK(libPrepareLaunch(gba.c_str(), L) && L.dir == games + "AZEE-55 TEST/" && L.tv240 == LIB_TV240_ON && slurp(L.dir + names[i]) == save && said("save and settings"));
+		CHECK((i == 1 || !exists(L.dir + "save.sav")) && snapshot(d) == b4);
+		CHECK(ss.begin((L.dir + names[i]).c_str()) && ss.wrote(save.data(), save.size()));
+		CHECK(libPrepareLaunch(gba.c_str(), L) && L.messages.empty());
+	}
+	rm_rf(sd);
+}
+
 int main(int argc, char **argv)
 {
 	char abs[4096];
@@ -707,6 +940,7 @@ int main(int argc, char **argv)
 	std::vector<Probed> probed;
 	dump_roms(romDir, outDir, probed);
 	test_library(romDir, outDir, probed);
+	test_new_version(outDir);
 
 	if (g_failures) {
 		printf("\n%d check(s) FAILED\n", g_failures);

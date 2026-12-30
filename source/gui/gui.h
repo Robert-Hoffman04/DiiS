@@ -343,5 +343,7 @@ extern u32 (*g_guiTestInput)();  // scripted buttons (GUI_BTN_*), polled once pe
 // `rom` to boot, then load savestate `stateSlot` (-1: none); GUI_EXIT: leave.
 // note: a message over it at the start (why the last pick did not start).
 int guiLibraryRun(std::string &rom, int &stateSlot, const char *note = 0);
+// A message before the game starts, for some seconds or until A or B.
+void guiNote(const char *text);
 
 #endif // DIIS_GUI_H

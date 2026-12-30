@@ -276,9 +276,11 @@ DiiS/crash.txt                  - written if a game freezes; attach it when you 
 
 Saves from older versions in `sd:/DS/SAVES/` are moved into the game's folder the first time you play it.
 
-The `<id>` comes from the ROM itself. A changed ROM, such as a new version of a mod, usually gets a new folder and starts
-without a save. To go on with the old one, start the new version once, quit, delete the files in its folder that start with
-`save.`, and copy `save.dsv` there from the old folder. Do not copy save states: they belong to the old version.
+The `<id>` comes from the ROM itself, so a changed ROM, such as a new version of a mod, usually gets a new folder. If you replace
+the ROM by the new version under the same name in the same folder, DiiS copies the save, settings and cheats of the old version to
+the new folder at the first start, and says so. The old folder stays as it is. Save states are not copied: they work only with the old
+version. If the new file has another name, nothing is copied: rename it to the old name before its first start, or
+delete the files in the new folder that start with `save.` and copy the save (`save.dsv`) there yourself.
 
 ## Notes
 

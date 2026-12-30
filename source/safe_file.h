@@ -56,6 +56,8 @@ public:
 	bool wrote(const void *data, unsigned len) const;   // after begin(): .chk says this is what SafeSave last wrote there
 	bool busy() const { return phase != 0; }
 	void finish() { bool ok; if (phase == 2) step(0, 0, ok); }   // busy with nothing new to write: the last bit
+	// The last complete version of the save `from`, which is only read, as the new file `to` (empty or complete). False: there is none.
+	static bool copyTo(const char *from, const char *to);
 	void end();   // the game is over (after finish()): closes a backup begun and keeps no memory
 
 private:
@@ -73,6 +75,8 @@ private:
 	bool backed;   // .bak holds what the file holds, or is the last complete one
 	bool noBackup; // no room for one
 	SafeCopy cp;   // the backup being made
+	void setNames(const char *name) { path = name; bak = path + ".bak"; chk = path + ".chk"; }
+	int look(bool &known, unsigned &size, unsigned &crc);
 	bool journal(bool writing);
 	void dropBackup();
 };

@@ -17,12 +17,16 @@ static std::string trim(const std::string &s)
 	return s.substr(a, b - a);
 }
 
-bool LibIni::load(const char *path)
+bool LibIni::load(const char *path, bool repair)
 {
 	kv.clear();
 	struct stat st;
-	if (!sfStat(path, &st)) return false;
-	FILE *f = fopen(path, "rb");
+	std::string p = path;
+	if (repair ? !sfStat(path, &st) : stat(path, &st) != 0 || !st.st_size) {
+		if (repair) return false;
+		p += ".tmp";
+	}
+	FILE *f = fopen(p.c_str(), "rb");
 	if (!f) return false;
 	char line[1024];
 	while (fgets(line, sizeof(line), f)) {

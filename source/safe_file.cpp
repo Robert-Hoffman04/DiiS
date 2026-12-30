@@ -212,16 +212,11 @@ void SafeSave::end()
 	good = backed = noBackup = false;
 }
 
-bool SafeSave::begin(const char *name)
+// Where the last complete version is: 1 the save itself, 2 its backup (of this size and checksum), 0 nowhere. Only reads.
+int SafeSave::look(bool &known, unsigned &size, unsigned &crc)
 {
-	path = name;
-	bak = path + ".bak";
-	chk = path + ".chk";
-	phase = 0;
-	backed = noBackup = false;
-	dropBackup();
 	const int fd = open(chk.c_str(), O_RDONLY);
-	bool known = false;
+	known = false;
 	if (fd >= 0) {
 		known = read(fd, &j, sizeof(j)) == (ssize_t)sizeof(j) && j.magic == JOURNAL_MAGIC && j.check == checkOf(&j, offsetof(Journal, check));
 		close(fd);
@@ -229,24 +224,39 @@ bool SafeSave::begin(const char *name)
 	if (!known) memset(&j, 0, sizeof(j));
 
 	struct stat st;
-	unsigned size = fileSize(path.c_str(), &st), crc;
-	good = size && !j.writing;
+	size = fileSize(path.c_str(), &st);
+	bool ok = size && !j.writing;
 	if (size && j.writing) {
-		good = copy(path.c_str(), 0, false, size, crc) && size == j.size && crc == j.crc;
+		ok = copy(path.c_str(), 0, false, size, crc) && size == j.size && crc == j.crc;
 		// Neither the old nor our time of writing: the user put another save there since.
 		const unsigned t = st.st_mtime;
-		if (!good && t != j.oldTime && (t + 2 < j.startTime || t > j.startTime + 60)) good = true;
+		if (!ok && t != j.oldTime && (t + 2 < j.startTime || t > j.startTime + 60)) ok = true;
 	}
+	if (ok) return 1;
+	// (no .chk: the power went between the first backup and it)
+	return copy(bak.c_str(), 0, false, size, crc) && (!known || (size == j.bakSize && crc == j.bakCrc)) ? 2 : 0;
+}
+
+bool SafeSave::begin(const char *name)
+{
+	setNames(name);
+	phase = 0;
+	backed = noBackup = false;
+	dropBackup();
+	bool known;
+	unsigned size, crc;
+	const int where = look(known, size, crc);
+	good = where == 1;
 	if (good) {
 		if (j.writing) journal(false);
 		return true;
 	}
+	if (!where) return false;
 
-	// (no .chk: the power went between the first backup and it)
-	if (!copy(bak.c_str(), 0, false, size, crc) || (known && (size != j.bakSize || crc != j.bakCrc))) return false;
 	printf("Save file incomplete, taking the backup\n");
 	backed = true;
 	if (known) {   // this writes it too
+		struct stat st;
 		j.size = size;
 		j.crc = crc;
 		j.oldTime = fileSize(path.c_str(), &st) ? st.st_mtime : 0;
@@ -256,6 +266,22 @@ bool SafeSave::begin(const char *name)
 	good = copy(bak.c_str(), path.c_str(), known, size, crc);
 	if (good && known) journal(false);
 	return good;
+}
+
+bool SafeSave::copyTo(const char *from, const char *to)
+{
+	SafeSave s;
+	bool known;
+	unsigned size, crc;
+	s.setNames(from);
+	const int where = s.look(known, size, crc);
+	if (!where) return false;
+	const std::string src = where == 1 ? s.path : s.bak;
+	s.setNames(to);
+	// The .chk goes first: the save is what says that it is all there. (It tells an old GBA EEPROM save of DiiS from another emulator's.)
+	if (!known || where == 2) sfRemove(s.chk.c_str());
+	else if (!s.journal(false)) return false;
+	return sfCopy(src.c_str(), to);
 }
 
 bool SafeSave::wrote(const void *data, unsigned len) const

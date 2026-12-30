@@ -12,6 +12,7 @@
 #include <string.h>
 #include <strings.h>
 #include <dirent.h>
+#include <ctype.h>
 #include <sys/stat.h>
 #include <algorithm>
 #include <map>
@@ -329,11 +330,11 @@ static uint32_t parse_bits(const std::string &v)
 	return n > 0xFFFFFFFFull ? 0 : (uint32_t)n;
 }
 
-bool libLoadGameSettings(const std::string &dir, LibGameSettings &out)
+static bool load_settings(const std::string &dir, LibGameSettings &out, bool repair)
 {
 	out = LibGameSettings();
 	LibIni ini;
-	if (!ini.load(join(dir, "game.ini").c_str())) return false;
+	if (!ini.load(join(dir, "game.ini").c_str(), repair)) return false;
 	out.cpu = parse_cpu(ini.get("cpu"));
 	out.render = parse_render(ini.get("render"));
 	out.tv240 = parse_tv240(ini.get("tv240"));
@@ -348,6 +349,7 @@ bool libLoadGameSettings(const std::string &dir, LibGameSettings &out)
 	out.fps = strcasecmp(ini.get("fps").c_str(), "Off") != 0;
 	out.cursor = strcasecmp(ini.get("cursor").c_str(), "Off") != 0;
 	out.slot2 = ini.get("slot2");
+	out.oldVersion = ini.get("old_version");
 	for (int k = 0; k < BK_N; k++)
 		if (const std::string *v = ini.find(btnIniKey((BtnKind)k)))
 			out.ownButtons[k] = btnFromIni(out.buttons, (BtnKind)k, *v) && !v->empty();   // (broken: as if it was not there)
@@ -356,6 +358,7 @@ bool libLoadGameSettings(const std::string &dir, LibGameSettings &out)
 	if (out.frameskip < 0) out.frameskip = 0;
 	return true;
 }
+bool libLoadGameSettings(const std::string &dir, LibGameSettings &out) { return load_settings(dir, out, true); }
 
 bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const char *romPath, const LibGameSettings &s)
 {
@@ -377,9 +380,16 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 	if (!s.fps) ini.set("fps", "Off");
 	if (!s.cursor) ini.set("cursor", "Off");
 	if (!s.slot2.empty()) ini.set("slot2", s.slot2);
+	if (!s.oldVersion.empty()) ini.set("old_version", s.oldVersion);
 	for (int k = 0; k < BK_N; k++)
 		if (s.ownButtons[k]) ini.set(btnIniKey((BtnKind)k), btnToIni(s.buttons, (BtnKind)k));
 	return ini.save(join(dir, "game.ini").c_str(), "DiiS per-game settings (cpu/render/tv240/timing/skip3d/res3d/border only when not the global default)");
+}
+
+static void set_dir(const std::string &id, const std::string &dir)
+{
+	for (size_t i = 0; i < s_games.size(); i++)
+		if (s_games[i].info.id == id) s_games[i].dir = dir;
 }
 
 bool libSaveGameOverrides(const LibGame &g, const LibGameSettings &s)
@@ -388,8 +398,7 @@ bool libSaveGameOverrides(const LibGame &g, const LibGameSettings &s)
 	if (dir.empty()) {
 		dir = libEnsureGameDir(g.info);
 		if (dir.empty()) return false;
-		for (size_t i = 0; i < s_games.size(); i++)
-			if (s_games[i].info.id == g.info.id) s_games[i].dir = dir;
+		set_dir(g.info.id, dir);
 	}
 	return libSaveGameSettings(dir, g.info, g.path.c_str(), s);
 }
@@ -647,6 +656,109 @@ int libMigrate(const LibRomInfo &info, const char *romPath, const std::string &d
 }
 
 //---------------------------------------------------------------------------
+// A new version of a game (libPrepareLaunch() in library.h). The old folder is only read, and every file copied is
+// empty or complete after a power cut. game.ini comes after the cheats and says that the settings are all there;
+// old_version= in it comes after the save and says that the first start is over.
+//---------------------------------------------------------------------------
+struct OldVersion {
+	std::string dir, id;
+	bool save, states;
+	long long used;      // its newest file
+};
+
+static bool has_data(const std::string &p)
+{
+	long long sz, mt;
+	return file_stat(p, sz, mt) && sz;
+}
+
+// A game reads the first that is there (gba_backup.cpp).
+static const char *const kSavesDs[] = { "save.dsv", 0 }, *const kSavesGba[] = { "save.eeprom.sav", "save.sav", 0 };
+
+// What a game's folder holds: a save, savestates, and when it was used last.
+static void look_into(const std::string &dir, bool gba, OldVersion &o)
+{
+	o.dir = dir;
+	o.save = o.states = false;
+	o.used = 0;
+	DIR *d = opendir(dir.c_str());
+	if (!d) return;
+	while (struct dirent *e = readdir(d)) {
+		long long sz, mt;
+		if (e->d_name[0] == '.' || !file_stat(join(dir, e->d_name), sz, mt)) continue;
+		o.used = std::max(o.used, mt);
+		if (sz && !strncasecmp(e->d_name, "state", 5) && strstr(e->d_name, ".ds")) o.states = true;
+	}
+	closedir(d);
+	for (const char *const *n = gba ? kSavesGba : kSavesDs; *n; n++)
+		if (has_data(join(dir, *n)) || has_data(join(dir, *n) + ".bak")) o.save = true;
+}
+
+static bool find_old_version(const LibRomInfo &info, const char *romPath, OldVersion &out)
+{
+	const std::string &id = info.id;
+	for (int i = 0; i < 4; i++)   // homebrew has no game code of its own ("####"): nothing says that it is the same program
+		if (i >= (int)id.size() || !isalnum((unsigned char)id[i])) return false;
+	DIR *d = opendir(games_dir().c_str());
+	if (!d) return false;
+	bool found = false;
+	while (struct dirent *e = readdir(d)) {
+		const std::string name = e->d_name, old = name.substr(0, name.find(' '));
+		// (a GBA id is shorter than a DS one)
+		if (old == id || old.size() != id.size() || old.compare(0, 5, id, 0, 5)) continue;
+		const std::string dir = join(games_dir(), name) + "/";
+		LibIni ini;
+		if (!ini.load((dir + "game.ini").c_str(), false) || strcasecmp(ini.get("rom").c_str(), romPath)) continue;
+		OldVersion o;
+		look_into(dir, info.isGba, o);
+		o.id = old;
+		if (found && (o.save != out.save ? !o.save : o.used <= out.used)) continue;
+		out = o;
+		found = true;
+	}
+	closedir(d);
+	return found;
+}
+
+// For a folder without a game.ini.
+static bool take_settings(const OldVersion &old, const LibRomInfo &info, const char *romPath, const std::string &dir)
+{
+	static const char *const kFiles[] = { "cheats.txt", "cheats_on.txt", "banner.ini", "icon.png" };
+	for (size_t i = 0; i < sizeof(kFiles) / sizeof(kFiles[0]); i++) {
+		const std::string from = join(old.dir, kFiles[i]), to = join(dir, kFiles[i]);
+		if (has_data(to)) continue;
+		if (has_data(from)) sfCopy(from.c_str(), to.c_str());
+		else if (has_data(from + ".tmp")) sfCopy((from + ".tmp").c_str(), to.c_str());
+	}
+	LibGameSettings s;
+	load_settings(old.dir, s, false);
+	s.oldVersion.clear();
+	return libSaveGameSettings(dir, info, romPath, s);
+}
+
+static bool take_save(const OldVersion &old, bool gba, const std::string &dir)
+{
+	for (const char *const *n = gba ? kSavesGba : kSavesDs; *n; n++)
+		if (has_data(join(old.dir, *n)) || has_data(join(old.dir, *n) + ".bak"))
+			return SafeSave::copyTo(join(old.dir, *n).c_str(), join(dir, *n).c_str());
+	return false;
+}
+
+static std::string s_took;   // the game whose page did that: the message at its start says so
+
+void libTakeOldSettings(const LibGame &g)
+{
+	const std::string have = g.dir.empty() ? libFindGameDir(g.info.id) : g.dir;
+	OldVersion old;
+	if (!have.empty() && (has_data(have + "game.ini") || has_data(have + "game.ini.tmp"))) return;
+	if (!find_old_version(g.info, g.path.c_str(), old)) return;
+	const std::string dir = libEnsureGameDir(g.info);
+	if (dir.empty()) return;
+	if (take_settings(old, g.info, g.path.c_str(), dir)) s_took = g.info.id;
+	set_dir(g.info.id, dir);
+}
+
+//---------------------------------------------------------------------------
 // Launch
 //---------------------------------------------------------------------------
 bool libPrepareLaunch(const char *romPath, LibLaunch &out)
@@ -668,11 +780,32 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 		return false;
 	}
 	LibIni ini;
-	const bool had = ini.load(join(out.dir, "game.ini").c_str());
+	bool had = ini.load(join(out.dir, "game.ini").c_str());
+	const bool first = ini.get("old_version").empty();
+	OldVersion old;
+	const bool newer = first && find_old_version(out.info, romPath, old);
+	const bool settings = newer && (had ? s_took == out.info.id : take_settings(old, out.info, romPath, out.dir));
+	s_took.clear();
+	if (settings) had = ini.load(join(out.dir, "game.ini").c_str());
 	libLoadGameSettings(out.dir, out.game);
 	if (!had || ini.get("rom") != romPath || ini.get("id") != out.info.id)
 		libSaveGameSettings(out.dir, out.info, romPath, out.game);
 	libMigrate(out.info, romPath, out.dir, out.messages);
+	if (first) {
+		OldVersion now;
+		look_into(out.dir, out.info.isGba, now);
+		const bool want = newer && old.save && !now.save && !now.states;
+		const bool save = want && take_save(old, out.info.isGba, out.dir);
+		if (want && !save)
+			out.messages.push_back("New version of this game. Its save could not be copied from the old one's folder, " + old.id + ".");
+		else if (save || settings)
+			out.messages.push_back(std::string("New version of this game: ") + (!save ? "settings" : settings ? "save and settings" : "save") +
+			                       " copied from the old one." + (old.states ? " Save states stay with the old version." : ""));
+		if (!want || save) {
+			out.game.oldVersion = save || settings ? old.id : "None";
+			libSaveGameSettings(out.dir, out.info, romPath, out.game);
+		}
+	}
 	if (out.game.cpu != LIB_CPU_DEFAULT) out.cpu = out.game.cpu;
 	if (out.game.render != LIB_RENDER_DEFAULT) out.render = out.game.render;
 	if (out.game.tv240 != LIB_TV240_DEFAULT) out.tv240 = out.game.tv240;

@@ -14,7 +14,8 @@
  *   DiiS/games/<id> <title>/      one per game, found by its id prefix:
  *       game.ini                  id=, rom= (last seen), cpu= / render= / tv240= / timing= / skip3d= / res3d= / border= overrides only,
  *                                 layout= / layout240= / layouts_off= / frameskip= / fps= / cursor= / slot2= when not the default,
- *                                 buttons_<controller>= when the game has its own ("Default": which are the default ones)
+ *                                 buttons_<controller>= when the game has its own ("Default": which are the default ones),
+ *                                 old_version= the id whose save or settings were copied here, or None (set at the first start)
  *       banner.ini, icon.png      GBA only, optional, user-written (line1=..line3=, 32x32)
  *       cheats.txt, cheats_on.txt DS only: the user's own cheats, and which ones are on (lib_cheats.h)
  *       save.dsv | save.sav       backup memory (GBA EEPROM games: save.eeprom.sav, gba_backup.cpp)
@@ -83,6 +84,7 @@ struct LibGameSettings {
 	std::string slot2;  // DS: the slot-2 accessory by its name (addonTable, addons.h). Empty, or a name nobody knows: the default one
 	BtnMap buttons;     // for the controllers in ownButtons; the others follow LibConfig
 	bool ownButtons[BK_N];
+	std::string oldVersion;   // not a setting: the first start looked for an older version of the game (libPrepareLaunch())
 	LibGameSettings() : cpu(LIB_CPU_DEFAULT), render(LIB_RENDER_DEFAULT), tv240(LIB_TV240_DEFAULT),
 		timing(LIB_TIMING_DEFAULT), skip3d(LIB_SKIP3D_DEFAULT), hires(LIB_HIRES_DEFAULT), border(LIB_BORDER_DEFAULT), layout240(0), layout(0), layoutsOff(0), frameskip(0), fps(true), cursor(true), ownButtons() {}
 };
@@ -108,7 +110,7 @@ struct LibLaunch {
 	LibSkip3d skip3d;
 	LibHires hires;
 	LibBorder border;
-	std::vector<std::string> messages;            // migration notes for the screen
+	std::vector<std::string> messages;            // notes for the screen: files moved, a save taken over
 };
 
 // root: "<device>/DiiS" (created if missing). legacySaves: the old flat save
@@ -137,6 +139,9 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 // A library game's overrides -> its game.ini, creating its folder (and
 // setting its LibGame::dir) when it has none yet.
 bool libSaveGameOverrides(const LibGame &g, const LibGameSettings &s);
+// A library game that was never started or set up: if it is a new version of one that was (libPrepareLaunch()), it gets its
+// folder now, with the settings and cheats of the old one, so that its page shows them. The save follows at the first start.
+void libTakeOldSettings(const LibGame &g);
 
 // The buttons of a game: its own, else those for all games.
 BtnMap libButtons(const LibGameSettings &g);
@@ -148,6 +153,9 @@ int libMigrate(const LibRomInfo &info, const char *romPath, const std::string &d
 
 // Everything a launch needs: probe the ROM, find/create its folder, record
 // the ROM path in game.ini, migrate old saves, resolve settings.
+// A new version of a modded ROM has another id, so another folder. At a folder's first start, if it has no save and no
+// savestates, the save (and the settings, if it has no game.ini) are copied from the folder of the same game code whose
+// ROM had the same path; of several, one with a save, then the one used last. The old folder is only read.
 bool libPrepareLaunch(const char *romPath, LibLaunch &out);
 
 const char *libCpuName(LibCpu c);

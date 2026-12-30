@@ -2904,9 +2904,14 @@ void DSExec(){
 		const u32 down = acts | ctrlsWire(GECKO_ButtonsDown());
 		if (const char *const note = gxHiRefusedNow()) menuTell(note);
 		const u32 chords = ACT_BIT(ACT_START) | ACT_BIT(ACT_L) | ACT_BIT(ACT_R);
-		const bool chord = (down & chords) && (ctrlsHeld() & ACT_BIT(ACT_HOLD));
+		const u32 held = ctrlsHeld();
+		// Pressed together, Start is often a frame or two ahead of Z.
+		static int startAge = 99;
+		startAge = down & ACT_BIT(ACT_START) ? 0 : startAge < 99 ? startAge + 1 : startAge;
+		const bool startFirst = (down & ACT_BIT(ACT_HOLD)) && (held & ACT_BIT(ACT_START)) && startAge <= 3;
+		const bool chord = startFirst || ((down & chords) && (held & ACT_BIT(ACT_HOLD)));
 		if (chord || ctrlsDpadChord()) { ctrls_chord(); borderCancel(); }
-		if (s_menuDue || (chord && (down & ACT_BIT(ACT_START))) || (down & ACT_BIT(ACT_MENU)) || home || menuTestDue()) {
+		if (s_menuDue || startFirst || (chord && (down & ACT_BIT(ACT_START))) || (down & ACT_BIT(ACT_MENU)) || home || menuTestDue()) {
 			openMenu(s_menuDue ? s_menuPage : GM_PAGE_MENU);
 			if (!menuClosed()) return;
 		}
@@ -3833,10 +3838,10 @@ static void ApplyLibrary(const char *rom)
 {
 	LibLaunch &L = s_launch;
 	const bool ok = s_launchOk = libPrepareLaunch(rom, L);   // L.cpu / L.render: global defaults even when !ok
-	bool warn = !ok;
+	std::string warn;
 	for (size_t i = 0; i < L.messages.size(); i++) {
 		printf("%s\n", L.messages[i].c_str());
-		if (L.messages[i].compare(0, 6, "Moved ") != 0) warn = true;
+		if (L.messages[i].compare(0, 6, "Moved ") != 0) warn += (warn.empty() ? "" : " ") + L.messages[i];
 	}
 #ifdef DIIS_JIT
 	jitSetEnabled(L.cpu != LIB_CPU_INTERP);
@@ -3859,7 +3864,7 @@ static void ApplyLibrary(const char *rom)
 	} else {
 		printf("ROM library: couldn't set up a game folder; using sd:/DS/SAVES\n");
 	}
-	if (warn) sleep(4);   // leave the notes on screen long enough to read
+	if (!warn.empty()) guiNote(warn.c_str());
 }
 #else
 

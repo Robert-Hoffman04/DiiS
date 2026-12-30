@@ -14,7 +14,7 @@
 struct LibIni {
 	std::vector<std::pair<std::string, std::string> > kv;
 
-	bool load(const char *path);                          // false: file missing/unreadable (kv cleared)
+	bool load(const char *path, bool repair = true);      // false: file missing/unreadable (kv cleared). repair: see sfStat(); else only read
 	bool save(const char *path, const char *header) const; // header: one '#' comment line, may be 0
 	const std::string *find(const char *key) const;
 	std::string get(const char *key, const char *def = "") const;

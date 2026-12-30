@@ -128,6 +128,7 @@ class GamePanel : public GuiScreen {
 public:
 	GamePanel(const LibEntry &e) : entry(e), h(DLG_CLOSED_H), closing(false), nslots(0), list(0), slots(0)
 	{
+		libTakeOldSettings(*e.game);   // (may give it its folder)
 		// Slots that exist in the game's folder (none until it has one).
 		const std::string &dir = e.game->dir;
 		for (int s = 0; !dir.empty() && s < NUM_SLOTS; s++) {
@@ -570,6 +571,25 @@ void menuTv240Off()
 	libConfig().tv240 = LIB_TV240_OFF;
 	libSaveConfig();
 }
+
+class NoteScreen : public GuiScreen {
+public:
+	NoteScreen(const char *t) : text(t), left(6 * 60) {}
+	void update(const GuiInput &in) { if (--left <= 0 || (in.down & (GUI_BTN_A | GUI_BTN_B))) guiQuit(0); }
+	void draw()
+	{
+		const GuiRect b(42, 84, 236, 72);
+		menuBackground();
+		menuHeader("Library");
+		guiDialogBox(b);
+		guiTextWrap(GUI_FONT_BODY, GuiRect(b.x + 16, b.y + 12, b.w - 32, 48), text.c_str(), GUI_COL_TEXT_LIGHT);
+	}
+private:
+	std::string text;
+	int left;
+};
+
+void guiNote(const char *text) { guiRun(new NoteScreen(text)); }
 
 int guiLibraryRun(std::string &rom, int &stateSlot, const char *note)
 {
