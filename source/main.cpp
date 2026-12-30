@@ -2902,20 +2902,22 @@ void DSExec(){
 	process_ctrls_event(&keypad, nds_screen_size_ratio);
 	// HOME, or the hold button (Z) held and Start pressed: the menu. The poll above is taken again when it closes, without
 	// what is held then (gameMenu()).
+	u32 zLate = 0;   // Start / L / R that Z completed a chord with
 	{
 		const u32 down = acts | ctrlsWire(GECKO_ButtonsDown());
 		if (const char *const note = gxHiRefusedNow()) menuTell(note);
 		const u32 chords = ACT_BIT(ACT_START) | ACT_BIT(ACT_L) | ACT_BIT(ACT_R);
 		const u32 held = ctrlsHeld();
-		// Pressed together, Start is often a frame or two ahead of Z.
-		static int startAge = 99;
-		startAge = down & ACT_BIT(ACT_START) ? 0 : startAge < 99 ? startAge + 1 : startAge;
-		const bool startFirst = (down & ACT_BIT(ACT_HOLD)) && (held & ACT_BIT(ACT_START)) && startAge <= 3;
-		const bool chord = startFirst || ((down & chords) && (held & ACT_BIT(ACT_HOLD)));
+		// Pressed together, Start, L or R is often a frame or two ahead of Z: up to 3 frames count.
+		static u32 before[3];
+		if (down & ACT_BIT(ACT_HOLD)) zLate = held & chords & (down | before[0] | before[1] | before[2]);
+		before[2] = before[1]; before[1] = before[0]; before[0] = down & chords;
+		const bool chord = zLate || ((down & chords) && (held & ACT_BIT(ACT_HOLD)));
 		if (chord || ctrlsDpadChord()) { ctrls_chord(); borderCancel(); }
-		if (s_menuDue || startFirst || (chord && (down & ACT_BIT(ACT_START))) || (down & ACT_BIT(ACT_MENU)) || home || menuTestDue()) {
+		if (s_menuDue || (zLate & ACT_BIT(ACT_START)) || (chord && (down & ACT_BIT(ACT_START))) || (down & ACT_BIT(ACT_MENU)) || home || menuTestDue()) {
 			openMenu(s_menuDue ? s_menuPage : GM_PAGE_MENU);
 			if (!menuClosed()) return;
+			zLate = 0;
 		}
 		cursorTick();
 		const BorderAction a = s_menuDue ? BA_NONE : borderTick();
@@ -3004,9 +3006,9 @@ void DSExec(){
 		pendingQuickState = 0;
 	}
 	else if (!pendingQuickState && (held & ACT_BIT(ACT_HOLD))) {
-		if (acts & ACT_BIT(ACT_L))
+		if ((acts | zLate) & ACT_BIT(ACT_L))
 			pendingQuickState = ACT_BIT(ACT_L);
-		else if (acts & ACT_BIT(ACT_R))
+		else if ((acts | zLate) & ACT_BIT(ACT_R))
 			pendingQuickState = ACT_BIT(ACT_R);
 	}
 #ifdef DIIS_AUTOLOADSTATE
