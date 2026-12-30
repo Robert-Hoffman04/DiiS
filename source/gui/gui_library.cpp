@@ -276,6 +276,8 @@ public:
 			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, error.c_str(), GUI_COL_ACCENT, GUI_ALIGN_RIGHT);
 		else if (focus.isFocused(GP_BORDER) && libTv240On(ov.tv240) && ov.layout240 >= 2 && !entry.game->info.isGba)
 			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, "None with both screens", kDlgDim, GUI_ALIGN_RIGHT);
+		else if (focus.isFocused(GP_HIRES) && !entry.game->info.isGba && (ov.hires ? ov.hires : libConfig().hires) == LIB_HIRES_DOUBLE)
+			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, "Needs an enlarged screen", kDlgDim, GUI_ALIGN_RIGHT);
 		else if (focus.isFocused(GP_SLOT2))
 			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, menuSlot2Hint(ov), kDlgDim, GUI_ALIGN_RIGHT);
 		if (!nslots)
