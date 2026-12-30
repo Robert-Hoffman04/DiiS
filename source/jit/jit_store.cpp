@@ -21,6 +21,7 @@
 #include <gccore.h>
 #include <ogc/cache.h>
 #include "../MMU.h"
+#include "../perf_run.h"
 #include "../gx/gx_rendermode.h"
 #include "../gx/gx_hires.h"
 
@@ -180,6 +181,9 @@ BasicBlock* jitStoreLoad(JITCache& cache, u32 pc, bool thumb)
 		ICInvalidateRange(code, n);
 #if defined(DIIS_HARNESS) && defined(HARNESS_PROFILE)
 		cache.profStats.restored++;
+#endif
+#ifdef DIIS_PERFRUN
+		prJitRestored(&cache == &jitCacheArm9 ? 0 : 1);
 #endif
 		return cache.registerBlock(pc, r->insns, (JITBlockFunc)code, thumb);
 	}

@@ -84,6 +84,8 @@ void prThreadIs(const char *name);  // names the calling thread in the samples
 
 void prJitBlock(const void *host, u32 pc, u32 lenThumb, int core);   // a block was installed
 void prJitFlush(int core);
+void prJitRestored(int core);        // .. that came from the store (jit_store.cpp), not from the compiler
+void prJitPiece();                   // the ARM9's arena gave up a piece
 
 extern u32 g_prGpuOn;
 void prGpuBatchEnd(u16 token);      // from gxFenceIssue(): everything since the last mark

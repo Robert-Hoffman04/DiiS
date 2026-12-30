@@ -36,6 +36,7 @@
 #ifdef DIIS_JIT
 #include "jit/jit.h"
 #include "jit/jit_cache.h"
+extern u64 g_jitSmcKills;   // jit_cache.cpp
 #endif
 
 #ifndef DIIS_PERFRUN_MEM
@@ -54,6 +55,11 @@ struct PrFrame {
 	u32 wait[PRW_N - 1];
 	u32 audReq, audGot; // samples
 	u32 state;          // digest of both guest register files: the same frame in every pass
+	u32 sdReads, sdMax; // card reads the game waited for, the longest one in ticks (wait[PRW_SD - 1]: all of them)
+	u32 jitNew;         // blocks installed, ARM9 | ARM7 << 16
+	u32 jitStored;      // .. of them out of the store, not compiled
+	u32 jitGone;        // arena pieces given up | whole ARM9 flushes << 8 | ARM7 flushes << 16
+	u32 jitKills;       // blocks the game wrote over
 };
 
 // Event groups (750CL manual, tables 11-5..11-8: PMC1..PMC4 select encodings).
@@ -80,6 +86,7 @@ static KThread *s_main;
 static volatile u32 s_wait;             // PRW_* the emulation thread is in
 static u32 s_waitTicks[PRW_N];
 static volatile u32 s_framesTotal;
+static u32 s_sdReads, s_sdMax, s_jitNew, s_jitStored, s_jitGone, s_jitKills;   // PrFrame's
 
 static u8 *s_mem;                       // one block for everything below, allocated once
 static bool s_run;                      // an entry is being recorded
@@ -177,7 +184,11 @@ static const char *prCheckFiles()
 PrWaitScope::PrWaitScope(u32 why) : prev(s_wait), t0((u32)gettime()) { s_wait = why; }
 PrWaitScope::~PrWaitScope()
 {
-	if (prev == PRW_NONE) s_waitTicks[s_wait] += (u32)gettime() - t0;
+	if (prev == PRW_NONE) {
+		const u32 dt = (u32)gettime() - t0;
+		s_waitTicks[s_wait] += dt;
+		if (s_wait == PRW_SD) { s_sdReads++; if (dt > s_sdMax) s_sdMax = dt; }
+	}
 	s_wait = prev;
 }
 
@@ -276,11 +287,16 @@ static void jitRec(u32 host, u32 pc, u32 len)
 
 void prJitBlock(const void *host, u32 pc, u32 lenThumb, int core)
 {
+	if (host) s_jitNew += core ? 0x10000 : 1;
 	if (s_jitOn && host) jitRec((u32)host, pc, (lenThumb & 0xBFFFFFFFu) | (u32)core << 30);
 }
 
+void prJitRestored(int core) { s_jitStored += core ? 0x10000 : 1; }
+void prJitPiece() { s_jitGone++; }
+
 void prJitFlush(int core)
 {
+	s_jitGone += core ? 0x10000 : 0x100;
 	if (s_jitOn) jitRec(0, 0, (u32)core << 30);
 }
 
@@ -458,6 +474,16 @@ void prInit()
 	s_thrName[1] = "idle";
 }
 
+static void clearCounts()
+{
+	memset(s_waitTicks, 0, sizeof(s_waitTicks));
+	g_prInsn[0] = g_prInsn[1] = g_prSwaps = g_prAudReq = g_prAudGot = 0;
+	s_sdReads = s_sdMax = s_jitNew = s_jitStored = s_jitGone = 0;
+#ifdef DIIS_JIT
+	s_jitKills = (u32)g_jitSmcKills;
+#endif
+}
+
 bool prParseMode(const char *s, int *mode, int *arg)
 {
 	static const struct { const char *n; int m; } k[] = {
@@ -533,8 +559,7 @@ void prEntryBegin(const char *tag, const char *dir, const char *modeName, int mo
 	const PrEvents &ev = k_ev[mode == PR_WHY ? arg : mode == PR_ZONES ? kEvZones : 0];
 	pmcProgram(ev.sel);
 	memset(s_pmcLast, 0, sizeof(s_pmcLast));
-	memset(s_waitTicks, 0, sizeof(s_waitTicks));
-	g_prInsn[0] = g_prInsn[1] = g_prSwaps = g_prAudReq = g_prAudGot = 0;
+	clearCounts();
 	g_pzFrameCls = 0;
 	// (the truth pass goes without: every pass runs the same game frames, see PrFrame::state)
 	if (mode != PR_TRUTH) prKeySet(PRK_INSN, true);
@@ -576,11 +601,15 @@ void prFrameTick()
 		for (int i = 1; i < PRW_N; i++) f.wait[i - 1] = s_waitTicks[i];
 		f.audReq = g_prAudReq; f.audGot = g_prAudGot;
 		f.state = stateDigest();
+		f.sdReads = s_sdReads; f.sdMax = s_sdMax;
+		f.jitNew = s_jitNew; f.jitStored = s_jitStored; f.jitGone = s_jitGone;
+#ifdef DIIS_JIT
+		f.jitKills = (u32)g_jitSmcKills - s_jitKills;
+#endif
 		s_frameN++;
 	}
 	for (int i = 0; i < 4; i++) s_pmcLast[i] = pmc[i];
-	memset(s_waitTicks, 0, sizeof(s_waitTicks));
-	g_prInsn[0] = g_prInsn[1] = g_prSwaps = g_prAudReq = g_prAudGot = 0;
+	clearCounts();
 	g_pzFrameCls = 0;
 	s_lastTick = now;
 	s_metWant = s_frameN % kMetN;
@@ -602,9 +631,26 @@ void prPause()
 	if (!s_run) return;
 	if (s_frameN) s_frames[s_frameN - 1].flags |= 0x80000000u;
 	pmcReadAll(s_pmcLast);
-	memset(s_waitTicks, 0, sizeof(s_waitTicks));
-	g_prInsn[0] = g_prInsn[1] = g_prSwaps = g_prAudReq = g_prAudGot = 0;
+	clearCounts();
 	s_lastTick = (u32)gettime();
+}
+
+// The results of tools/smc-test (smc.c: count, 0xD07E when done, the magic word, then id, got, want), if it is the game.
+static void smcText(FILE *f)
+{
+	auto rd = [](u32 a) { return T1ReadLong(MMU.MAIN_MEM, a); };
+	for (int c = 0; c < 2; c++) {
+		const u32 res = c ? 0x381000 : 0x380000, name = c ? 7 : 9, n = rd(res);
+		if (rd(res + 4) != 0xD07E || rd(res + 8) != 0x00434D53 + (0x30 + name) * 0x1000000 || n >= 300) continue;
+		u32 wrong = 0;
+		for (u32 i = 0; i < n; i++) {
+			const u32 a = res + 16 + i * 12;
+			if (rd(a + 4) == rd(a + 8)) continue;
+			wrong++;
+			fprintf(f, "smc_arm%u_case_%04x=got %u want %u\n", (unsigned)name, (unsigned)rd(a), (unsigned)rd(a + 4), (unsigned)rd(a + 8));
+		}
+		fprintf(f, "smc_arm%u=%u checks, %u wrong\n", (unsigned)name, (unsigned)n, (unsigned)wrong);
+	}
 }
 
 static void entryText(FILE *f)
@@ -643,6 +689,7 @@ static void entryText(FILE *f)
 		for (int i = 0; i < 4; i++) if (j.fbThunk[i]) fprintf(f, "thunk_%s_fallback%d=%08x\n", n, i, (unsigned)j.fbThunk[i]);
 	}
 #endif
+	smcText(f);
 	const struct mallinfo mi = mallinfo();
 	fprintf(f, "arena1_free=%u\narena2_free=%u\nheap_free=%u\nwrite_errors=%u\n", (unsigned)SYS_GetArena1Size(),
 	        (unsigned)SYS_GetArena2Size(), (unsigned)mi.fordblks, (unsigned)s_writeErr);

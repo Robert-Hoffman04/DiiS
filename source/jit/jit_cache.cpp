@@ -229,6 +229,9 @@ void JITCache::smcUnlink(BasicBlock* block)
 void JITCache::dropPiece()
 {
 	const u32 piece = nextPiece++;
+#ifdef DIIS_PERFRUN
+	prJitPiece();
+#endif
 #if defined(DIIS_HARNESS) && defined(HARNESS_PROFILE)
 	profStats.pieces++;
 	if (chains.at - chains.log > (s32)profStats.chainsPeak) profStats.chainsPeak = chains.at - chains.log;
