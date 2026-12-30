@@ -322,6 +322,32 @@ static void test_buttons()
 	CHECK(btnDown(m, 0, 0, cZR | cPLUS, cPLUS, BK_CLASSIC) & ACT_BIT(ACT_MENU));
 	CHECK(!(btnDown(m, 0, 0, cL | cPLUS, cPLUS, BK_CLASSIC) & ACT_BIT(ACT_MENU)));
 
+	// The D-pad while a device in slot 2 has the sticks
+	{
+		const uint32_t DOWN = 4, ALL = UP | DOWN | LEFT | RIGHT, cUP = 1u << 16, cDOWN = 0x4000u << 16, cLEFT = 2u << 16;
+		m = d;
+		CHECK(btnDpad(m, BK_GC) == ALL && btnDpad(m, BK_CLASSIC) == (cUP | cDOWN | cLEFT | cRIGHT) && btnDpad(m, BK_WIIMOTE) == 0 && btnDpad(m, BK_NUNCHUK) == 0xF00);
+		for (int a = ACT_RIGHT; a <= ACT_DOWN; a++) CHECK(btnDpadBit(BK_GC, a) & ALL);
+		uint32_t c = 0, off = btnDpadOff(m, BK_GC, UP, UP, c);                 // alone: the Control Pad, no job
+		CHECK(off == ALL && !c && btnDpadKeys(m, BK_GC, UP, off) == ACT_BIT(ACT_UP));
+		off = btnDpadOff(m, BK_GC, Z | UP, Z, c);                             // then hold: neither
+		CHECK(off == ALL && !c && !btnDpadKeys(m, BK_GC, Z | UP, off));
+		off = btnDpadOff(m, BK_GC, Z | UP | RIGHT, RIGHT, c);                 // pressed with hold: its jobs, once
+		CHECK(c == RIGHT && !(off & RIGHT) && !btnDpadKeys(m, BK_GC, Z | UP | RIGHT, off));
+		CHECK(btnDown(m, (Z | UP | RIGHT) & ~off, RIGHT & ~off, 0, 0, BK_WIIMOTE) == (ACT_BIT(ACT_CURSOR) | ACT_BIT(ACT_SELECT)));
+		off = btnDpadOff(m, BK_GC, RIGHT | UP, 0, c);                         // hold let go first: not the Control Pad until released
+		CHECK(c == RIGHT && btnDpadKeys(m, BK_GC, RIGHT | UP, off) == ACT_BIT(ACT_UP));
+		off = btnDpadOff(m, BK_GC, 0, 0, c);
+		CHECK(!c && off == ALL);
+		btnAssign(m, BK_GC, ACT_X, UP);                                       // the player's own: X on Up stays, Layout goes to X
+		CHECK(btnDpad(m, BK_GC) == (ALL & ~UP) && m.b[BK_GC][ACT_LAYOUT] == X);
+		m = d;
+		btnAssign(m, BK_GC, ACT_LAYOUT, LEFT);                                // a job moved to another direction still needs hold
+		CHECK(btnDpad(m, BK_GC) == ALL);
+		m.b[BK_NUNCHUK][ACT_LAYOUT] = 0x800;                                  // (no hold button there by default)
+		CHECK(btnDpad(m, BK_NUNCHUK) == 0x700);
+	}
+
 	// Anything at random: no button is lost by a swap, only the pairs share one, the line gives the same table back
 	srand(3);
 	for (int n = 0; n < 200000; n++) {

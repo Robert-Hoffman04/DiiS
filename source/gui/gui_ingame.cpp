@@ -629,12 +629,18 @@ public:
 			choice("Buttons for", o, [this](int v) { setOwn(v != 0); }, own());
 		}
 		const u32 *m = map().b[kind];
-		// The sticks may belong to the slot-2 accessory (ctrlssdl.cpp).
+		// The sticks may belong to the slot-2 accessory (ctrlssdl.cpp). The D-pad is the Control Pad then, and its jobs need the hold button.
 		const bool taken = g.game && !g.gba && addonTable[addonsOffered(g.game->slot2.c_str())].dev->sticks;
+		const u32 dpad = taken ? btnDpad(map(), kind) : 0;
 		for (const ControlRow &r : kControls) {
 			if (g.gba && r.dsOnly) continue;
 			const int a = r.act;
-			std::string v = btnNames(kind, m[a], " or ");
+			const u32 pad = dpad && a >= ACT_RIGHT && a <= ACT_DOWN ? dpad & btnDpadBit(kind, a) : 0;
+			std::string v = btnNames(kind, (m[a] & ~dpad) | pad, " or ");
+			if ((m[a] & dpad) && m[ACT_HOLD]) {
+				const std::string c = btnNames(kind, m[ACT_HOLD], "/") + " and " + btnNames(kind, m[a] & dpad, "/");
+				v = v == "-" ? c : v + " or " + c;
+			}
 			if (a >= ACT_RIGHT && a <= ACT_DOWN && kind != BK_WIIMOTE && !taken) {
 				const char *stick = kind == BK_GC ? "Control Stick" : kind == BK_CLASSIC ? "Left stick" : "Nunchuk stick";
 				v = m[a] ? std::string(stick) + " or " + v : stick;
@@ -643,7 +649,7 @@ public:
 			acts.push_back(a);
 			button(r.what, [this, a]() { guiPush(new PressBox(kind, name(a), [this, a](u32 b) { pick(a, b); })); }, true, v.c_str());
 			if (a == ACT_TOUCH)
-				button("Move the cursor", 0, false, kind == BK_GC ? taken ? "Hold and C-Stick" : "C-Stick" : kind == BK_CLASSIC ? taken ? "Hold and right stick" : "Right stick" : (~btnUsed(map(), kind) & kWiiDpad) ? "Pointer or D-pad" : "Pointer");
+				button("Move the cursor", 0, false, kind == BK_GC ? taken ? "Hold and C-Stick" : "C-Stick" : kind == BK_CLASSIC ? taken ? "Hold and right stick" : "Right stick" : (~(btnUsed(map(), kind) | dpad) & kWiiDpad) ? "Pointer or D-pad" : "Pointer");
 		}
 		// The hotkeys, and the one way to the menu that is always there (btnDown()).
 		const std::string h = btnNames(kind, m[ACT_HOLD], "/"), l = btnNames(kind, m[ACT_L], "/"), r = btnNames(kind, m[ACT_R], "/");

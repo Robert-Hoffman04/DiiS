@@ -39,6 +39,15 @@ uint32_t btnHeld(const BtnMap &m, uint32_t pad, uint32_t wpad, BtnKind kind);
 uint32_t btnDown(const BtnMap &m, uint32_t padHeld, uint32_t padDown, uint32_t wpadHeld, uint32_t wpadDown, BtnKind kind);
 uint32_t btnUsed(const BtnMap &m, BtnKind k);      // the buttons that do something
 
+// The D-pad while the sticks belong to the device in slot 2 (ADDONINTERFACE::sticks), so that nothing else is the Control Pad.
+// It is that then; what the table has on it (DiiS's jobs, Select by default) needs the hold button. Not a direction the player gave
+// a DS key, the touch or the hold button, nor one that does something on the Nunchuk's Wiimote. Not the Wiimote alone: it has no stick.
+uint32_t btnDpad(const BtnMap &m, BtnKind k);      // the directions it is so for
+// Those of them that do not do what the table says now. chord (kept by the caller, 0 at first): pressed while hold was held, until released.
+uint32_t btnDpadOff(const BtnMap &m, BtnKind k, uint32_t held, uint32_t down, uint32_t &chord);
+uint32_t btnDpadKeys(const BtnMap &m, BtnKind k, uint32_t held, uint32_t off);   // the Control Pad (ACT_BIT)
+uint32_t btnDpadBit(BtnKind k, int a);             // the direction of ACT_RIGHT .. ACT_DOWN
+
 uint32_t btnMappable(BtnKind k);                   // the buttons that can be used
 
 // Gives action a the button b (one bit). If b did something else, that gets a's old button: the two swap. Returns the

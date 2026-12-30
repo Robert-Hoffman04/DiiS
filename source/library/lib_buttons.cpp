@@ -200,6 +200,45 @@ uint32_t btnDown(const BtnMap &m, uint32_t ph, uint32_t pd, uint32_t wh, uint32_
 }
 
 //---------------------------------------------------------------------------
+// The D-pad as the Control Pad (a device in slot 2 has the sticks)
+//---------------------------------------------------------------------------
+uint32_t btnDpadBit(BtnKind k, int a)
+{
+	static const uint32_t kDir[BK_N][4] = {   // right, left, up, down
+		{ 0x0002, 0x0001, 0x0008, 0x0004 }, { 0x8000u << 16, 0x0002u << 16, 0x0001u << 16, 0x4000u << 16 },
+		{ 0x0200, 0x0100, 0x0800, 0x0400 }, { 0x0200, 0x0100, 0x0800, 0x0400 }
+	};
+	return kDir[k][a - ACT_RIGHT];
+}
+
+uint32_t btnDpad(const BtnMap &m, BtnKind k)
+{
+	static const BtnMap d;
+	uint32_t r = 0;
+	if (k == BK_WIIMOTE) return 0;
+	for (int a = ACT_RIGHT; a <= ACT_DOWN; a++) r |= btnDpadBit(k, a);
+	for (int a = 0; a < ACT_N; a++)
+		if (a <= ACT_TOUCH || a == ACT_HOLD || k == BK_NUNCHUK) r &= ~(m.b[k][a] & ~d.b[k][a]);
+	return r;
+}
+
+uint32_t btnDpadOff(const BtnMap &m, BtnKind k, uint32_t held, uint32_t down, uint32_t &chord)
+{
+	const uint32_t dirs = btnDpad(m, k);
+	if (held & m.b[k][ACT_HOLD]) chord |= down;
+	chord &= held & dirs;
+	return dirs & ~chord;
+}
+
+uint32_t btnDpadKeys(const BtnMap &m, BtnKind k, uint32_t held, uint32_t off)
+{
+	uint32_t r = 0;
+	if (held & m.b[k][ACT_HOLD]) return 0;
+	for (int a = ACT_RIGHT; a <= ACT_DOWN; a++) if (held & off & btnDpadBit(k, a)) r |= ACT_BIT(a);
+	return r;
+}
+
+//---------------------------------------------------------------------------
 // The ini files
 //---------------------------------------------------------------------------
 std::string btnToIni(const BtnMap &m, BtnKind k)

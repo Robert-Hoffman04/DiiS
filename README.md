@@ -276,10 +276,12 @@ If several are connected, the one you touched last counts. The buttons work as a
 
 While it is plugged in, the sticks belong to the game:
 
-- The left stick is not the DS's Control Pad any more. A game that also needs the Control Pad needs buttons for it
-  (**Controls**).
+- The D-pad is the DS's Control Pad instead of the stick (GameCube and Classic Controller, Wiimote + Nunchuk). What the D-pad does
+  otherwise (screen layout, blowing, debug console, touch cursor and Select) needs Z (ZL or ZR) held as well: hold Z, then press the direction.
+  A DS button you put on the D-pad yourself (**Controls**) stays as it is.
 - To move the touch cursor, hold Z (ZL or ZR on a Classic Controller) and use the right stick. Push the stick first, or at once, and
   it only moves; hold Z alone and it touches, and the stick then drags. The Wiimote's pointer works as always.
+- The touch cursor shows only while you use it: Z held, or the Wiimote pointing at the screen.
 
 A save state made with it does not load in DiiS v0.1.7 and older.
 

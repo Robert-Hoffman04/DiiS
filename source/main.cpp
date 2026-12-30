@@ -586,6 +586,7 @@ static void presentRetraceCb(u32)
 
 #include "cursor_tex.h"   // Wii pointer + shadow (res/Wii_homebrew_cursors)
 static int drawcursor = 1;
+static volatile bool s_cursorIdle;     // a device in slot 2 has the sticks and the stylus is not in use: no cursor (cursorTick())
 static volatile bool s_borderCursor;   // with a screen border: the cursor is shown (borderTick())
 static bool drawfps = true;
 static lwp_t vidthread = LWP_THREAD_NULL;    // once Execute() has let it go
@@ -1830,7 +1831,7 @@ static void *draw_thread(void*){
 		if (border)
 			drawWithBorder();
 		else {
-			drawPicture(drawcursor != 0);
+			drawPicture(drawcursor && !s_cursorIdle);
 
 			// On-screen FPS counter, top-left corner (outside the DS screen area).
 			if (drawfps) FPSOverlay_Draw();
@@ -2706,6 +2707,16 @@ static void harness_poll_host()
 }
 #endif
 
+// Once per frame, before borderTick(). With the sticks taken by a device in slot 2 nothing moves the stylus most of the time.
+static void cursorTick()
+{
+	const u32 kStay = 1000;      // ms, of real time: a game may be slow
+	static u64 last;
+	const u64 now = gettime();
+	if (!addon.sticks || cursor.used) last = now;
+	s_cursorIdle = diff_msec(last, now) >= kStay;
+}
+
 // The cursor and the buttons of a screen border, once per frame. A press that begins on the shell, or while the bottom
 // screen is not shown, is not a touch.
 #define BORDER_CURSOR_IDLE 180   // frames
@@ -2722,7 +2733,7 @@ static BorderAction borderTick()
 	// Always there where it is the stylus. Elsewhere (a GBA game, no bottom screen, touch cursor off) it is only for the
 	// buttons, and shows while it is used.
 	const bool bottom = !gba && screen_layout != SCREEN_MAIN_NORMAL && screen_layout != SCREEN_MAIN_STRETCH;
-	const bool shown = on && ((bottom && drawcursor) || idle < BORDER_CURSOR_IDLE);
+	const bool shown = on && (bottom && drawcursor ? !s_cursorIdle : idle < BORDER_CURSOR_IDLE);
 	s_borderCursor = shown;
 	if (cursor.down && !bottom)
 		s_offTouch = true;
@@ -2818,11 +2829,12 @@ void DSExec(){
 		if (gxHiRefusedNow()) menuTell("Double 3D off: memory is full.");
 		const u32 chords = ACT_BIT(ACT_START) | ACT_BIT(ACT_L) | ACT_BIT(ACT_R);
 		const bool chord = (down & chords) && (ctrlsHeld() & ACT_BIT(ACT_HOLD));
-		if (chord) { ctrls_chord(); borderCancel(); }
+		if (chord || ctrlsDpadChord()) { ctrls_chord(); borderCancel(); }
 		if (s_menuDue || (chord && (down & ACT_BIT(ACT_START))) || (down & ACT_BIT(ACT_MENU)) || home || menuTestDue()) {
 			openMenu(s_menuDue ? s_menuPage : GM_PAGE_MENU);
 			if (!menuClosed()) return;
 		}
+		cursorTick();
 		const BorderAction a = s_menuDue ? BA_NONE : borderTick();
 		if (a != BA_NONE) {
 			borderAction(a);

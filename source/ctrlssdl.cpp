@@ -178,8 +178,32 @@ u32 ctrlsWire(u32 p)
 	return r;
 }
 
-u32 ctrlsHeld() { return btnHeld(s_map, PAD_ButtonsHeld(0), WPAD_ButtonsHeld(0), wpadKind()) | ctrlsWire(GECKO_ButtonsHeld()); }
-u32 ctrlsDown() { return btnDown(s_map, PAD_ButtonsHeld(0), PAD_ButtonsDown(0), WPAD_ButtonsHeld(0), WPAD_ButtonsDown(0), wpadKind()); }
+// The D-pad while a device in slot 2 has the sticks (btnDpad()): the directions whose jobs are off now, from the last scan.
+static u32 s_chordP, s_chordW;
+static void dpadOff(BtnKind kind, u32 &offP, u32 &offW)
+{
+	offP = offW = 0;
+	if (!addon.sticks) { s_chordP = s_chordW = 0; return; }
+	offP = btnDpadOff(s_map, BK_GC, PAD_ButtonsHeld(0), PAD_ButtonsDown(0), s_chordP);
+	offW = btnDpadOff(s_map, kind, WPAD_ButtonsHeld(0), WPAD_ButtonsDown(0), s_chordW);
+}
+
+static u32 heldActs(u32 pad, u32 wpad, BtnKind kind)
+{
+	u32 offP, offW;
+	dpadOff(kind, offP, offW);
+	return btnHeld(s_map, pad & ~offP, wpad & ~offW, kind) | btnDpadKeys(s_map, BK_GC, pad, offP) | btnDpadKeys(s_map, kind, wpad, offW);
+}
+
+u32 ctrlsHeld() { return heldActs(PAD_ButtonsHeld(0), WPAD_ButtonsHeld(0), wpadKind()) | ctrlsWire(GECKO_ButtonsHeld()); }
+u32 ctrlsDown()
+{
+	const BtnKind kind = wpadKind();
+	u32 offP, offW;
+	dpadOff(kind, offP, offW);
+	return btnDown(s_map, PAD_ButtonsHeld(0) & ~offP, PAD_ButtonsDown(0) & ~offP, WPAD_ButtonsHeld(0) & ~offW, WPAD_ButtonsDown(0) & ~offW, kind);
+}
+bool ctrlsDpadChord() { return ((s_chordP & PAD_ButtonsDown(0)) | (s_chordW & WPAD_ButtonsDown(0))) != 0; }
 
 BtnKind ctrlsInHand()
 {
@@ -370,12 +394,12 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 	if (classic) classicStick(wd_one->exp.classic.rjs, pad_substickx, pad_substicky);
 
 	// The buttons (lib_buttons.h), and the sticks as the Control Pad.
-	const u32 acts = btnHeld(s_map, pad_h, wpad_h, kind) | ctrlsWire(gecko_h);
+	const u32 acts = heldActs(pad_h, wpad_h, kind) | ctrlsWire(gecko_h);
+	const bool stylus = (acts & (ACT_BIT(ACT_HOLD) | ACT_BIT(ACT_TOUCH) | ACT_BIT(ACT_TOUCH_LATE))) != 0;
 	u16 keys = acts & ACT_DS_KEYS;
 	if (addon.sticks) {
 		// They belong to the device in slot 2. Only while a hold or touch button is down the right one moves the stylus: pushed
 		// first, the button is no touch, so that the stylus can go somewhere and touch there with the next press.
-		const bool stylus = (acts & (ACT_BIT(ACT_HOLD) | ACT_BIT(ACT_TOUCH) | ACT_BIT(ACT_TOUCH_LATE))) != 0;
 		findInUse(pad_h | gecko_h, wpad_h, PAD_StickX(0), PAD_StickY(0), PAD_SubStickX(0), PAD_SubStickY(0));
 		fillExtPad(pad_h, wpad_h, kind, !(s_padInUse || classic ? blockStickP : blockStickW), !stylus);
 		if (stylus && (abs(pad_substickx) > 20 || abs(pad_substicky) > 20)) ctrls_chord();
@@ -419,8 +443,8 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 		};
 		float dx = axis(pad_substickx), dy = -axis(pad_substicky);
 		// Not with a Classic Controller: some adapters report its D-pad as the Wiimote's too.
-		// Nor with a button that is mapped to something.
-		const u32 wd = classic ? 0 : wpad_h & ~btnUsed(s_map, kind);
+		// Nor with a button that is mapped to something, or is the Control Pad.
+		const u32 wd = classic ? 0 : wpad_h & ~btnUsed(s_map, kind) & ~(addon.sticks ? btnDpad(s_map, kind) : 0);
 		if (wd & WPAD_BUTTON_LEFT)  dx = -kCursorMaxSpeed;
 		if (wd & WPAD_BUTTON_RIGHT) dx =  kCursorMaxSpeed;
 		if (wd & WPAD_BUTTON_UP)    dy = -kCursorMaxSpeed;
@@ -461,6 +485,8 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 		cursor.x = ir_x;   // anywhere on the TV; set_cursor_coord() bounds it
 		cursor.y = ir_y;
 	}
+
+	cursor.used = stylus || cursor.moved || wd_one->ir.valid;
 
 	set_cursor_coord( cursor.x, cursor.y );  
 

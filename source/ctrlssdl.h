@@ -99,6 +99,7 @@ struct cursor_status{
   bool click;
   bool down;
   bool moved;   // by the stick, the D-pad or the pointer, this frame
+  bool used;    // a hold or touch button is down, a Wiimote points at the TV, or it moved
 };
 
 extern cursor_status cursor;
@@ -129,6 +130,8 @@ void ctrlsRumble(bool on);
 void ctrls_block_held();
 // The hold button (Z) began a chord (+ Start / L / R): it is not a touch, if none has begun yet.
 void ctrls_chord();
+// While a device in slot 2 has the sticks: a D-pad direction was just pressed with the hold button held (btnDpad()).
+bool ctrlsDpadChord();
 // The buttons in use (libButtons()).
 void ctrlsSetMap(const BtnMap &m);
 // The actions (ACT_BIT, lib_buttons.h) of the buttons held / newly pressed, all controllers.
