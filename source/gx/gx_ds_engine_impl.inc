@@ -5443,8 +5443,8 @@ static void gxDsBTevAlphaABEnd()
 //   out = D + ((A*(256-C') + B*C' + 128) >> 8),  C' = C + (C >> 7)   (scale 1 add; SUB: D - (.. + 127) >> 8;
 //   scale 4 shifts the lerp and D left by 2 before the >> 8)
 // and never DIVIDE_2, whose rounding is not hardware-verified:
-//   S0  x0 = c0 + a   A = 4 (REG0), B = texel 8c0+e (any e 0..7), C' = 32, D = a - 4 (REG1)
-//   S1  x1 = c1 + b   the same on the copied EFB colour, D = b - 4 (REG2)
+//   S0  x0 = c0 + a   A = 4 (REG0), B = texel 8c0+e (any e 0..7), C' = 32, D = a - 4 (REG2)
+//   S1  x1 = c1 + b   the same on the copied EFB colour, D = b - 4 (REG2's alpha)
 //   S2  r' = r + m    A = x0, B = x1, C = kC: x0*(256-C') + x1*C' lands r = (c0*EVA + c1*EVB) >> 4
 //                     on (..+128) >> 8 for all c0, c1 thanks to the offsets a, b (searched per EVA)
 //   S3  8r'           scale 4, A = D = r'
@@ -5452,6 +5452,8 @@ static void gxDsBTevAlphaABEnd()
 //   S5  8r + (r >> 2) A = 4, B = r', C' = 64, D = S4: the 5->8-bit expansion a texel gets
 // Verified exhaustively for every EVA 0..15, c0, c1 and low bits e0, e1 against that formula
 // (2^16 cases per EVA); m = 2 mod 4 is what lets S5's A share S0's REG0 = 4.
+// No stage writes a register that holds a constant of the draw (REG0, REG2): Dolphin reloads them for every
+// pixel, the Wii may not (N76: such a text was all white on the console).
 enum { kExactStages = 6 };
 static const u8 kExactC[16] = { 251, 239, 223, 207, 191, 175, 159, 143, 126, 112, 96, 80, 64, 48, 32, 16 };
 static const u8 kExactA[16] = { 2, 2, 2, 3, 0, 0, 3, 1, 33, 2, 0, 3, 1, 0, 1, 1 };
@@ -5497,8 +5499,7 @@ static void gxDsBTevAlphaExact(int eva)
 	s_dsbTexGens = 3;
 	const s16 a = (s16)kExactA[eva] - 4, b = (s16)kExactB[eva] - 4;
 	GX_SetTevColor(GX_TEVREG0, (GXColor){ 4, 4, 4, 255 });
-	GX_SetTevColorS10(GX_TEVREG1, (GXColorS10){ a, a, a, 0 });
-	GX_SetTevColorS10(GX_TEVREG2, (GXColorS10){ b, b, b, 0 });
+	GX_SetTevColorS10(GX_TEVREG2, (GXColorS10){ a, a, a, b });
 	const u8 kc = kExactC[eva], kk = kExactK[eva];
 	GX_SetTevKColor(GX_KCOLOR1, (GXColor){ kc, kc, kc, 255 });
 	GX_SetTevKColor(GX_KCOLOR2, (GXColor){ kk, kk, kk, 255 });
@@ -5508,20 +5509,20 @@ static void gxDsBTevAlphaExact(int eva)
 	for (int st = GX_TEVSTAGE2; st < GX_TEVSTAGE0 + kExactStages; ++st)
 		GX_SetTevOrder(st, GX_TEXCOORDNULL, GX_TEXMAP_NULL, GX_COLORNULL);
 	GX_SetTevKColorSel(GX_TEVSTAGE0, GX_TEV_KCSEL_1_8);
-	GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_C0, GX_CC_TEXC, GX_CC_KONST, GX_CC_C1);
+	GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_C0, GX_CC_TEXC, GX_CC_KONST, GX_CC_C2);
 	GX_SetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVREG1);
 	GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_TEXA, GX_CA_ZERO, GX_CA_A0, GX_CA_ZERO);
 	GX_SetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_COMP_A8_GT, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
 	GX_SetTevKColorSel(GX_TEVSTAGE1, GX_TEV_KCSEL_1_8);
-	GX_SetTevColorIn(GX_TEVSTAGE1, GX_CC_C0, GX_CC_TEXC, GX_CC_KONST, GX_CC_C2);
-	GX_SetTevColorOp(GX_TEVSTAGE1, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVREG2);
+	GX_SetTevColorIn(GX_TEVSTAGE1, GX_CC_C0, GX_CC_TEXC, GX_CC_KONST, GX_CC_A2);
+	GX_SetTevColorOp(GX_TEVSTAGE1, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
 	GX_SetTevKColorSel(GX_TEVSTAGE2, GX_TEV_KCSEL_K1);
-	GX_SetTevColorIn(GX_TEVSTAGE2, GX_CC_C1, GX_CC_C2, GX_CC_KONST, GX_CC_ZERO);
+	GX_SetTevColorIn(GX_TEVSTAGE2, GX_CC_C1, GX_CC_CPREV, GX_CC_KONST, GX_CC_ZERO);
 	GX_SetTevColorOp(GX_TEVSTAGE2, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVREG1);
 	GX_SetTevColorIn(GX_TEVSTAGE3, GX_CC_C1, GX_CC_ZERO, GX_CC_ZERO, GX_CC_C1);
-	GX_SetTevColorOp(GX_TEVSTAGE3, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_4, GX_FALSE, GX_TEVREG2);
+	GX_SetTevColorOp(GX_TEVSTAGE3, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_4, GX_FALSE, GX_TEVPREV);
 	GX_SetTevKColorSel(GX_TEVSTAGE4, GX_TEV_KCSEL_K2);
-	GX_SetTevColorIn(GX_TEVSTAGE4, GX_CC_KONST, GX_CC_ZERO, GX_CC_ZERO, GX_CC_C2);
+	GX_SetTevColorIn(GX_TEVSTAGE4, GX_CC_KONST, GX_CC_ZERO, GX_CC_ZERO, GX_CC_CPREV);
 	GX_SetTevColorOp(GX_TEVSTAGE4, GX_TEV_SUB, GX_TB_ZERO, GX_CS_SCALE_1, GX_FALSE, GX_TEVPREV);
 	GX_SetTevKColorSel(GX_TEVSTAGE5, GX_TEV_KCSEL_1_4);
 	GX_SetTevColorIn(GX_TEVSTAGE5, GX_CC_C0, GX_CC_C1, GX_CC_KONST, GX_CC_CPREV);
