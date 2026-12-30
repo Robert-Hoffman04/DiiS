@@ -37,6 +37,7 @@
 #define JIT_STORE_MIN	(1024 * 1024)		// not worth it below
 
 void jitStoreOpen();     // the arena is full: allocate, once per game
+u32  jitStoreGeneration();   // 1-7, another one each time the store is opened or emptied; 0 = closed
 void jitStoreEmpty();
 void jitStoreClose();    // gives the memory back
 void jitStoreSave(const JITCache& cache, u32 pc, bool thumb, u32 insns, const u32* code, u32 words);

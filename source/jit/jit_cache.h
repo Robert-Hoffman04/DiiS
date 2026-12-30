@@ -64,6 +64,20 @@
 #ifndef JIT_ARENA_SIZE_ARM9
 #define JIT_ARENA_SIZE_ARM9				(1024 * 1024 * 5) // 5 MB (ARM9 is the hot core; avoids MKDS 4 MB thrash)
 #endif
+// A full ARM9 arena gives up its oldest pieces, 256 KB of addresses each, instead of all of it
+// (allocateJITMemory()). The code statistics count on whole flushes, the chain log on an arena in MEM1.
+#ifndef JIT_ARENA_PIECES
+#if defined(JIT_CODE_STATS) || defined(JIT_ILINE_STATS) || defined(JIT_ARENA_HEAP)
+#define JIT_ARENA_PIECES				0
+#else
+#define JIT_ARENA_PIECES				1
+#endif
+#endif
+#define JIT_PIECE_SHIFT					18
+#define JIT_PIECES_MAX					(JIT_ARENA_SIZE_ARM9 / (1 << JIT_PIECE_SHIFT) + 2)
+#ifndef JIT_CHAINS_MAX
+#define JIT_CHAINS_MAX					16384	// patched branches between blocks that can be undone (4 bytes each, MEM2)
+#endif
 #define HASH_TABLE_SIZE					65536
 #define SMC_MAP_SIZE                    65536 // 64K pages (1KB page granularity across 64MB)
 
@@ -207,6 +221,18 @@ class JITCache {
 			const SmcMirror* m = smcMirrorFor(ea);
 			return m ? m->lo | (ea & m->mask) : ea;
 		}
+		// Pieces (JIT_ARENA_PIECES). In front of every block one word: its slot in the
+		// block table, its size in 32 bytes << 17, the store generation it is saved
+		// in << 29. chains.log holds where the linker stub patched a branch: site
+		// (address bits 2-24) << 7 | piece of the target.
+		struct { u32 *at, *end, *log; } chains;
+		size_t arenaLive;                        // from here on last lap's code; arenaSize in the first lap
+		u32    nextPiece;                        // the piece that starts there
+		u32    pieceFirst[JIT_PIECES_MAX];       // offset of the first block that starts in the piece, 0 = none
+		inline u32 pieceOf(size_t offset) const { return (((u32)jitArena + offset) >> JIT_PIECE_SHIFT) - ((u32)jitArena >> JIT_PIECE_SHIFT); }
+		void dropPiece();
+		void smcUnlink(BasicBlock* block);
+
 		void smcSetPage(u32 ea, bool on);        // SMC_PAGE_CODE of the page at ea, in all its copies
 		void smcRebuildShared();
 
@@ -317,6 +343,8 @@ class JITCache {
 			u64 evictLifetimeSum;  // sum of install-seq deltas over those evictions
 			u64 flushes;
 			u64 restored;          // blocks taken back from jit_store.h
+			u64 pieces;            // dropPiece() calls
+			u32 chainsPeak;        // entries of chains.log at one
 		};
 		CacheStats profStats;
 		u32* installFrame;         // BLOCK_TABLE_SLOTS entries (one per physical

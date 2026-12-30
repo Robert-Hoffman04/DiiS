@@ -3587,6 +3587,13 @@ BasicBlock* jitCompileTrace(u32 startPC, JITCache& cache, const JitCpuProfile& c
 	// ---- finalize: rewind unused reservation, sync caches, register ----
 	u32 emittedWords = (u32)(ctx.emitPtr - ctx.blockStart);
 	u32 actualBytes  = emittedWords * sizeof(u32);
+#if JIT_ARENA_PIECES
+	if (&cache == &jitCacheArm9) {   // + the next block's head word; a later copy into the store must not find old code behind this
+		do { ctx.blockStart[emittedWords] = 0; emittedWords++; } while (emittedWords & 7);
+		emittedWords--;
+		actualBytes = (emittedWords + 1) * sizeof(u32);
+	}
+#endif
 	u32 committed    = (actualBytes + 31) & ~31u;
 	s32 diff         = (s32)(JIT_BLOCK_RESERVE_WORDS * sizeof(u32) - committed);
 	u32 rewind       = diff & ~(diff >> 31);

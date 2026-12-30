@@ -43,6 +43,7 @@
 
 #if defined(DIIS_JIT)
 
+#include <malloc.h>
 #include <ogc/cache.h>
 #include "../perf_run.h"
 #if defined(DIIS_JIT_TRACE_FIRST) || defined(DIIS_ARM_TIME_SPLIT)
@@ -102,6 +103,10 @@ JITCache::JITCache() {
 	smcBankMask = 0;
 	memset(smcMirror, 0, sizeof smcMirror);
 	smcMirrorCount = 0;
+	memset(&chains, 0, sizeof chains);
+	arenaLive = 0;
+	nextPiece = 0;
+	memset(pieceFirst, 0, sizeof pieceFirst);
 #if defined(DIIS_HARNESS) && defined(HARNESS_PROFILE)
 	installFrame = nullptr;
 	installSeq = 0;
@@ -131,6 +136,9 @@ void JITCache::initialize(u32* arenaPtr, size_t arenaBytes, BasicBlock* blockPtr
 	smcPageFlags = smcFlagsPtr;
 	smcBankMask = trackedBankMask;
 	arenaOffset = 0;
+#if JIT_ARENA_PIECES
+	if (this == &jitCacheArm9) chains.log = (u32*)memalign(32, JIT_CHAINS_MAX * 4);   // (without it: whole flushes)
+#endif
 #if defined(DIIS_HARNESS) && defined(HARNESS_PROFILE)
 	if (!installFrame)
 		installFrame = (u32*)calloc(BLOCK_TABLE_SLOTS, sizeof(u32));
@@ -156,6 +164,8 @@ void JITCache::destroy() {
 	arenaOffset = 0;
 	arenaSize = 0;
 	isInitialized = false;
+	free(chains.log);
+	memset(&chains, 0, sizeof chains);
 #if defined(DIIS_HARNESS) && defined(HARNESS_PROFILE)
 	free(installFrame);
 	installFrame = nullptr;
@@ -169,13 +179,18 @@ void JITCache::destroy() {
 u32* JITCache::allocateJITMemory(size_t numBytes) {
 	numBytes = (numBytes + 31) & ~31;
 
-	// If this allocation exceeds this cache's arena, flush it
+	// If this allocation exceeds this cache's arena, start over at its beginning
 	if (arenaOffset + numBytes > arenaSize) {
 #if JIT_STORE
 		if (this == &jitCacheArm9) jitStoreOpen();
 #endif
-		flushCache(true);
+		if (chains.log && chains.at != chains.end) {
+			if (arenaOffset < arenaSize) jitArena[arenaOffset / 4 - 1] = 0;   // no block follows
+			arenaOffset = arenaLive = stubBytes;
+			nextPiece = pieceOf(stubBytes);
+		} else flushCache(true);
 	}
+	while (arenaOffset + numBytes > arenaLive) dropPiece();
 
 	// Grab the current pointer and bump the offset
 	u32* allocatedPtr = (u32*)((u8*)jitArena + arenaOffset);
@@ -191,6 +206,66 @@ void JITCache::rewindJITMemory(size_t numBytes) {
 	} else {
 		arenaOffset = 0; // Fallback underflow protection
 	}
+}
+
+// Takes a block out of the SMC registry; before its slot changes.
+void JITCache::smcUnlink(BasicBlock* block)
+{
+	const u32 pc = block->startPC;
+	if (!smcTrackedBank((pc >> 24) & 0xFF)) return;
+	const u32 page = (smcCanon(pc) >> 10) & 0xFFFF;
+	BasicBlock** link = &smcRegistry[page];
+	while (*link && *link != block) link = &(*link)->nextSMC;
+	if (*link) *link = block->nextSMC;
+	if (smcRegistry[page] == nullptr) smcSetPage(pc, false);   // the page's last one
+}
+
+// Gives up the next piece of the arena: its blocks leave the tables, and the branches
+// chained to them go back to the linker stub. No compiled code is running: only the
+// dispatcher allocates.
+void JITCache::dropPiece()
+{
+	const u32 piece = nextPiece++;
+#if defined(DIIS_HARNESS) && defined(HARNESS_PROFILE)
+	profStats.pieces++;
+	if (chains.at - chains.log > (s32)profStats.chainsPeak) profStats.chainsPeak = chains.at - chains.log;
+#endif
+	size_t end = ((((u32)jitArena >> JIT_PIECE_SHIFT) + piece + 1) << JIT_PIECE_SHIFT) - (u32)jitArena;
+	if (end > arenaSize) end = arenaSize;
+
+	for (u32 at = pieceFirst[piece]; at && at < end; ) {
+		u32* const code = jitArena + at / 4;
+		const u32 head = code[-1], bytes = ((head >> 17) & 0xFFF) * 32;
+		if (!bytes) break;
+		BasicBlock* const b = &blockTable[head & (BLOCK_TABLE_SLOTS - 1)];
+		if ((u32*)b->execute == code) {
+#if JIT_STORE
+			if (head >> 29 != jitStoreGeneration())   // compiled before there was a store
+				jitStoreSave(*this, b->startPC, b->thumbCompiled(), b->insnCount(), code, bytes / 4 - 1);
+#endif
+			smcUnlink(b);
+			b->execute = nullptr;   // a miss, as after a kill
+			b->length  = 0;
+		}
+		at += bytes;
+	}
+	pieceFirst[piece] = 0;
+
+	const u32 base = (u32)jitArena & ~0x01FFFFFFu;   // (the arena lies within 32 MB: MEM1)
+	const u32 gone = ((u32)jitArena >> JIT_PIECE_SHIFT) + piece;
+	u32* keep = chains.log;
+	for (const u32* p = chains.log; p != chains.at; p++) {
+		u32* const site = (u32*)(base | *p >> 7 & 0x01FFFFFCu);
+		if ((u32)site >> JIT_PIECE_SHIFT == gone) continue;
+		if (((*p ^ gone) & 0x7F) != 0) { *keep++ = *p; continue; }
+		// Newer code may lie there by now: only a branch into the piece is undone.
+		if ((*site & 0xFC000003u) != (18u << 26) || ((u32)site + ((s32)(*site << 6) >> 6)) >> JIT_PIECE_SHIFT != gone) continue;
+		*site = PPC_BL((u32)linkerStubAddress - (u32)site);   // the target's PC still follows
+		DCStoreRange(site, 4);
+		ICInvalidateRange(site, 4);
+	}
+	chains.at = keep;
+	arenaLive = end < arenaSize ? end - 32 : end;   // (the head word of a block at `end` lies in front of it)
 }
 
 BasicBlock* JITCache::registerBlock(u32 pc, u32 length, JITBlockFunc execute, bool thumb) {
@@ -232,30 +307,7 @@ BasicBlock* JITCache::registerBlock(u32 pc, u32 length, JITBlockFunc execute, bo
 	BasicBlock* block = &blockTable[index];
 
 	// Unlink evicted block from the SMC bucket to prevent dangling pointers
-	if (block->execute != nullptr && block->length > 0) {
-		u8 oldBank = (evictedPC >> 24) & 0xFF;
-		if (smcTrackedBank(oldBank)) {
-			u32 oldPage = (smcCanon(evictedPC) >> 10) & 0xFFFF;
-			BasicBlock* curr = smcRegistry[oldPage];
-			BasicBlock* prev = nullptr;
-
-			while (curr) {
-				if (curr == block) {
-					if (prev) {
-						prev->nextSMC = curr->nextSMC;
-					} else {
-						smcRegistry[oldPage] = curr->nextSMC;
-					}
-					break;
-				}
-				prev = curr;
-				curr = curr->nextSMC;
-			}
-
-			// If the bucket is now empty, clear the page flag
-			if (smcRegistry[oldPage] == nullptr) smcSetPage(evictedPC, false);
-		}
-	}
+	if (block->execute != nullptr && block->length > 0) smcUnlink(block);
 
 	block->startPC = pc;
 	block->length = length;
@@ -264,6 +316,16 @@ BasicBlock* JITCache::registerBlock(u32 pc, u32 length, JITBlockFunc execute, bo
 #ifdef DIIS_PERFRUN
 	prJitBlock((const void*)execute, pc, length, this == &jitCacheArm9 ? 0 : 1);
 #endif
+
+	if (chains.log && execute != nullptr) {   // its head word; the last word allocated is the next block's
+		const u32 at = (u32)execute - (u32)jitArena, piece = pieceOf(at);
+		if (!pieceFirst[piece]) pieceFirst[piece] = at;
+		jitArena[at / 4 - 1] = index | (arenaOffset - at) / 32 << 17
+#if JIT_STORE
+			| jitStoreGeneration() << 29
+#endif
+			;
+	}
 
 	// Register with SMC tracker
 	if (execute != nullptr && length > 0) {
@@ -396,6 +458,10 @@ void JITCache::flushCache(bool keepStore) {
 	g_jitFbHit = true;   // an interpreter fallback in flight must leave its block
 
 	arenaOffset = 0;
+	arenaLive = arenaSize;
+	chains.at = chains.log;
+	chains.end = chains.log ? chains.log + JIT_CHAINS_MAX : nullptr;
+	memset(pieceFirst, 0, sizeof pieceFirst);
 
 	// Defensive null-guards (matching the `if (jitArena)` below): flushCache()
 	// is now also called from outside jit_trace.cpp's own lifecycle (P4 --
@@ -461,6 +527,22 @@ void JITCache::flushCache(bool keepStore) {
 		*emitPtr++ = PPC_BEQ(0);
 
 		// 6. DIRECT PATCHING (Only runs for valid, executable JIT blocks!)
+		// The patch goes into chains.log, or is left out while that is full.
+		u32* branchLogFull = nullptr;
+		if (chains.log) {
+			*emitPtr++ = PPC_LIS(PPC_R6, (u32)&chains >> 16);
+			*emitPtr++ = PPC_ORI(PPC_R6, PPC_R6, (u32)&chains & 0xFFFF);
+			*emitPtr++ = PPC_LWZ(PPC_R7, PPC_R6, 0);
+			*emitPtr++ = PPC_LWZ(PPC_R8, PPC_R6, 4);
+			*emitPtr++ = PPC_CMPW(0, PPC_R7, PPC_R8);
+			branchLogFull = emitPtr++;
+			*emitPtr++ = PPC_ADDI(PPC_R10, PPC_R5, -4);
+			*emitPtr++ = PPC_RLWINM(PPC_R9, PPC_R10, 7, 0, 22);
+			*emitPtr++ = PPC_RLWIMI(PPC_R9, PPC_R12, 32 - JIT_PIECE_SHIFT, 25, 31);
+			*emitPtr++ = PPC_STW(PPC_R9, PPC_R7, 0);
+			*emitPtr++ = PPC_ADDI(PPC_R7, PPC_R7, 4);
+			*emitPtr++ = PPC_STW(PPC_R7, PPC_R6, 0);
+		}
 		*emitPtr++ = PPC_ADDI(PPC_R10, PPC_R5, -4);          // the bl site
 		*emitPtr++ = PPC_SUBF(PPC_R11, PPC_R10, PPC_R12);
 		*emitPtr++ = PPC_RLWINM(PPC_R11, PPC_R11, 0, 6, 29);
@@ -475,6 +557,7 @@ void JITCache::flushCache(bool keepStore) {
 		*emitPtr++ = PPC_ISYNC();
 
 		// 8. Execute Target Block
+		if (branchLogFull) *branchLogFull = PPC_BEQ((u32)((emitPtr - branchLogFull) * 4));
 		*emitPtr++ = PPC_MTCTR(PPC_R12);
 		*emitPtr++ = PPC_BCTR();
 
@@ -539,7 +622,7 @@ void JITCache::flushCache(bool keepStore) {
 		jitEmitFallbackThunks(*this, emitPtr);
 		thunkWords = (u32)(emitPtr - thunkStart);
 
-		arenaOffset = ((emitPtr - jitArena) * sizeof(u32) + 31) & ~31;
+		arenaOffset = ((emitPtr - jitArena + (chains.log ? 1 : 0)) * sizeof(u32) + 31) & ~31;   // (+ the first block's head word)
 		if (arenaOffset != stubBytes) keepStore = false;   // the stored code branches into these
 		stubBytes = arenaOffset;
 
@@ -775,12 +858,12 @@ void JITCache::profEmitReport(const char* tag) {
 
 	harness_profile_emitf(
 		"jit cache=%s lookups=%llu hit=%llu%% coldmiss=%llu collmiss=%llu "
-		"reg=%llu restored=%llu evict=%llu evictlife_avg=%llu flush=%llu "
+		"reg=%llu restored=%llu evict=%llu evictlife_avg=%llu flush=%llu pieces=%llu chainspeak=%u "
 		"arena=%u/%u(%u%%) arenapeak=%u(%u%%)",
 		tag, (unsigned long long)lookups, (unsigned long long)hitPct,
 		(unsigned long long)s.coldMisses, (unsigned long long)s.collisionMisses,
 		(unsigned long long)s.registrations, (unsigned long long)s.restored, (unsigned long long)s.evictions,
-		(unsigned long long)lifeAvg, (unsigned long long)s.flushes,
+		(unsigned long long)lifeAvg, (unsigned long long)s.flushes, (unsigned long long)s.pieces, (unsigned)s.chainsPeak,
 		(unsigned)arenaOffset, (unsigned)cap, (unsigned)fillPct,
 		(unsigned)arenaPeakEver, (unsigned)peakPct);
 

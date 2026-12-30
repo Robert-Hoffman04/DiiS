@@ -236,6 +236,7 @@ class JitMap:
         self.p = 0
         self.host = [[], []]
         self.blk = [[], []]
+        self.last = [0, 0]
         self.arena = []
         for c, n in enumerate(("arm9", "arm7")):
             a, s = (int(x, 16) for x in e.kv.get("arena_" + n, "0,0").split(","))
@@ -248,11 +249,15 @@ class JitMap:
             self.p += 1
             c = ln >> 30 & 1
             if not host:
-                self.host[c], self.blk[c] = [], []
+                self.host[c], self.blk[c], self.last[c] = [], [], 0
                 continue
-            while self.host[c] and self.host[c][-1] >= host:
-                self.host[c].pop(); self.blk[c].pop()
-            self.host[c].append(host); self.blk[c].append((pc, ln & 0x3FFFFFFF, ln >> 31))
+            # Blocks are laid down upwards, then from the arena's start again over the oldest ones:
+            # what lies between the last one and this one is overwritten.
+            i = bisect.bisect_left(self.host[c], host)
+            j = bisect.bisect_right(self.host[c], self.last[c]) if self.last[c] < host else i
+            k = i + (i < len(self.host[c]) and self.host[c][i] == host)
+            self.host[c][j:k] = [host]; self.blk[c][j:k] = [(pc, ln & 0x3FFFFFFF, ln >> 31)]
+            self.last[c] = host
 
     def core(self, a):
         for c in (0, 1):

@@ -5,12 +5,13 @@
  *
  * One ring of records of whole words; a new record overwrites the oldest ones.
  * A record: StoreRec, the guest bytes the block was compiled from, the positions of
- * the branches that leave the block, the code as compiled (before any chaining
- * patched it). Those branches all go to the stubs at the arena's start and are kept
+ * the branches that leave the block, the code as compiled (a branch that chaining has
+ * patched goes back to the linker stub). Those branches all go to the stubs at the arena's start and are kept
  * as offsets from there. Several versions of one address can be present (overlays).
  ***************************************************************************/
 
 #include "jit_store.h"
+#include "jit_trace.h"
 
 #if defined(DIIS_JIT)
 
@@ -37,13 +38,17 @@ static u32  s_cap;            // in words, like everything below
 static u32  s_head, s_tail;   // next record / oldest record
 static u32  s_end;            // where the older lap ends, once wrapped
 static bool s_wrapped, s_tried;
+static u32  s_gen;
 
 static inline StoreRec* rec(u32 at) { return (StoreRec*)(s_ring + at); }
 static inline u32* bucket(u32 key)  { return &s_mem[(key * JIT_HASH_GOLDEN) >> 18]; }   // 14 bits
 
+u32 jitStoreGeneration() { return s_mem ? s_gen : 0; }
+
 void jitStoreEmpty()
 {
 	if (!s_mem) return;
+	s_gen = s_gen % 7 + 1;
 	memset(s_mem, 0, kBuckets * 4);
 	s_head = s_tail = s_end = 0;
 	s_wrapped = false;
@@ -120,7 +125,8 @@ void jitStoreSave(const JITCache& cache, u32 pc, bool thumb, u32 insns, const u3
 		const s32 ofs = op == 18 ? (s32)(code[i] << 6) >> 6 & ~3 : (s32)(s16)(code[i] & 0xFFFC);
 		if ((u32)((s32)i + ofs / 4) < words) continue;
 		if (op != 18 || (code[i] & 2) || nRel == 128) return;
-		if ((u32)(code + i) + ofs - base >= cache.stubBytes) return;
+		const u32 to = (u32)(code + i) + ofs - base;
+		if (to >= cache.stubBytes && ((code[i] & 1) || to >= JIT_ARENA_SIZE_ARM9)) return;
 		rel[nRel++] = i;
 	}
 
@@ -137,7 +143,8 @@ void jitStoreSave(const JITCache& cache, u32 pc, bool thumb, u32 insns, const u3
 	memcpy(p, code, words * 4);
 	for (u32 k = 0; k < nRel; k++) {
 		const u32 i = rel[k];
-		p[i] = (code[i] & 0xFC000003u) | (((u32)(code + i) + code[i] - base) & 0x03FFFFFCu);
+		const u32 to = ((u32)(code + i) + code[i] - base) & 0x03FFFFFCu;
+		p[i] = to < cache.stubBytes ? (code[i] & 0xFC000003u) | to : (u32)PPC_BL(0);   // (chained to a block: the linker stub again)
 	}
 	u32* const head = bucket(r->key);
 	r->next = *head;
@@ -147,6 +154,9 @@ void jitStoreSave(const JITCache& cache, u32 pc, bool thumb, u32 insns, const u3
 BasicBlock* jitStoreLoad(JITCache& cache, u32 pc, bool thumb)
 {
 	if (!s_mem || (pc & (thumb ? 1 : 3))) return nullptr;
+	const u32 most = (JIT_BLOCK_RESERVE_WORDS * 4 + 31) & ~31u;
+	cache.allocateJITMemory(most);   // now, not below: it may save old blocks over the record found
+	cache.rewindJITMemory(most);
 	const u32 key = pc | (thumb ? 1 : 0);
 	for (u32 at = *bucket(key); at; at = rec(at - 1)->next) {
 		const StoreRec* const r = rec(at - 1);
