@@ -235,6 +235,9 @@ void rtcWrite(u16 val)
 	rtc._SCK = (val & 0x20)?((val & 0x02) >> 1):rtc._prevSCK;
 	rtc._CS  = (val & 0x40)?((val & 0x04) >> 2):rtc._prevCS;
 
+	// CS low ends the command, whole or not: the next one starts afresh when CS rises.
+	if (!rtc._CS) rtc.cmdStat = 0;
+
 	switch (rtc.cmdStat)
 	{
 		case 0:
@@ -247,12 +250,6 @@ void rtcWrite(u16 val)
 		break;
 
 		case 1:
-			if (!rtc._CS) 
-			{
-				rtc.cmdStat = 0;
-				break;
-			}
-
 			if (rtc._SCK && rtc._DD) break;
 			if (!rtc._SCK && !rtc._DD) break;
 
@@ -322,7 +319,7 @@ void rtcWrite(u16 val)
 					rtc._REG &= ~0x01;
 
 				rtc.bitsCount++;
-				if (rtc.bitsCount == rtc.cmdBitsSize[rtc.cmd >> 1] || (!(val & 0x04)))
+				if (rtc.bitsCount == rtc.cmdBitsSize[rtc.cmd >> 1])
 					rtc.cmdStat = 0;
 			}
 		break;
