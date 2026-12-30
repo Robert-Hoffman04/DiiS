@@ -3028,12 +3028,13 @@ static GE_NOINLINE void gfx3d_glVecTest(u32 v){
 									normalTable[(v>>10)&1023],
 									normalTable[(v>>20)&1023],
 									1};
-	MatrixMultVec4x4(mtxCurrent[2], normal);
+	MatrixMultVec3x3(mtxCurrent[2], normal);	// a direction: no translation
 	
 	// The result is 1.0.12 fixed point (the hardware's arithmetic shift: floor, not truncation toward zero).
+	// Out of range it wraps, not clamps: low 16 bits, with bit 12 copied up to bit 15 when set (as melonDS).
 	auto vt16 = [](float f) -> s16 {
-		f = floorf(f * 4096.0f);
-		return (s16)(f > 32767.f ? 32767.f : f < -32768.f ? -32768.f : f);
+		const s16 r = (s16)(s32)floorf(f * 4096.0f);
+		return (r & 0x1000) ? (s16)(r | 0xF000) : r;
 	};
 	s16 x = vt16(normal[0]);
 	s16 y = vt16(normal[1]);
