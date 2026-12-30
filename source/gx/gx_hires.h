@@ -2,7 +2,7 @@
     gx_hires.h - the 3D picture at twice the resolution (docs/ARCHITECTURE.md "Double 3D resolution").
 
     GxFast only. Engine A's 3D pass and its composite are drawn at 2x in the directions in which the
-    screen layout enlarges the screen by more than 1.5; the 2D layers keep their 1x texels. This module
+    screen layout enlarges the screen by 1.5 or more; the 2D layers keep their 1x texels. This module
     holds the setting, the layout's enlargement and the memory check (once per game). It never goes back to 1x because
     the GPU is slow: speed against sharpness is the user's choice. The frame's own reasons to stay at 1x are gxDsAPickScale's (gx_ds_engine_impl.inc).
 */

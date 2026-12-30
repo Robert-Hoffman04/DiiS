@@ -163,7 +163,7 @@ static void drawText(const char *buf, float ox, float oy, float scale) {
 	GX_InitTexObjFilterMode(&s_tex, filter, filter);
 	GX_LoadTexObj(&s_tex, GX_TEXMAP0);
 
-	const float gw = GLYPH_W * scale;
+	const float gw = GLYPH_W * scale * (tvWide() ? 0.75f : 1.0f);
 	const float gh = GLYPH_H * scale;
 	float x = ox;
 	for (const char *p = buf; *p; p++, x += gw) {
@@ -209,7 +209,9 @@ BorderOver FPSOverlay_Rect() {
 	fpsText(s_plateText, sizeof(s_plateText));
 	const int len = strlen(s_plateText);
 	s_plate.r.x = 16; s_plate.r.y = 22;
-	s_plate.r.w = len * GLYPH_W * 2 + 14; s_plate.r.h = 24;
+	s_plate.r.w = len * GLYPH_W * 2 + 14;
+	if (tvWide()) s_plate.r.w = (s_plate.r.w * 3 + 3) / 4;
+	 s_plate.r.h = 24;
 	s_plate.stamp = 0;
 	for (int i = 0; i < len; i++) s_plate.stamp = s_plate.stamp * 31 + s_plateText[i];
 	return s_plate;
@@ -219,7 +221,7 @@ void FPSOverlay_DrawPlate() {
 	if (!s_ready)
 		return;
 	drawPlate(s_plate.r);
-	drawText(s_plateText, s_plate.r.x + 8, s_plate.r.y + (g_tv240 ? 4 : 5), 2.0f);   // (240p: from a whole line on)
+	drawText(s_plateText, s_plate.r.x + (tvWide() ? 6 : 8), s_plate.r.y + (g_tv240 ? 4 : 5), 2.0f);   // (240p: from a whole line on)
 }
 
 #ifdef DIIS_AUTO_PLAYLIST

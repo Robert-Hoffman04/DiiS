@@ -11,6 +11,9 @@
  *
  * In 240p (docs/240p.md) rmode and viMode have 240 lines. Everything is still laid
  * out on the 640x480 canvas: the viewport makes one line of two, and the XFBs keep their memory.
+ *
+ * A 16:9 TV gets the same line and shows it 4/3 as wide. What is to keep its shape is drawn 3/4 as
+ * wide there (tvWide()): one canvas pixel is 4 wide and 3 high.
  ***************************************************************************/
 #ifndef DIIS_XFB_H
 #define DIIS_XFB_H
@@ -27,6 +30,18 @@ extern bool g_tv240;        // the TV gets 240 lines, not interlaced
 // Between the normal TV mode and 240p: the picture goes black, both XFBs too. On the emulation thread,
 // while draw_thread sleeps (presentPark()) or does not run. Nothing if it is in that mode already.
 void tvMode240(bool on);
+
+extern bool g_tv169;        // the TV is 16:9
+static inline bool tvWide() { return g_tv169 && !g_tv240; }   // (240p: for 4:3 CRTs)
+enum { TV_SHAPE_WII, TV_SHAPE_43, TV_SHAPE_169 };   // WII: as set in the Wii's own settings
+void tvSetShape(int shape);   // before a game, or in the library: the next layout follows
+
+// Pictures 1.5x as wide, as sharp as that can be: of two pixels A B come three, A, their mean, B. Two GX_NEAR samples per
+// dot, 1/2 pixel apart: s runs WIDE_TAP pixels early in the vertices, a second TEV stage takes the mean with the other sample.
+// (1/24 of a dot of it: between GX's pixel centre, 7/12, and 1/2.)
+#define WIDE_TAP (0.25f + 1.0f / 36.0f)
+void wideTapsBegin(f32 width);   // after stage 0 is set up; width: of the texture, in pixels of the picture
+void wideTapsEnd();              // one stage, one texgen again
 
 // GX_CopyDisp() destination: the XFB's middle 640 columns.
 static inline void *xfbCopyDst(int i) { return (u8 *)xfb[i] + XFB_PAD * 2; }

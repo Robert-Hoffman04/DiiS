@@ -48,14 +48,18 @@ static const BorderButton kBottom[] = {
 	{ { 4, 156, 44, 42 }, BP_SAVE, BA_SAVE_STATE, NULL },
 	{ { 592, 156, 44, 42 }, BP_LOAD, BA_LOAD_STATE, NULL },
 };
+static const BorderButton kSideWide[] = {
+	{ { 4, 164, 44, 42 }, BP_SAVE, BA_SAVE_STATE, NULL },
+	{ { 592, 164, 44, 42 }, BP_LOAD, BA_LOAD_STATE, NULL },
+};
 static const BorderButton kGba[] = {
 	{ { 6, 156, 52, 42 }, BP_SAVE, BA_SAVE_STATE, NULL },
 	{ { 582, 156, 52, 42 }, BP_LOAD, BA_LOAD_STATE, NULL },
 };
 enum { MAX_BUTTONS = 8 };
 
-extern "C" const u8 ds_stacked_shl[], ds_stacked_gap_shl[], ds_side_shl[], ds_top_shl[], ds_bottom_shl[], gba_shl[];
-extern "C" const u8 ds_stacked_shl_end[], ds_stacked_gap_shl_end[], ds_side_shl_end[], ds_top_shl_end[], ds_bottom_shl_end[], gba_shl_end[];
+extern "C" const u8 ds_stacked_shl[], ds_stacked_gap_shl[], ds_side_shl[], ds_side_wide_shl[], ds_top_shl[], ds_bottom_shl[], gba_shl[];
+extern "C" const u8 ds_stacked_shl_end[], ds_stacked_gap_shl_end[], ds_side_shl_end[], ds_side_wide_shl_end[], ds_top_shl_end[], ds_bottom_shl_end[], gba_shl_end[];
 
 struct BorderLayout {
 	int id;                  // SCREEN_*, -1: GBA games
@@ -73,11 +77,41 @@ static const BorderLayout kLayouts[] = {
 	{ SCREEN_SUB_NORMAL,     ds_bottom_shl,      ds_bottom_shl_end,      { { 64, 48, 512, 384 } }, B(kBottom) },
 	{ -1,                    gba_shl,            gba_shl_end,            { { 80, 80, 480, 320 } }, B(kGba) },
 };
+// 16:9: the picture of this one is 360 rows high and drawn 1x by 4/3, as the game in it. All others are squeezed (viewFor()).
+static const BorderLayout kSideWideLayout = { SCREEN_HORI_NORMAL, ds_side_wide_shl, ds_side_wide_shl_end, { { 64, 84, 512, 192 } }, B(kSideWide) };
 #undef B
+
+// From a picture's pixels (its scale taken in, x from XFB_PAD on: the rectangles of the tables above) to the canvas.
+struct BorderView { f32 x0, zx, zy; };
+static BorderView viewFor(const BorderLayout *l)
+{
+	static const BorderView v43 = { 0, 1, 1 }, wide = { 80, 0.75f, 1 }, side = { 0, 1, 4.0f / 3.0f };
+	return l == &kSideWideLayout ? side : tvWide() ? wide : v43;
+}
+static BorderRect onCanvas(const BorderLayout *l, const BorderRect &r)   // whole pixels, grown
+{
+	if (!tvWide() || !r.w) return r;
+	const BorderView v = viewFor(l);
+	const f32 e = 0.01f;
+	const int x0 = (int)(v.x0 + r.x * v.zx + e), y0 = (int)(r.y * v.zy + e);
+	const int x1 = (int)(v.x0 + (r.x + r.w) * v.zx + 1 - e), y1 = (int)((r.y + r.h) * v.zy + 1 - e);
+	const BorderRect c = { x0, y0, x1 - x0, y1 - y0 };
+	return c;
+}
+// What is copied for the game: x and w multiples of 16.
+static BorderRect gameCopy(const BorderLayout *l, int i)
+{
+	BorderRect r = onCanvas(l, l->game[i]);
+	const int x1 = (r.x + r.w + 15) & ~15;
+	r.x &= ~15;
+	r.w = x1 - r.x;
+	return r;
+}
 
 static const BorderLayout *layoutFor(bool gba, int layout)
 {
 	if (g_tv240 && !gba && layout == SCREEN_HORI_NORMAL) return NULL;   // there the two screens fill the canvas
+	if (tvWide() && !gba && layout == SCREEN_HORI_NORMAL) return &kSideWideLayout;
 	const int id = gba ? -1 : layout;
 	for (size_t i = 0; i < sizeof(kLayouts) / sizeof(kLayouts[0]); i++)
 		if (kLayouts[i].id == id)
@@ -104,6 +138,7 @@ static bool s_shown;                     // the last borderSelect() gave one
 static bool s_bad;                       // a picture that cannot be read: no borders
 static int s_w, s_h, s_picH, s_scale, s_colours, s_cellW, s_cellH;
 static u8 s_rgb[256][3];
+static int s_deskRow;                    // of the picture's first column: the plain desk, no shadow of the shell on it
 static u16 s_lut[2][256] ATTRIBUTE_ALIGN(32);   // IA8: green and red, blue. No TLUT format holds 8 bits of all three
 static GXTlutObj s_lutObj[2];
 static GXTexObj s_tex[2];
@@ -177,6 +212,11 @@ static void loadPalette(const BorderLayout &l, int finish)
 		s_lut[1][i] = p[2];
 	}
 	DCFlushRange(s_lut, sizeof(s_lut));
+	int most = -1;
+	for (int y = 0; y < s_picH; y++) {
+		const u8 *c = s_rgb[texel(0, y)];
+		if (c[0] + c[1] + c[2] > most) { most = c[0] + c[1] + c[2]; s_deskRow = y; }
+	}
 	for (int i = 0; i < 2; i++)
 		GX_InitTlutObj(&s_lutObj[i], s_lut[i], GX_TL_IA8, (s_colours + 15) & ~15);
 }
@@ -202,22 +242,41 @@ bool borderSelect(bool gba, int layout)
 //---------------------------------------------------------------------------
 // Drawing: two TEV stages add up the palettes, red and green first, then blue.
 //---------------------------------------------------------------------------
+// Squeezed to 3/4 (16:9): the pictures of 2x2 canvas pixels, 1.5 dots each then, as wideTapsBegin() has it, with four stages; the others bilinear.
+static BorderView s_view;
+static bool s_taps;
 static void begin()
 {
+	s_view = viewFor(s_cur);
+	s_taps = s_view.zx != 1 && s_scale == 2;
+	const u8 filter = tvWide() && !s_taps ? GX_LINEAR : GX_NEAR;
 	static const GXColor rg = { 255, 255, 0, 255 }, b = { 0, 0, 255, 255 };
-	GX_SetNumTevStages(2);
+	const int stages = s_taps ? 4 : 2;
+	if (s_taps) {
+		Mtx m;
+		guMtxTrans(m, 0.5f / s_w, 0.0f, 0.0f);
+		GX_LoadTexMtxImm(m, GX_TEXMTX6, GX_MTX2x4);
+		GX_SetNumTexGens(2);
+		GX_SetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_TEX0, GX_TEXMTX6);
+	}
+	GX_SetNumTevStages(stages);
 	GX_SetTevSwapModeTable(GX_TEV_SWAP3, GX_CH_RED, GX_CH_ALPHA, GX_CH_BLUE, GX_CH_ALPHA);
 	GX_SetTevKColor(GX_KCOLOR3, rg);
 	GX_SetTevKColor(GX_KCOLOR2, b);
-	for (int i = 0; i < 2; i++) {
-		const u8 st = GX_TEVSTAGE0 + i;
-		GX_SetTevOrder(st, GX_TEXCOORD0, GX_TEXMAP0 + i, GX_COLORNULL);
+	for (int n = 0; n < stages; n++) {
+		const u8 st = GX_TEVSTAGE0 + n;
+		const int i = n & 1;
+		const bool last = n == stages - 1;
+		if (n > 1) GX_SetTevDirect(st);
+		GX_SetTevOrder(st, n > 1 ? GX_TEXCOORD1 : GX_TEXCOORD0, GX_TEXMAP0 + i, GX_COLORNULL);
 		GX_SetTevSwapMode(st, GX_TEV_SWAP0, i ? GX_TEV_SWAP0 : GX_TEV_SWAP3);
 		GX_SetTevKColorSel(st, i ? GX_TEV_KCSEL_K2 : GX_TEV_KCSEL_K3);
-		GX_SetTevColorIn(st, GX_CC_ZERO, GX_CC_TEXC, GX_CC_KONST, i ? GX_CC_CPREV : GX_CC_ZERO);
-		GX_SetTevColorOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+		GX_SetTevColorIn(st, GX_CC_ZERO, GX_CC_TEXC, GX_CC_KONST, n ? GX_CC_CPREV : GX_CC_ZERO);
+		GX_SetTevColorOp(st, GX_TEV_ADD, GX_TB_ZERO, s_taps && last ? GX_CS_DIVIDE_2 : GX_CS_SCALE_1, !s_taps || last ? GX_TRUE : GX_FALSE, GX_TEVPREV);   // (sums up to 510)
 		GX_SetTevAlphaIn(st, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO);
 		GX_SetTevAlphaOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+		if (n > 1) continue;
+		GX_InitTexObjFilterMode(&s_tex[i], filter, filter);
 		gxLoadTlut(&s_lutObj[i], GX_BIGTLUT0 + i);
 		GX_LoadTexObj(&s_tex[i], GX_TEXMAP0 + i);
 	}
@@ -228,6 +287,10 @@ static void begin()
 static void end()
 {
 	GX_SetNumTevStages(1);
+	if (s_taps) {
+		GX_SetNumTexGens(1);
+		GX_SetTevSwapMode(GX_TEVSTAGE2, GX_TEV_SWAP0, GX_TEV_SWAP0);
+	}
 	GX_SetTevSwapMode(GX_TEVSTAGE0, GX_TEV_SWAP0, GX_TEV_SWAP0);
 	GX_SetTevSwapModeTable(GX_TEV_SWAP3, GX_CH_BLUE, GX_CH_BLUE, GX_CH_BLUE, GX_CH_ALPHA);   // GX_Init's
 	GX_SetTevOp(GX_TEVSTAGE0, GX_REPLACE);
@@ -235,29 +298,55 @@ static void end()
 	GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
 }
 
-// Canvas rectangle r from art pixel (sx, sy) on.
-static void quad(const BorderRect &r, int sx, int sy)
+// The rectangle x, y, w, h of the tables' pixels from art pixel (sx, sy) on.
+static void quad(f32 x, f32 y, f32 w, f32 h, f32 sx, f32 sy)
 {
-	const f32 s0 = sx / (f32)s_w, t0 = sy / (f32)s_h;
-	const f32 s1 = s0 + r.w / (f32)(s_scale * s_w), t1 = t0 + r.h / (f32)(s_scale * s_h);
+	const BorderView &v = s_view;
+	f32 s0 = sx / s_w, t0 = sy / s_h;
+	if (s_taps) s0 -= WIDE_TAP / s_w;
+	else if (tvWide()) {   // GX's pixel centre is 7/12, not 1/2: no mixing where the scale is 1
+		s0 -= 1.0f / (12 * v.zx * s_w);
+		t0 -= 1.0f / (12 * v.zy * s_h);
+	}
+	const f32 s1 = s0 + w / (s_scale * s_w), t1 = t0 + h / (s_scale * s_h);
+	const f32 x0 = v.x0 + x * v.zx, y0 = y * v.zy, x1 = v.x0 + (x + w) * v.zx, y1 = (y + h) * v.zy;
 	GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
-		GX_Position2f32(r.x, r.y);
+		GX_Position2f32(x0, y0);
 		GX_TexCoord2f32(s0, t0);
-		GX_Position2f32(r.x, r.y + r.h);
+		GX_Position2f32(x0, y1);
 		GX_TexCoord2f32(s0, t1);
-		GX_Position2f32(r.x + r.w, r.y + r.h);
+		GX_Position2f32(x1, y1);
 		GX_TexCoord2f32(s1, t1);
-		GX_Position2f32(r.x + r.w, r.y);
+		GX_Position2f32(x1, y0);
 		GX_TexCoord2f32(s1, t0);
 	GX_End();
 }
 
 static void drawShell(const u8 *btn)
 {
-	static const BorderRect all = { 0, 0, CANVAS_W, CANVAS_H };
-	quad(all, XFB_PAD / s_scale, 0);
-	for (int i = 0; i < s_cur->buttons; i++)
-		quad(s_cur->btn[i].r, (s_cur->btn[i].pic * 4 + btn[i]) * s_cellW, s_picH);
+	const f32 x = -s_view.x0 / s_view.zx;
+	quad(x, 0, (f32)CANVAS_W / s_view.zx, (f32)CANVAS_H / s_view.zy, (XFB_PAD + x) / s_scale, 0);
+	if (s_view.zx != 1) {   // beside a squeezed picture the desk goes on (from its 4th column out: the shadow's right end came round to there)
+		const f32 s = 0.5f / s_w, t = (s_deskRow + 0.5f) / s_h;
+		const f32 at[2][2] = { { 0, s_view.x0 + (3 * s_scale - XFB_PAD) * s_view.zx }, { s_view.x0 + (XFB_W - XFB_PAD) * s_view.zx, CANVAS_W } };
+		GX_Begin(GX_QUADS, GX_VTXFMT0, 8);
+		for (int i = 0; i < 2; i++) {
+			GX_Position2f32(at[i][0], 0);
+			GX_TexCoord2f32(s, t);
+			GX_Position2f32(at[i][0], CANVAS_H);
+			GX_TexCoord2f32(s, t);
+			GX_Position2f32(at[i][1], CANVAS_H);
+			GX_TexCoord2f32(s, t);
+			GX_Position2f32(at[i][1], 0);
+			GX_TexCoord2f32(s, t);
+		}
+		GX_End();
+	}
+	for (int i = 0; i < s_cur->buttons; i++) {
+		const BorderRect &r = s_cur->btn[i].r;
+		const int in = s_view.zy != 1;   // bilinear down too: without the outermost rows, or what lies above and below in the strip shows
+		quad(r.x, r.y + in, r.w, r.h - 2 * in, (s_cur->btn[i].pic * 4 + btn[i]) * s_cellW, s_picH + in);
+	}
 }
 
 static volatile u8 s_btn[MAX_BUTTONS];   // BS_*, of the layout s_btnLayout
@@ -301,7 +390,7 @@ static void addCopy(BorderRect r)
 	if (y1 > CANVAS_H) y1 = CANVAS_H;
 	if (x1 <= x0 || y1 <= y0) return;
 	for (int i = 0; i < 2; i++) {
-		const BorderRect &g = s_cur->game[i];
+		const BorderRect g = gameCopy(s_cur, i);
 		if (x0 >= g.x && y0 >= g.y && x1 <= g.x + g.w && y1 <= g.y + g.h) return;
 	}
 	const BorderRect c = { x0, y0, x1 - x0, y1 - y0 };
@@ -327,7 +416,7 @@ void borderPresentBegin(int fb, const BorderOver *over, int n)
 		s_copies = -1;
 	else {
 		for (int i = 0; i < s_cur->buttons; i++)
-			if (b[i] != x.btn[i]) addCopy(s_cur->btn[i].r);
+			if (b[i] != x.btn[i]) addCopy(onCanvas(s_cur, s_cur->btn[i].r));
 		for (int i = 0; i < x.overs; i++)
 			if (!among(x.over[i], over, n)) addCopy(x.over[i].r);
 		for (int i = 0; i < n; i++)
@@ -337,7 +426,10 @@ void borderPresentBegin(int fb, const BorderOver *over, int n)
 	memcpy(x.btn, b, sizeof(b));
 	memcpy(x.over, over, n * sizeof(*over));
 	x.overs = n;
-	if (!s_copies) return;
+	// 16:9, GBA games: the game's copy is wider than the game, and that much of the shell is needed every frame.
+	const BorderRect game = onCanvas(s_cur, s_cur->game[0]), copy = gameCopy(s_cur, 0);
+	const bool sides = s_copies >= 0 && game.w != copy.w;
+	if (!s_copies && !sides) return;
 
 	GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
 	GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
@@ -347,7 +439,13 @@ void borderPresentBegin(int fb, const BorderOver *over, int n)
 		GX_SetScissor(s_copy[i].x, s_copy[i].y / lineRows(), s_copy[i].w, s_copy[i].h / lineRows());
 		drawShell(b);
 	}
-	if (s_copies > 0) GX_SetScissor(0, 0, CANVAS_W, CANVAS_H / lineRows());
+	if (sides) {
+		GX_SetScissor(copy.x, copy.y, game.x - copy.x, copy.h);
+		drawShell(b);
+		GX_SetScissor(game.x + game.w, copy.y, copy.x + copy.w - game.x - game.w, copy.h);
+		drawShell(b);
+	}
+	if (s_copies > 0 || sides) GX_SetScissor(0, 0, CANVAS_W, CANVAS_H / lineRows());
 	end();
 }
 
@@ -368,7 +466,7 @@ void borderPresentCopy(int fb)
 	for (int i = 0; i < s_copies; i++)
 		copyRect(fb, s_copy[i], GX_FALSE);
 	for (int i = 0; i < 2; i++)
-		if (s_cur->game[i].w) copyRect(fb, s_cur->game[i], GX_TRUE);
+		if (s_cur->game[i].w) copyRect(fb, gameCopy(s_cur, i), GX_TRUE);
 	GX_SetDispCopySrc(0, 0, CANVAS_W, CANVAS_H / lineRows());
 }
 
@@ -399,7 +497,28 @@ void borderEdges(int fb, int keep)
 	}
 	for (int line = 0; line < CANVAS_H / lineRows(); line++) {
 		u32 *row = (u32 *)xfb[fb] + line * (XFB_W / 2);
-		const int y = line * lineRows();
+		int y = line * lineRows();
+		if (tvWide()) {   // as drawShell()
+			const BorderView v = viewFor(s_cur);
+			if (v.zx != 1) {
+				const u8 *c = s_rgb[texel(0, s_deskRow)];
+				for (int x = 0; x < XFB_PAD; x += 2) row[x / 2] = row[(XFB_W - XFB_PAD + x) / 2] = yuyv(c, c, keep);
+				continue;
+			}
+			f32 at = (y + 0.5f) / v.zy - 0.5f;
+			if (at < 0) at = 0;
+			y = (int)at;
+			const int y2 = y + 1 < s_picH * s_scale ? y + 1 : y, f = v.zy == 1 ? 0 : (int)((at - y) * 256);
+			for (int x = 0; x < XFB_W; x += x == XFB_PAD - 2 ? XFB_W - 2 * XFB_PAD + 2 : 2) {
+				u8 c[2][3];
+				for (int k = 0; k < 2; k++) {
+					const u8 *p = s_rgb[texel((x + k) / s_scale, y / s_scale)], *q = s_rgb[texel((x + k) / s_scale, y2 / s_scale)];
+					for (int n = 0; n < 3; n++) c[k][n] = (p[n] * (256 - f) + q[n] * f) >> 8;
+				}
+				row[x / 2] = yuyv(c[0], c[1], keep);
+			}
+			continue;
+		}
 		for (int x = 0; x < XFB_W; x += x == XFB_PAD - 2 ? XFB_W - 2 * XFB_PAD + 2 : 2)
 			row[x / 2] = yuyv(s_rgb[texel(x / s_scale, y / s_scale)], s_rgb[texel((x + 1) / s_scale, y / s_scale)], keep);
 	}
@@ -426,7 +545,7 @@ BorderAction borderButtons(bool gba, int layout, int x, int y, bool shown, bool 
 	bool there[MAX_BUTTONS];
 	for (int i = 0; i < l->buttons; i++) {
 		there[i] = !l->btn[i].visible || l->btn[i].visible();
-		if (shown && there[i] && contains(l->btn[i].r, x, y)) s_hover = i;
+		if (shown && there[i] && contains(onCanvas(l, l->btn[i].r), x, y)) s_hover = i;
 	}
 	if (begins) s_pressed = s_hover;
 	const BorderAction a = ends && s_pressed >= 0 && s_pressed == s_hover ? l->btn[s_pressed].action : BA_NONE;

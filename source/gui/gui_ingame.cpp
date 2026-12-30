@@ -404,7 +404,8 @@ public:
 			if (i == s_m->layout)
 				guiRect(r.inset(1), GUI_COL_ROW_FOCUS);
 			// the TV, 1/16 of its size
-			const GuiRect tv(r.x + (r.w - 40) / 2, r.y + 4, 40, 30);
+			const int tw = tvWide() ? 53 : 40;
+			const GuiRect tv(r.x + (r.w - tw) / 2, r.y + 4, tw, 30);
 			guiRect(tv.inset(-1), guiRgba(120, 120, 120));
 			guiRect(tv, guiRgba(0, 0, 0));
 			GuiRect s[2];
@@ -413,7 +414,7 @@ public:
 			for (int n = 0; n < 2; n++) {
 				const int k = n ^ first;
 				if (!s[k].empty())
-					guiPanel(GuiRect(tv.x + s[k].x / 16, tv.y + s[k].y / 16, (s[k].w + 8) / 16, (s[k].h + 8) / 16).intersect(tv), 0,
+					guiPanel(GuiRect(tv.x + s[k].x * tw / 640, tv.y + s[k].y / 16, (s[k].w * tw + 320) / 640, (s[k].h + 8) / 16).intersect(tv), 0,
 					         k ? GUI_COL_ACCENT : guiRgba(138, 162, 178), guiRgba(248, 248, 248), 1);
 			}
 			guiTextBox(GUI_FONT_BODY, GuiRect(r.x + 1, r.y + 37, r.w - 2, 12), s_m->layoutName(i), GUI_COL_TEXT, GUI_ALIGN_CENTER);

@@ -34,7 +34,7 @@ void gxHiRequest(int mode)
 
 void gxHiSetLayout(int slot, float zx, float zy)
 {
-	const u8 l = (u8)((zx > 1.5f ? 1 : 0) | (zy > 1.5f ? 2 : 0));
+	const u8 l = (u8)((zx >= 1.5f ? 1 : 0) | (zy >= 1.5f ? 2 : 0));
 	if (l != s_layout[slot]) { ++g_gxHiGen; if (s_mem < 0) s_mem = 0; }
 	s_layout[slot] = l;
 }

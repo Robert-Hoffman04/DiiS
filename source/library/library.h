@@ -8,7 +8,7 @@
  *
  * On the app's device (sd: or usb:, whichever boot.dol was started from):
  *
- *   DiiS/config.ini               cpu=, render=, tv240=, timing=, skip3d=, res3d=, border=, folderN= / folderN_subfolders=,
+ *   DiiS/config.ini               cpu=, render=, tv240=, tvshape=, timing=, skip3d=, res3d=, border=, folderN= / folderN_subfolders=,
  *                                 buttons_<controller>= when not the default (lib_buttons.h)
  *   DiiS/library.cache            path, size, mtime, id, titles, icon per ROM
  *   DiiS/games/<id> <title>/      one per game, found by its id prefix:
@@ -56,6 +56,7 @@ struct LibConfig {
 	LibCpu cpu;         // never DEFAULT
 	LibRender render;   // never DEFAULT
 	LibTv240 tv240;     // never DEFAULT
+	int tvShape;        // TV_SHAPE_* (xfb.h)
 	LibTiming timing;   // never DEFAULT
 	LibSkip3d skip3d;   // never DEFAULT
 	LibHires hires;     // never DEFAULT
@@ -151,6 +152,7 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out);
 const char *libCpuName(LibCpu c);
 const char *libRenderName(LibRender r);
 const char *libTv240Name(LibTv240 t);
+const char *libTvShapeName(int shape);
 bool libTv240On(LibTv240 t);   // a game's setting: DEFAULT is what LibConfig says
 const char *libTimingName(LibTiming t);
 const char *libSkip3dName(LibSkip3d s);     // for the menu; the ini files hold Off / Auto

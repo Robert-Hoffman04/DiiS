@@ -48,7 +48,7 @@ void cursorSpace(int &ox, int &oy, float &sx, float &sy)
   const bool gba = gameInfo.isGBA;
   const ScreenPlace &b = g_screenPlace[1];
   ox = gba ? 0 : b.x; oy = gba ? 0 : b.y;
-  sx = gba ? 2.0f : b.sx; sy = gba ? 2.0f : b.sy;
+  sx = gba ? tvWide() ? 1.5f : 2.0f : b.sx; sy = gba ? 2.0f : b.sy;
 }
 
 /* Set cursor coordinates */

@@ -46,6 +46,7 @@ static int s_edgeFills;      // XFBs whose edges show the settled backdrop (of 2
 static GuiColor s_fadeCol;   // this frame's guiFade()
 static u8 s_fadeA;
 static void fillEdges(int i);
+static GuiColor faded(GuiColor c);
 static int s_ptrX, s_ptrY;
 
 static std::vector<GuiRect> s_clip;
@@ -54,6 +55,8 @@ static std::vector<GuiRect> s_clip;
 #define DIM 150              // black over the picture, of 255
 static void (*s_picture)();
 static void (*s_edges)(int fb, int keep);
+// Canvas x -> pixels of the 640x480 screen.
+static inline f32 scrX(f32 x) { return tvWide() ? 80 + x * 1.5f : x * 2; }
 static GuiRect s_box[8];
 static int s_boxes;
 void guiSetPicture(void (*picture)(), void (*edges)(int fb, int keep)) { s_picture = picture; s_edges = edges; }
@@ -181,17 +184,18 @@ static void guiState()
 	s_boundMode = -1;
 }
 
-// The dimmed game picture over a w x h corner of the EFB; leaves guiState() set.
-static void drawPicture(int w, int h)
+// The dimmed game picture over a w x h corner of the EFB (canvas: where the boxes will lie over it, 16:9 too); leaves guiState() set.
+static void drawPicture(int w, int h, bool canvas)
 {
+	const f32 vx = canvas && tvWide() ? -80 / 1.5f : 0, vw = canvas && tvWide() ? 640 / 1.5f : w;
 	GxRestorePresentState();
-	GX_SetViewport(0, 0, w, h, 0, 1);
+	GX_SetViewport(vx, 0, vw, h, 0, 1);
 	GX_SetScissor(0, 0, w, h);
 	guiState();
 	guiBindMask(&s_whiteTex);
 	solid(0, 0, 640, 480, guiRgba(0, 0, 0));
 	GxRestorePresentState();
-	GX_SetViewport(0, 0, w, h, 0, 1);
+	GX_SetViewport(vx, 0, vw, h, 0, 1);
 	GX_SetScissor(0, 0, w, h);
 	GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
 	s_picture();
@@ -205,7 +209,7 @@ void guiBeginFrame(GuiColor clear)
 	initOnce();
 	GX_InvalidateTexAll();
 	if (s_picture)
-		drawPicture(GUI_W, GUI_H);
+		drawPicture(GUI_W, GUI_H, true);
 	GX_SetViewport(0, 0, GUI_W, GUI_H, 0, 1);
 	GX_LoadProjectionMtx(s_canvasProj, GX_ORTHOGRAPHIC);
 	guiState();
@@ -224,8 +228,33 @@ void guiBeginFrame(GuiColor clear)
 	s_alpha = a;
 }
 
+// 16:9: the backdrop left and right of the canvas, under this frame's fade.
+static void drawSides()
+{
+	GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+	guiBindMask(&s_whiteTex);
+	for (int side = 0; side < 2; side++) {
+		const int x0 = side ? GUI_W : -54, x1 = side ? GUI_W + 54 : 0;
+		for (int y = 0; y < GUI_H; y++)
+			for (int x = x0, n; x < x1; x += n) {   // runs of one colour
+				const GuiColor c = guiDsEdgeColor(x, y);
+				for (n = 1; x + n < x1; n++) {
+					const GuiColor d = guiDsEdgeColor(x + n, y);
+					if (d.r != c.r || d.g != c.g || d.b != c.b) break;
+				}
+				GX_Begin(GX_QUADS, GUI_VTXFMT, 4);
+				guiQuadVerts(scrX(x), y * 2, scrX(x + n), y * 2 + 2, faded(c), 0, 0, 1, 1);
+				GX_End();
+			}
+	}
+}
+
 void guiEndFrame()
 {
+	const bool wide = tvWide();
+	static bool wasWide;
+	if (wide != wasWide) s_edgeFills = 0;
+	wasWide = wide;
 	// Canvas -> texture, unfiltered (the display copy's vertical filter
 	// would blur it).
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
@@ -243,32 +272,38 @@ void guiEndFrame()
 	GX_LoadProjectionMtx(perspective, GX_ORTHOGRAPHIC);
 	GX_SetScissor(0, 0, rmode->fbWidth, rmode->efbHeight);
 	if (s_picture)
-		drawPicture(rmode->fbWidth, rmode->efbHeight);
+		drawPicture(rmode->fbWidth, rmode->efbHeight, false);
 	else {
 		s_box[0] = GuiRect(0, 0, GUI_W, GUI_H);
 		s_boxes = 1;
+		if (wide) drawSides();
 	}
 	GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
 	guiBindRgba(&s_canvasTex);
+	const f32 tap = wide ? WIDE_TAP : 0;
+	if (wide) wideTapsBegin(GUI_W);
 	for (int i = 0; i < s_boxes; i++) {
 		const GuiRect r = s_box[i].intersect(GuiRect(0, 0, GUI_W, GUI_H));
 		GX_Begin(GX_QUADS, GUI_VTXFMT, 4);
-		guiQuadVerts(r.x * 2, r.y * 2, (r.x + r.w) * 2, (r.y + r.h) * 2, guiRgba(255, 255, 255),
-		             r.x / (f32)GUI_W, r.y / (f32)GUI_H, (r.x + r.w) / (f32)GUI_W, (r.y + r.h) / (f32)GUI_H);
+		guiQuadVerts(scrX(r.x), r.y * 2, scrX(r.x + r.w), (r.y + r.h) * 2, guiRgba(255, 255, 255),
+		             (r.x - tap) / GUI_W, r.y / (f32)GUI_H, (r.x + r.w - tap) / GUI_W, (r.y + r.h) / (f32)GUI_H);
 		GX_End();
 	}
+	if (wide) wideTapsEnd();
 	GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
 	if (s_ptrShow) {
-		const u8 f = g_tv240 ? GX_LINEAR : GX_NEAR;   // (240p: two of its rows on one line)
+		const u8 f = g_tv240 || wide ? GX_LINEAR : GX_NEAR;   // (240p: two of its rows on one line)
 		GX_InitTexObjFilterMode(&s_ptrTex, f, f);
 		GX_InitTexObjFilterMode(&s_ptrShadowTex, f, f);
-		const int x = s_ptrX * 640 / GUI_W, y = s_ptrY * 480 / GUI_H;
+		const f32 z = wide ? 0.75f : 1.0f, x = scrX(s_ptrX);
+		const int y = s_ptrY * 480 / GUI_H;
 		for (int pass = 0; pass < 2; pass++) {
 			// Shadow first, offset (+1,+2), as the in-game cursor.
-			const int px = x - CURSOR_HOT_X + (pass ? 0 : 1), py = y - CURSOR_HOT_Y + (pass ? 0 : 2);
+			const f32 px = x - CURSOR_HOT_X * z + (pass ? 0 : z);
+			const int py = y - CURSOR_HOT_Y + (pass ? 0 : 2);
 			guiBindRgba(pass ? &s_ptrTex : &s_ptrShadowTex);
 			GX_Begin(GX_QUADS, GUI_VTXFMT, 4);
-			guiQuadVerts(px, py, px + CURSOR_TEX_W, py + CURSOR_TEX_H, guiRgba(255, 255, 255), 0, 0, 1, 1);
+			guiQuadVerts(px, py, px + CURSOR_TEX_W * z, py + CURSOR_TEX_H, guiRgba(255, 255, 255), 0, 0, 1, 1);
 			GX_End();
 		}
 	}
@@ -327,8 +362,8 @@ static void fillEdges(int i)
 		const int y = yy * GUI_H / rows;
 		u32 l[2], r[2];
 		for (int p = 0; p < 2; p++) {
-			l[p] = yuyvPair(faded(guiDsEdgeColor(p - pairs, y)));
-			r[p] = yuyvPair(faded(guiDsEdgeColor(GUI_W + p, y)));
+			l[p] = yuyvPair(faded(guiDsEdgeColor(tvWide() ? p - 74 : p - pairs, y)));   // (16:9: further out than any vertical line)
+			r[p] = yuyvPair(faded(guiDsEdgeColor(tvWide() ? GUI_W + 54 + p : GUI_W + p, y)));
 		}
 		for (int k = 0; k < pairs; k++) {
 			row[k] = l[k & 1];

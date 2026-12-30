@@ -79,6 +79,9 @@ const char *libTv240Name(LibTv240 t)
 	default:            return "Default";
 	}
 }
+static const char *const kTvShape[] = { "Wii setting", "4:3", "16:9" };   // TV_SHAPE_*, in config.ini too
+const char *libTvShapeName(int shape) { return kTvShape[shape]; }
+
 bool libTv240On(LibTv240 t) { return (t != LIB_TV240_DEFAULT ? t : s_cfg.tv240) == LIB_TV240_ON; }
 
 const char *libTimingName(LibTiming t)
@@ -180,6 +183,7 @@ static void default_config(LibConfig &c)
 	c.cpu = LIB_CPU_JIT;
 	c.render = LIB_RENDER_GXFAST;
 	c.tv240 = LIB_TV240_OFF;
+	c.tvShape = 0;
 	c.timing = LIB_TIMING_EXACT;
 	c.skip3d = LIB_SKIP3D_OFF;
 	c.hires = LIB_HIRES_NORMAL;
@@ -218,6 +222,7 @@ void libInit(const char *root, const char *legacySaves)
 	if (cpu != LIB_CPU_DEFAULT) s_cfg.cpu = cpu;
 	if (render != LIB_RENDER_DEFAULT) s_cfg.render = render;
 	if (tv240 != LIB_TV240_DEFAULT) s_cfg.tv240 = tv240;
+	for (int i = 0; i < 3; i++) if (!strcasecmp(ini.get("tvshape").c_str(), kTvShape[i])) s_cfg.tvShape = i;
 	if (timing != LIB_TIMING_DEFAULT) s_cfg.timing = timing;
 	if (skip3d != LIB_SKIP3D_DEFAULT) s_cfg.skip3d = skip3d;
 	if (hires != LIB_HIRES_DEFAULT) s_cfg.hires = hires;
@@ -250,6 +255,7 @@ bool libSaveConfig()
 	ini.set("cpu", libCpuName(s_cfg.cpu));
 	ini.set("render", libRenderName(s_cfg.render));
 	ini.set("tv240", libTv240Name(s_cfg.tv240));
+	ini.set("tvshape", kTvShape[s_cfg.tvShape]);
 	ini.set("timing", libTimingName(s_cfg.timing));
 	ini.set("skip3d", skip3d_key(s_cfg.skip3d));
 	ini.set("res3d", hires_key(s_cfg.hires));
@@ -263,7 +269,7 @@ bool libSaveConfig()
 		snprintf(k, sizeof(k), "folder%d_subfolders", (int)i + 1);
 		ini.set(k, s_cfg.folders[i].subfolders ? "1" : "0");
 	}
-	return ini.save(config_path().c_str(), "DiiS settings (cpu: JIT|Interpreter, render: Software|GxAccurate|GxFast, tv240: Off|On, timing: Exact|Relaxed, skip3d: Off|Auto, res3d: Normal|Double, border: None|Silver|Grey|Purple)");
+	return ini.save(config_path().c_str(), "DiiS settings (cpu: JIT|Interpreter, render: Software|GxAccurate|GxFast, tv240: Off|On, tvshape: Wii setting|4:3|16:9, timing: Exact|Relaxed, skip3d: Off|Auto, res3d: Normal|Double, border: None|Silver|Grey|Purple)");
 }
 
 //---------------------------------------------------------------------------

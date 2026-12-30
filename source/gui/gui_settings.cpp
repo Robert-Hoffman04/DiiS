@@ -268,12 +268,13 @@ private:
 #define SET_HIRES 9
 #define SET_BORDER 10
 #define SET_CONTROLS 11
+#define SET_SHAPE 12
 #define SET_SUB 100   // + folder: include-subfolders toggle
 #define SET_DEL 200   // + folder: Remove
 
 // One list: the choices, the line "ROM folders", a row for each folder.
 #define SET_ROWS 8   // that fit
-static const int kChoices[] = { SET_CPU, SET_RENDER, SET_TV240, SET_TIMING, SET_SKIP3D, SET_HIRES, SET_BORDER };
+static const int kChoices[] = { SET_CPU, SET_RENDER, SET_SHAPE, SET_TV240, SET_TIMING, SET_SKIP3D, SET_HIRES, SET_BORDER };
 #define NUM_CHOICES (int)(sizeof(kChoices) / sizeof(kChoices[0]))
 
 // Same folder: case-insensitive (FAT), trailing '/' ignored except on a root.
@@ -300,6 +301,9 @@ public:
 		for (int t = LIB_TV240_OFF; t <= LIB_TV240_ON; t++)
 			tv240.add(libTv240Name((LibTv240)t));
 		tv240.sel = c.tv240 - LIB_TV240_OFF;
+		for (int s = TV_SHAPE_WII; s <= TV_SHAPE_169; s++)
+			shape.add(libTvShapeName(s));
+		shape.sel = c.tvShape;
 		for (int t = LIB_TIMING_EXACT; t <= LIB_TIMING_RELAXED; t++)
 			timing.add(libTimingName((LibTiming)t));
 		timing.sel = c.timing - LIB_TIMING_EXACT;
@@ -367,6 +371,7 @@ public:
 		guiPushClip(view);
 		guiChoiceDraw(focus.screenRect(SET_CPU), "CPU", cpu, focus.isFocused(SET_CPU), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_RENDER), "Render mode", render, focus.isFocused(SET_RENDER), false, LABEL_W);
+		guiChoiceDraw(focus.screenRect(SET_SHAPE), "TV shape", shape, focus.isFocused(SET_SHAPE), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_TV240), "240p (CRT TV)", tv240, focus.isFocused(SET_TV240), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_TIMING), "DS timing", timing, focus.isFocused(SET_TIMING), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_SKIP3D), "3D at 30 fps", skip3d, focus.isFocused(SET_SKIP3D), false, LABEL_W);
@@ -392,6 +397,7 @@ public:
 		menuScrollBar(focus, list, guiRgba(200, 200, 200));
 
 		guiText(GUI_FONT_BODY, 20, 187, scanPending ? "Scanning..." :
+		        focus.isFocused(SET_SHAPE) ? g_tv240 ? "Only when 240p is off." : "Games look too wide or too narrow? Change it." :
 		        focus.isFocused(SET_TV240) ? "For CRT TVs. Many newer TVs cannot show it." :
 		        focus.isFocused(SET_HIRES) ? g_tv240 ? "Only for games that are not in 240p." : "Double needs a screen layout with an enlarged screen." :
 		        focus.isFocused(SET_BORDER) ? "There is none in the big, full, small and inset layouts." : status.c_str(), GUI_COL_DIM, GUI_ALIGN_LEFT, 280);
@@ -409,7 +415,7 @@ public:
 
 	bool step(int id, int dir)
 	{
-		if (id == SET_CPU || id == SET_RENDER || id == SET_TV240 || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER) {
+		if (id == SET_CPU || id == SET_RENDER || id == SET_TV240 || id == SET_SHAPE || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER) {
 			change(id, dir);
 			return true;
 		}
@@ -420,7 +426,7 @@ public:
 	{
 		if (id == SET_CPU)
 			change(id, guiChoiceClick(focus.screenRect(id), LABEL_W));
-		else if (id == SET_RENDER || id == SET_TV240 || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER)
+		else if (id == SET_RENDER || id == SET_TV240 || id == SET_SHAPE || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER)
 			change(id, guiChoiceClick(focus.screenRect(id), LABEL_W));
 		else if (id >= SET_SUB && id < SET_SUB + nfolders)
 			toggleSubfolders(id - SET_SUB);
@@ -459,7 +465,7 @@ public:
 	}
 
 private:
-	GuiChoice cpu, render, tv240, timing, skip3d, hires, border;
+	GuiChoice cpu, render, shape, tv240, timing, skip3d, hires, border;
 	int nfolders;                 // rows built by the last enter()
 	std::string status, scanNote;   // scanNote: what led to the pending scan
 	int list;
@@ -495,6 +501,10 @@ private:
 		} else if (id == SET_TV240) {   // the library follows at once; on only after the question
 			if (c.tv240 != LIB_TV240_ON) guiPush(newTv240Question(true, tvMode240, [this]() { setTv240(LIB_TV240_ON); }, true));
 			else { tvMode240(false); setTv240(LIB_TV240_OFF); }
+		} else if (id == SET_SHAPE) {   // at once
+			shape.step(dir);
+			tvSetShape(c.tvShape = shape.sel);
+			save();
 		} else if (id == SET_TIMING) {
 			timing.step(dir);
 			c.timing = (LibTiming)(LIB_TIMING_EXACT + timing.sel);

@@ -772,6 +772,7 @@ int main(int argc, char **argv){
 			for (int i = 0; i < 3 && !fatMountSimple("usb", &__io_usbstorage); i++)
 				sleep(1);
 		}
+		tvSetShape(libConfig().tvShape);
 		if (libConfig().tv240 == LIB_TV240_ON) {
 			if (startHeldB()) menuTv240Off();
 			else tvMode240(true);
@@ -1046,6 +1047,46 @@ int main(int argc, char **argv){
 
 void GxRestorePresentState(void);
 
+bool g_tv169 = false;
+
+// Its picture has a texel per canvas pixel of 480 square-pixel lines.
+static void cursorFilter()
+{
+	const u8 filter = g_tv240 || g_tv169 ? GX_LINEAR : GX_NEAR;   // two of its rows on one line in 240p; 3/4 as wide on 16:9
+	GX_InitTexObjFilterMode(&CursorTex, filter, filter);
+	GX_InitTexObjFilterMode(&CursorShadowTex, filter, filter);
+}
+
+void tvSetShape(int shape)
+{
+	g_tv169 = shape == TV_SHAPE_WII ? CONF_GetAspectRatio() == CONF_ASPECT_16_9 : shape == TV_SHAPE_169;
+	cursorFilter();
+	borderInvalidate();
+}
+
+void wideTapsBegin(f32 width)
+{
+	Mtx m;
+	guMtxTrans(m, 0.5f / width, 0.0f, 0.0f);
+	GX_LoadTexMtxImm(m, GX_TEXMTX6, GX_MTX2x4);
+	GX_SetNumTexGens(2);
+	GX_SetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_TEX0, GX_TEXMTX6);
+	GX_SetNumTevStages(2);
+	GX_SetTevDirect(GX_TEVSTAGE1);
+	GX_SetTevSwapMode(GX_TEVSTAGE1, GX_TEV_SWAP0, GX_TEV_SWAP0);
+	GX_SetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD1, GX_TEXMAP0, GX_COLORNULL);
+	GX_SetTevColorIn(GX_TEVSTAGE1, GX_CC_CPREV, GX_CC_TEXC, GX_CC_HALF, GX_CC_ZERO);
+	GX_SetTevAlphaIn(GX_TEVSTAGE1, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV);
+	GX_SetTevColorOp(GX_TEVSTAGE1, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	GX_SetTevAlphaOp(GX_TEVSTAGE1, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+}
+
+void wideTapsEnd()
+{
+	GX_SetNumTevStages(1);
+	GX_SetNumTexGens(1);
+}
+
 // viMode from rmode: the VI scans XFB_W-wide framebuffers across the full visible width of
 // the line (no black bars at the sides); GX keeps rendering 640 wide (rmode) into their middle (xfb.h).
 static void setViMode()
@@ -1087,9 +1128,7 @@ void tvMode240(bool on)
 	}
 	guiRestoreGx();                // the present state, for the new number of lines
 	borderInvalidate();
-	const u8 filter = on ? GX_LINEAR : GX_NEAR;   // the cursor's: two of its rows on one line in 240p
-	GX_InitTexObjFilterMode(&CursorTex, filter, filter);
-	GX_InitTexObjFilterMode(&CursorShadowTex, filter, filter);
+	cursorFilter();
 	VIDEO_Configure(&viMode);
 	VIDEO_SetNextFramebuffer(xfb[currfb = 0]);
 	VIDEO_SetBlack(false);
@@ -1216,6 +1255,9 @@ void init(){
 	GX_InitTexObjLOD(&GbaTopTex, GX_NEAR, GX_NEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);   // exact 2x blocks
 	GX_InitTexObj(&GbaCpuTopTex, TopScreen, 256, 192, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObjLOD(&GbaCpuTopTex, GX_NEAR, GX_NEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);
+
+	CONF_Init();
+	tvSetShape(TV_SHAPE_WII);
 
 	memset(TopScreen, 0, 256*192*sizeof(*TopScreen));
 	memset(BottomScreen, 0, 256*192*sizeof(*BottomScreen));
@@ -1478,8 +1520,35 @@ static bool layoutReady(u32 l) { return !(layoutSlots(l) & ~s_boundHas); }
 // 240p: beside a large screen of 448 dots the other one has 192, and all its 192 lines: squeezed, but the text stays. The one over a
 // corner is 256x96, each line the mean of two, and lies half beside the large screen (512 dots, moved to the left edge): it hides 128x84
 // dots of it. With fewer dots or lines text cannot be read.
+// 16:9 (tvWide()): every width is 3/4 of what it is for that height on 4:3, and what 4:3 has no room for is larger: side by side
+// each DS pixel is one dot wide (1x by 4/3), and large and small are 1.5x2 and 1x4/3, together the canvas's 640. The one over a corner
+// lies nearly beside the large screen, and hides 32 dots of it. False: a layout that fills the TV, as on 4:3.
+static bool layoutPlacesWide(u32 l, ScreenPlace p[2])
+{
+	const f32 k43 = 4.0f / 3.0f;
+	const int big = l == SCREEN_SUB_SIDE || l == SCREEN_SUB_INSET ? 1 : 0;
+	ScreenPlace a, b;      // top and bottom; of the last four the large and the small one
+	switch (l)
+	{
+		case SCREEN_VERT_NORMAL:    a = (ScreenPlace){ 224, 48, 0.75f, 1.0f }; b = a; b.y = 240; break;
+		case SCREEN_VERT_SEPARATED: a = (ScreenPlace){ 224, 32, 0.75f, 1.0f }; b = a; b.y = 256; break;
+		case SCREEN_HORI_NORMAL:    a = (ScreenPlace){ 64, 112, 1.0f, k43 };   b = a; b.x = 320; break;
+		case SCREEN_MAIN_NORMAL:
+		case SCREEN_SUB_NORMAL:     a = b = (ScreenPlace){ 128, 48, 1.5f, 2.0f }; break;
+		case SCREEN_MAIN_SIDE:
+		case SCREEN_SUB_SIDE:       a = (ScreenPlace){ 0, 48, 1.5f, 2.0f };    b = (ScreenPlace){ 384, 112, 1.0f, k43 }; break;
+		case SCREEN_MAIN_INSET:
+		case SCREEN_SUB_INSET:      a = (ScreenPlace){ 0, 0, 1.875f, 2.5f };   b = (ScreenPlace){ 448, big ? 24 : 480 - 192 - 24, 0.75f, 1.0f }; break;
+		default:                    return false;
+	}
+	p[big] = a;
+	p[!big] = b;
+	return true;
+}
+
 static void layoutPlaces(u32 l, ScreenPlace p[2])
 {
+	if (tvWide() && layoutPlacesWide(l, p)) return;
 	const int W = rmode->viWidth, H = rmode->viHeight;
 	const int big = l == SCREEN_SUB_SIDE || l == SCREEN_SUB_INSET ? 1 : 0;   // of the last four
 	ScreenPlace &t = p[0], &b = p[1];
@@ -1586,9 +1655,10 @@ static void do_screen_layout()
 // The pointing hand, its fingertip at canvas pixel (px, py), blue while over a shell button. Shadow first, offset (+1,+2).
 static void drawCursor(f32 px, f32 py, bool hover)
 {
+	const f32 z = tvWide() ? 0.75f : 1.0f, w = CURSOR_TEX_W * z;
 	GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
 	for (int pass = 0; pass < 2; pass++) {
-		const f32 x = px - CURSOR_HOT_X + (pass ? 0 : 1);
+		const f32 x = px - CURSOR_HOT_X * z + (pass ? 0 : z);
 		const f32 y = py - CURSOR_HOT_Y + (pass ? 0 : 2);
 		if (pass && hover) {
 			static const GXColor blue = { 120, 205, 255, 255 };
@@ -1602,9 +1672,9 @@ static void drawCursor(f32 px, f32 py, bool hover)
 			GX_TexCoord2f32(0, 0);
 			GX_Position2f32(x, y + CURSOR_TEX_H);
 			GX_TexCoord2f32(0, 1);
-			GX_Position2f32(x + CURSOR_TEX_W, y + CURSOR_TEX_H);
+			GX_Position2f32(x + w, y + CURSOR_TEX_H);
 			GX_TexCoord2f32(1, 1);
-			GX_Position2f32(x + CURSOR_TEX_W, y);
+			GX_Position2f32(x + w, y);
 			GX_TexCoord2f32(1, 0);
 		GX_End();
 	}
@@ -1631,17 +1701,20 @@ static void drawScreen(GXTexObj tex, const ScreenPlace &p)
 	// ~1 px off). Nearest picks the right texel for any sample point within the texel. So do the
 	// single-screen layouts, exactly 2x (every DS pixel 2x2, or a 2x 3D picture 1:1). The
 	// other scales keep bilinear (non-integer), and so does 1x in 240p, where a line is two DS lines.
+	// 1.5x2, on 16:9, has a filter of its own (wideTapsBegin(); of a 2x picture it takes the mean of the two texels a dot covers).
 	const f32 lines = g_tv240 ? p.sy * 0.5f : p.sy;   // per DS line
-	const u8 filter = p.sx == p.sy && ((p.sx == 1.0f && !g_tv240) || p.sx == 2.0f) ? GX_NEAR : GX_LINEAR;
+	const bool taps = p.sx == 1.5f && p.sy == 2.0f;
+	const u8 filter = taps || (p.sx == p.sy && ((p.sx == 1.0f && !g_tv240) || p.sx == 2.0f)) ? GX_NEAR : GX_LINEAR;
 	// 240p, bilinear for the scale sideways: no line may mix with the next one, so up by that 1/12: each sample lies in the
 	// middle of its texel row (or, two DS lines on one, right between them). A screen made smaller: by it both ways, or thin
 	// strokes lean to one side.
 	const bool small = filter == GX_LINEAR && p.sx <= 1.0f;
-	const f32 s0 = small ? -1.0f / (12 * 256 * p.sx) : 0.0f, s1 = 1.0f + s0;
+	const f32 s0 = taps ? -WIDE_TAP / 256 : small ? -1.0f / (12 * 256 * p.sx) : 0.0f, s1 = 1.0f + s0;
 	const f32 t0 = small || (g_tv240 && filter == GX_LINEAR) ? -1.0f / (12 * 192 * lines) : 0.0f, t1 = 1.0f + t0;
 	const f32 x0 = p.x, y0 = p.y, x1 = x0 + width * p.sx, y1 = y0 + height * p.sy;
 	GX_InitTexObjFilterMode(&tex, filter, filter);
 	GX_LoadTexObj(&tex, GX_TEXMAP0);
+	if (taps) wideTapsBegin(256);
 	GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 		GX_Position2f32(x0, y0);
 		GX_TexCoord2f32(s0, t0);
@@ -1652,6 +1725,7 @@ static void drawScreen(GXTexObj tex, const ScreenPlace &p)
 		GX_Position2f32(x1, y0);
 		GX_TexCoord2f32(s1, t0);
 	GX_End();
+	if (taps) wideTapsEnd();
 }
 
 // The game's picture as its last Draw() bound it, on the 640x480 canvas in the present state. Under vidmutex, or
@@ -1677,21 +1751,25 @@ static void drawPicture(bool withCursor)
 	// layout, scale, rotation, bottom screen or touch cursor. The quad's edges sit on whole pixels
 	// and each output pixel centre samples a texel at 1/4 or 3/4, so every GBA pixel is exactly
 	// 2x2 output pixels; x = 80 (+ XFB_PAD) is even, so each YUYV pair holds one GBA pixel.
+	// 16:9: 1.5x2 (wideTapsBegin()), 360x320.
 	const bool gbaPresent = gameInfo.isGBA;
 	if (gbaPresent) {
-		const f32 gx0 = (640 - 2 * 240) / 2, gy0 = (480 - 2 * 160) / 2;
-		const f32 gs1 = 240.0f / 256.0f, gt1 = 160.0f / 192.0f;
+		const bool wide = tvWide();
+		const f32 gw = wide ? 360 : 2 * 240, gx0 = (640 - gw) / 2, gy0 = (480 - 2 * 160) / 2;
+		const f32 gs0 = wide ? -WIDE_TAP / 256 : 0.0f, gs1 = gs0 + 240.0f / 256.0f, gt1 = 160.0f / 192.0f;
 		GX_LoadTexObj(GbaUseDirectTopTex ? &GbaTopTex : &GbaCpuTopTex, GX_TEXMAP0);
+		if (wide) wideTapsBegin(256);
 		GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 			GX_Position2f32(gx0, gy0);
-			GX_TexCoord2f32(0, 0);
+			GX_TexCoord2f32(gs0, 0);
 			GX_Position2f32(gx0, gy0 + 2 * 160);
-			GX_TexCoord2f32(0, gt1);
-			GX_Position2f32(gx0 + 2 * 240, gy0 + 2 * 160);
+			GX_TexCoord2f32(gs0, gt1);
+			GX_Position2f32(gx0 + gw, gy0 + 2 * 160);
 			GX_TexCoord2f32(gs1, gt1);
-			GX_Position2f32(gx0 + 2 * 240, gy0);
+			GX_Position2f32(gx0 + gw, gy0);
 			GX_TexCoord2f32(gs1, 0);
 		GX_End();
+		if (wide) wideTapsEnd();
 	}
 
 	const u8 slots = gbaPresent ? 0 : layoutSlots(screen_layout);
@@ -1736,6 +1814,7 @@ static void drawWithBorder()
 #endif
 	cursorCanvas(cx, cy);
 	if (cur) {
+		// (16:9: it is 3/4 as wide, and lies within that)
 		const BorderOver o = { { cx - CURSOR_HOT_X, cy - CURSOR_HOT_Y, CURSOR_TEX_W + 1, CURSOR_TEX_H + 2 }, hover };
 		over[n++] = o;
 	}
@@ -2721,7 +2800,7 @@ static BorderAction borderTick()
 	const bool gba = gameInfo.isGBA, on = borderOn(gba, screen_layout);
 	static int idle = BORDER_CURSOR_IDLE;
 	static bool wasDown, wasGba;
-	if (gba && !wasGba) { cursor.x = 640 / 4; cursor.y = 480 / 4; }
+	if (gba && !wasGba) { cursor.x = tvWide() ? 640 / 3 : 640 / 4; cursor.y = 480 / 4; }   // (cursorSpace())
 	wasGba = gba;
 	if (cursor.moved) idle = 0;
 	else if (idle < BORDER_CURSOR_IDLE && !cursor.down) idle++;

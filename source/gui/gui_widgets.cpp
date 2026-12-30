@@ -73,15 +73,19 @@ void guiTopBar()
 GuiColor guiDsEdgeColor(int x, int y)
 {
 	// Outside the canvas the backdrop is only the top bar and, below it,
-	// the paper's stripes and horizontal grid lines: the nearest vertical
-	// lines (and their dots and gaps) are further out than the edges reach.
+	// the paper's stripes and grid lines. As guiDsBackground(): later wins.
 	if (y < GUI_SAFE_Y)
 		return barCol(0);
 	if (y < GUI_TOPBAR_H)
 		return barCol(kBarRows[y - GUI_SAFE_Y][x & 1]);
 	const int s = GUI_DS_SCALE, cell = BG_CELL * s;
-	if (((y - BG_Y0) % cell + cell) % cell < s)
+	const int gy = ((y - BG_Y0) % cell + cell) % cell, gx = ((x - BG_X0) % cell + cell) % cell;
+	if (gy < s || gx < s)
 		return kGrid;
+	if (gx < 2 * s || gx >= cell - s) {   // next to a vertical line: a dot on the crossing, below it a gap
+		if (gy < 2 * s || gy >= cell - s) return kGrid;
+		if (gy < 7 * s) return kPaper;
+	}
 	return y % (2 * s) >= s ? kPaperLine : kPaper;
 }
 

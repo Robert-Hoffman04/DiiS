@@ -38,6 +38,8 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
 - **Screen border** (Settings and per game): **Silver** (light grey) by default. It draws a console around the
   picture, a DS for DS games and a GBA for GBA games. **Dark grey** and **Purple** are other colours, **No outline** turns it
   off. See [Screen borders](#screen-borders).
+- **TV shape** (Settings): **Wii setting** by default, so DiiS follows the screen setting in the Wii's own menu. If games still look too
+  wide or too narrow, choose **16:9** or **4:3** here. The big and full layouts always fill the picture.
 - **240p (CRT TV)** (Settings and per game): **Off** by default. See [240p for CRT TVs](#240p-for-crt-tvs).
 - **Slot-2 accessory** (per game, DS only): what is plugged into the GBA slot. **None** by default.
   **Controller Pak** gives games made for it both sticks and analog triggers. See [Controller Pak](#controller-pak).

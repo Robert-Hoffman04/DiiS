@@ -101,7 +101,9 @@ def groove(a, d, at, w=1):
     m2 = (d <= -at - w) & (d > -at - 2*w); a.add(m2 & (a.lit(d) < -0.2), 1)
 def shadow(a, d, dx, dy, steps):
     for r in steps:
-        s = np.roll(np.roll(d, dy, 0), dx, 1); a.add((s <= r) & (a.m == a.mats.index('desk')), -1)
+        s = np.roll(np.roll(d, dy, 0), dx, 1)
+        if a.wide: s[:dy], s[:, :dx] = 99, 99                    # (else what leaves on one side comes in on the other)
+        a.add((s <= r) & (a.m == a.mats.index('desk')), -1)
 def well(a, d, w):
     """something sunk into the shell: shaded upper left lip, lit lower right lip"""
     m = (d > 0) & (d <= w); a.add(m, np.where(a.lit(d) > 0, -1, 2))
@@ -236,11 +238,13 @@ def button(a, x, y, w, h, kind, state, u):
     else: a.glyph(g, gx, gy, 'glow', 2 if light else 0)
 
 # ------------------------------------------------------------------ layouts (picture coordinates, art pixels)
+# ds_side_wide: for 16:9 TVs, drawn 1x by 4/3, so 360 rows of 4:3 pixels there (`rows`). All others are squeezed to 3/4 by the program.
 W, H = 256, 192
 LAYOUTS = {   # id = the screen_layout number in source/FrontEnd.h
  'ds_stacked':     dict(id=0, scale=1, top=(224, 48),  bottom=(224, 240), save=(96, 304), load=(544, 304), free=[(96, 376), (544, 376)]),
  'ds_stacked_gap': dict(id=1, scale=1, top=(224, 32),  bottom=(224, 256), save=(96, 322), load=(544, 322), free=[(96, 388), (544, 388)]),
  'ds_side':        dict(id=2, scale=1, top=(96, 144),  bottom=(352, 144), wall=48, save=(254, 362), load=(386, 362), free=[(168, 362), (472, 362)]),
+ 'ds_side_wide':   dict(id=2, scale=1, rows=360, top=(96, 84), bottom=(352, 84), btn=(44, 42), save=(36, 164), load=(624, 164), free=[(36, 230), (624, 230)]),
  'ds_top':         dict(id=5, scale=2, top=(48, 24),   bottom=None,       btn=(22, 21), save=(18, 92), load=(312, 92), free=[(18, 130), (312, 130), (18, 168), (312, 168)]),
  'ds_bottom':      dict(id=6, scale=2, top=None,       bottom=(48, 24),   btn=(22, 21), save=(18, 78), load=(312, 78), free=[(18, 116), (312, 116), (18, 154), (312, 154)]),
  'gba':            dict(id=-1, scale=2, gba=(56, 40),                     save=(19, 78), load=(307, 78), free=[(19, 114), (19, 150)]),
@@ -261,6 +265,17 @@ def draw_side(a, L):
     for s in (-1, 1):
         holes(a, 352 + s*228, 388, 24, 11, 2.6); screw(a, 352 + s*(272 + t//2 - 9), y - m - t//2 + 9, 5)
     led(a, 345, 381, 14, 6, True)
+
+def draw_side_wide(a, L):
+    """the one-piece handheld for 16:9, 1x grid: thin walls above and below, the buttons beside the glass"""
+    x, y = L['top']; m = 10; e = 38; a.gloss = [(480, 504), (512, 520)]
+    d = a.rr(8, y-m-e, 688, 192 + 2*(m+e), (48, 48, 60, 60))
+    shadow(a, d, 5, 8, [14, 7, 1]); shell(a, d, 1.3); groove(a, d, 14)
+    pic = [(x, y, 512, 192)]; p = a.rr(x-m, y-m, 512 + 2*m, 192 + 2*m, 10); bezel(a, p, pic, 2)
+    a.fill((np.abs(a.X - 352) < 1) & (a.Y < y) & (p <= -2) & (a.rr(*pic[0]) > 4), 'glass', 0)
+    for s in (-1, 1):
+        holes(a, 352 + s*294, 118, 22, 11, 2.6); screw(a, 352 + s*294, 262, 5)
+    led(a, 345, y + 192 + m + 12, 14, 6, True)
 
 def draw_half(a, L):
     """close-up of one clamshell half, 2x grid: Top = lid with the hinge below, Bottom = base with the hinge above"""
@@ -342,8 +357,9 @@ def draw_gba(a, L):
         r = a.rr(142 + i*8, 214, 4, 5, 2); a.add(r <= 0, np.where(a.X < 144 + i*8, 1, -1))
 
 def draw(layout, finish, L=None):
-    L = L or LAYOUTS[layout]; sc = L['scale']; a = Art(CW//sc, CH//sc, FINISHES[finish])
-    dict(gba=draw_gba, ds_side=draw_side, ds_top=draw_half, ds_bottom=draw_half).get(layout, draw_ds)(a, L); a.grain()
+    L = L or LAYOUTS[layout]; sc = L['scale']; a = Art(CW//sc, L.get('rows', CH)//sc, FINISHES[finish])
+    a.wide = 'rows' in L
+    dict(gba=draw_gba, ds_side=draw_side, ds_side_wide=draw_side_wide, ds_top=draw_half, ds_bottom=draw_half).get(layout, draw_ds)(a, L); a.grain()
     w, h = btn(L); spr = {}
     for kind in ('save', 'load'):
         x, y = L[kind]; label(a, kind, L, x, y); keep = a.m.copy(), a.l.copy()

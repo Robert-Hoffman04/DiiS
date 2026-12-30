@@ -41,7 +41,7 @@
 #include <string>
 #include <vector>
 
-#define GUI_W 320   // canvas; shown at 2x
+#define GUI_W 320   // canvas; shown at 2x (16:9: 1.5x2 in the middle, the backdrop goes on beside it)
 #define GUI_H 240
 
 struct GuiRect {

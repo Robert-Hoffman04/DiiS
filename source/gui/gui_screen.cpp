@@ -129,7 +129,7 @@ void guiPollInput()
 	// Classic right stick move it, and it hides again after a while or as
 	// soon as the D-pad is used.
 	if (wd->ir.valid) {
-		s_pfx = (wd->ir.x - XFB_PAD) * GUI_W / 640;   // IR spans the XFB_W-wide line; the canvas its middle 640
+		s_pfx = tvWide() ? (wd->ir.x - XFB_PAD - 80) / 1.5f : (wd->ir.x - XFB_PAD) * GUI_W / 640;   // IR spans the XFB_W-wide line; the canvas its middle 640
 		s_pfy = wd->ir.y * GUI_H / rmode->viHeight;
 		s_pointerIdle = POINTER_IDLE;
 	} else {
