@@ -8,11 +8,11 @@
  *
  * On the app's device (sd: or usb:, whichever boot.dol was started from):
  *
- *   DiiS/config.ini               cpu=, render=, tv240=, tvshape=, timing=, skip3d=, res3d=, border=, folderN= / folderN_subfolders=,
+ *   DiiS/config.ini               cpu=, render=, tv240=, tvshape=, timing=, skip3d=, res3d=, border=, cursor_speed=, folderN= / folderN_subfolders=,
  *                                 buttons_<controller>= when not the default (lib_buttons.h)
  *   DiiS/library.cache            path, size, mtime, id, titles, icon per ROM
  *   DiiS/games/<id> <title>/      one per game, found by its id prefix:
- *       game.ini                  id=, rom= (last seen), cpu= / render= / tv240= / timing= / skip3d= / res3d= / border= overrides only,
+ *       game.ini                  id=, rom= (last seen), cpu= / render= / tv240= / timing= / skip3d= / res3d= / border= / cursor_speed= overrides only,
  *                                 layout= / layout240= / layouts_off= / frameskip= / fps= / cursor= / slot2= when not the default,
  *                                 buttons_<controller>= when the game has its own ("Default": which are the default ones),
  *                                 old_version= the id whose save or settings were copied here, or None (set at the first start)
@@ -47,6 +47,8 @@ enum LibSkip3d { LIB_SKIP3D_DEFAULT, LIB_SKIP3D_OFF, LIB_SKIP3D_AUTO };
 enum LibHires { LIB_HIRES_DEFAULT, LIB_HIRES_NORMAL, LIB_HIRES_DOUBLE };
 // "Screen border" (screen_border.h): BORDER_* + 1.
 enum LibBorder { LIB_BORDER_DEFAULT, LIB_BORDER_NONE, LIB_BORDER_SILVER, LIB_BORDER_GREY, LIB_BORDER_PURPLE };
+// "Cursor speed": how fast a stick moves the touch cursor (ctrlssdl.cpp).
+enum LibCursorSpeed { LIB_CURSPEED_DEFAULT, LIB_CURSPEED_SLOW, LIB_CURSPEED_NORMAL, LIB_CURSPEED_FAST };
 
 struct LibFolder {
 	std::string path;
@@ -62,6 +64,7 @@ struct LibConfig {
 	LibSkip3d skip3d;   // never DEFAULT
 	LibHires hires;     // never DEFAULT
 	LibBorder border;   // never DEFAULT
+	LibCursorSpeed curSpeed;   // never DEFAULT
 	BtnMap buttons;     // the default when not in the file
 	std::vector<LibFolder> folders;
 };
@@ -74,6 +77,7 @@ struct LibGameSettings {
 	LibSkip3d skip3d;
 	LibHires hires;
 	LibBorder border;
+	LibCursorSpeed curSpeed;
 	// No global value: 0 / on is the default, and not written. Set in the in-game menu only.
 	int layout240;      // the layout in 240p (main.cpp kLayouts240), from 2 on: both screens, which leaves no room for a border
 	int layout;         // screen layout (main.cpp SCREEN_*)
@@ -86,7 +90,7 @@ struct LibGameSettings {
 	bool ownButtons[BK_N];
 	std::string oldVersion;   // not a setting: the first start looked for an older version of the game (libPrepareLaunch())
 	LibGameSettings() : cpu(LIB_CPU_DEFAULT), render(LIB_RENDER_DEFAULT), tv240(LIB_TV240_DEFAULT),
-		timing(LIB_TIMING_DEFAULT), skip3d(LIB_SKIP3D_DEFAULT), hires(LIB_HIRES_DEFAULT), border(LIB_BORDER_DEFAULT), layout240(0), layout(0), layoutsOff(0), frameskip(0), fps(true), cursor(true), ownButtons() {}
+		timing(LIB_TIMING_DEFAULT), skip3d(LIB_SKIP3D_DEFAULT), hires(LIB_HIRES_DEFAULT), border(LIB_BORDER_DEFAULT), curSpeed(LIB_CURSPEED_DEFAULT), layout240(0), layout(0), layoutsOff(0), frameskip(0), fps(true), cursor(true), ownButtons() {}
 };
 
 struct LibGame {
@@ -110,6 +114,7 @@ struct LibLaunch {
 	LibSkip3d skip3d;
 	LibHires hires;
 	LibBorder border;
+	LibCursorSpeed curSpeed;
 	std::vector<std::string> messages;            // notes for the screen: files moved, a save taken over
 };
 
@@ -167,5 +172,6 @@ const char *libTimingName(LibTiming t);
 const char *libSkip3dName(LibSkip3d s);     // for the menu; the ini files hold Off / Auto
 const char *libHiresName(LibHires h);       // for the menu; the ini files hold Normal / Double
 const char *libBorderName(LibBorder b);     // for the menu; the ini files hold None / Silver / Grey / Purple
+const char *libCursorSpeedName(LibCursorSpeed s);   // Slow / Normal / Fast, in the ini files too
 
 #endif // DIIS_LIBRARY_H

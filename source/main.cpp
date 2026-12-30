@@ -3551,6 +3551,7 @@ static void autoFinished()
 static void applyLaunchModes()
 {
 	const LibLaunch &L = s_launch;
+	ctrlsSetCursorGain(L.curSpeed == LIB_CURSPEED_SLOW ? 1.0f : L.curSpeed == LIB_CURSPEED_NORMAL ? 2.0f : 3.0f);
 	gxSetRenderMode(L.render == LIB_RENDER_SOFTWARE ? RenderMode::Software :
 	                L.render == LIB_RENDER_GXACCURATE ? RenderMode::GxAccurate : RenderMode::GxFast);
 #ifdef DIIS_RELAXED_UNSET
@@ -3585,6 +3586,7 @@ static bool menuApply(GameMenu &m)
 	L.skip3d = L.game.skip3d != LIB_SKIP3D_DEFAULT ? L.game.skip3d : c.skip3d;
 	L.hires = L.game.hires != LIB_HIRES_DEFAULT ? L.game.hires : c.hires;
 	L.border = L.game.border != LIB_BORDER_DEFAULT ? L.game.border : c.border;
+	L.curSpeed = L.game.curSpeed != LIB_CURSPEED_DEFAULT ? L.game.curSpeed : c.curSpeed;
 #ifdef DIIS_JIT
 	if (L.cpu != cpu) jitRequestMode(L.cpu != LIB_CPU_INTERP);
 #endif

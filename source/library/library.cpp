@@ -126,6 +126,16 @@ const char *libBorderName(LibBorder b)
 }
 static const char *const kBorderKeys[] = { "", "None", "Silver", "Grey", "Purple" };   // by LibBorder
 
+const char *libCursorSpeedName(LibCursorSpeed s)
+{
+	switch (s) {
+	case LIB_CURSPEED_SLOW:   return "Slow";
+	case LIB_CURSPEED_NORMAL: return "Normal";
+	case LIB_CURSPEED_FAST:   return "Fast";
+	default:                  return "Default";
+	}
+}
+
 static LibCpu parse_cpu(const std::string &s)
 {
 	if (!strcasecmp(s.c_str(), "JIT")) return LIB_CPU_JIT;
@@ -176,6 +186,13 @@ static LibBorder parse_border(const std::string &s)
 	return LIB_BORDER_DEFAULT;
 }
 
+static LibCursorSpeed parse_curspeed(const std::string &s)
+{
+	for (int i = LIB_CURSPEED_SLOW; i <= LIB_CURSPEED_FAST; i++)
+		if (!strcasecmp(s.c_str(), libCursorSpeedName((LibCursorSpeed)i))) return (LibCursorSpeed)i;
+	return LIB_CURSPEED_DEFAULT;
+}
+
 //---------------------------------------------------------------------------
 // config.ini
 //---------------------------------------------------------------------------
@@ -189,6 +206,7 @@ static void default_config(LibConfig &c)
 	c.skip3d = LIB_SKIP3D_OFF;
 	c.hires = LIB_HIRES_NORMAL;
 	c.border = LIB_BORDER_SILVER;
+	c.curSpeed = LIB_CURSPEED_FAST;
 	c.buttons = BtnMap();
 	c.folders.clear();
 	LibFolder f;
@@ -220,6 +238,7 @@ void libInit(const char *root, const char *legacySaves)
 	const LibSkip3d skip3d = parse_skip3d(ini.get("skip3d"));
 	const LibHires hires = parse_hires(ini.get("res3d"));
 	const LibBorder border = parse_border(ini.get("border"));
+	const LibCursorSpeed curSpeed = parse_curspeed(ini.get("cursor_speed"));
 	if (cpu != LIB_CPU_DEFAULT) s_cfg.cpu = cpu;
 	if (render != LIB_RENDER_DEFAULT) s_cfg.render = render;
 	if (tv240 != LIB_TV240_DEFAULT) s_cfg.tv240 = tv240;
@@ -228,6 +247,7 @@ void libInit(const char *root, const char *legacySaves)
 	if (skip3d != LIB_SKIP3D_DEFAULT) s_cfg.skip3d = skip3d;
 	if (hires != LIB_HIRES_DEFAULT) s_cfg.hires = hires;
 	if (border != LIB_BORDER_DEFAULT) s_cfg.border = border;
+	if (curSpeed != LIB_CURSPEED_DEFAULT) s_cfg.curSpeed = curSpeed;
 	for (int k = 0; k < BK_N; k++) btnFromIni(s_cfg.buttons, (BtnKind)k, ini.get(btnIniKey((BtnKind)k)));
 	std::vector<LibFolder> folders;
 	bool anyFolderKey = false;
@@ -261,6 +281,7 @@ bool libSaveConfig()
 	ini.set("skip3d", skip3d_key(s_cfg.skip3d));
 	ini.set("res3d", hires_key(s_cfg.hires));
 	ini.set("border", kBorderKeys[s_cfg.border]);
+	ini.set("cursor_speed", libCursorSpeedName(s_cfg.curSpeed));
 	for (int k = 0; k < BK_N; k++)
 		if (!s_cfg.buttons.isDefault((BtnKind)k)) ini.set(btnIniKey((BtnKind)k), btnToIni(s_cfg.buttons, (BtnKind)k));
 	for (size_t i = 0; i < s_cfg.folders.size() && i < LIB_MAX_FOLDERS; i++) {
@@ -270,7 +291,7 @@ bool libSaveConfig()
 		snprintf(k, sizeof(k), "folder%d_subfolders", (int)i + 1);
 		ini.set(k, s_cfg.folders[i].subfolders ? "1" : "0");
 	}
-	return ini.save(config_path().c_str(), "DiiS settings (cpu: JIT|Interpreter, render: Software|GxAccurate|GxFast, tv240: Off|On, tvshape: Wii setting|4:3|16:9, timing: Exact|Relaxed, skip3d: Off|Auto, res3d: Normal|Double, border: None|Silver|Grey|Purple)");
+	return ini.save(config_path().c_str(), "DiiS settings (cpu: JIT|Interpreter, render: Software|GxAccurate|GxFast, tv240: Off|On, tvshape: Wii setting|4:3|16:9, timing: Exact|Relaxed, skip3d: Off|Auto, res3d: Normal|Double, border: None|Silver|Grey|Purple, cursor_speed: Slow|Normal|Fast)");
 }
 
 //---------------------------------------------------------------------------
@@ -342,6 +363,7 @@ static bool load_settings(const std::string &dir, LibGameSettings &out, bool rep
 	out.skip3d = parse_skip3d(ini.get("skip3d"));
 	out.hires = parse_hires(ini.get("res3d"));
 	out.border = parse_border(ini.get("border"));
+	out.curSpeed = parse_curspeed(ini.get("cursor_speed"));
 	out.layout240 = atoi(ini.get("layout240", "0").c_str());
 	out.layout = atoi(ini.get("layout", "0").c_str());
 	out.layoutsOff = parse_bits(ini.get("layouts_off"));
@@ -372,6 +394,7 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 	if (s.skip3d != LIB_SKIP3D_DEFAULT) ini.set("skip3d", skip3d_key(s.skip3d));
 	if (s.hires != LIB_HIRES_DEFAULT) ini.set("res3d", hires_key(s.hires));
 	if (s.border != LIB_BORDER_DEFAULT) ini.set("border", kBorderKeys[s.border]);
+	if (s.curSpeed != LIB_CURSPEED_DEFAULT) ini.set("cursor_speed", libCursorSpeedName(s.curSpeed));
 	char num[16];
 	if (s.layout240) { snprintf(num, sizeof(num), "%d", s.layout240); ini.set("layout240", num); }
 	if (s.layout) { snprintf(num, sizeof(num), "%d", s.layout); ini.set("layout", num); }
@@ -383,7 +406,7 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 	if (!s.oldVersion.empty()) ini.set("old_version", s.oldVersion);
 	for (int k = 0; k < BK_N; k++)
 		if (s.ownButtons[k]) ini.set(btnIniKey((BtnKind)k), btnToIni(s.buttons, (BtnKind)k));
-	return ini.save(join(dir, "game.ini").c_str(), "DiiS per-game settings (cpu/render/tv240/timing/skip3d/res3d/border only when not the global default)");
+	return ini.save(join(dir, "game.ini").c_str(), "DiiS per-game settings (cpu/render/tv240/timing/skip3d/res3d/border/cursor_speed only when not the global default)");
 }
 
 static void set_dir(const std::string &id, const std::string &dir)
@@ -773,6 +796,7 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 	out.skip3d = s_cfg.skip3d;
 	out.hires = s_cfg.hires;
 	out.border = s_cfg.border;
+	out.curSpeed = s_cfg.curSpeed;
 	if (!libProbeRom(romPath, out.info)) return false;
 	out.dir = libEnsureGameDir(out.info);
 	if (out.dir.empty()) {
@@ -813,5 +837,6 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 	if (out.game.skip3d != LIB_SKIP3D_DEFAULT) out.skip3d = out.game.skip3d;
 	if (out.game.hires != LIB_HIRES_DEFAULT) out.hires = out.game.hires;
 	if (out.game.border != LIB_BORDER_DEFAULT) out.border = out.game.border;
+	if (out.game.curSpeed != LIB_CURSPEED_DEFAULT) out.curSpeed = out.game.curSpeed;
 	return true;
 }

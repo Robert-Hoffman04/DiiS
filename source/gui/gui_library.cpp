@@ -113,6 +113,7 @@ static void drawGameHeader(const LibEntry &e, const GuiRect &box)
 #define GP_BORDER 8
 #define GP_CONTROLS 9
 #define GP_SLOT2 10
+#define GP_CURSPEED 11
 #define GP_SLOT 100   // + slot
 #define GP_LABEL_W 100
 #define GP_PLAY_H 18
@@ -182,6 +183,10 @@ public:
 		for (int b = LIB_BORDER_NONE; b <= LIB_BORDER_PURPLE; b++)
 			border.add(libBorderName((LibBorder)b));
 		border.sel = ov.border;   // DEFAULT, NONE, SILVER, GREY, PURPLE
+		curSpeed.add(std::string("Default (") + libCursorSpeedName(c.curSpeed) + ")");
+		for (int s = LIB_CURSPEED_SLOW; s <= LIB_CURSPEED_FAST; s++)
+			curSpeed.add(libCursorSpeedName((LibCursorSpeed)s));
+		curSpeed.sel = ov.curSpeed;   // DEFAULT, SLOW, NORMAL, FAST
 		slot2 = menuSlot2Choice(ov);
 	}
 
@@ -207,8 +212,11 @@ public:
 		static const int kRows[] = { GP_CPU, GP_RENDER, GP_TV240, GP_TIMING, GP_SKIP3D, GP_HIRES, GP_BORDER };   // (240p among the first GP_ROWS)
 		for (int i = 0; i < (int)(sizeof(kRows) / sizeof(kRows[0])); i++)
 			focus.add(list, kRows[i], guiRow(i, w), !libTv240On(ov.tv240) || kRows[i] != GP_HIRES);
-		if (!gba)
-			focus.add(list, GP_SLOT2, guiRow((int)(sizeof(kRows) / sizeof(kRows[0])), w));
+		if (!gba) {
+			const int n = (int)(sizeof(kRows) / sizeof(kRows[0]));
+			focus.add(list, GP_CURSPEED, guiRow(n, w));
+			focus.add(list, GP_SLOT2, guiRow(n + 1, w));
+		}
 		slots = focus.addGroup(GuiRect(x, y + 140, w, GP_SLOT_H), GP_SLOT_H + GUI_GAP);
 		for (int i = 0; i < nslots; i++)
 			focus.add(slots, GP_SLOT + slot[i], GuiRect((i % GP_SLOTS_X) * (GP_SLOT_W + GUI_GAP), guiRow(i / GP_SLOTS_X, 0, GP_SLOT_H).y, GP_SLOT_W, GP_SLOT_H));
@@ -265,6 +273,9 @@ public:
 		              ov.hires != LIB_HIRES_DEFAULT, GP_LABEL_W, !libTv240On(ov.tv240));
 		guiChoiceDraw(at(GP_BORDER), "Screen border", border, focus.isFocused(GP_BORDER),
 		              ov.border != LIB_BORDER_DEFAULT, GP_LABEL_W);
+		if (focus.has(GP_CURSPEED))
+			guiChoiceDraw(at(GP_CURSPEED), "Cursor speed", curSpeed, focus.isFocused(GP_CURSPEED),
+			              ov.curSpeed != LIB_CURSPEED_DEFAULT, GP_LABEL_W);
 		if (focus.has(GP_SLOT2))
 			guiChoiceDraw(at(GP_SLOT2), "Slot-2 accessory", slot2, focus.isFocused(GP_SLOT2), slot2.sel != 0, GP_LABEL_W);
 		guiPopClip();
@@ -278,6 +289,8 @@ public:
 			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, "None with both screens", kDlgDim, GUI_ALIGN_RIGHT);
 		else if (focus.isFocused(GP_HIRES) && !entry.game->info.isGba && (ov.hires ? ov.hires : libConfig().hires) == LIB_HIRES_DOUBLE)
 			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, "Needs an enlarged screen", kDlgDim, GUI_ALIGN_RIGHT);
+		else if (focus.isFocused(GP_CURSPEED))
+			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, "For a stick pushed far", kDlgDim, GUI_ALIGN_RIGHT);
 		else if (focus.isFocused(GP_SLOT2))
 			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, menuSlot2Hint(ov), kDlgDim, GUI_ALIGN_RIGHT);
 		if (!nslots)
@@ -302,7 +315,7 @@ public:
 
 	bool step(int id, int dir)
 	{
-		if (!isOpen() || (id != GP_CPU && id != GP_RENDER && id != GP_TIMING && id != GP_SKIP3D && id != GP_HIRES && id != GP_BORDER && id != GP_TV240 && id != GP_SLOT2))
+		if (!isOpen() || (id != GP_CPU && id != GP_RENDER && id != GP_TIMING && id != GP_SKIP3D && id != GP_HIRES && id != GP_BORDER && id != GP_TV240 && id != GP_CURSPEED && id != GP_SLOT2))
 			return !isOpen();   // no navigation while it moves
 		change(id, dir);
 		return true;
@@ -312,7 +325,7 @@ public:
 	{
 		if (!isOpen())
 			return;
-		if (id == GP_CPU || id == GP_RENDER || id == GP_TIMING || id == GP_SKIP3D || id == GP_HIRES || id == GP_BORDER || id == GP_TV240 || id == GP_SLOT2) {
+		if (id == GP_CPU || id == GP_RENDER || id == GP_TIMING || id == GP_SKIP3D || id == GP_HIRES || id == GP_BORDER || id == GP_TV240 || id == GP_CURSPEED || id == GP_SLOT2) {
 			change(id, guiChoiceClick(focus.screenRect(id), GP_LABEL_W));
 			return;
 		}
@@ -349,7 +362,7 @@ private:
 	int slot[NUM_SLOTS];
 	char date[NUM_SLOTS][20];
 	LibGameSettings ov;
-	GuiChoice cpu, render, tv240, timing, skip3d, hires, border, slot2;
+	GuiChoice cpu, render, tv240, timing, skip3d, hires, border, curSpeed, slot2;
 	std::string error, cheats;
 
 	CheatsFor cheatsFor() const
@@ -390,6 +403,9 @@ private:
 		} else if (id == GP_BORDER) {
 			border.step(dir);
 			ov.border = (LibBorder)border.sel;
+		} else if (id == GP_CURSPEED) {
+			curSpeed.step(dir);
+			ov.curSpeed = (LibCursorSpeed)curSpeed.sel;
 		} else if (id == GP_SLOT2) {
 			slot2.step(dir);
 			menuSlot2Set(ov, slot2.sel);

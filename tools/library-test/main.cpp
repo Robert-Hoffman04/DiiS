@@ -445,6 +445,35 @@ static void test_layouts_off(const std::string &root)
 	rmdir(dir.c_str());
 }
 
+// cursor_speed=: Fast in a file without the key, kept per game and for all games.
+static void test_cursor_speed(const std::string &root, const std::string &legacy)
+{
+	const std::string dir = root + "/games/CURS/", ini = dir + "game.ini", cfg = root + "/config.ini";
+	mkdir(dir.c_str(), 0777);
+	const LibConfig was = libConfig();
+	LibIni f;
+	f.set("render", "GxFast");   // an old config.ini
+	CHECK(f.save(cfg.c_str(), 0));
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().curSpeed == LIB_CURSPEED_FAST);
+	libConfig().curSpeed = LIB_CURSPEED_NORMAL;
+	CHECK(libSaveConfig());
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().curSpeed == LIB_CURSPEED_NORMAL);
+	LibGameSettings g, h;
+	LibRomInfo info;
+	info.id = "CURS";
+	LibIni e;
+	CHECK(libSaveGameSettings(dir, info, "x", g) && e.load(ini.c_str()) && !e.find("cursor_speed"));
+	CHECK(libLoadGameSettings(dir, h) && h.curSpeed == LIB_CURSPEED_DEFAULT);
+	g.curSpeed = LIB_CURSPEED_SLOW;
+	CHECK(libSaveGameSettings(dir, info, "x", g) && libLoadGameSettings(dir, h) && h.curSpeed == LIB_CURSPEED_SLOW);
+	remove(ini.c_str());
+	rmdir(dir.c_str());
+	libConfig() = was;
+	CHECK(libSaveConfig());
+}
+
 // config.ini / game.ini. Leaves the config as it was.
 static void test_button_files(const std::string &root, const std::string &legacy)
 {
@@ -505,6 +534,7 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 	libInit((sd + "/DiiS").c_str(), saves.c_str());   // reload from disk
 	test_button_files(sd + "/DiiS", saves);
 	test_layouts_off(sd + "/DiiS");
+	test_cursor_speed(sd + "/DiiS", saves);
 	CHECK(libConfig().folders.size() == 1 && libConfig().render == LIB_RENDER_GXACCURATE && libConfig().tv240 == LIB_TV240_OFF);
 	CHECK(libScan(false).size() == 1);
 

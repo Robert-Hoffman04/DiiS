@@ -269,12 +269,13 @@ private:
 #define SET_BORDER 10
 #define SET_CONTROLS 11
 #define SET_SHAPE 12
+#define SET_CURSPEED 13
 #define SET_SUB 100   // + folder: include-subfolders toggle
 #define SET_DEL 200   // + folder: Remove
 
 // One list: the choices, the line "ROM folders", a row for each folder.
 #define SET_ROWS 8   // that fit
-static const int kChoices[] = { SET_CPU, SET_RENDER, SET_SHAPE, SET_TV240, SET_TIMING, SET_SKIP3D, SET_HIRES, SET_BORDER };
+static const int kChoices[] = { SET_CPU, SET_RENDER, SET_SHAPE, SET_TV240, SET_TIMING, SET_SKIP3D, SET_HIRES, SET_BORDER, SET_CURSPEED };
 #define NUM_CHOICES (int)(sizeof(kChoices) / sizeof(kChoices[0]))
 
 // Same folder: case-insensitive (FAT), trailing '/' ignored except on a root.
@@ -316,6 +317,9 @@ public:
 		for (int b = LIB_BORDER_NONE; b <= LIB_BORDER_PURPLE; b++)
 			border.add(libBorderName((LibBorder)b));
 		border.sel = c.border - LIB_BORDER_NONE;
+		for (int s = LIB_CURSPEED_SLOW; s <= LIB_CURSPEED_FAST; s++)
+			curSpeed.add(libCursorSpeedName((LibCursorSpeed)s));
+		curSpeed.sel = c.curSpeed - LIB_CURSPEED_SLOW;
 		const size_t n = libGames().size();
 		char buf[64];
 		snprintf(buf, sizeof(buf), "%d game%s in the library", (int)n, n == 1 ? "" : "s");
@@ -377,6 +381,7 @@ public:
 		guiChoiceDraw(focus.screenRect(SET_SKIP3D), "3D at 30 fps", skip3d, focus.isFocused(SET_SKIP3D), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_HIRES), "3D resolution", hires, focus.isFocused(SET_HIRES), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_BORDER), "Screen border", border, focus.isFocused(SET_BORDER), false, LABEL_W);
+		guiChoiceDraw(focus.screenRect(SET_CURSPEED), "Cursor speed", curSpeed, focus.isFocused(SET_CURSPEED), false, LABEL_W);
 
 		GuiRect head = guiRow(NUM_CHOICES, view.w);
 		head.x += view.x;
@@ -400,7 +405,8 @@ public:
 		        focus.isFocused(SET_SHAPE) ? g_tv240 ? "Only when 240p is off." : "Games look too wide or too narrow? Change it." :
 		        focus.isFocused(SET_TV240) ? "For CRT TVs. Many newer TVs cannot show it." :
 		        focus.isFocused(SET_HIRES) ? g_tv240 ? "Only for games that are not in 240p." : "Double needs a screen layout with an enlarged screen." :
-		        focus.isFocused(SET_BORDER) ? "There is none in the big, full, small and inset layouts." : status.c_str(), GUI_COL_DIM, GUI_ALIGN_LEFT, 280);
+		        focus.isFocused(SET_BORDER) ? "There is none in the big, full, small and inset layouts." :
+		        focus.isFocused(SET_CURSPEED) ? "For a stick pushed far. Small pushes stay slow." : status.c_str(), GUI_COL_DIM, GUI_ALIGN_LEFT, 280);
 		if (scanPending)
 			scanDrawn = true;
 
@@ -415,7 +421,7 @@ public:
 
 	bool step(int id, int dir)
 	{
-		if (id == SET_CPU || id == SET_RENDER || id == SET_TV240 || id == SET_SHAPE || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER) {
+		if (id == SET_CPU || id == SET_RENDER || id == SET_TV240 || id == SET_SHAPE || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER || id == SET_CURSPEED) {
 			change(id, dir);
 			return true;
 		}
@@ -426,7 +432,7 @@ public:
 	{
 		if (id == SET_CPU)
 			change(id, guiChoiceClick(focus.screenRect(id), LABEL_W));
-		else if (id == SET_RENDER || id == SET_TV240 || id == SET_SHAPE || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER)
+		else if (id == SET_RENDER || id == SET_TV240 || id == SET_SHAPE || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER || id == SET_CURSPEED)
 			change(id, guiChoiceClick(focus.screenRect(id), LABEL_W));
 		else if (id >= SET_SUB && id < SET_SUB + nfolders)
 			toggleSubfolders(id - SET_SUB);
@@ -465,7 +471,7 @@ public:
 	}
 
 private:
-	GuiChoice cpu, render, shape, tv240, timing, skip3d, hires, border;
+	GuiChoice cpu, render, shape, tv240, timing, skip3d, hires, border, curSpeed;
 	int nfolders;                 // rows built by the last enter()
 	std::string status, scanNote;   // scanNote: what led to the pending scan
 	int list;
@@ -520,6 +526,10 @@ private:
 		} else if (id == SET_BORDER) {
 			border.step(dir);
 			c.border = (LibBorder)(LIB_BORDER_NONE + border.sel);
+			save();
+		} else if (id == SET_CURSPEED) {
+			curSpeed.step(dir);
+			c.curSpeed = (LibCursorSpeed)(LIB_CURSPEED_SLOW + curSpeed.sel);
 			save();
 		}
 	}
