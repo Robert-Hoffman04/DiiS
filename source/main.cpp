@@ -118,7 +118,8 @@ struct AutoPlaylistEntry {
 	char movie[128];  // optional 15th field: buttons and stylus from power-on (a DMOV file, harness_input.cpp), empty = none
 	char save[128];   // optional 16th field: the .sav the game starts with, empty = none (each entry has its saves in its own folder)
 	char cheats[128]; // optional 17th field: a cheats.txt (library/lib_cheats.h), all of it on from power-on, empty = none
-	u32  tv;          // optional 18th field, a sum: 1 = 240p (layouts 5, 6, 2 and 9-12 only), 2 = no game but the overscan ruler, for so many frames
+	u32  tv;          // optional 18th field, a sum: 1 = 240p (layouts 5, 6, 2 and 9-12 only), 2 = no game but the overscan ruler, for so many frames,
+	                  // 4 = for a 16:9 TV; else for 4:3, whatever the Wii is set to: pictures of two runs are comparable
 	u32  shots[6];    // optional 19th field, "300,900": after these frames (ascending) the finished TV picture is saved
 	                  // (shot_<frame>_704x480.yuy2 in the entry's folder), 0 = no more. Not for the sample and zones passes
 	char slot2[24];   // optional 20th field: the device in slot 2 by its name (addonTable, addons.cpp: "ControllerPak"), empty = an empty slot
@@ -250,6 +251,7 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	rtRequest(e.relaxed >= 0 ? (u32)e.relaxed : DIIS_RELAXED);
 	skip3dRequest(e.skip3d >= 0 ? e.skip3d : DIIS_SKIP3D);
 	gxHiRequest(e.hires);
+	tvSetShape(e.tv & 4 ? TV_SHAPE_169 : TV_SHAPE_43);
 	autoTvMode(e.tv & 1);
 	autoLayout(e.layout);
 	borderRequest(e.border);
@@ -2052,8 +2054,8 @@ void Execute() {
 #endif
 		{	// what was really on, and why frames left GX or 2x (from the state on)
 			char why[400];
-			autoLogStatus("SET %s layout=%u border=%d hires=%d relaxed=%u skip3d=%d gxold=%u tv240=%d cheats=%d movie=%u label=%d slot2=%s", e.tag, (unsigned)screen_layout,
-			              borderOn(gameInfo.isGBA, (int)screen_layout) ? e.border : 0, g_gxHiMode, (unsigned)g_rtFlags, g_skip3dMode, (unsigned)gxOldDraws(), (int)g_tv240,
+			autoLogStatus("SET %s layout=%u border=%d hires=%d relaxed=%u skip3d=%d gxold=%u tv240=%d tv169=%d cheats=%d movie=%u label=%d slot2=%s", e.tag, (unsigned)screen_layout,
+			              borderOn(gameInfo.isGBA, (int)screen_layout) ? e.border : 0, g_gxHiMode, (unsigned)g_rtFlags, g_skip3dMode, (unsigned)gxOldDraws(), (int)g_tv240, (int)g_tv169,
 			              (int)g_cheatsOn, harness_input_movie_frames(), e.label[0] != 0, addonTable[addon_index].key);
 			gxFallbackSum(why, sizeof(why));
 			autoLogStatus("FALLBACK %s %s", e.tag, why);
