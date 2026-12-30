@@ -144,6 +144,13 @@ static void jitCanaryArm(void* buf, size_t realSize, const char* name)
 	s_canaries[s_canaryCount++] = { buf, realSize, name };
 }
 
+// The buffers are about to be freed (jitShutdown()); the next game arms its own.
+static void jitCanaryDisarm()
+{
+	s_canaryCount = 0;
+	s_canaryTripped = false;
+}
+
 #ifdef JIT_HEAP_WATCH
 // §16 heap minefield: scatter poisoned blocks through the general heap at init
 // so a wild host store from JIT codegen (the class of bug behind the predicated
@@ -163,6 +170,7 @@ static u8 jitMineByte(const u8* p, size_t off)
 
 static void jitArmMinefield()
 {
+	if (s_mineCount) return;   // laid by the first game, never freed
 	for (int i = 0; i < JIT_MINE_COUNT; i++) {
 		u8* m = (u8*)malloc(JIT_MINE_BYTES);
 		if (!m) break;
@@ -222,6 +230,7 @@ void jitCheckCanaries()
 #else // !JIT_CANARY_WATCH -- release JIT build: no-op stubs, nothing emitted
 
 static inline void jitCanaryArm(void*, size_t, const char*) {}
+static inline void jitCanaryDisarm() {}
 void jitCheckCanaries() {}
 
 #endif // JIT_CANARY_WATCH
@@ -249,6 +258,7 @@ void jitShutdown()
 {
 	jitCacheArm7.destroy();
 	jitCacheArm9.destroy();
+	jitCanaryDisarm();
 	jitFreeSlot(JIT_ARM7);
 	jitFreeSlot(JIT_ARM9);
 	jitStoreClose();
