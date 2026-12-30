@@ -24,6 +24,17 @@ void gxHiRequest(int mode);                    // any time; the next frame follo
 void gxHiSetLayout(int slot, float zx, float zy);   // main.cpp's do_screen_layout: slot 0 top, 1 bottom; 0 = not shown
 GxHiScale gxHiWant(int slot);                  // for the engine shown there
 void gxHiFrame(bool doubled);                  // once per Engine A frame, with what the last one was (log line "hires" every 300)
+// Once per drawn Engine A frame: its slot, EFB pixels per DS pixel (0: a picture of one colour, or drawn by the CPU) and why it
+// was not drawn at 2x, NULL if it was or shows no 3D. Kept in g_gxHiStat (all builds) while Double is on and the slot is enlarged.
+void gxHiNote(int slot, int px, const char *why);
+const char *gxHiWhyNow();                      // the commonest reason, if at least a quarter of the last 64 pictures with 3D were at 1x, else NULL
+struct GxHiStat {
+	u32 n2, n1, none;                          // pictures at 2x, at 1x, without 3D; from the last change of the setting or the layout
+	const char *why;                           // the last 1x picture's reason
+	u32 pos;
+	const char *ring[64];                      // the last ones with 3D, NULL: 2x (tools: live.py reads it from a running release)
+};
+extern GxHiStat g_gxHiStat;
 bool gxHiCapMem();                             // memory for the 2x captures (1.2 MB) and Engine B's 2x picture (0.8 MB)?
 u32 gxHiRoom();                                // bytes to leave free for the 2x buffers while they are not all made
 bool gxHiRefused();                            // Double is on, but there is not enough memory for it

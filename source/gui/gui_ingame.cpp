@@ -508,12 +508,19 @@ private:
 	bool failed;
 	int hiresRow, borderRow, tvRow, slot2Row;
 	// Why Double does nothing now, if it does not.
-	static const char *hiresNote()
+	static std::string hiresNote()
 	{
 		if (!g_gxHiMode) return "Double needs a layout with an enlarged screen.";
 		if (gxRenderMode() != RenderMode::GxFast) return "Off now: Double needs render mode GxFast.";
 		if (!gxHiEnlarged()) return "Off now: this layout enlarges no screen.";
 		if (gxHiRefused()) return "Off now: not enough free memory.";
+		if (const char *why = gxHiWhyNow()) {   // (the last second or two before the menu opened)
+			if (!strcmp(why, "dual")) return "Not in this scene: 3D on both screens.";
+			if (!strcmp(why, "dualmem") || !strcmp(why, "memory")) return "Not in this scene: not enough free memory.";
+			if (!strcmp(why, "split")) return "Not in this scene: the screens swap mid-picture.";
+			if (!strcmp(why, "cpu3d")) return "Not in this scene: the CPU draws its 3D.";
+			return std::string("Not in this scene: drawn by the CPU (") + why + ").";
+		}
 		return "Double is on.";
 	}
 	static void setTv240(bool on) { s_m->tv240(*s_m, on); }

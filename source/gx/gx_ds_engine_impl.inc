@@ -74,6 +74,7 @@
 //  -DDSB_STATS     : (needs the harness profile sink) counts engaged vs.
 //                    bailed frames, the last bail reason and the BG-type mix
 //                    of engaged frames, and emits one line per 30 frames.
+static const char *s_whyCpu;   // why this frame, or a line of it, is the CPU's (DSB_WHY)
 #ifdef DSB_STATS
 static const char *s_dsbWhy = "";
 static u32 s_dsbOk = 0, s_dsbBail = 0, s_dsbAffOk = 0, s_dsbAffObjOk = 0, s_dsbDispcnt = 0, s_dsbTypes = 0;
@@ -118,9 +119,9 @@ static u64 s_dsbBakeTicks;   // emulated-timebase ticks spent inside bakes (Dolp
 // a full bake (s_dsbBakeCi/s_dsbBakeRgb above) -- see gxDsBEnsureBgPlane/gxDsBEnsureObjTex.
 static u32 s_dsbTlutOnlyBg, s_dsbTlutOnlyObj;
 static u64 s_dsbTlutOnlyTicks;
-#define DSB_WHY(s_) do { s_dsbWhy = (s_); GXFB(why2d[GXDS_CORE] = (s_)); } while (0)
+#define DSB_WHY(s_) do { s_dsbWhy = s_whyCpu = (s_); GXFB(why2d[GXDS_CORE] = (s_)); } while (0)
 #else
-#define DSB_WHY(s_) GXFB(why2d[GXDS_CORE] = (s_))
+#define DSB_WHY(s_) do { s_whyCpu = (s_); GXFB(why2d[GXDS_CORE] = (s_)); } while (0)
 #endif
 
 // main.cpp: re-applies the one-time GX present state InitVideo() sets up
@@ -169,6 +170,12 @@ static const int kDsBScreenH = 192;
 // 256x192 coordinates and textures their 0..1 ones; only viewports, scissors, EFB copies and the textures
 // those copies fill know the scale. At 2x such textures get memory for 2x in both directions.
 static int s_hx = 1, s_hy = 1;
+#if GXDS_CORE == 0
+static const char *s_why1x;   // why this frame is a 1x one (gxHiNote), NULL: nothing said so
+static int s_hiPx;            // EFB pixels per DS pixel of the picture presented, 0: a constant one, or the CPU's
+static bool s_hiAny3d;        // it shows the 3D layer
+#define HI_WHY(s_) do { s_why1x = (s_); GXFB(why1x = (s_)); } while (0)
+#endif
 static inline u32 gxDsBScrArea() { return s_hx * s_hy > 1 ? 4 : 1; }
 static inline void gxDsBViewport() { GX_SetViewport(0, 0, (f32)(kDsBScreenW * s_hx), (f32)(kDsBScreenH * s_hy), 0, 1); }
 static inline void gxDsBScissor(int x, int y, int w, int h) { GX_SetScissor(x * s_hx, y * s_hy, w * s_hx, h * s_hy); }
@@ -5137,7 +5144,9 @@ static bool gxDsBPlanBand(const GxDsBBandRegs &r, int y0, int y1, GxDsBBandPlan 
 						                       under, p.t2, (int)trans, transLines, holeLines, y0, y1,
 						                       (int)s_3dScanValid, s_3dScanSeq, g_gfx3dRenderSeq);
 #endif
-						if ((under & ~p.t2) || trans) {
+						// An opaque texel is drawn plainly over a 2nd target and, unless it is faded, over
+						// anything else: a mix beneath then needs no mask.
+						if (((under & ~p.t2) && (fade || !gxRenderModeIsFast())) || trans) {
 							// Task 13d-texfmt / docs/ARCHITECTURE.md "three runtime-switchable
 							// render modes": the two-pass draw (gxDsBBuildUnder3DMask /
 							// gxDsA3dDrawBandTwoPass) is structurally correct, but NOT exact: a
@@ -5836,7 +5845,8 @@ static void gxDsBDrawBgLayer(int b, int bg, const GxDsBBandRegs &r, const GxDsBB
 							gxDsBViewport();
 						}
 #ifndef DSA_MASK3D_BISECT_SKIP_DRAW
-						const GxDsA3dTex &tB = ((p.fade3dCfg >> c) & 1) ? s_3dFx : s_3d;
+						const bool fxB = (p.fade3dCfg >> c) & 1;
+						const GxDsA3dTex &tB = s_3dTexMode ? (fxB ? s_3dGxFx : s_3dGx) : fxB ? s_3dFx : s_3d;
 						if (tB.valid) {
 #ifdef DSA_RASTERSKIP_STATS
 							++g_gxDs3dAlphaStats.tpN[gxDs3dGeomFrameNeedsAlpha()];
@@ -6293,6 +6303,8 @@ static void gxDsBDrawQuadMasked(GXTexObj *tex, f32 x0, f32 y0, f32 x1, f32 y1,
 // complement, plain/fade opaque overwrite, same presence-only alpha the
 // existing single-pass gxDsA3dDrawBand uses). Same hofs quad-splitting as
 // gxDsA3dDrawBand (called per screen-space sub-quad, up to two).
+// In texture mode (s_3dTexMode: every texel opaque or a hole) both the colour and the alpha
+// are s_3dGx's, at the frame's scale (gx_hires.h).
 static void gxDsA3dDrawTwoPassQuad(const GxDsA3dTex &tB, f32 x0, f32 y0, f32 x1, f32 y1,
                                     f32 s0, f32 t0, f32 s1, f32 t1)
 {
@@ -6318,7 +6330,8 @@ static void gxDsA3dDrawTwoPassQuad(const GxDsA3dTex &tB, f32 x0, f32 y0, f32 x1,
 
 	gxMaskApply(&s_3dMask, GX_TEVSTAGE2, GX_TEXMAP2, GX_TEXCOORD1);
 
-	GX_LoadTexObj(const_cast<GXTexObj *>(&s_3dAlphaTexObj), GX_TEXMAP1);
+	const GxDsA3dTex &tA = s_3dTexMode ? s_3dGx : s_3d;
+	GX_LoadTexObj(const_cast<GXTexObj *>(s_3dTexMode ? &tA.texObj : &s_3dAlphaTexObj), GX_TEXMAP1);
 #ifndef DSA_MASK3D_BISECT_NOPASSA
 #ifdef DSA_MASK3D_BISECT_PASSA_NOCOLOR
 	GX_SetColorUpdate(GX_FALSE);
@@ -6326,7 +6339,7 @@ static void gxDsA3dDrawTwoPassQuad(const GxDsA3dTex &tB, f32 x0, f32 y0, f32 x1,
 #ifdef DSA_MASK3D_BISECT_PASSA_NOALPHA
 	GX_SetAlphaUpdate(GX_FALSE);
 #endif
-	gxDsBDrawQuadMasked(const_cast<GXTexObj *>(&s_3d.texObj), x0, y0, x1, y1, s0, t0, s1, t1);
+	gxDsBDrawQuadMasked(const_cast<GXTexObj *>(&tA.texObj), x0, y0, x1, y1, s0, t0, s1, t1);
 #ifdef DSA_MASK3D_BISECT_PASSA_NOCOLOR
 	GX_SetColorUpdate(GX_TRUE);
 #endif
@@ -6349,13 +6362,13 @@ static void gxDsA3dDrawTwoPassQuad(const GxDsA3dTex &tB, f32 x0, f32 y0, f32 x1,
 
 static void gxDsA3dDrawBandTwoPass(const GxDsA3dTex &tB, int hofs, int y0, int y1)
 {
-	gxDsA3dEnsureAlphaTex();
+	if (!s_3dTexMode) gxDsA3dEnsureAlphaTex();
 #ifdef DSB_STATS_DBG
 	harness_profile_emitf(GXDS_TAG "mask3ddraw avalid=%d tbvalid=%d s3valid=%d hofs=%d y0=%d y1=%d",
 	                       (int)s_3dAlphaValid, (int)tB.valid, (int)s_3d.valid, hofs, y0, y1);
 #endif
-	if (!s_3dAlphaValid || !tB.valid || !s_3d.valid) return;
-	if (s_3dAlphaCi && s_tlutOwner[k3dAlphaTlutSlot] != &s_3dAlphaTlut[s_3dAlphaTlutK]) {   // step 3: the GPU copy's decode
+	if (!tB.valid || !(s_3dTexMode ? s_3dGx.valid : s_3dAlphaValid && s_3d.valid)) return;
+	if (!s_3dTexMode && s_3dAlphaCi && s_tlutOwner[k3dAlphaTlutSlot] != &s_3dAlphaTlut[s_3dAlphaTlutK]) {   // step 3: the GPU copy's decode
 		gxLoadTlut(&s_3dAlphaTlut[s_3dAlphaTlutK], k3dAlphaTlutSlot);
 		s_tlutOwner[k3dAlphaTlutSlot] = &s_3dAlphaTlut[s_3dAlphaTlutK];
 	}
@@ -6678,10 +6691,11 @@ static void gxDsAPickScale()
 {
 	s_hx = s_hy = 1;
 #if !defined(DSA_GXTEX_DIRECTCOPY) && !defined(DSA_GXGEOM_A3DDIAG) && !defined(DSB_ABCMP)
-	if (!g_gxHiMode || !gxRenderModeIsFast() || rmode->aa || s_frameSplit) { GXFB(why1x = s_frameSplit ? "split" : "off"); return; }
-	if (((gxOldDraws() & kGxOldHiCap) || s_hiLatch || s_hiCapMem < 0) && gxDsADual()) { GXFB(why1x = "dual"); return; }
+	if (!g_gxHiMode || !gxRenderModeIsFast() || rmode->aa || s_frameSplit) { HI_WHY(s_frameSplit ? "split" : "off"); return; }
+	if (((gxOldDraws() & kGxOldHiCap) || s_hiLatch || s_hiCapMem < 0) && gxDsADual()) { HI_WHY(s_hiCapMem < 0 ? "dualmem" : "dual"); return; }
 	const GxHiScale h = gxHiWant(GXDS_SCREEN.offset ? 1 : 0);
 	s_hx = h.x; s_hy = h.y;
+	if (gxHiRefused()) HI_WHY("memory");
 #endif
 }
 
@@ -8318,6 +8332,7 @@ static bool gxDsBRenderFrameImpl()
 		if (GXDS_REGS[b].objEnable) objEnabledAnyBand = true;
 	}
 #if GXDS_CORE == 0
+	s_hiAny3d = any3dBand;
 	if (!any3dBand) s_3dGapAge = 0; else if (s_3dGapAge < 255) ++s_3dGapAge;
 	// 3D-frame skipping: this frame may show the last one's 3D image only in the same place, and
 	// only on screen. (The CPU lines and the capture unit release the held frame themselves.)
@@ -8371,7 +8386,7 @@ static bool gxDsBRenderFrameImpl()
 	s_3dTexMode = false;
 	if (g_gxHiMode && ((any3dBand && gxDs3dGeomFrameSupported()) || hiCap)) {
 		gxDsAPickScale();
-		if (s_hx * s_hy > 1 && (!gxDsBHiBufs() || (capScreen && !gxDsACapHalfBuf()))) { s_hx = s_hy = 1; GXFB(why1x = "memory"); }
+		if (s_hx * s_hy > 1 && (!gxDsBHiBufs() || (capScreen && !gxDsACapHalfBuf()))) { s_hx = s_hy = 1; HI_WHY("memory"); }
 	}
 	// An alpha frame's textures were made with the scan, maybe at another scale (setting, layout): again.
 	if (any3dBand && s_3dScanValid && !s_3dClearOnly && (s_3dAskX != s_hx || s_3dAskY != s_hy) &&
@@ -8418,7 +8433,6 @@ static bool gxDsBRenderFrameImpl()
 				return false;
 			const GxDsBBandPlan &pl = s_bandPlan[b];
 #if GXDS_CORE == 0
-			if (pl.mask3dCfg) texModeOk = false;
 #if defined(DSA_GXTEX_DIRECTCOPY) || defined(DSA_GXTEX_MUTATE_NOFADE)
 			if (pl.fade3d) texModeOk = false;   // mutation / DIRECTCOPY: the old CPU 3D layer fallback
 #else
@@ -8493,7 +8507,7 @@ static bool gxDsBRenderFrameImpl()
 	if (any3dBand) {
 		PZ_SUB_SCOPE(PZ_2DA_3DTEX);
 		gxDsA3dEnsureTex(s_3d, 0, 0);
-		if (!geomPass && s_3d.sx * s_3d.sy == 1) { s_hx = s_hy = 1; if (g_gxHiMode) GXFB(why1x = "cpu3d"); }   // a 1x 3D layer (the CPU has it): nothing to gain
+		if (!geomPass && s_3d.sx * s_3d.sy == 1) { s_hx = s_hy = 1; if (g_gxHiMode && !s_why1x) HI_WHY("cpu3d"); }   // a 1x 3D layer (the CPU has it): nothing to gain
 		if (fade3dAny && !s_3dTexMode) gxDsA3dEnsureTex(s_3dFx, fadeMode, fadeLvl);   // texture mode: s_3dGxFx below
 	}
 #endif
@@ -8765,7 +8779,8 @@ static bool gxDsBRenderFrameImpl()
 		}
 #if GXDS_CORE == 0
 		s_hiShown = s_hx * s_hy > 1;
-		GXFB(px = s_hx * s_hy);
+		s_hiPx = s_hx * s_hy;
+		GXFB(px = s_hiPx);
 #endif
 	} else
 #endif
@@ -9314,7 +9329,16 @@ bool GXDS_API(RenderFrame)()
 		return true;
 	}
 	gxDsLzOamPick();
+#if GXDS_CORE == 0
+	const bool seen = s_frameSawLine0;   // (else a skipped frame)
+	s_why1x = NULL; s_hiPx = 0;
+	s_hiAny3d = GXDS_SCREEN.gpu && GXDS_SCREEN.gpu->dispx_st->dispx_DISPCNT.bits.BG0_3D && GXDS_SCREEN.gpu->dispx_st->dispx_DISPCNT.bits.BG0_Enable;   // (for a frame that bails early)
+#endif
 	const bool handled = gxDsBRenderFrameImpl();
+#if GXDS_CORE == 0
+	if (seen) gxHiNote(GXDS_SCREEN.offset ? 1 : 0, s_hiPx, !s_hiAny3d ? NULL : !handled ? (s_whyCpu ? s_whyCpu : "cpu") : s_hiPx == 1 ? (s_why1x ? s_why1x : "other") : NULL);
+	s_whyCpu = NULL;
+#endif
 	gxDsLzOamUnpick();
 #if GXDS_CORE == 0
 	if (handled) { gxDsACaptureDiscarded(); gxDsHiCapDone(); }
