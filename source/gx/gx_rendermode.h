@@ -80,7 +80,7 @@ enum {
 	kGxOldFogQuad = 2,      // fog quads exactly on the far plane (gxDs3dFogQuadZ)
 	kGxOldFogMask = 4,      // translucent polygons without POLYGON_ATTR bit 15 fogged (gxDs3dFogRedrawMask)
 	kGxOldLane = 8,         // lane vertices sent by the CPU instead of fetched by GX (gxDs3dLaneDraw)
-	kGxOldShadowFull = 16,  // the shadows' integer passes over the whole screen (gxDs3dShadowRects)
+	kGxOldShadowFull = 16,  // the integer passes of the shadows and of the translucent polygon ID over the whole screen (gxDs3dShadowRects, gxDs3dTagRect)
 	kGxOldFogPolys = 32,    // the fog mask from the polygons even when all are unfogged (gxDs3dFogRedrawMask)
 	kGxOldFog8 = 64,        // fog looked up by 8 bits of the depth instead of 12 (gxDs3dFogEnsureLut)
 	kGxOldEdge = 128,       // no edge marking (gxDs3dEdgePass)

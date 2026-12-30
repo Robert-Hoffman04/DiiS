@@ -66,6 +66,7 @@ static GxPpStat s_pp[kPpCount];
 static int s_ppCur = kPpOther;
 static u32 s_ppW, s_ppRec;
 static u32 s_ppSh[3];   // shadow groups, pixels of their rectangle, of the opaque-ID texture's (gxDs3dShadowRects)
+static u32 s_ppTag[2];  // tag runs, pixels of their rectangles (gxDs3dTagRunPrepass)
 static u64 s_ppT;
 static void gxPpSwitch(int k)
 {
@@ -1685,7 +1686,7 @@ static bool gxDs3dTransDraws(const POLY &p)
 // translucent polygons and fills s_tagRun/s_tagIdx. Clipped polygons use their clipped outline.
 struct GxDs3dTagRun {
 	int n0, n1;            // indexlist range
-	int x0, y0, x1, y1;    // 1/16 px box
+	int x0, y0, x1, y1;    // 1/16 px box (of a run's first segment: around the whole run)
 	int count;
 	int c0;                // carry: indexlist position the ID-stamp mask is drawn from, -1 none
 	bool chain;            // a later segment of the run before it (Task tidwhy-a31)
@@ -1879,8 +1880,8 @@ static int gxDs3dTransIdPlan()
 					x0 = fminf(x0, s_sh[k].x0); y0 = fminf(y0, s_sh[k].y0);
 					x1 = fmaxf(x1, s_sh[k].x1); y1 = fmaxf(y1, s_sh[k].y1);
 				}
-				// one tagged run per segment, each with the whole run's box (its first one's
-				// carried range below is the whole run's)
+				// one tagged run per segment. The first has the whole run's box (it starts the stamp mask for all
+				// of them, and its carried range below is the whole run's), the others their own
 				const int r0 = s_tagRunCount + 1;
 				for (int j = 0; j <= segN; ++j) {
 					const int a = j ? s_segAt[j - 1] : runStart, b = j < segN ? s_segAt[j] : nt;
@@ -1891,6 +1892,14 @@ static int gxDs3dTransIdPlan()
 						s_tagIdx[s_shPoly[k]] = (u16)(k - a + 1);
 					}
 					t.x0 = (int)x0; t.y0 = (int)y0; t.x1 = (int)x1; t.y1 = (int)y1;
+					if (j) {
+						float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
+						for (int k = a; k < b; ++k) {
+							bx0 = fminf(bx0, s_sh[k].x0); by0 = fminf(by0, s_sh[k].y0);
+							bx1 = fmaxf(bx1, s_sh[k].x1); by1 = fmaxf(by1, s_sh[k].y1);
+						}
+						t.x0 = (int)bx0; t.y0 = (int)by0; t.x1 = (int)bx1; t.y1 = (int)by1;
+					}
 					t.c0 = -1;
 					t.chain = j > 0;
 				}
@@ -1983,7 +1992,7 @@ static int gxDs3dTransIdPlan()
 		// one of the open segment starts the next segment (s_segAt), whose tag pass then runs
 		// against the depth the CPU's test sees there: the segment before it and its alpha-31
 		// fragments are drawn by then, and within a segment no polygon overlaps an earlier
-		// alpha-31 one. Its stamp mask is the previous segment's mask OR that one's tags (a
+		// alpha-31 one. Its stamp mask is the previous segments' tags (a
 		// non-zero tag = a fragment passed depth and alpha: the CPU stamped the ID there),
 		// gxDs3dTagChainMask. Exact (no new inexactness).
 		for (int k = 0; k < runA31N && !runA31; ++k)
@@ -4606,9 +4615,14 @@ void gxDs3dRenderAccurate()
 // R/B EFB (RGB8_Z24): RGB565 (rmode->aa) bails `transid`, RGBA6 only runs with holes, and a
 // frame with translucent polygons has none. Buffers (288 KB) live only for the render.
 // A carried run (gxDs3dTransIdPlan) first clears to 0 and draws its range [c0, n0) the same
-// way in FORWARD order, colour 1 for its own ID, 0 (tag 256) for others, and copies R out
+// way in FORWARD order, colour 255 for its own ID, 0 (tag 256) for others, and copies R out
 // as the stamp mask (s_tagCarryBuf, 48 KB more, TEXMAP6); its draw's last TEV stage zeroes
 // the alpha where the mask is set.
+// All of it happens in the run's box alone (gxDs3dTagRect). The segments of a chained run share one mask: segment k
+// (c.tagSeg) leaves 254 - k where it is the first to stamp, and its own draws are dropped only where the mask
+// holds more than that, a stamp from before it. So a segment touches the pixels of its own polygons and no
+// others: the trees of GTA: Chinatown Wars are leaf polygons with soft edges, up to 50 segments a frame, and with
+// the whole screen for each of them they were most of what the GPU drew.
 // ---------------------------------------------------------------------------------
 // Task player-tris: a polygon built across a position/projection matrix command (VERT::
 // mtxEpoch differs between its vertices: SM64DS's skinned characters load a bone matrix
@@ -4709,6 +4723,7 @@ struct GxDs3dFastCtx {
 	int tagMode;           // TEV/texgen set up for: 0 plain, 1 tag write, 2 tag test, 3 shadow test; -1 unknown
 	bool tagTextured, tagTwo;
 	bool tagCarry;         // the run's tag test also tests the stamp mask (TEXMAP6)
+	int tagSeg;            // the segment's number in its run (gxDs3dTagRunPrepass)
 	bool carryMask;    // drawing a carried run's stamp mask
 	bool shCount;          // shadow prepass: count fragments (colour 1, no alpha/ID rules, see the shadow section)
 	bool shTest;           // this polygon is a shadow draw: stencil (and opaque-ID) test
@@ -5035,13 +5050,14 @@ static void gxDs3dTagTev(int mode, bool textured, bool two, bool carry = false)
 	GX_SetTexCoordGen(tc, GX_TG_MTX3x4, GX_TG_POS, GX_TEXMTX1);
 	GX_SetNumTevStages((two ? 3 : 2) + (carry ? 1 : 0));
 	if (carry) {
-		// alpha = (stamp mask texel == 0) ? alpha : 0
+		// alpha = (stamp mask texel < K3) ? alpha : 0 (gxDs3dTagRunPrepass)
 		const u8 stage = two ? GX_TEVSTAGE3 : GX_TEVSTAGE2;
 		GX_SetTevOrder(stage, tc, GX_TEXMAP6, GX_COLORNULL);
 		GX_SetTevColorIn(stage, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_CPREV);
 		GX_SetTevColorOp(stage, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
-		GX_SetTevAlphaIn(stage, GX_CA_TEXA, GX_CA_ZERO, GX_CA_APREV, GX_CA_ZERO);
-		GX_SetTevAlphaOp(stage, GX_TEV_COMP_A8_EQ, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+		GX_SetTevKAlphaSel(stage, GX_TEV_KASEL_K3_A);
+		GX_SetTevAlphaIn(stage, GX_CA_KONST, GX_CA_TEXA, GX_CA_APREV, GX_CA_ZERO);
+		GX_SetTevAlphaOp(stage, GX_TEV_COMP_A8_GT, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
 	}
 	for (int k = 0; k < (two ? 2 : 1); ++k) {
 		const u8 stage = k ? GX_TEVSTAGE2 : GX_TEVSTAGE1;
@@ -5914,7 +5930,10 @@ static void gxDs3dFastPoly(GxDs3dFastCtx &c, POLY &p, int tag)
 		const int t = tagWrite ? -tag : tag;
 		gxDs3dKColor(c, 0, (u8)(t & 255), 0, (u8)(t >> 8), (u8)(t & 255));
 		gxDs3dKColor(c, 1, 0, 0, 0, (u8)(t >> 8));
-		if (mode == 2) gxDs3dTagTexMtx(c, clipped);
+		if (mode == 2) {
+			if (c.tagCarry) gxDs3dKColor(c, 3, 0, 0, 0, (u8)(255 - c.tagSeg));
+			gxDs3dTagTexMtx(c, clipped);
+		}
 	}
 	GXDS3D_TP_END(kTpSetup, tpsu);
 	GXDS3D_TP_BEGIN(tpe);
@@ -6433,7 +6452,8 @@ static void gxDs3dTransPrefill(GxDs3dFastCtx &c, int n0)
 // A full-screen quad at the pass's EFB origin: colour (r, 0, 0), alpha a (tex NULL) or tex, no Z, no blend.
 // nearer (a depth as GX_Position takes it, < 0): only where the depth buffer holds something nearer.
 // unmark: a texel over 64 has 128 taken off, not below 0 (gxDs3dShadowStrip).
-static void gxDs3dTagScreenQuad(GXTexObj *tex, u8 r = 0, float nearer = 0.0f, u8 a = 255, bool unmark = false)
+// full: 255 where the texel is not 0.
+static void gxDs3dTagScreenQuad(GXTexObj *tex, u8 r = 0, float nearer = 0.0f, u8 a = 255, bool unmark = false, bool full = false)
 {
 	GXDS3D_QPASS();
 	GXDS3D_PRIM(2, 4);
@@ -6453,6 +6473,10 @@ static void gxDs3dTagScreenQuad(GXTexObj *tex, u8 r = 0, float nearer = 0.0f, u8
 		GX_LoadTexObj(tex, GX_TEXMAP3);
 		GX_SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP3, GX_COLORNULL);
 		GX_SetTevOp(GX_TEVSTAGE0, GX_REPLACE);
+		if (full) {
+			GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_TEXC, GX_CC_ZERO, GX_CC_ONE, GX_CC_ZERO);
+			GX_SetTevColorOp(GX_TEVSTAGE0, GX_TEV_COMP_R8_GT, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+		}
 		if (unmark) {   // prev = tex > 1/4 ? 1 : 0; tex - prev * 1/2 (alpha: the texel's)
 			GX_SetNumTevStages(2);
 			GX_SetTevKColorSel(GX_TEVSTAGE0, GX_TEV_KCSEL_1_4);
@@ -6507,6 +6531,8 @@ static GxDs3dRect gxDs3dRectOf(const float *b, float m)
 
 // gxDs3dTagCopy of q alone: the same texels at the same places of the 256x192 texture (the copy's
 // stride is the whole texture's); the rest of it keeps what it held.
+// The last fence's token once more after a narrower one (register 0x47 alone: no interrupt): Dolphin writes the copies
+// it holds back (DeferEFBCopies) to memory there, and otherwise loses those whose rows interleave with a later one's.
 static void gxDs3dTagCopyRect(void *dst, u32 fmt, const GxDs3dRect &q)
 {
 	const u32 w = kScreenW * s_sx, x = q.x * s_sx, y = q.y * s_sy;
@@ -6515,6 +6541,7 @@ static void gxDs3dTagCopyRect(void *dst, u32 fmt, const GxDs3dRect &q)
 	GX_SetTexCopyDst(w, kScreenH * s_sy, fmt, GX_FALSE);
 	GX_CopyTex((u8 *)dst + off, GX_FALSE);
 	GXDS3D_COPY(q.w * s_sx * q.h * s_sy);
+	if (q.w < kScreenW && g_gxFenceNext) { wgPipe->U8 = 0x61; wgPipe->U32 = 0x47000000u | (u16)(g_gxFenceNext - 1); }
 }
 static inline void gxDs3dScissor(const GxDs3dRect &q) { GX_SetScissor(q.x * s_sx, q.y * s_sy, q.w * s_sx, q.h * s_sy); }
 
@@ -6659,12 +6686,13 @@ static inline void gxDs3dIntPassEnd()
 #endif
 }
 
-// Task tidwhy-a31: a chained segment's stamp mask (see gxDs3dTransIdPlan) into the EFB's red
-// channel: 255 where the previous segment's tags (s_tagLoBuf, + s_tagHiBuf past 255 tags) or
-// its own mask (s_tagCarryBuf, prevMask) are non-zero, else 0. A full-screen quad like
-// gxDs3dTagScreenQuad's, one TEV compare per source.
-static void gxDs3dTagChainMask(bool prevTwo, bool prevMask)
+// Task tidwhy-a31: the stamp mask of a chained run into the EFB's red channel: what it holds
+// (s_tagCarryBuf), and v where it holds 0 and the segment's tags (s_tagLoBuf, + s_tagHiBuf past 255 tags) do not.
+// A full-screen quad like gxDs3dTagScreenQuad's.
+static void gxDs3dTagChainMask(bool two, u8 v)
 {
+	GXDS3D_QPASS();
+	GXDS3D_PRIM(2, 4);
 	gxDs3dLoadScreenOrtho();
 	gxDs3dFullViewport();
 	GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
@@ -6675,21 +6703,23 @@ static void gxDs3dTagChainMask(bool prevTwo, bool prevMask)
 	GX_SetVtxDesc(GX_VA_TEX0, GX_DIRECT);
 	GX_SetNumTexGens(1);
 	GX_SetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
-	GX_InvalidateTexAll();
-	GXTexObj *src[3] = { &s_tagLoTex, prevTwo ? &s_tagHiTex : NULL, prevMask ? &s_tagCarryTex : NULL };
-	static const u8 kMap[3] = { GX_TEXMAP1, GX_TEXMAP2, GX_TEXMAP6 };
-	int ns = 0;
-	for (int k = 0; k < 3; ++k) {
-		if (!src[k]) continue;
-		const u8 stage = (u8)(GX_TEVSTAGE0 + ns);
-		GX_LoadTexObj(src[k], kMap[k]);
-		GX_SetTevOrder(stage, GX_TEXCOORD0, kMap[k], GX_COLORNULL);
-		// colour = prev + (texel > 0 ? 255 : 0), clamped
-		GX_SetTevColorIn(stage, GX_CC_TEXC, GX_CC_ZERO, GX_CC_ONE, ns ? GX_CC_CPREV : GX_CC_ZERO);
-		GX_SetTevColorOp(stage, GX_TEV_COMP_R8_GT, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	GX_LoadTexObj(&s_tagLoTex, GX_TEXMAP1);
+	if (two) GX_LoadTexObj(&s_tagHiTex, GX_TEXMAP2);
+	GX_LoadTexObj(&s_tagCarryTex, GX_TEXMAP6);
+	const GXColor col = { v, 0, 0, 0 };
+	GX_SetTevKColor(GX_KCOLOR0, col);
+	const int ns = two ? 4 : 3;
+	for (int k = 0; k < ns; ++k) {
+		const u8 stage = (u8)(GX_TEVSTAGE0 + k), op = k == ns - 1 ? GX_TEV_ADD : k == ns - 2 ? GX_TEV_COMP_R8_EQ : GX_TEV_COMP_R8_GT;
+		GX_SetTevOrder(stage, GX_TEXCOORD0, k >= ns - 2 ? GX_TEXMAP6 : k ? GX_TEXMAP2 : GX_TEXMAP1, GX_COLORNULL);
+		if (k == ns - 1) {        // mask + (prev ? v : 0)
+			GX_SetTevKColorSel(stage, GX_TEV_KCSEL_K0);
+			GX_SetTevColorIn(stage, GX_CC_ZERO, GX_CC_KONST, GX_CC_CPREV, GX_CC_TEXC);
+		} else if (k == ns - 2) GX_SetTevColorIn(stage, GX_CC_TEXC, GX_CC_ZERO, GX_CC_CPREV, GX_CC_ZERO);   // mask == 0 ? prev : 0
+		else GX_SetTevColorIn(stage, GX_CC_TEXC, GX_CC_ZERO, GX_CC_ONE, k ? GX_CC_CPREV : GX_CC_ZERO);      // prev + (tags > 0 ? 255 : 0), clamped
+		GX_SetTevColorOp(stage, op, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
 		GX_SetTevAlphaIn(stage, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO);
 		GX_SetTevAlphaOp(stage, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
-		++ns;
 	}
 	GX_SetNumTevStages((u8)ns);
 	static const float xy[4][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
@@ -6701,13 +6731,29 @@ static void gxDs3dTagChainMask(bool prevTwo, bool prevMask)
 	GX_End();
 }
 
+// gxOldDraws() & kGxOldShadowFull: the whole screen for every one.
+static GxDs3dRect gxDs3dTagRect(const GxDs3dTagRun &run)
+{
+	if (gxOldDraws() & kGxOldShadowFull) return kRectAll;
+	const float b[4] = { (float)run.x0, (float)run.y0, (float)run.x1, (float)run.y1 };
+	return gxDs3dRectOf(b, 2.0f);
+}
+
 // Steps 1-3 of the section comment for tagged run r; leaves c forcing a full rebind.
 static void gxDs3dTagRunPrepass(GxDs3dFastCtx &c, int r)
 {
 	const GxDs3dTagRun &run = s_tagRuns[r];
+	const bool next = r < s_tagRunCount && s_tagRuns[r + 1].chain;   // another segment follows: it needs the mask
+	c.tagSeg = run.chain ? c.tagSeg + 1 : 0;
+	const bool again = c.tagSeg > 253;   // out of numbers: what is stamped becomes 255, as a carried range's
+	const GxDs3dRect q = gxDs3dTagRect(again ? s_tagRuns[gxDs3dTagRunHead(r)] : run);
 	GXDS3D_PASS(kPpTag);
+#ifdef DSA_GXGEOM_PASSSTATS
+	++s_ppTag[0]; s_ppTag[1] += q.w * q.h;
+#endif
 	GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
-	gxDs3dTagCopy(s_tagSaveBuf, GX_TF_RGBA8);
+	gxDs3dTagCopyRect(s_tagSaveBuf, GX_TF_RGBA8, q);
+	gxDs3dScissor(q);
 	gxDs3dIntPassBegin();
 	gxDs3dTagScreenQuad(NULL);
 
@@ -6716,19 +6762,23 @@ static void gxDs3dTagRunPrepass(GxDs3dFastCtx &c, int r)
 	c.tagCarry = run.c0 >= 0 || run.chain;
 	GX_SetBlendMode(GX_BM_NONE, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
 	c.blendOn = true;   // i.e. "blend state owned here": gxDs3dFastPoly must not turn it on
-	if (run.chain) {
-		const GxDs3dTagRun &prev = s_tagRuns[r - 1];
-		gxDs3dTagChainMask(prev.count > 255, prev.c0 >= 0 || prev.chain);
-		gxDs3dTagCopy(s_tagCarryBuf, GX_CTF_R8);
+	if (again) {
+		c.tagSeg = 0;
+		GX_PixModeSync();
+		GX_InvalidateTexAll();
+		gxDs3dTagScreenQuad(&s_tagCarryTex, 0, 0.0f, 255, false, true);
+		gxDs3dTagCopyRect(s_tagCarryBuf, GX_CTF_R8, q);
 		gxDs3dTagScreenQuad(NULL);
-	} else if (c.tagCarry) {
+	} else if (!run.chain && !c.tagCarry) {
+		if (next) gxDs3dTagCopyRect(s_tagCarryBuf, GX_CTF_R8, q);   // (nothing stamped yet: the zeros just drawn)
+	} else if (!run.chain) {
 		// The stamp mask: the range in order, the last passing fragment's colour stays.
 		c.carryMask = true;
 		const int id = gxDs3dPolyId(gfx3d.polylist->list[gfx3d.indexlist[run.n0]]);
 		for (int n = run.c0; n < run.n0; ++n) {
 			const int i = gfx3d.indexlist[n];
-			POLY &q = gfx3d.polylist->list[i];
-			if (!q.isTranslucent() || gxDs3dShadowMask(q) || gxDs3dSolid(q)) continue;   // masks never stamp, nor do solid ones
+			POLY &pq = gfx3d.polylist->list[i];
+			if (!pq.isTranslucent() || gxDs3dShadowMask(pq) || gxDs3dSolid(pq)) continue;   // masks never stamp, nor do solid ones
 			const int slot = s_planSlot[i];
 			if (slot) {
 				const GxDs3dPlanPoly &e = s_planPoly[slot - 1];
@@ -6736,21 +6786,21 @@ static void gxDs3dTagRunPrepass(GxDs3dFastCtx &c, int r)
 				const GxDs3dTransShape &b = s_planSh[e.sh - 1];
 				if (b.x1 < run.x0 || b.x0 > run.x1 || b.y1 < run.y0 || b.y0 > run.y1) continue;   // never read
 			}
-			const int tg = gxDs3dPolyId(q) == id ? -1 : -256;
-			if (gxDs3dShadowDraw(q)) {
+			const int tg = gxDs3dPolyId(pq) == id ? -255 : -256;
+			if (gxDs3dShadowDraw(pq)) {
 				// with its group's stencil (kept by its prepass, gxDs3dCarryShadowKeep)
 				const int g = gxDs3dShadowGroupOf(n);
 				if (g < 0 || s_shKeep[g] < 0 || !s_shKeepBuf[(int)s_shKeep[g]]) continue;   // (unreachable)
 				GX_LoadTexObj(&s_shKeepTex[(int)s_shKeep[g]], GX_TEXMAP4);
 				c.shTest = true;
-				gxDs3dFastPoly(c, q, tg);
+				gxDs3dFastPoly(c, pq, tg);
 				c.shTest = false;
 				continue;
 			}
-			gxDs3dFastPoly(c, q, tg);
+			gxDs3dFastPoly(c, pq, tg);
 		}
 		c.carryMask = false;
-		gxDs3dTagCopy(s_tagCarryBuf, GX_CTF_R8);
+		gxDs3dTagCopyRect(s_tagCarryBuf, GX_CTF_R8, q);
 		gxDs3dTagScreenQuad(NULL);
 	}
 	if (c.tagCarry) { c.first = true; c.haveLast = false; c.curMtx = -1; c.tagMode = -1; }
@@ -6762,12 +6812,20 @@ static void gxDs3dTagRunPrepass(GxDs3dFastCtx &c, int r)
 		const int i = gfx3d.indexlist[n];
 		if (s_tagRun[i] == r) gxDs3dFastPoly(c, gfx3d.polylist->list[i], -(int)s_tagIdx[i]);
 	}
-	gxDs3dTagCopy(s_tagLoBuf, GX_CTF_R8);
-	if (c.tagTwo) gxDs3dTagCopy(s_tagHiBuf, GX_CTF_B8);
+	gxDs3dTagCopyRect(s_tagLoBuf, GX_CTF_R8, q);
+	if (c.tagTwo) gxDs3dTagCopyRect(s_tagHiBuf, GX_CTF_B8, q);
 	GX_PixModeSync();
 	GX_InvalidateTexAll();
+	if (next) {
+		gxDs3dTagChainMask(c.tagTwo, (u8)(254 - c.tagSeg));
+		c.kOk = 0;
+		gxDs3dTagCopyRect(s_tagCarryBuf, GX_CTF_R8, q);
+		GX_PixModeSync();
+		GX_InvalidateTexAll();
+	}
 	gxDs3dIntPassEnd();
 	gxDs3dTagScreenQuad(&s_tagSaveTex);
+	gxDs3dScissor(kRectAll);
 	GX_LoadTexObj(&s_tagLoTex, GX_TEXMAP1);
 	GX_LoadTexObj(&s_tagHiTex, GX_TEXMAP2);
 	if (c.tagCarry) GX_LoadTexObj(&s_tagCarryTex, GX_TEXMAP6);
@@ -7230,8 +7288,8 @@ static void gxPpFrame()
 			if (s_pp[k].ticks || s_pp[k].prim)
 				harness_profile_emitf("g3pass rec=%u %s prim=%.1f tri=%.0f vtx=%.0f bytes=%.0f us=%.1f", (unsigned)s_ppRec, kPpNames[k], d * s_pp[k].prim, d * s_pp[k].tri,
 				                      d * s_pp[k].vtx, d * (float)s_pp[k].bytes, d * (float)ticks_to_nanosecs(s_pp[k].ticks) * 1e-3f);
-		harness_profile_emitf("g3rect rec=%u groups=%.1f px=%.0f idpx=%.0f", (unsigned)s_ppRec, d * s_ppSh[0], d * s_ppSh[1], d * s_ppSh[2]);
-		memset(s_pp, 0, sizeof(s_pp)); memset(s_ppSh, 0, sizeof(s_ppSh));
+		harness_profile_emitf("g3rect rec=%u groups=%.1f px=%.0f idpx=%.0f tagruns=%.1f tagpx=%.0f", (unsigned)s_ppRec, d * s_ppSh[0], d * s_ppSh[1], d * s_ppSh[2], d * s_ppTag[0], d * s_ppTag[1]);
+		memset(s_pp, 0, sizeof(s_pp)); memset(s_ppSh, 0, sizeof(s_ppSh)); memset(s_ppTag, 0, sizeof(s_ppTag));
 	}
 	++s_ppRec;
 	s_ppW = *(vu32 *)0xCC003014 & 0x1FFFFFFF; s_ppT = gettime(); s_ppCur = kPpOther;
