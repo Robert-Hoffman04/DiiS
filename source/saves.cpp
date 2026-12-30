@@ -490,6 +490,19 @@ SFORMAT SF_WIFI[]={
 	{ "WX30", 4, 1, &wifiMac.SoftAP.curPacketPos},
 	{ "WX40", 4, 1, &wifiMac.SoftAP.curPacketSending},
 
+	// not in states up to v0.1.8: they keep the reset values then
+	{ "WY00", 2, 1, &wifiMac.TXStatCnt},
+	{ "WY10", 2, 1, &wifiMac.TXPower},
+	{ "WY20", 2, 1, &wifiMac.TXSlotExtra},
+	{ "WY30", 2, 1, &wifiMac.TXSeqNo},
+	{ "WY40", 1, 1, &wifiMac.RXNum},
+	{ "WY50", 2, 1, &wifiMac.RXTXAddr},
+	{ "WY60", 2, 1, &wifiMac.BeaconInterval},
+	{ "WY70", 2, 1, &wifiMac.BeaconCount1},
+	{ "WY80", 2, 1, &wifiMac.BeaconCount2},
+	{ "WY90", 2, 1, &wifiMac.ListenInterval},
+	{ "WYA0", 2, 1, &wifiMac.ListenCount},
+
 	{ 0 }
 };
 

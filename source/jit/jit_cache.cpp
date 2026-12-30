@@ -107,6 +107,8 @@ JITCache::JITCache() {
 	arenaLive = 0;
 	nextPiece = 0;
 	memset(pieceFirst, 0, sizeof pieceFirst);
+	memset(evicted, 0, sizeof evicted);
+	nextEvicted = 0;
 #if defined(DIIS_HARNESS) && defined(HARNESS_PROFILE)
 	installFrame = nullptr;
 	installSeq = 0;
@@ -218,6 +220,7 @@ void JITCache::smcUnlink(BasicBlock* block)
 	while (*link && *link != block) link = &(*link)->nextSMC;
 	if (*link) *link = block->nextSMC;
 	if (smcRegistry[page] == nullptr) smcSetPage(pc, false);   // the page's last one
+	smcSetTail(pc, block->byteLength(), false);
 }
 
 // Gives up the next piece of the arena: its blocks leave the tables, and the branches
@@ -250,6 +253,8 @@ void JITCache::dropPiece()
 		at += bytes;
 	}
 	pieceFirst[piece] = 0;
+	for (BasicBlock& b : evicted)
+		if (b.execute && pieceOf((u32)b.execute - (u32)jitArena) == piece) { smcUnlink(&b); b.execute = nullptr; }
 
 	const u32 base = (u32)jitArena & ~0x01FFFFFFu;   // (the arena lies within 32 MB: MEM1)
 	const u32 gone = ((u32)jitArena >> JIT_PIECE_SHIFT) + piece;
@@ -306,8 +311,15 @@ BasicBlock* JITCache::registerBlock(u32 pc, u32 length, JITBlockFunc execute, bo
 
 	BasicBlock* block = &blockTable[index];
 
-	// Unlink evicted block from the SMC bucket to prevent dangling pointers
-	if (block->execute != nullptr && block->length > 0) smcUnlink(block);
+	// The outgoing block stays in the SMC registry: chained branches still lead to it.
+	if (block->execute != nullptr && block->length > 0 && smcTrackedBank((block->startPC >> 24) & 0xFF)) {
+		BasicBlock* const old = &evicted[nextEvicted++ % JIT_EVICTED_MAX];
+		if (old->execute) { smcUnlink(old); killBlock(old); }
+		BasicBlock** link = &smcRegistry[(smcCanon(block->startPC) >> 10) & 0xFFFF];
+		while (*link && *link != block) link = &(*link)->nextSMC;
+		*old = *block;
+		if (*link) *link = old;
+	}
 
 	block->startPC = pc;
 	block->length = length;
@@ -337,6 +349,7 @@ BasicBlock* JITCache::registerBlock(u32 pc, u32 length, JITBlockFunc execute, bo
 			// Intrusively push block to registry head
 			block->nextSMC = smcRegistry[startPage];
 			smcRegistry[startPage] = block;
+			smcSetTail(pc, block->byteLength(), true);
 		}
 	}
 
@@ -462,6 +475,7 @@ void JITCache::flushCache(bool keepStore) {
 	chains.at = chains.log;
 	chains.end = chains.log ? chains.log + JIT_CHAINS_MAX : nullptr;
 	memset(pieceFirst, 0, sizeof pieceFirst);
+	memset(evicted, 0, sizeof evicted);
 
 	// Defensive null-guards (matching the `if (jitArena)` below): flushCache()
 	// is now also called from outside jit_trace.cpp's own lifecycle (P4 --
@@ -526,6 +540,13 @@ void JITCache::flushCache(bool keepStore) {
 		u32* branchFailBlock = emitPtr;
 		*emitPtr++ = PPC_BEQ(0);
 
+		// .. nor a block of the other instruction set (r30 = CPSR, T is bit 5).
+		*emitPtr++ = PPC_LWZ(PPC_R7, PPC_R11, 4);
+		*emitPtr++ = PPC_RLWINM(PPC_R7, PPC_R7, 1, 31, 31);
+		*emitPtr++ = PPC_RLWINM(PPC_R8, PPC_REG_FLAGS, 27, 31, 31);
+		*emitPtr++ = PPC_CMPW(0, PPC_R7, PPC_R8);
+		u32* branchMode = emitPtr++;
+
 		// 6. DIRECT PATCHING (Only runs for valid, executable JIT blocks!)
 		// The patch goes into chains.log, or is left out while that is full.
 		u32* branchLogFull = nullptr;
@@ -581,6 +602,7 @@ void JITCache::flushCache(bool keepStore) {
 		// Correctly route code collisions and fail blocks out to the C++ handler
 		*branchToWay1    = PPC_BNE((u32)((tryWay1 - branchToWay1) * 4));
 		*branchFailBlock = PPC_BEQ((u32)((missTarget - branchFailBlock) * 4));
+		*branchMode      = PPC_BNE((u32)((missTarget - branchMode) * 4));
 		*branchMissWay1  = PPC_BNE((u32)((missTarget - branchMissWay1) * 4));
 
 		*emitPtr++ = PPC_LWZ(PPC_R10, 1, 88);              // JITResult* out
@@ -651,6 +673,34 @@ static u32* jitBlockYieldStub(u32* code)
 	return nullptr;
 }
 
+// Surgical Trampoline Patch: overwrite the first instruction with a
+// branch to the block's own quota-yield stub (r4 = startPC), whose exit
+// then reports a miss: the dispatcher recompiles the block and goes
+// on. Chained predecessors jump here directly (their
+// patched `b`, no linker stub), so r4 is not the resume PC on entry:
+// a plain branch to linkerReturn exited with whatever r4 held -- a
+// host pointer left by a C call -- as the guest's next PC.
+void JITCache::killBlock(BasicBlock* block)
+{
+	u32* codePtr = (u32*)block->execute;
+	u32* exitTo = jitBlockYieldStub(codePtr);
+	if (exitTo) {                                  // lis r4 ; ori r4 ; b
+		exitTo[2] = PPC_B((s32)((u8*)linkerMissAddress - (u8*)(exitTo + 2)));
+		DCStoreRange(exitTo + 2, 4);
+		ICInvalidateRange(exitTo + 2, 4);
+	} else exitTo = linkerReturnAddress;
+	s32 branchOffset = (s32)((u8*)exitTo - (u8*)codePtr);
+	*codePtr = PPC_B(branchOffset);
+
+	// Hardware Cache Sync on 4-byte patched instruction
+	DCStoreRange(codePtr, 4);
+	ICInvalidateRange(codePtr, 4);
+	// execute=null + length=0 reads as a genuine miss so the next
+	// lookup recompiles (vs. a length-1 "don't JIT" marker).
+	block->execute = nullptr;
+	block->length = 0;
+}
+
 // SMC eviction handler
 void JITCache::invalidateSMCTarget(u32 targetEA, u32 bytes) {
 	// Reachable from MMU write hooks that can fire before jitInit() (and, with
@@ -697,30 +747,7 @@ void JITCache::invalidateSMCTarget(u32 targetEA, u32 bytes) {
 			// Overlap Detection: Write Range vs Block Range
 			if (smcOverlap(bytes <= 4 ? targetEA & ~(bytes - 1) : targetEA, bytes, blockStartPC, blockBytes)) {
 				if (curr->execute) {
-					// Surgical Trampoline Patch: overwrite the first instruction with a
-					// branch to the block's own quota-yield stub (r4 = startPC), whose exit
-					// then reports a miss: the dispatcher recompiles the block and goes
-					// on. Chained predecessors jump here directly (their
-					// patched `b`, no linker stub), so r4 is not the resume PC on entry:
-					// a plain branch to linkerReturn exited with whatever r4 held -- a
-					// host pointer left by a C call -- as the guest's next PC.
-					u32* codePtr = (u32*)curr->execute;
-					u32* exitTo = jitBlockYieldStub(codePtr);
-					if (exitTo) {                                  // lis r4 ; ori r4 ; b
-						exitTo[2] = PPC_B((s32)((u8*)linkerMissAddress - (u8*)(exitTo + 2)));
-						DCStoreRange(exitTo + 2, 4);
-						ICInvalidateRange(exitTo + 2, 4);
-					} else exitTo = linkerReturnAddress;
-					s32 branchOffset = (s32)((u8*)exitTo - (u8*)codePtr);
-					*codePtr = PPC_B(branchOffset);
-
-					// Hardware Cache Sync on 4-byte patched instruction
-					DCStoreRange(codePtr, 4);
-					ICInvalidateRange(codePtr, 4);
-					// execute=null + length=0 reads as a genuine miss so the next
-					// lookup recompiles (vs. a length-1 "don't JIT" marker).
-					curr->execute = nullptr;
-					curr->length = 0;
+					killBlock(curr);
 					g_jitSmcKills++;
 					if (g_jitFbPC - blockStartPC < blockBytes) g_jitFbHit = true;
 				}
@@ -732,6 +759,7 @@ void JITCache::invalidateSMCTarget(u32 targetEA, u32 bytes) {
 				} else {
 					smcRegistry[page] = next;
 				}
+				smcSetTail(blockStartPC, blockBytes, false);
 				curr = next;
 			} else {
 				prev = curr;
@@ -764,7 +792,7 @@ void JITCache::setSmcMirrors(const JitCpuProfile* profile)
 	if (isInitialized) flushCache();
 }
 
-void JITCache::smcSetPage(u32 ea, bool on)
+void JITCache::smcSetPage(u32 ea, bool on, u8 bit)
 {
 	const SmcMirror* const m = smcMirrorFor(ea);
 	const u32 first = smcCanon(ea) >> 10;
@@ -773,15 +801,26 @@ void JITCache::smcSetPage(u32 ea, bool on)
 	const bool skipFirst = on && m && m->lo == 0 && ea > m->mask;
 	for (u32 p = first + (skipFirst ? step : 0); p < end; p += step) {
 		u8& f = smcPageFlags[p & 0xFFFF];
-		f = on ? f | SMC_PAGE_CODE : f & ~SMC_PAGE_CODE;
+		f = on ? f | bit : f & ~bit;
 	}
 	// The ARM9's inline main-RAM stores have to see the ARM7's code (the ARM7's
 	// main-RAM store thunk reads both caches' flags itself).
 	if (this == &jitCacheArm7 && (ea >> 24) == 0x02 && jitCacheArm9.smcPageFlags)
 		for (u32 p = first; p < end; p += step) {
 			u8& f = jitCacheArm9.smcPageFlags[p & 0xFFFF];
-			f = on ? f | SMC_PAGE_OTHER : f & ~SMC_PAGE_OTHER;
+			f = smcPageFlags[p & 0xFFFF] & (SMC_PAGE_CODE | SMC_PAGE_TAIL) ? f | SMC_PAGE_OTHER : f & ~SMC_PAGE_OTHER;
 		}
+}
+
+// A block is filed under the page it starts on; compiled stores test only the page they write.
+void JITCache::smcSetTail(u32 pc, u32 bytes, bool on)
+{
+	const u32 last = pc + bytes - 1;
+	if (!((last ^ pc) >> 10)) return;
+	if (!on)
+		for (const BasicBlock* b = smcRegistry[(smcCanon(pc) >> 10) & 0xFFFF]; b; b = b->nextSMC)
+			if (((b->startPC + b->byteLength() - 1) ^ b->startPC) >> 10) return;   // another one does too
+	smcSetPage(last, on, SMC_PAGE_TAIL);
 }
 
 // After a flush of either cache: SMC_PAGE_OTHER of the ARM9's flags from the ARM7's.
@@ -791,7 +830,7 @@ void JITCache::smcRebuildShared()
 	const u8* const f7 = jitCacheArm7.smcPageFlags;
 	if (!f9) return;
 	for (u32 p = 0x02000000u >> 10; p < 0x03000000u >> 10; p++)
-		f9[p] = (f9[p] & ~SMC_PAGE_OTHER) | (f7 && (f7[p] & SMC_PAGE_CODE) ? SMC_PAGE_OTHER : 0);
+		f9[p] = (f9[p] & ~SMC_PAGE_OTHER) | (f7 && (f7[p] & (SMC_PAGE_CODE | SMC_PAGE_TAIL)) ? SMC_PAGE_OTHER : 0);
 }
 
 // =========================================================================

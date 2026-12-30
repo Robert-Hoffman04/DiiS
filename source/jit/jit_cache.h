@@ -99,6 +99,10 @@
 #define SMC_PAGE_CODE					1	// a block of this cache starts on the page
 #define SMC_PAGE_IO						2	// 0x04000000-0x040003FF: a block store / SWP there may open an IRQ window
 #define SMC_PAGE_OTHER					4	// ARM9 cache, main RAM: the ARM7 has a block there
+#define SMC_PAGE_TAIL					8	// a block that starts on the page below runs into this one
+#ifndef JIT_EVICTED_MAX
+#define JIT_EVICTED_MAX					128	// blocks out of the block table that chained branches may still reach
+#endif
 
 // Block-table index hash. Was ((pc>>1) ^ (pc>>13)) & (HASH_TABLE_SIZE-1): a
 // -DJIT_HASH_HISTO capture (SM64DS) showed that shift-xor mix
@@ -232,8 +236,14 @@ class JITCache {
 		inline u32 pieceOf(size_t offset) const { return (((u32)jitArena + offset) >> JIT_PIECE_SHIFT) - ((u32)jitArena >> JIT_PIECE_SHIFT); }
 		void dropPiece();
 		void smcUnlink(BasicBlock* block);
+		// Blocks pushed out of their set: other blocks still branch straight to them, so
+		// writes have to find them (registerBlock()). A ring; the oldest is killed.
+		BasicBlock evicted[JIT_EVICTED_MAX];
+		u32        nextEvicted;
+		void killBlock(BasicBlock* block);       // its entry leads to the dispatcher from now on
 
-		void smcSetPage(u32 ea, bool on);        // SMC_PAGE_CODE of the page at ea, in all its copies
+		void smcSetPage(u32 ea, bool on, u8 bit = SMC_PAGE_CODE);   // the flag of the page at ea, in all its copies
+		void smcSetTail(u32 pc, u32 bytes, bool on);  // SMC_PAGE_TAIL behind a block, if it runs over the end of its page
 		void smcRebuildShared();
 
 		inline bool smcTrackedBank(u32 bank) const {

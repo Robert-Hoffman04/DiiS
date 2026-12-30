@@ -187,7 +187,8 @@ struct POLY {
 	{
 		int type = this->type;   // (an int in the savestate)
 		OSWRITE(type);
-		OSWRITE(vertIndexes[0]); OSWRITE(vertIndexes[1]); OSWRITE(vertIndexes[2]); OSWRITE(vertIndexes[3]);
+		u16 v3 = type == 4 ? vertIndexes[3] : 0;   // (a triangle's is left over from an older list)
+		OSWRITE(vertIndexes[0]); OSWRITE(vertIndexes[1]); OSWRITE(vertIndexes[2]); OSWRITE(v3);
 		OSWRITE(polyAttr); OSWRITE(texParam); OSWRITE(texPalette);
 		OSWRITE(viewport);
 		OSWRITE(miny);
