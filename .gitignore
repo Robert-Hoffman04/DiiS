@@ -59,6 +59,7 @@ bisect-log.csv
 # Local analysis notes and planning docs (root and docs/ only; keep tools/**/README.md etc.)
 /*.md
 !/README.md
+!/MANUAL.md
 !/BENCHMARKS.md
 /docs/*.md
 .claude/
