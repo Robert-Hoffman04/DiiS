@@ -56,17 +56,17 @@ Average speed on a real Wii with default settings and no frame limit. 100 % is t
 
 | Game | Of full speed |
 |---|--:|
-| New Super Mario Bros. | 224 % |
-| Super Mario 64 DS | 221 % |
-| Zelda: Spirit Tracks | 163 % |
-| Zelda: Phantom Hourglass | 155 % |
+| New Super Mario Bros. | 219 % |
+| Super Mario 64 DS | 213 % |
+| Zelda: Spirit Tracks | 160 % |
+| Zelda: Phantom Hourglass | 149 % |
+| Sonic Rush | 138 % |
 | Pokémon HeartGold | 130 % |
-| Mario Kart DS, full field | 102 % |
-| Sonic Rush | 96 % |
-| GTA: Chinatown Wars | 83 % |
-| Zelda: The Minish Cap (GBA) | 395 % |
+| GTA: Chinatown Wars | 100 % |
+| Mario Kart DS, full field | 98 % |
+| Zelda: The Minish Cap (GBA) | 404 % |
 
-One scene per game, measured with an earlier build. All 17 games and the details are in the [benchmarks](BENCHMARKS.md).
+One scene per game, measured with v0.1.9. All 21 games and the details are in the [benchmarks](BENCHMARKS.md).
 
 ## Installation
 
