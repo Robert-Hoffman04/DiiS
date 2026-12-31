@@ -99,11 +99,33 @@ void jitThumbEmitOne(JitTraceCtx& ctx, u16 opcode)
 		u8 hRn = 0;
 		if (type < 2) hRn = ctx.readReg(rn_imm, lockedMask);
 		const u8 hRd = ctx.writeReg(rd, true, lockedMask);
+		// C/V dead (dead-flag elimination): plain add/subf, no XER update.
+		const bool cvd = ctx.cvDead();
+		if (type == 2 && rn_imm == 0) {
+			// ADDS Rd,Rs,#0 is how Thumb spells a move between low registers: the result is the source, N and Z
+			// follow it, and C and V come out 0 (adding zero neither carries nor overflows). One instruction for
+			// the move and one to clear both flags (they are neighbours), where adding took a li, an addco and
+			// the XER round trip. (The same idea as NooDS-Wii's "compile Thumb ADDS Rd, Rs, #0 as a move".)
+			if (hRd != hRs) *emitPtr++ = PPC_OR(hRd, hRs, hRs);
+			const bool dc = ctx.flagDead(JITF_C), dv = ctx.flagDead(JITF_V);
+			if (!dc && !dv) {
+				JIT_STAT_SCOPE(ctx, JCS_FLAGS, false);
+				*emitPtr++ = PPC_RLWINM(PPC_REG_FLAGS, PPC_REG_FLAGS, 0, 4, 1);   // clears PPC bits 2 and 3: C and V
+				ctx.flagsDirty = true;
+			} else if (!dc) ctx.emitFlagConst(JITF_C, false);
+			else if (!dv)   ctx.emitFlagConst(JITF_V, false);
+			ctx.emitNZ(hRd);
+			break;
+		}
+		if (type >= 2 && cvd) {
+			// imm3 with no use for C and V: one addi, no li into r12.
+			*emitPtr++ = PPC_ADDI(hRd, hRs, type == 2 ? (s32)rn_imm : -(s32)rn_imm);
+			ctx.emitNZ(hRd);
+			break;
+		}
 		// Register operand read in place (pinned); imm3 via r12.
 		const u8 rB = (type < 2) ? hRn : PPC_R12;
 		if (type >= 2) *emitPtr++ = PPC_LI(PPC_R12, rn_imm);
-		// C/V dead (dead-flag elimination): plain add/subf, no XER update.
-		const bool cvd = ctx.cvDead();
 		if (type == 0 || type == 2) *emitPtr++ = cvd ? PPC_ADD(hRd, hRs, rB)  : PPC_ADDCO(hRd, hRs, rB);
 		else                        *emitPtr++ = cvd ? PPC_SUBF(hRd, rB, hRs) : PPC_SUBFCO(hRd, rB, hRs);
 		ctx.emitCVfromXER(PPC_R11);
