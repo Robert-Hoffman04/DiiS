@@ -86,7 +86,8 @@ depends on WiiFlow's own settings.
 **WiiFlow Lite** (not yet tried with a real WiiFlow):
 
 1. Have DiiS in `apps/DiiS/` as in the [installation](README.md#installation).
-2. Copy [`diis_ds.ini`](res/wiiflow/diis_ds.ini) and [`diis_gba.ini`](res/wiiflow/diis_gba.ini) to `wiiflow/plugins/`.
+2. Copy [`diis_ds.ini`](res/wiiflow/diis_ds.ini) and [`diis_gba.ini`](res/wiiflow/diis_gba.ini) to `wiiflow/plugins/`. They are also
+   in the release download, in `apps/DiiS/wiiflow/`.
 3. They look for games in `ROMS/DS/`. For another folder, change the `romDir` line. For games on a USB drive, add the line
    `rompartition=1`.
 4. In WiiFlow, turn on the two plugins, and use **Reload Cache** after adding games.
