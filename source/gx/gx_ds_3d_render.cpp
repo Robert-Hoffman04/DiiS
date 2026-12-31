@@ -5520,22 +5520,23 @@ static u64 gxDs3dDeqNear(const GxDs3dDeqAxis &ax, const GxDs3dDeqAxis &ay, const
 	return ax.min[gxDs3dDeqCell(x1 + e)] & ax.max[gxDs3dDeqCell(x0 - e)] & ay.min[gxDs3dDeqCell(y1 + e)] & ay.max[gxDs3dDeqCell(y0 - e)];
 }
 
-// kDeqCover / kDeqPart for the layers without a base of their own triangles: one look at every polygon.
-static void gxDs3dDeqCover(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, const u8 *vis)
+// kDeqCover / kDeqPart for the layers without a base of their own triangles: one look at every polygon
+// for each table full of them, from layer `from` on. Returns where the next table starts (s_deqN: done).
+static int gxDs3dDeqCover(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, const u8 *vis, int from, int &work)
 {
 	const bool wbuf = gfx3d.wbuffer != 0;
-	s_deqParts = 0;
 	s_deqDevW = wbuf ? s_wC * s_wK : 0.0f;
 	s_deqDevZ = wbuf ? 0.0f : 0.5f;
 	int nl = 0, open = 0;
 	float all[4] = { 1e30f, -1e30f, 1e30f, -1e30f };
-	for (int e = 0; e < s_deqN; ++e) {
+	int e = from;
+	for (; e < s_deqN; ++e) {
 		if (s_deq[e].how) continue;
 		if (nl == s_deqLayers) {
 			if (s_deqGrown) break;
 			nl = open = 0;   // (no pointer into the small table stays)
 			gxDs3dDeqGrow();
-			e = -1;
+			e = from - 1;
 			continue;
 		}
 		POLY &p = *s_deq[e].p;
@@ -5565,13 +5566,12 @@ static void gxDs3dDeqCover(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, co
 		L.devMax = 0.95f * gxDs3dDeqCoverBias(p, wbuf);
 		++nl; ++open;
 	}
-	if (!nl) return;
+	if (!nl) return s_deqN;
 	static GxDs3dDeqAxis ax, ay;
 	gxDs3dDeqAxisMake(ax, s_deqLayer, nl, 0);
 	gxDs3dDeqAxisMake(ay, s_deqLayer, nl, 2);
 	static_assert(kDeqLayersMax <= 64, "one bit each");
 	u64 live = nl == 64 ? ~0ull : (1ull << nl) - 1;   // layers still to be covered
-	int work = kDeqWork;
 	float t[4][4], m[4][4];
 	const POLYMTX *const mtx = gfx3d.polylist->mtx;
 	static int s_first = 0;   // the run that had the last base last time: most likely again
@@ -5642,6 +5642,7 @@ static void gxDs3dDeqCover(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, co
 		for (int i = 0; i < s_deqParts && L.parts; ++i)
 			if (s_deqPart[i].e == L.e) { s_deq[L.e].how = kDeqPart; break; }
 	}
+	return e;
 }
 
 static void gxDs3dDeqMatch(const u8 *vis)
@@ -5699,7 +5700,9 @@ static void gxDs3dDeqMatch(const u8 *vis)
 			}
 		}
 	}
-	gxDs3dDeqCover(lr, nlr, lv, vis);
+	// (Phantom Hourglass's temple: a hundred layers of wall shading, Link's shadow behind them all.)
+	s_deqParts = 0;
+	for (int from = 0, work = kDeqWork; from < s_deqN && work > 0; ) from = gxDs3dDeqCover(lr, nlr, lv, vis, from, work);
 }
 
 static int gxDs3dDeqHow(const POLY &p, int &entry)
