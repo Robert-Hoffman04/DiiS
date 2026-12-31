@@ -326,6 +326,13 @@ its page. No other game needs it. The browser cannot go online: DiiS has no DS W
 
 A save state made with it does not load in DiiS v0.1.10 and older.
 
+## Rumble Pak
+
+Some DS games rumble when a **Rumble Pak** is in the GBA slot. Set **Slot-2 accessory** to **Rumble Pak** on the game's page, or
+in the menu during the game; the game then rumbles the controller you touched last: the GameCube controller's motor, or the Wiimote.
+Some games look for the pak only when they start: restart the game after choosing it. The motor stops when the game stops asking, when you
+open the menu's accessory choice to another device, and when the game ends.
+
 ## Files on the SD card
 
 DiiS keeps its own files in `DiiS/` on the device it starts from:

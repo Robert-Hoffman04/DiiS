@@ -47,8 +47,8 @@ const AddonDevice addonTable[] = {
 	{ "None", "None", "", &addonCFlash },
 	{ "ControllerPak", "Controller Pak", "Sticks for games made for it", &addonExtController },
 	{ "MemoryExpansion", "Memory Pak", "8 MB for the DS Browser", &addonExpMemory },
+	{ "RumblePak", "Rumble Pak", "Rumble for games made for it", &addonRumblePak },
 	// Not offered: see docs/ARCHITECTURE.md "Slot-2 accessories" for what each lacks.
-	{ "RumblePak", NULL, "", &addonRumblePak },
 	{ "GuitarGrip", NULL, "", &addonGuitarGrip },
 	{ "GBAGame", NULL, "", &addonGBAgame },
 	{ "Empty", NULL, "", &addonNone },		// reads 0xFF: the test builds
