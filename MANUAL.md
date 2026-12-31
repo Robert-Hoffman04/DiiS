@@ -20,12 +20,17 @@ DiiS opens on the **Library**: an icon grid of every game in your ROM
 folders, filtered by All / DS / GBA. Pick a game to see its details, then
 **Play**, or **Load state** to jump straight into one of its save states.
 
-- **Search** (the box beside the filters, or **X** anywhere on the Library) opens the on-screen keyboard.
+- **Search** (the box beside the filters, or **Y** anywhere on the Library; Wiimote: **2**) opens the on-screen keyboard.
   Type part of a title, the game id or the file name and press **OK** (**+**, GC pad **Start**): only the games
-  that have every word you typed stay in the grid. Words can come in any order and capitals do not matter.
-  **Y** clears the search. The keyboard takes a USB keyboard too (Enter, Esc, Backspace, the arrow keys).
+  that have every word you typed stay. Words can come in any order and capitals do not matter.
+  **Y** again clears the search. The keyboard takes a USB keyboard too (Enter, Esc, Backspace, the arrow keys).
   Keyboard buttons: **A** types the key (or the key under the pointer), **B** Backspace, **-** (GC pad **Z**) Shift,
   **L** More, **R** Space, **X** / **Y** move the text cursor, **Home** (GC pad **Z + Start**) cancels.
+- **Icons or list:** press **X** (Wiimote, also with a Nunchuk: **1**) to see the games as a list of names instead, and again
+  for the icons; the top right corner says so. DiiS remembers it. The list is in alphabetical order, each line marked DS or
+  GBA. A GBA game is listed by its file name (or by the first line of its `banner.ini`). Left / Right, Plus / Minus (GameCube:
+  Start / Z) or L / R turn a page.
+
 - **Settings** (top right) sets the defaults for every game: CPU emulation
   (**JIT**, the default and fastest, or **Interpreter**, slower, for
   troubleshooting a game the JIT gets wrong) and render mode (**GxFast**,
@@ -44,11 +49,21 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
 - **Screen border** (Settings and per game): **Silver** (light grey) by default. It draws a console around the
   picture, a DS for DS games and a GBA for GBA games. **Dark grey** and **Purple** are other colours, **No outline** turns it
   off. See [Screen borders](#screen-borders).
+- **Flicker filter** (Settings, per game and in the menu during a game): **Off** by default. **On** mixes a quarter of the
+  line above and below into each line of the picture, so that thin lines and small text stop flickering on an interlaced
+  (480i or 576i) TV. The picture gets slightly softer. It does the same in 480p and 240p, where nothing flickers to begin with.
 - **TV shape** (Settings): **Wii setting** by default, so DiiS follows the screen setting in the Wii's own menu. If games still look too
   wide or too narrow, choose **16:9** or **4:3** here. The big and full layouts always fill the picture.
 - **240p (CRT TV)** (Settings and per game): **Off** by default. See [240p for CRT TVs](#240p-for-crt-tvs).
 - **Slot-2 accessory** (per game, DS only): what is plugged into the GBA slot. **None** by default.
   **Controller Pak** gives games made for it both sticks and analog triggers. See [Controller Pak](#controller-pak).
+- **DS language** (Settings and per game, DS only): the language set in the DS itself: **English** (the default), **French**,
+  **German**, **Italian**, **Spanish** or **Japanese**. A game that has that language starts in it; others stay as they are (some
+  only offer their own few, or ask in their own menu). Games read it when they start: a change in the in-game menu takes effect
+  with **Reset game** or at the next start. A save state keeps the language the game had when it was saved.
+- **DS nickname** (Settings, for all games): the name set in the DS itself, up to 10 characters, **DiiS** unless changed. Some games
+  take it as the player's name, usually when they start without a save. Type it on the keyboard that opens: A types, B deletes,
+  + or Start is OK. Like the language, games see it from their next start.
 - **Game settings** on a game's page overrides these settings for
   just that game; "Default" follows Settings.
 
@@ -78,6 +93,16 @@ The Classic Controller (also the Pro) works exactly like a GameCube controller, 
 Without one, the Wiimote's D-pad also moves the touch cursor. Games that need X, Y, L, R, Start or
 Select need a Classic or GameCube controller. In the layouts that hide the bottom screen (Top only, Top full)
 there is no touch.
+
+**Cursor style** (in the library's Settings, in a game's panel and in the in-game menu) sets what marks the touch position in a
+game: **Hand** (the default), **Small hand**, or **Dot**, a small white dot with a black outline. The game is touched at the
+hand's fingertip or at the dot's centre. The menus keep their hand.
+
+**Cursor speed** (in the library's Settings, in a game's panel and in the in-game menu) sets how fast the C-Stick or right stick
+moves the cursor when pushed far: **Slow** (as in DiiS v0.1.9 and older), **Normal** (twice that) or **Fast** (three times, the
+default). A small push moves it about as slowly in all three, for aiming. The D-pad and the Wiimote's pointer do not change.
+To draw on the screen, hold Z and move the stick. For the spin attack in Phantom Hourglass, turn the stick once round, quickly
+(in about half a second), with the cursor just above Link; Slow is too slow for it.
 
 There is no voice input: the microphone button only makes the sound of someone blowing.
 
@@ -139,7 +164,8 @@ pointer, A selects, B goes back.
   fill the picture with that screen and put the other one small over a corner. The pointer works on the bottom screen in all four, large or small.
   In Bottom, inset you can also touch what lies under the small picture
 - **Settings** - DS timing, 3D at 30 fps, 3D resolution, screen border, 240p, render mode, CPU,
-  frame skip, FPS display, touch cursor and slot-2 accessory. They work at once, without a restart, and are kept for this game
+  frame skip, FPS display, touch cursor, cursor style, cursor speed, DS language and slot-2 accessory. They work at once, without a restart (except
+  DS language, which needs Reset game), and are kept for this game
 - **Cheats** - DS games; see [Cheats](#cheats)
 - **Controls** - what every button does, and [changing it](#changing-the-buttons)
 - **Reset game**, **Quit to library** and **Quit DiiS** - ask first. If the game is writing its
