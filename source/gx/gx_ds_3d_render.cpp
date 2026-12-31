@@ -5371,7 +5371,7 @@ static void gxDs3dDeqFree()
 	s_deqParts = 0;
 	s_deqGrown = false;
 }
-static const int kDeqWork = 3000;   // base polygons looked at in a frame, for all layers together (a frame has 2048)
+static const int kDeqWork = 4096;   // base polygons looked at in a frame, for all layers together: two looks at a full frame of 2048
 static float s_deqDevW, s_deqDevZ;   // depth difference = devW |1 - w ratio| / w (W-buffer) or devZ |dz| / w
 
 // A point's depth as the margin counts it: linear on the screen, and gxDs3dDeqCut's dev(v) / w is the base's minus the layer's.
@@ -5591,7 +5591,11 @@ static int gxDs3dDeqCover(const GeLaneRun *lr, int nlr, const GeLaneVtx *lv, con
 				memcpy(q[0], t[0], sizeof(q[0])); memcpy(q[1], t[2], 2 * sizeof(q[0]));
 				gxDs3dDeqCut(L, q, b);
 			}
-			if (!L.pieces) { --open; live &= ~(1ull << k); }
+			if (!L.pieces) {
+				--open; live &= ~(1ull << k);
+				for (int i = 0; i < s_deqParts; )   // (drawn whole: its parts make room)
+					if (s_deqPart[i].e == L.e) s_deqPart[i] = s_deqPart[--s_deqParts]; else ++i;
+			}
 		}
 	};
 	for (int k = 0; k < nlr && open; ++k) {
