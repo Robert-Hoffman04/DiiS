@@ -319,6 +319,13 @@ While it is plugged in, the sticks belong to the game:
 
 A save state made with it does not load in DiiS v0.1.7 and older.
 
+## Memory Pak
+
+The Nintendo DS Browser only starts with its Memory Expansion Pak in the GBA slot. Set **Slot-2 accessory** to **Memory Pak** on
+its page. No other game needs it. The browser cannot go online: DiiS has no DS Wi-Fi.
+
+A save state made with it does not load in DiiS v0.1.10 and older.
+
 ## Files on the SD card
 
 DiiS keeps its own files in `DiiS/` on the device it starts from:
