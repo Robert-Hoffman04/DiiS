@@ -25,6 +25,7 @@ games have problems.
 ## Features
 
 - **DS and GBA games** in one library, as icons or as a list
+- **[Start a game directly](MANUAL.md#starting-from-wiiflow-or-a-forwarder)** from WiiFlow or a forwarder
 - **Save states**, ten per game, and battery saves that survive a power cut
 - **Thirteen screen layouts**: both screens, one screen at twice the size, or one large and one small
 - **GameCube, Classic, Wiimote and Nunchuk controls**, with buttons you can change for all games or just one

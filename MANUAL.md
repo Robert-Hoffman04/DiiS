@@ -3,6 +3,7 @@
 To install DiiS, see the [README](README.md#installation).
 
 - [Starting a game](#starting-a-game)
+- [Starting from WiiFlow or a forwarder](#starting-from-wiiflow-or-a-forwarder)
 - [In-game controls](#in-game-controls)
 - [Hotkeys](#hotkeys)
 - [Changing the buttons](#changing-the-buttons)
@@ -68,6 +69,36 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
 | Select | A |
 | Back | B |
 | Quit to loader | HOME, or console Reset / Power |
+
+## Starting from WiiFlow or a forwarder
+
+DiiS can start straight into a game, without the Library. The game has the same saves, save states, cheats and settings as
+when you pick it in the Library, and it does not have to be in one of your ROM folders. **Quit to library** still works.
+**Quit DiiS** leaves as it always does, to the return point set up by whatever started it: after WiiFlow, where you land
+depends on WiiFlow's own settings.
+
+**WiiFlow Lite** (not yet tried with a real WiiFlow):
+
+1. Have DiiS in `apps/DiiS/` as in the [installation](README.md#installation).
+2. Copy [`diis_ds.ini`](res/wiiflow/diis_ds.ini) and [`diis_gba.ini`](res/wiiflow/diis_gba.ini) to `wiiflow/plugins/`.
+3. They look for games in `ROMS/DS/`. For another folder, change the `romDir` line. For games on a USB drive, add the line
+   `rompartition=1`.
+4. In WiiFlow, turn on the two plugins, and use **Reload Cache** after adding games.
+
+The drive must be FAT32: DiiS does not read NTFS.
+
+**The Homebrew Channel and forwarders:** give DiiS the game in the `<arguments>` of a `meta.xml`, either as one full path or as
+folder and file name:
+
+```xml
+<arguments>
+  <arg>sd:/ROMS/DS</arg>
+  <arg>My Game.nds</arg>
+</arguments>
+```
+
+Put them inside `<app>`, in the `meta.xml` of a copy of the DiiS folder, such as `apps/mygame/` with its own `boot.dol`. A `&`
+in a name is written `&amp;`. If the game is not found or does not load, DiiS says so and opens the Library.
 
 ## In-game controls
 

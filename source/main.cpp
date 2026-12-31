@@ -85,9 +85,11 @@
 #if !defined(DIIS_FORCE_ROM) && !defined(DIIS_AUTOLOADSTATE) && !defined(DIIS_HARNESS) && !defined(DIIS_FORCE_CORE) && !defined(DIIS_AUTO_PLAYLIST)
 #define DIIS_USE_LIBRARY 1
 #endif
+#include <sys/stat.h>
 #include "path.h"
 #include "addons.h"
 #include "library/library.h"
+#include "library/lib_args.h"
 #include "gui/gui_ingame.h"   // the menus: gui/gui_library.cpp, gui/gui_ingame.cpp
 
 #include "mem_track.h"
@@ -820,8 +822,9 @@ int main(int argc, char **argv){
 	// DiiS/ lives on whichever device boot.dol was started from (argv[0] from
 	// the loader; sd: when there's none, e.g. Dolphin); that device also
 	// holds DS/BIOS. sd: is mounted either way (default ROM folders, old
-	// saves), usb: also when a ROM folder is on it.
-	const bool device = argc > 0 && argv && argv[0] && !strncmp(argv[0], "usb:", 4);
+	// saves), usb: also when a ROM folder or the game to start is on it.
+	const bool device = argc > 0 && argv && !libArgPath(argv[0]).compare(0, 4, "usb:");
+	const std::string argGame = libArgGame(argc, argv);   // WiiFlow, forwarders (lib_args.h); "": the library
 	int bootStateSlot = -1;
 	{
 		fatMountSimple("sd", &__io_wiisd);
@@ -833,8 +836,9 @@ int main(int argc, char **argv){
 		bool usbFolder = false;
 		for (size_t i = 0; i < libConfig().folders.size(); i++)
 			usbFolder |= !strncmp(libConfig().folders[i].path.c_str(), "usb:", 4);
-		if (!device && usbFolder) {
-			for (int i = 0; i < 3 && !fatMountSimple("usb", &__io_usbstorage); i++)
+		const bool usbGame = !argGame.compare(0, 4, "usb:");   // (a drive may take as long as the app's own)
+		if (!device && (usbFolder || usbGame)) {
+			for (int i = 0; i < (usbGame ? 11 : 3) && !fatMountSimple("usb", &__io_usbstorage); i++)
 				sleep(1);
 		}
 		tvSetShape(libConfig().tvShape);
@@ -843,14 +847,24 @@ int main(int argc, char **argv){
 			else tvMode240(true);
 		}
 	}
-	// The menu (gui/gui_library.cpp): Library -> Game -> Play / Load state.
-	// Home, Reset or Power there leave the app.
+	// The game named by the arguments, else the menu (gui/gui_library.cpp):
+	// Library -> Game -> Play / Load state. Home, Reset or Power there leave the app.
 	{
-		std::string rom;
-		if (guiLibraryRun(rom, bootStateSlot, dolphinDropsCopies() ? "Games will look wrong with this Dolphin setting: Graphics, Hacks, "
-		                  "Store EFB Copies to Texture Only. Turn it off." : NULL) == GUI_EXIT) {
-			tvMode240(false);
-			sys_exit();
+		const char *const dolphin = dolphinDropsCopies() ? "Games will look wrong with this Dolphin setting: Graphics, Hacks, "
+		                            "Store EFB Copies to Texture Only. Turn it off." : NULL;
+		std::string rom = argGame, note;
+		struct stat st;
+		if (!rom.empty() && !libIsRomName(rom.c_str()))
+			note = "DiiS only opens .nds and .gba files:\n" + rom;
+		else if (!rom.empty() && (stat(rom.c_str(), &st) || !S_ISREG(st.st_mode)))
+			note = "Game not found:\n" + rom;
+		if (rom.empty() || !note.empty()) {
+			if (guiLibraryRun(rom, bootStateSlot, !note.empty() ? note.c_str() : dolphin) == GUI_EXIT) {
+				tvMode240(false);
+				sys_exit();
+			}
+		} else if (dolphin) {
+			guiNote(dolphin);
 		}
 		strncpy(rom_filename, rom.c_str(), MAXPATHLEN - 1);
 		rom_filename[MAXPATHLEN - 1] = 0;

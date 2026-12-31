@@ -23,6 +23,7 @@
 #include <sys/wait.h>
 #include <zlib.h>
 #include "library/lib_rom.h"
+#include "library/lib_args.h"
 #include "library/lib_png.h"
 #include "library/lib_ini.h"
 #include "library/library.h"
@@ -233,6 +234,43 @@ static bool sh_drop_line(const std::string &file, const char *key)
 	fclose(f);
 	f = fopen(file.c_str(), "w");
 	return f && fwrite(out.data(), 1, out.size(), f) == out.size() && fclose(f) == 0;
+}
+
+// The game named by the arguments DiiS is started with (lib_args.h).
+static void test_args()
+{
+	const char *const dol = "sd:/apps/DiiS/boot.dol";
+	auto game = [&](const char *a, const char *b = NULL, const char *c = NULL) {
+		const char *argv[] = { dol, a, b, c };
+		return libArgGame(c ? 4 : b ? 3 : a ? 2 : 1, argv);
+	};
+	CHECK(libArgGame(0, NULL) == "");
+	CHECK(libArgGame(3, NULL) == "");
+	CHECK(game(NULL) == "");
+	CHECK(game("sd:/ROMS/DS/a.nds") == "sd:/ROMS/DS/a.nds");
+	CHECK(game("usb:/g b/\xc3\xa9 (U).GBA") == "usb:/g b/\xc3\xa9 (U).GBA");
+	CHECK(game("SD:\\ROMS\\\\DS\\a.nds") == "sd:/ROMS/DS/a.nds");
+	CHECK(game("usb1://roms//ds/a.nds") == "usb:/roms/ds/a.nds");
+	CHECK(game("sd:roms/a.nds") == "sd:/roms/a.nds");
+	// Folder and file name (WiiFlow, {loader} too).
+	CHECK(game("sd:/ROMS/DS", "My Game (E).nds") == "sd:/ROMS/DS/My Game (E).nds");
+	CHECK(game("sd:/ROMS/DS/", "a.gba", "sd:/wiiflow/plugins/WiiFlowLoader.dol") == "sd:/ROMS/DS/a.gba");
+	CHECK(game("usb:/", "a.nds") == "usb:/a.nds");
+	CHECK(game("-x", "sd:/a.nds", "extra") == "sd:/a.nds");
+	CHECK(game("verbose=1", "sd:/r", "a.nds") == "sd:/r/a.nds");
+	CHECK(game("sd:/b.nds", "a.nds") == "sd:/b.nds");   // the first one
+	CHECK(game("a.nds") == "a.nds");                    // no folder: kept, so that "not found" is said
+	CHECK(game("-x", "a.nds") == "a.nds");
+	CHECK(game("ntfs:/r", "a.nds") == "ntfs:/r/a.nds");
+	CHECK(game("sd:/r/a.zip") == "sd:/r/a.zip");
+	// Not a game.
+	CHECK(game("") == "" && game("sd:/ROMS/DS") == "" && game("--help", "sd:/x.dol", "rompath = x") == "");
+	const char *withNull[] = { dol, NULL, "sd:/a.nds" };
+	CHECK(libArgGame(3, withNull) == "sd:/a.nds");
+	const char *noArg0[] = { NULL };
+	CHECK(libArgGame(1, noArg0) == "");
+	CHECK(libArgPath(NULL) == "");
+	CHECK(libArgPath("USB2:/apps/DiiS/boot.dol") == "usb:/apps/DiiS/boot.dol");
 }
 
 // The "running behind" detector (source/skip3d_pace.h) on made-up frame times, us; a DS frame is 16715.
@@ -1087,6 +1125,7 @@ int main(int argc, char **argv)
 	test_crc_and_clean();
 	test_png_roundtrip();
 	test_pace();
+	test_args();
 	test_buttons();
 	std::vector<Probed> probed;
 	dump_roms(romDir, outDir, probed);
