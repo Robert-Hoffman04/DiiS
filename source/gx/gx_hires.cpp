@@ -46,7 +46,7 @@ GxHiScale gxHiWant(int slot)
 	if (!g_gxHiMode || !l) return s;
 	if (!s_mem) {
 		s_mem = memMakeRoom(HIRES_MIN_FREE, HIRES_MIN_LARGEST) ? 1 : -1;
-		s_tell = s_mem < 0 ? "Double 3D off: memory is full." : NULL;
+		s_tell = s_mem < 0 ? "Not enough memory for Double resolution.\nThe game goes on at normal resolution." : NULL;
 		u32 fr, big;
 		memFreeInfo(&fr, &big);
 		harness_profile_emitf("hires mem free=%u largest=%u ok=%d", (unsigned)fr, (unsigned)big, s_mem);
@@ -107,7 +107,7 @@ bool gxHiCapMem()
 
 void gxHiCapMissed()
 {
-	if (s_capTell) s_tell = "Double 3D off here: memory full.";
+	if (s_capTell) s_tell = "Not enough memory for Double in this scene.\nIt is drawn at normal resolution.";
 	s_capTell = false;
 }
 

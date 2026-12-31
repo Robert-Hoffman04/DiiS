@@ -351,9 +351,7 @@ public:
 
 		const int ty = rowsV.y + rowsV.h + (nslots ? 5 : 3);
 		guiText(GUI_FONT_BODY, rowsV.x, ty, "Load state", GUI_COL_TEXT_LIGHT);
-		if (!error.empty())
-			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, error.c_str(), GUI_COL_ACCENT, GUI_ALIGN_RIGHT);
-		else if (focus.isFocused(GP_BORDER) && libTv240On(ov.tv240) && ov.layout240 >= 2 && !entry.game->info.isGba)
+		if (focus.isFocused(GP_BORDER) && libTv240On(ov.tv240) && ov.layout240 >= 2 && !entry.game->info.isGba)
 			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, "None with both screens", kDlgDim, GUI_ALIGN_RIGHT);
 		else if (focus.isFocused(GP_HIRES) && !entry.game->info.isGba && (ov.hires ? ov.hires : libConfig().hires) == LIB_HIRES_DOUBLE)
 			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, "Needs an enlarged screen", kDlgDim, GUI_ALIGN_RIGHT);
@@ -410,7 +408,7 @@ public:
 			c.game = &ov;
 			c.gba = entry.game->info.isGba;
 			c.title = entry.game->info.lines[0];
-			c.save = [this]() { save(); return error.empty(); };
+			c.save = [this]() { return libSaveGameOverrides(*entry.game, ov); };
 			guiPush(newControlsPage(c));
 			return;
 		}
@@ -435,7 +433,7 @@ private:
 	char date[NUM_SLOTS][20];
 	LibGameSettings ov;
 	GuiChoice cpu, render, tv240, timing, skip3d, hires, border, flicker, curStyle, curSpeed, language, slot2;
-	std::string error, cheats;
+	std::string cheats;
 
 	CheatsFor cheatsFor() const
 	{
@@ -508,7 +506,7 @@ private:
 		save();
 	}
 
-	void save() { error = libSaveGameOverrides(*entry.game, ov) ? "" : "Could not write game.ini."; }
+	void save() { if (!libSaveGameOverrides(*entry.game, ov)) guiWriteFailed("game.ini"); }
 	void setTv240(LibTv240 v)   // (3D resolution is grey with it)
 	{
 		tv240.sel = ov.tv240 = v;
@@ -579,7 +577,7 @@ public:
 		}
 		if (in.down & GUI_BTN_X) {   // icons / list; the chosen game stays
 			libConfig().listView = !libConfig().listView;
-			libSaveConfig();
+			if (!libSaveConfig()) guiWriteFailed("config.ini");
 			enter();
 			focus.setFocus(focus.focused(), true);
 		}
@@ -722,24 +720,7 @@ void menuTv240Off()
 	libSaveConfig();
 }
 
-class NoteScreen : public GuiScreen {
-public:
-	NoteScreen(const char *t) : text(t), left(6 * 60) {}
-	void update(const GuiInput &in) { if (--left <= 0 || (in.down & (GUI_BTN_A | GUI_BTN_B))) guiQuit(0); }
-	void draw()
-	{
-		const GuiRect b(42, 84, 236, 72);
-		menuBackground();
-		menuHeader("Library");
-		guiDialogBox(b);
-		guiTextWrap(GUI_FONT_BODY, GuiRect(b.x + 16, b.y + 12, b.w - 32, 48), text.c_str(), GUI_COL_TEXT_LIGHT);
-	}
-private:
-	std::string text;
-	int left;
-};
-
-void guiNote(const char *text) { guiRun(new NoteScreen(text)); }
+void guiNote(const char *text) { guiMessage(text); }
 
 int guiLibraryRun(std::string &rom, int &stateSlot, const char *note)
 {
@@ -756,7 +737,7 @@ int guiLibraryRun(std::string &rom, int &stateSlot, const char *note)
 	s_pickRom.clear();
 	s_pickSlot = -1;
 	s_note = note;
-	const int r = guiRun(new LibraryScreen);
+	const int r = guiRun(new LibraryScreen, note != 0);   // (held from the game it follows: not a press of the box)
 	if (r == GUI_EXIT || s_pickRom.empty())
 		return GUI_EXIT;
 	rom = s_pickRom;

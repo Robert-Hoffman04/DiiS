@@ -113,17 +113,25 @@ static void install(u32 page, u32 slot) { s_slotOf[page] = slot; s_pageIn[slot] 
 static void demandPage(u32 page)
 {
 	PR_WAIT(PRW_SD);
-	const u64 t0 = gettime();
+	u64 t0 = gettime();
 	const u32 slot = takeSlot();
 	for (int tries = 0; !readPage(page, slotMem(slot)); tries++)
 	{
 		// As with a DS game's card: without its ROM the game cannot go on.
 		if (tries == 15)
 		{
-			log_console_enable_video(true);   // (off during a game)
-			printf("\n\nThe game's file cannot be read any more: %s\nDiiS ends.\n", s_file);
-			sleep(4);
-			exit(0);
+			if (g_cardLost && g_cardLost(s_file))
+			{
+				tries = 0;
+				t0 = gettime();   // (the wait for the player is no read)
+			}
+			else
+			{
+				log_console_enable_video(true);   // (off during a game)
+				printf("\n\nThe game's file cannot be read any more: %s\nDiiS ends.\n", s_file);
+				sleep(4);
+				exit(0);
+			}
 		}
 		usleep(50000);
 		if (s_fd >= 0) close(s_fd);

@@ -17,13 +17,13 @@ static const GuiColor kDim = guiRgba(190, 190, 190);
 struct CheatsState {
 	CheatsFor game;
 	LibCheats list;
-	bool loaded, failed;     // failed: cheats_on.txt could not be written
-	CheatsState(const CheatsFor &g) : game(g), loaded(false), failed(false) {}
+	bool loaded;
+	CheatsState(const CheatsFor &g) : game(g), loaded(false) {}
 
 	void changed()
 	{
 		if (game.dir.empty()) game.dir = libEnsureGameDir(game.info);
-		failed = game.dir.empty() || !list.save(game.dir.c_str());
+		if (game.dir.empty() || !list.save(game.dir.c_str())) guiWriteFailed("cheats_on.txt");
 		if (game.running) cheatsApply(list);
 	}
 };
@@ -106,9 +106,8 @@ public:
 		drawn = true;
 		const GuiRect head(b.x + 14, b.y + 8, b.w - 28, 12);
 		if (!lib) guiTextBox(GUI_FONT_BODY, GuiRect(head.x, head.y, head.w - 90, head.h), title, GUI_COL_TEXT_LIGHT);
-		guiText(GUI_FONT_BODY, head.x, lib ? head.y : head.y + 12, s->failed ? "Could not write cheats_on.txt." :
-		        "Cheats can damage your saves: keep a copy of them.",
-		        s->failed ? GUI_COL_ACCENT : kDim, GUI_ALIGN_LEFT, head.w);
+		guiText(GUI_FONT_BODY, head.x, lib ? head.y : head.y + 12, "Cheats can damage your saves: keep a copy of them.",
+		        kDim, GUI_ALIGN_LEFT, head.w);
 		if (!s->loaded || rows.empty()) {
 			guiTextWrap(GUI_FONT_BODY, GuiRect(head.x, b.y + listY() + 8, head.w, 160), s->loaded ? emptyText().c_str() : "Looking for cheats...", GUI_COL_TEXT_LIGHT);
 			return;

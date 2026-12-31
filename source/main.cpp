@@ -690,13 +690,17 @@ static void ApplyLibrary(const char *rom);
 static void launchCheats();
 static bool pickGame(std::string &rom, int &slot, const char *note);
 static const char *loadError(int r);
+static bool startSlot(int slot);
+static bool cardLost(const char *file);
+static void cardIdentify();
+static lwp_t s_emuThread;
 #else
 bool PickDevice();
 #endif
 static void Draw(void);
 void ShowFPS();
 void DSExec();
-static void gameMenu(const char *note, GameMenuPage page = GM_PAGE_MENU) __attribute__((cold, noinline));
+static void gameMenu(GameMenuPage page = GM_PAGE_MENU) __attribute__((cold, noinline));
 static inline void gameActionTick();
 static inline bool gameActionDue();
 static bool s_saving;              // the game is writing its save, as of this frame, or may be about to:
@@ -850,14 +854,14 @@ int main(int argc, char **argv){
 	// The game named by the arguments, else the menu (gui/gui_library.cpp):
 	// Library -> Game -> Play / Load state. Home, Reset or Power there leave the app.
 	{
-		const char *const dolphin = dolphinDropsCopies() ? "Games will look wrong with this Dolphin setting: Graphics, Hacks, "
-		                            "Store EFB Copies to Texture Only. Turn it off." : NULL;
+		const char *const dolphin = dolphinDropsCopies() ? "Games will look wrong with this Dolphin setting.\nTurn off Graphics, Hacks,\n"
+		                            "Store EFB Copies to Texture Only." : NULL;
 		std::string rom = argGame, note;
 		struct stat st;
 		if (!rom.empty() && !libIsRomName(rom.c_str()))
-			note = "DiiS only opens .nds and .gba files:\n" + rom;
+			note = "DiiS only opens .nds and .gba files.\nIt can't open this one:\n" + rom;
 		else if (!rom.empty() && (stat(rom.c_str(), &st) || !S_ISREG(st.st_mode)))
-			note = "Game not found:\n" + rom;
+			note = "Game not found:\n" + rom + "\nPick it from the library instead.";
 		if (rom.empty() || !note.empty()) {
 			if (guiLibraryRun(rom, bootStateSlot, !note.empty() ? note.c_str() : dolphin) == GUI_EXIT) {
 				tvMode240(false);
@@ -1084,9 +1088,16 @@ int main(int argc, char **argv){
 		exit(0);
 	}
 #elif defined(DIIS_USE_LIBRARY)
-	for (int r; (r = NDS_LoadROM(rom_filename, cflash_disk_image_file)) < 0; ) {
+	// launchCheats() and "Load state" come with the load: a state that does not load may send the player back.
+	for (int r;;) {
 		std::string rom;
-		if (!pickGame(rom, bootStateSlot, loadError(r))) sys_exit();
+		if ((r = NDS_LoadROM(rom_filename, cflash_disk_image_file)) >= 0) {
+			launchCheats();
+			if (bootStateSlot < 0 || startSlot(bootStateSlot)) break;
+			NDS_CloseROM();
+			r = 0;
+		}
+		if (!pickGame(rom, bootStateSlot, r < 0 ? loadError(r) : NULL)) sys_exit();
 		strncpy(rom_filename, rom.c_str(), MAXPATHLEN - 1);
 		rom_filename[MAXPATHLEN - 1] = 0;
 	}
@@ -1105,11 +1116,6 @@ int main(int argc, char **argv){
 		loadstate_slot(harness_boot_autoload_slot());
 	if (harness_boot_frame_every() > 0)
 		harness_frame_set_every(harness_boot_frame_every());
-#endif
-#ifdef DIIS_USE_LIBRARY
-	launchCheats();
-	if (bootStateSlot >= 0)   // "Load state" on the Game screen
-		loadstate_slot(bootStateSlot);
 #endif
 
 	execute = true;
@@ -2172,6 +2178,11 @@ void Execute() {
 	// A save is many pages over many frames: quitting in the middle of one would leave half of it, so
 	// the game runs on until it has been quiet for half a second (10 s at most).
 	u32 held = 0;
+#ifdef DIIS_USE_LIBRARY
+	s_emuThread = LWP_GetSelf();
+	cardIdentify();
+	g_cardLost = cardLost;
+#endif
 	for(;;){
 		if(quit_game && (!s_saving || ++held > 600)) break;
 
@@ -2184,6 +2195,9 @@ void Execute() {
 		if(SkipFrameTracker > SkipFrame) SkipFrameTracker = 0;
 
 	}
+#ifdef DIIS_USE_LIBRARY
+	g_cardLost = NULL;
+#endif
 #endif
 
 	/*
@@ -2925,33 +2939,86 @@ static BorderAction borderTick()
 static bool s_menuDue;           // the menu opens as soon as there is one
 static int s_menuWait;           // frames; a DS that sleeps draws none
 static GameMenuPage s_menuPage;
-static const char *s_menuNote = "";   // the message it opens with
+static GameMessage s_message;    // of the box it opens with (GM_PAGE_MESSAGE)
 static void __attribute__((cold, noinline)) openMenu(GameMenuPage page)
 {
 	if (!s_menuDue) s_menuWait = 0;
 	s_menuDue = s_boundHas != 3 && ++s_menuWait <= 60;
 	s_menuPage = page;
 	if (s_menuDue) ctrls_block_held();   // as when the menu closes: the frames until then do not see its buttons
-	else {
-		const char *const note = s_menuNote;
-		s_menuNote = "";
-		gameMenu(note, page);
-	}
+	else gameMenu(page);
 }
 
-// What the player asked for did not happen: the menu opens at the next frame and says why.
-static void __attribute__((cold, noinline)) menuTell(const char *note)
+// Something for the player: a box (docs/ARCHITECTURE.md "Messages") opens over the game at the next frame. An autotest,
+// harness or benchmark build waits for nobody: it logs the text.
+static void __attribute__((cold, noinline)) menuTell(const std::string &text, const char *safe = "OK", const char *other = NULL,
+                                                     GameMenuAction safeAction = GM_RESUME, GameMenuAction otherAction = GM_RESUME)
 {
-#if !defined(DIIS_AUTO_PLAYLIST) && !defined(DIIS_HARNESS) && !defined(DIIS_BENCH)
-	if (!s_menuDue) { s_menuPage = GM_PAGE_MENU; s_menuWait = 0; s_menuDue = true; }
-	s_menuNote = note;
+#if defined(DIIS_AUTO_PLAYLIST) || defined(DIIS_HARNESS) || defined(DIIS_BENCH)
+	std::string line = text;
+	for (size_t i = 0; i < line.size(); i++)
+		if (line[i] == '\n') line[i] = ' ';
+#ifdef DIIS_AUTO_PLAYLIST
+	autoLogStatus("MESSAGE %s", line.c_str());
+#else
+	printf("%s\n", line.c_str());
+#ifdef DIIS_HARNESS
+	harness_send(HARNESS_PKT_LOG, line.c_str(), line.size());
 #endif
+#endif
+#else
+	const GameMessage m = { text, safe, other, safeAction, otherAction };
+	s_message = m;
+	if (!s_menuDue) { s_menuWait = 0; s_menuDue = true; }
+	s_menuPage = GM_PAGE_MESSAGE;
+#endif
+}
+
+static std::string menuStatePath(int slot)
+{
+	char p[MAX_PATH + 1];
+	path.getstatepath(slot, p);
+	return p;
+}
+
+static const char *driveName(const std::string &file) { return file.compare(0, 4, "usb:") ? "SD card" : "USB drive"; }
+
+// Why slot did not load (saves.h). running: the game was on and still is.
+static std::string stateMessage(StateLoad r, int slot, bool running)
+{
+	char b[128];
+	const char *const drive = driveName(menuStatePath(slot));
+	switch (r) {
+	case STATE_EMPTY: snprintf(b, sizeof(b), "Slot %d is empty.", slot); return b;
+	case STATE_DAMAGED: snprintf(b, sizeof(b), "Slot %d is damaged and can't be loaded.", slot); break;
+	case STATE_OTHER_VERSION: snprintf(b, sizeof(b), "Slot %d is from another version of DiiS\nand can't be loaded.", slot); break;
+	case STATE_UNREADABLE: snprintf(b, sizeof(b), "Slot %d couldn't be read from the %s.", slot, drive); break;
+	case STATE_NOMEM: snprintf(b, sizeof(b), "There isn't enough memory to load slot %d.", slot); break;
+	default: snprintf(b, sizeof(b), "Slot %d couldn't be loaded.\nThe game has to start again.", slot); return b;
+	}
+	return running ? std::string(b) + "\nYour game hasn't changed." : b;
+}
+
+// A state slot loaded into the running game (Z + R, the menu, the border's button); a box tells why not.
+static void __attribute__((cold, noinline)) loadSlot(int slot)
+{
+	const StateLoad r = savestate_try(menuStatePath(slot).c_str());
+	if (r == STATE_LOADED) return;
+	if (r == STATE_BROKE) menuTell(stateMessage(r, slot, true), "Restart game", "Quit to library", GM_RESET, GM_LIBRARY);
+	else menuTell(stateMessage(r, slot, true));
+}
+
+static const char *saveNoMemory() { return "There isn't enough memory to save a state.\nNothing was saved. You can go on playing."; }
+static const char *saveNoWrite()
+{
+	return menuStatePath(0).compare(0, 4, "usb:") ? "Not saved: the SD card couldn't be written.\nCheck that it has room and isn't locked."
+	                                             : "Not saved: the USB drive couldn't be written.\nCheck that it has room and isn't locked.";
 }
 
 static void quickSave()
 {
-	if (!savestate_room()) menuTell("Not saved: memory is full.");
-	else if (!savestate_slot(0)) menuTell("Not saved: card write failed.");
+	if (!savestate_room()) menuTell(saveNoMemory());
+	else if (!savestate_slot(0)) menuTell(saveNoWrite());
 }
 
 static void borderAction(BorderAction a)
@@ -3098,7 +3165,7 @@ void DSExec(){
 		if (pendingQuickState == ACT_BIT(ACT_L))
 			quickSave();
 		else
-			loadstate_slot(0);
+			loadSlot(0);
 		pendingQuickState = 0;
 	}
 	else if (!pendingQuickState && (held & ACT_BIT(ACT_HOLD))) {
@@ -3729,26 +3796,19 @@ static void menuPicture()
 	drawPicture(false);
 }
 
-static std::string menuStatePath(int slot)
-{
-	char p[MAX_PATH + 1];
-	path.getstatepath(slot, p);
-	return p;
-}
-
 // The state is packed in memory first: see that it fits (a GBA game of 32 MB leaves little), as a
 // failed allocation ends the program.
 static const char *menuSaveState(int slot)
 {
-	if (!savestate_room()) return "Not enough free memory.";
+	if (!savestate_room()) return saveNoMemory();
 	guiRestoreGx();   // the renderers may still have to draw what the state holds
-	return savestate_save(menuStatePath(slot).c_str()) ? NULL : "Could not write the state.";
+	return savestate_save(menuStatePath(slot).c_str()) ? NULL : saveNoWrite();
 }
 
 static GameMenuAction s_action = GM_RESUME;   // what the menu was left with, done between two frames
 static int s_actionSlot;
 
-static void gameMenu(const char *note, GameMenuPage page)
+static void gameMenu(GameMenuPage page)
 {
 	const u64 t0 = gettime();
 	spuOutPause(true);
@@ -3764,8 +3824,8 @@ static void gameMenu(const char *note, GameMenuPage page)
 	m.canLibrary = false;
 #endif
 	m.page = page;
+	m.message = &s_message;
 	m.title = s_launchOk ? s_launch.info.lines[0] : path.RomName;
-	m.note = note;
 	m.slot = -1;
 	m.game = &s_launch.game;
 	m.layout = layoutIndex(screen_layout);
@@ -3788,7 +3848,8 @@ static void gameMenu(const char *note, GameMenuPage page)
 	m.statePath = menuStatePath;
 	m.saveState = menuSaveState;
 	const GameMenuAction a = guiGameMenu(m);
-	if (a == GM_RESET || a == GM_LIBRARY || a == GM_QUIT) { s_settle = 60; s_saving = true; }
+	// (a box's reset or leave follows a load that failed: that game is not to run on)
+	if (a == GM_QUIT || ((a == GM_RESET || a == GM_LIBRARY) && page != GM_PAGE_MESSAGE)) { s_settle = 60; s_saving = true; }
 	if (a == GM_QUIT) quit_game = true;
 	else { s_action = a; s_actionSlot = m.slot; }
 
@@ -3811,9 +3872,11 @@ static void gameMenu(const char *note, GameMenuPage page)
 #ifdef DIIS_USE_LIBRARY
 static const char *loadError(int r)
 {
-	return r == NDS_LOAD_NOMEM ? "Not enough free memory for this game. Quit DiiS, start it again and open this game first."
-	                           : "This game could not be loaded.";
+	return r == NDS_LOAD_NOMEM ? "There isn't enough memory for this game.\nQuit DiiS, start it again and open this game first."
+	                           : "This game couldn't be loaded. The file may be\ndamaged, or the card can't be read.";
 }
+
+static void resetGame();
 
 // The library again, note (or NULL) over it: the next game and its settings. False: the user quits.
 static bool pickGame(std::string &rom, int &slot, const char *note)
@@ -3825,12 +3888,79 @@ static bool pickGame(std::string &rom, int &slot, const char *note)
 	return true;
 }
 
+// "Load state" on the Game screen, before the game's first frame. False: the player goes back to the library.
+static bool startSlot(int slot)
+{
+	const StateLoad r = savestate_try(menuStatePath(slot).c_str());
+	if (r == STATE_LOADED) return true;
+	const bool broke = r == STATE_BROKE;
+	const std::string text = stateMessage(r, slot, false);
+	const int c = broke ? guiMessage(text.c_str(), "Restart game", "Quit to library") : guiMessage(text.c_str(), "Library", "Start from the beginning");
+	if (c == GUI_EXIT) { quit_game = true; return true; }
+	if (!broke) return c == 1;
+	if (c == 1) return false;
+	resetGame();
+	return true;
+}
+
+// A card that cannot be read during a game (g_cardLost, NDSSystem.h). The box waits for the same card: it is told by
+// its first sector, so that what is still to be written never goes to another one. The volume stays mounted (open
+// files and libfat's cache stay good); only the drive is started again.
+static u8 s_cardId[512] ATTRIBUTE_ALIGN(32);
+static bool s_cardKnown;
+static const DISC_INTERFACE *cardDrive() { return path.path.compare(0, 4, "usb:") ? &__io_wiisd : &__io_usbstorage; }
+
+static void cardIdentify()
+{
+	s_cardKnown = cardDrive()->readSectors(0, 1, s_cardId);
+}
+
+static bool cardBack()
+{
+	static u8 now[512] ATTRIBUTE_ALIGN(32);
+	const DISC_INTERFACE *const io = cardDrive();
+	for (int i = 0; i < 2; i++) {
+		if (io->readSectors(0, 1, now)) return !s_cardKnown || !memcmp(now, s_cardId, sizeof(now));
+		io->shutdown();
+		io->startup();
+	}
+	return false;
+}
+
+// On the emulation thread, in the middle of a frame: the box is the pause menu's, over the game's last picture.
+static bool __attribute__((cold, noinline)) cardLost(const char *file)
+{
+	if (LWP_GetSelf() != s_emuThread) return false;
+	g_cardLost = NULL;   // (no box inside the box)
+	const bool inFrame = g_hangFrame & 1;
+	if (inFrame) hangFrameEnd();   // the wait is the player's, not a hang
+	const GameMessage pending = s_message;
+	const GameMenuAction action = s_action;
+	const std::string text = std::string("The ") + driveName(file) + " can't be read.\nPut it back in and try again.";
+	printf("%s\n", text.c_str());
+	bool quit;
+	do {
+		const GameMessage m = { text, "Try again", "Quit DiiS", GM_RESUME, GM_QUIT };
+		s_message = m;
+		s_action = GM_RESUME;
+		gameMenu(GM_PAGE_MESSAGE);
+		quit = quit_game;
+	} while (!quit && !cardBack());
+	if (quit) sys_exit();
+	s_message = pending;
+	s_action = action;
+	if (inFrame) hangFrameBegin();
+	g_cardLost = cardLost;
+	return true;
+}
+
 // Ends the game, runs the library, starts the game picked there. The core stays up, as between the entries of an autotest.
 static void __attribute__((cold, noinline)) changeGame()
 {
 	spuOutPause(true);
 	addonsPause(true);
 	presentPark();
+	g_cardLost = NULL;   // (loading: a card error there is NDS_LoadROM()'s)
 	NDS_CloseROM();
 	for (int r = 0;;) {
 		std::string rom;
@@ -3839,9 +3969,11 @@ static void __attribute__((cold, noinline)) changeGame()
 		r = NDS_LoadROM(rom.c_str(), NULL);
 		if (r < 0) continue;
 		launchCheats();
-		if (slot >= 0) loadstate_slot(slot);
+		if (slot >= 0 && !startSlot(slot)) { NDS_CloseROM(); r = 0; continue; }
 		break;
 	}
+	if (!quit_game) cardIdentify();
+	g_cardLost = cardLost;
 	s_noGame = quit_game;
 	presentUnpark();
 	ctrls_block_held();
@@ -3850,6 +3982,17 @@ static void __attribute__((cold, noinline)) changeGame()
 	spuOutPause(false);
 }
 #endif
+
+static void resetGame()
+{
+#ifdef DIIS_USE_LIBRARY
+	applyFirmwareUser();
+#endif
+	NDS_Reset();
+#ifdef DIIS_JIT
+	jitFlushAllCaches();   // (it clears main RAM without the MMU's hooks)
+#endif
+}
 
 // Every frame, before it runs, and when the menu closes. What throws the running game away waits until it has written its save (as
 // quitting does, Execute(); 10 s at most).
@@ -3865,20 +4008,10 @@ static void gameActionDo()
 	held = 0;
 	switch (a) {
 	case GM_LOAD:
-		if (!savestate_load(menuStatePath(s_actionSlot).c_str())) {
-			char b[64];
-			snprintf(b, sizeof(b), "Slot %d could not be loaded.", s_actionSlot);
-			gameMenu(b);
-		}
+		loadSlot(s_actionSlot);
 		break;
 	case GM_RESET:
-#ifdef DIIS_USE_LIBRARY
-		applyFirmwareUser();
-#endif
-		NDS_Reset();
-#ifdef DIIS_JIT
-		jitFlushAllCaches();   // (it clears main RAM without the MMU's hooks)
-#endif
+		resetGame();
 		break;
 #ifdef DIIS_USE_LIBRARY
 	case GM_LIBRARY:
@@ -3966,9 +4099,22 @@ static void ApplyLibrary(const char *rom)
 	LibLaunch &L = s_launch;
 	const bool ok = s_launchOk = libPrepareLaunch(rom, L);   // L.cpu / L.render: global defaults even when !ok
 	std::string warn;
+	int kept = 0, stuck = 0;   // old files (libMigrate()): one line says how many, the log which
 	for (size_t i = 0; i < L.messages.size(); i++) {
-		printf("%s\n", L.messages[i].c_str());
-		if (L.messages[i].compare(0, 6, "Moved ") != 0) warn += (warn.empty() ? "" : " ") + L.messages[i];
+		const std::string &m = L.messages[i];
+		printf("%s\n", m.c_str());
+		if (!m.compare(0, 5, "Kept ")) kept++;
+		else if (!m.compare(0, 15, "Could not move ")) stuck++;
+		else if (m.compare(0, 6, "Moved ")) warn += (warn.empty() ? "" : "\n") + m;
+	}
+	char b[128];
+	if (stuck) {
+		snprintf(b, sizeof(b), "Old files that couldn't be moved: %d.\nThey are still where they were.", stuck);
+		warn += (warn.empty() ? "" : "\n") + std::string(b);
+	}
+	if (kept) {
+		snprintf(b, sizeof(b), "Old files left where they are: %d.\nThe game's folder has its own.", kept);
+		warn += (warn.empty() ? "" : "\n") + std::string(b);
 	}
 #ifdef DIIS_JIT
 	jitSetEnabled(L.cpu != LIB_CPU_INTERP);
@@ -3990,6 +4136,7 @@ static void ApplyLibrary(const char *rom)
 		sdLogSetDir(L.dir.c_str());
 		printf("Game folder: %s\n", L.dir.c_str());
 	} else {
+		path.setGameDir("");   // not the last game's folder: this one would write over its save
 		printf("ROM library: couldn't set up a game folder; using sd:/DS/SAVES\n");
 	}
 	if (!warn.empty()) guiNote(warn.c_str());

@@ -543,7 +543,7 @@ static void focusMoved(GuiScreen *s, int before)
 		s->focusChanged(now);
 }
 
-static int run(GuiScreen *root, bool overlay)
+static int run(GuiScreen *root, bool overlay, bool blockHeld)
 {
 	log_console_enable_video(false);   // its retrace callback would draw over the XFB
 	s_stack.clear();
@@ -556,7 +556,7 @@ static int run(GuiScreen *root, bool overlay)
 	root->focus.tick();
 	int fade = overlay ? 0 : FADE_FRAMES;
 	int result = 0;
-	if (overlay) {
+	if (blockHeld) {
 		s_blocked = 0;
 		guiPollInput();
 		s_blocked = s_in.held;
@@ -657,12 +657,12 @@ static int run(GuiScreen *root, bool overlay)
 	return result;
 }
 
-int guiRun(GuiScreen *root) { return run(root, false); }
+int guiRun(GuiScreen *root, bool blockHeld) { return run(root, false, blockHeld); }
 
 int guiRunOverlay(GuiScreen *root, void (*picture)(), void (*edges)(int fb, int keep))
 {
 	guiSetPicture(picture, edges);
-	const int r = run(root, true);
+	const int r = run(root, true, true);
 	guiSetPicture(0, 0);
 	return r;
 }

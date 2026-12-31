@@ -928,7 +928,7 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 	if (!libProbeRom(romPath, out.info)) return false;
 	out.dir = libEnsureGameDir(out.info);
 	if (out.dir.empty()) {
-		out.messages.push_back("Could not create the game folder under " + games_dir());
+		out.messages.push_back("DiiS couldn't make a folder for this game.\nSettings and saves may not be kept.\nCheck the card.");
 		return false;
 	}
 	LibIni ini;
@@ -949,7 +949,7 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 		const bool want = newer && old.save && !now.save && !now.states;
 		const bool save = want && take_save(old, out.info.isGba, out.dir);
 		if (want && !save)
-			out.messages.push_back("New version of this game. Its save could not be copied from the old one's folder, " + old.id + ".");
+			out.messages.push_back("This new version of the game starts without\nyour save: it couldn't be copied.\nThe old one is unchanged (" + old.id + ").");
 		else if (save || settings)
 			out.messages.push_back(std::string("New version of this game: ") + (!save ? "settings" : settings ? "save and settings" : "save") +
 			                       " copied from the old one." + (old.states ? " Save states stay with the old version." : ""));

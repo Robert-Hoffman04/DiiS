@@ -8,6 +8,7 @@
  ***************************************************************************/
 #pragma GCC optimize ("Os")   // menu code: small, or the static data takes MEM1 from the 3D lane (docs/ARCHITECTURE.md "Memory over a session")
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 #include <sys/stat.h>
 #include <functional>
@@ -168,25 +169,41 @@ private:
 };
 
 //---------------------------------------------------------------------------
-// Yes / no, over the page that asks. No has the focus. With a second action the right button does that, and B is the no.
-// Without a yes: a message, and `no` is its only button.
+// The standard message box, and the menu's yes / no questions, over the page that asks. It is as high as its text needs.
+// `no` is the safe button: it has the focus, and B is it without its action. With a second action the right button does
+// that, and B is the no. Without a yes: a message, and `no` is its only button. Two that do not fit side by side are stacked.
+// lib: over the library's backdrop, as the screen itself (guiMessage()).
 //---------------------------------------------------------------------------
 class ConfirmBox : public GuiScreen {
 public:
-	ConfirmBox(const std::string &t, const char *y, std::function<void()> f, const char *n = "Cancel", std::function<void()> f2 = 0) : text(t), yes(y), no(n), act(f), act2(f2) {}
-	bool opaque() const { return false; }
+	ConfirmBox(const std::string &t, const char *y, std::function<void()> f, const char *n = "Cancel", std::function<void()> f2 = 0) :
+		lib(false), text(t), yes(y), no(n), act(f), act2(f2) {}
+	bool lib;
+	bool opaque() const { return lib; }
 	void enter()
 	{
+		const int in = BOX_W - 2 * PAD;
+		const int wy = yes.empty() ? 0 : buttonW(yes), wn = buttonW(no);
+		const bool stack = !yes.empty() && wy + GUI_GAP + wn > in;
+		const int textH = guiTextHeight(GUI_FONT_BODY, in, text.c_str());
+		int h = 12 + textH + 12 + (stack ? 2 * BUTTON_H + GUI_GAP : BUTTON_H) + 14;
+		h = h < 80 ? 80 : h > GUI_H - 8 ? GUI_H - 8 : (h + 1) & ~1;
+		box = GuiRect((GUI_W - BOX_W) / 2, (GUI_H - h) / 2 & ~1, BOX_W, h);
+		const int y = box.y + box.h - 14 - BUTTON_H, x = box.x + PAD;
 		focus.clear();
 		const int g = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
-		if (!yes.empty()) focus.add(g, 1, GuiRect(kBox.x + 16, kBox.y + 62, 96, 20));
-		focus.add(g, 0, GuiRect(yes.empty() ? kBox.x + (kBox.w - 96) / 2 : kBox.x + kBox.w - 112, kBox.y + 62, 96, 20));
+		if (!yes.empty()) focus.add(g, 1, GuiRect(x, stack ? y - BUTTON_H - GUI_GAP : y, stack ? in : wy, BUTTON_H));
+		focus.add(g, 0, stack ? GuiRect(x, y, in, BUTTON_H) : GuiRect(yes.empty() ? box.x + (BOX_W - wn) / 2 : x + in - wn, y, wn, BUTTON_H));
 		focus.setFocus(0, true);
 	}
 	void draw()
 	{
-		guiDialogBox(kBox);
-		guiTextWrap(GUI_FONT_BODY, GuiRect(kBox.x + 16, kBox.y + 12, kBox.w - 32, 48), text.c_str(), GUI_COL_TEXT_LIGHT);
+		if (lib) {
+			menuBackground();
+			menuHeader("Library");
+		}
+		guiDialogBox(box);
+		guiTextWrap(GUI_FONT_BODY, GuiRect(box.x + PAD, box.y + 12, box.w - 2 * PAD, box.h - 12 - 14 - BUTTON_H), text.c_str(), GUI_COL_TEXT_LIGHT);
 		if (!yes.empty()) guiButton(focus.screenRect(1), yes.c_str(), true);
 		guiButton(focus.screenRect(0), no.c_str(), false);
 		guiFocusFrame(focus.highlight());
@@ -198,12 +215,29 @@ public:
 		else if (act2) act2();
 	}
 private:
-	static const GuiRect kBox;
+	enum { BOX_W = 260, PAD = 16, BUTTON_H = 20 };
+	static int buttonW(const std::string &s) { const int w = guiTextWidth(GUI_FONT_BODY, s.c_str()) + 24; return w < 96 ? 96 : w; }
+	GuiRect box;
 	std::string text, yes, no;
 	std::function<void()> act, act2;
 };
-const GuiRect ConfirmBox::kBox(42, 72, 236, 96);
-GuiScreen *newMessageBox(const char *text) { return new ConfirmBox(text, "", 0, "OK"); }
+GuiScreen *newMessageBox(const char *text, const char *safe, const char *other, std::function<void()> onOther)
+{
+	return new ConfirmBox(text, other ? other : "", onOther, safe);
+}
+int guiMessage(const char *text, const char *safe, const char *other)
+{
+	ConfirmBox *const b = new ConfirmBox(text, other ? other : "", []() { guiQuit(1); }, safe);
+	b->lib = true;
+	return guiRun(b, true);
+}
+void guiWriteFailed(const char *file)
+{
+	std::string t = !strcmp(file, "cheats_on.txt") ? "Your cheat choice couldn't be saved.\n" : "Your setting couldn't be saved.\n";
+	t += !strcmp(file, "config.ini") ? "It may be lost when you close DiiS.\n" : "It may be lost when you leave the game.\n";
+	t += libRoot().compare(0, 4, "usb:") ? "Check the SD card." : "Check the USB drive.";
+	guiPush(newMessageBox(t.c_str()));
+}
 
 //---------------------------------------------------------------------------
 // 240p was switched on (gui_menu.h).
@@ -296,7 +330,8 @@ public:
 		const char *error = s_m->saveState(pending);
 		char buf[32];
 		snprintf(buf, sizeof(buf), "Saved in slot %d.", pending);
-		*s_note = error ? error : buf;
+		if (error) guiPush(newMessageBox(error));
+		else *s_note = buf;
 		pending = -1;
 		guiPop();
 	}
@@ -323,7 +358,7 @@ private:
 };
 
 //---------------------------------------------------------------------------
-// The same for slot 0 only, without the menu (GM_PAGE_QUICKSAVE / QUICKLOAD): the question, then a message. "Saved" goes away by itself.
+// The same for slot 0 only, without the menu (GM_PAGE_QUICKSAVE / QUICKLOAD): the question, then "Saved", which goes away by itself.
 //---------------------------------------------------------------------------
 class QuickSlot : public GuiScreen {
 public:
@@ -332,8 +367,7 @@ public:
 	{
 		char date[40];
 		const bool used = stateDate(0, date, sizeof(date));
-		if (!save && !used) message("There is no state in slot 0 yet.", 0);
-		else if (!save) askLoad(0);
+		if (!save) askLoad(0);   // (guiGameMenu() tells of an empty slot itself)
 		else if (used) askReplace(0, [this]() { pending = true; });
 		else pending = true;
 	}
@@ -343,7 +377,7 @@ public:
 		if (pending && drawn) {
 			const char *error = s_m->saveState(0);
 			pending = false;
-			if (error) message(error, 0);
+			if (error) { guiPush(newMessageBox(error)); guiPop(); }
 			else message("Saved in slot 0.", 75);
 		} else if (left && !--left)
 			guiPop();
@@ -352,28 +386,20 @@ public:
 	{
 		if (!pending && text.empty())
 			return;
-		const GuiRect b(70, 96, 180, text.empty() || left ? 48 : 72);
+		const GuiRect b(70, 96, 180, 48);
 		guiDialogBox(b);
 		guiTextBox(GUI_FONT_BODY, GuiRect(b.x + 10, b.y + 16, b.w - 20, 16), pending ? "Saving..." : text.c_str(), GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
 		drawn = pending;
-		if (text.empty() || left)
-			return;
-		guiButton(focus.screenRect(0), "OK", false);
-		guiFocusFrame(focus.highlight());
 	}
-	void activate(int) { guiPop(); }
 	bool back() { return !pending; }
 private:
 	bool save, pending, drawn;
-	int left;                                    // frames, 0: until a button is pressed
+	int left;                                    // frames "Saved" stays
 	std::string text;
 	void message(const char *t, int frames)
 	{
 		text = t;
 		left = frames;
-		focus.clear();
-		const int g = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
-		focus.add(g, 0, GuiRect(130, 138, 60, 20));
 	}
 };
 
@@ -444,7 +470,7 @@ public:
 		if (p.pointerOn && checkBox(focus.screenRect(id)).inset(-2).contains(p.px, p.py)) { toggle(id); return; }
 		note = "";
 		s_m->layout = (g_tv240 ? s_m->game->layout240 : s_m->game->layout) = id;
-		s_m->apply(*s_m);
+		if (!s_m->apply(*s_m)) guiWriteFailed("game.ini");
 	}
 private:
 	enum { COLS = 3, ROWS = 3, CELL_W = 81 + GUI_GAP, CELL_H = 53 + GUI_GAP };
@@ -456,8 +482,9 @@ private:
 	void toggle(int id)
 	{
 		focus.setFocus(id, false, false);
-		note = !layoutToggle(s_m->game->layoutsOff, id, s_m->layouts, g_tv240) ? "The layout button needs at least one." :
-		       !s_m->apply(*s_m) ? "Could not write game.ini." : "";
+		const bool toggled = layoutToggle(s_m->game->layoutsOff, id, s_m->layouts, g_tv240);
+		note = toggled ? "" : "The layout button needs at least one.";
+		if (toggled && !s_m->apply(*s_m)) guiWriteFailed("game.ini");
 	}
 	// Beside the small TV, under the focus corner.
 	static GuiRect checkBox(const GuiRect &r) { return GuiRect(r.x + r.w - 12, r.y + 14, 9, 9); }
@@ -497,7 +524,7 @@ const char *menuSlot2Hint(const LibGameSettings &g) { return addonTable[addonsOf
 //---------------------------------------------------------------------------
 class SettingsPage : public MenuPage {
 public:
-	SettingsPage() : MenuPage("Settings for this game", 292), failed(false), hiresRow(-1), borderRow(-1), flickerRow(-1), tvRow(-1), speedRow(-1), langRow(-1), slot2Row(-1) {}
+	SettingsPage() : MenuPage("Settings for this game", 292), hiresRow(-1), borderRow(-1), flickerRow(-1), tvRow(-1), speedRow(-1), langRow(-1), slot2Row(-1) {}
 
 	void build()
 	{
@@ -548,7 +575,6 @@ public:
 	}
 	std::string sub()
 	{
-		if (failed) return "Could not write game.ini.";
 		if (focus.isFocused(tvRow)) return "For CRT TVs. Many newer TVs cannot show it.";
 		if (focus.isFocused(flickerRow)) return "Steadier on interlaced TVs, but slightly softer.";
 		if (speedRow >= 0 && focus.isFocused(speedRow)) return "For a stick pushed far. Small pushes stay slow.";
@@ -562,7 +588,6 @@ public:
 	}
 
 private:
-	bool failed;
 	int hiresRow, borderRow, flickerRow, tvRow, speedRow, langRow, slot2Row;
 	// Why Double does nothing now, if it does not.
 	static std::string hiresNote()
@@ -586,7 +611,7 @@ private:
 		if (libTv240On(v) && !g_tv240) {   // (game.ini gets it with the yes)
 			guiPush(newTv240Question(true, setTv240, [v]() {
 				s_m->game->tv240 = v;
-				if (!s_m->apply(*s_m)) *s_note = "Could not write game.ini.";
+				if (!s_m->apply(*s_m)) guiWriteFailed("game.ini");
 			}));
 			return;
 		}
@@ -594,7 +619,7 @@ private:
 		if (libTv240On(v) != g_tv240) setTv240(false);
 		apply();
 	}
-	void apply() { failed = !s_m->apply(*s_m); enter(); }
+	void apply() { if (!s_m->apply(*s_m)) guiWriteFailed("game.ini"); enter(); }
 
 	// A setting the library has too: "Default (<global>)", then 1..last.
 	template<class T> void override(const char *label, T &v, const char *global, T last, const char *(*name)(T), bool enabled = true)
@@ -797,12 +822,12 @@ private:
 		hadOwn[kind] = true;
 		g.game->ownButtons[kind] = on;
 		note = "";
-		if (!g.save()) note = "Could not write game.ini.";
+		if (!g.save()) guiWriteFailed("game.ini");
 		enter();
 	}
 	void save()
 	{
-		if (own() ? !g.save() : !libRoot().empty() && !libSaveConfig()) note = own() ? "Could not write game.ini." : "Could not write config.ini.";
+		if (own() ? !g.save() : !libRoot().empty() && !libSaveConfig()) guiWriteFailed(own() ? "game.ini" : "config.ini");
 		enter();
 	}
 };
@@ -851,14 +876,19 @@ private:
 
 GameMenuAction guiGameMenu(GameMenu &m)
 {
-	std::string note = m.note;
+	std::string note;
 	s_m = &m;
 	s_note = &note;
+	const GameMessage *const msg = m.page == GM_PAGE_MESSAGE ? m.message : 0;
+	char date[40];
 	GuiScreen *root;
-	if (m.page == GM_PAGE_MENU) root = new RootPage;
+	if (msg) root = newMessageBox(msg->text.c_str(), msg->safe, msg->other, [msg]() { finish(msg->otherAction); });
+	else if (m.page == GM_PAGE_MENU) root = new RootPage;
+	else if (m.page == GM_PAGE_QUICKLOAD && !stateDate(0, date, sizeof(date))) root = newMessageBox("Slot 0 is empty.");
 	else root = new QuickSlot(m.page == GM_PAGE_QUICKSAVE);
 	const int r = guiRunOverlay(root, m.picture, m.edges);
 	s_m = 0;
 	s_note = 0;
+	if (msg && (r == GM_RESUME || r == GUI_CLOSE)) return msg->safeAction;
 	return r == GUI_EXIT ? GM_QUIT : r == GUI_CLOSE ? GM_RESUME : (GameMenuAction)r;
 }

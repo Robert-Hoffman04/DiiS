@@ -648,7 +648,7 @@ private:
 	void save()
 	{
 		if (!libSaveConfig())
-			status = "Could not write " + libRoot() + "/config.ini";
+			guiWriteFailed("config.ini");
 	}
 
 	void scan(bool force, const std::string &note)

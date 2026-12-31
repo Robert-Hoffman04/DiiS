@@ -241,6 +241,8 @@ void NDS_DeInit(void);
 BOOL NDS_SetROM(u8 * rom, u32 mask);
 NDS_header * NDS_getROMHeader(void);
 extern u8* MMU_CART_ROM(u32 position);
+// The game's file cannot be read while it runs. True: read it again. NULL or false: the program ends.
+extern bool (*g_cardLost)(const char *file);
 // MMU_CART_ROM()'s hit in the current block, inline: the 4 bytes at ROM offset
 // position, or NULL if they are not all in it.
 #define VMEM_BLOCK	(0x4000)		// cached ROM block (NDSSystem.cpp)
