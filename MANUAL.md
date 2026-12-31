@@ -43,6 +43,9 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
 - **Screen border** (Settings and per game): **Silver** (light grey) by default. It draws a console around the
   picture, a DS for DS games and a GBA for GBA games. **Dark grey** and **Purple** are other colours, **No outline** turns it
   off. See [Screen borders](#screen-borders).
+- **Flicker filter** (Settings, per game and in the menu during a game): **Off** by default. **On** mixes a quarter of the
+  line above and below into each line of the picture, so that thin lines and small text stop flickering on an interlaced
+  (480i or 576i) TV. The picture gets slightly softer. It does the same in 480p and 240p, where nothing flickers to begin with.
 - **TV shape** (Settings): **Wii setting** by default, so DiiS follows the screen setting in the Wii's own menu. If games still look too
   wide or too narrow, choose **16:9** or **4:3** here. The big and full layouts always fill the picture.
 - **240p (CRT TV)** (Settings and per game): **Off** by default. See [240p for CRT TVs](#240p-for-crt-tvs).

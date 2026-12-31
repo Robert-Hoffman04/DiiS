@@ -126,6 +126,15 @@ const char *libBorderName(LibBorder b)
 }
 static const char *const kBorderKeys[] = { "", "None", "Silver", "Grey", "Purple" };   // by LibBorder
 
+const char *libFlickerName(LibFlicker f)
+{
+	switch (f) {
+	case LIB_FLICKER_OFF: return "Off";
+	case LIB_FLICKER_ON:  return "On";
+	default:              return "Default";
+	}
+}
+
 const char *libCursorStyleName(LibCursorStyle s)
 {
 	switch (s) {
@@ -256,6 +265,13 @@ static LibBorder parse_border(const std::string &s)
 	return LIB_BORDER_DEFAULT;
 }
 
+static LibFlicker parse_flicker(const std::string &s)
+{
+	for (int i = LIB_FLICKER_OFF; i <= LIB_FLICKER_ON; i++)
+		if (!strcasecmp(s.c_str(), libFlickerName((LibFlicker)i))) return (LibFlicker)i;
+	return LIB_FLICKER_DEFAULT;
+}
+
 static LibCursorStyle parse_curstyle(const std::string &s)
 {
 	for (int i = LIB_CURSTYLE_HAND; i <= LIB_CURSTYLE_DOT; i++)
@@ -290,6 +306,7 @@ static void default_config(LibConfig &c)
 	c.skip3d = LIB_SKIP3D_OFF;
 	c.hires = LIB_HIRES_NORMAL;
 	c.border = LIB_BORDER_SILVER;
+	c.flicker = LIB_FLICKER_OFF;
 	c.curStyle = LIB_CURSTYLE_HAND;
 	c.curSpeed = LIB_CURSPEED_FAST;
 	c.language = LIB_LANGUAGE_ENGLISH;
@@ -326,6 +343,7 @@ void libInit(const char *root, const char *legacySaves)
 	const LibSkip3d skip3d = parse_skip3d(ini.get("skip3d"));
 	const LibHires hires = parse_hires(ini.get("res3d"));
 	const LibBorder border = parse_border(ini.get("border"));
+	const LibFlicker flicker = parse_flicker(ini.get("flicker_filter"));
 	const LibCursorStyle curStyle = parse_curstyle(ini.get("cursor_style"));
 	const LibCursorSpeed curSpeed = parse_curspeed(ini.get("cursor_speed"));
 	const LibLanguage language = parse_language(ini.get("language"));
@@ -338,6 +356,7 @@ void libInit(const char *root, const char *legacySaves)
 	if (skip3d != LIB_SKIP3D_DEFAULT) s_cfg.skip3d = skip3d;
 	if (hires != LIB_HIRES_DEFAULT) s_cfg.hires = hires;
 	if (border != LIB_BORDER_DEFAULT) s_cfg.border = border;
+	if (flicker != LIB_FLICKER_DEFAULT) s_cfg.flicker = flicker;
 	if (curStyle != LIB_CURSTYLE_DEFAULT) s_cfg.curStyle = curStyle;
 	if (curSpeed != LIB_CURSPEED_DEFAULT) s_cfg.curSpeed = curSpeed;
 	if (language != LIB_LANGUAGE_DEFAULT) s_cfg.language = language;
@@ -376,6 +395,7 @@ bool libSaveConfig()
 	ini.set("skip3d", skip3d_key(s_cfg.skip3d));
 	ini.set("res3d", hires_key(s_cfg.hires));
 	ini.set("border", kBorderKeys[s_cfg.border]);
+	ini.set("flicker_filter", libFlickerName(s_cfg.flicker));
 	ini.set("cursor_style", kCurStyleKeys[s_cfg.curStyle]);
 	ini.set("cursor_speed", libCursorSpeedName(s_cfg.curSpeed));
 	ini.set("language", libLanguageName(s_cfg.language));
@@ -390,7 +410,7 @@ bool libSaveConfig()
 		snprintf(k, sizeof(k), "folder%d_subfolders", (int)i + 1);
 		ini.set(k, s_cfg.folders[i].subfolders ? "1" : "0");
 	}
-	return ini.save(config_path().c_str(), "DiiS settings (cpu: JIT|Interpreter, render: Software|GxAccurate|GxFast, tv240: Off|On, tvshape: Wii setting|4:3|16:9, timing: Exact|Relaxed, skip3d: Off|Auto, res3d: Normal|Double, border: None|Silver|Grey|Purple, cursor_style: Hand|Small|Dot, cursor_speed: Slow|Normal|Fast, language: English|French|German|Italian|Spanish|Japanese, nickname: up to 10 characters, view: Icons|List)");
+	return ini.save(config_path().c_str(), "DiiS settings (cpu: JIT|Interpreter, render: Software|GxAccurate|GxFast, tv240: Off|On, tvshape: Wii setting|4:3|16:9, timing: Exact|Relaxed, skip3d: Off|Auto, res3d: Normal|Double, border: None|Silver|Grey|Purple, flicker_filter: Off|On, cursor_style: Hand|Small|Dot, cursor_speed: Slow|Normal|Fast, language: English|French|German|Italian|Spanish|Japanese, nickname: up to 10 characters, view: Icons|List)");
 }
 
 //---------------------------------------------------------------------------
@@ -462,6 +482,7 @@ static bool load_settings(const std::string &dir, LibGameSettings &out, bool rep
 	out.skip3d = parse_skip3d(ini.get("skip3d"));
 	out.hires = parse_hires(ini.get("res3d"));
 	out.border = parse_border(ini.get("border"));
+	out.flicker = parse_flicker(ini.get("flicker_filter"));
 	out.curStyle = parse_curstyle(ini.get("cursor_style"));
 	out.curSpeed = parse_curspeed(ini.get("cursor_speed"));
 	out.language = parse_language(ini.get("language"));
@@ -495,6 +516,7 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 	if (s.skip3d != LIB_SKIP3D_DEFAULT) ini.set("skip3d", skip3d_key(s.skip3d));
 	if (s.hires != LIB_HIRES_DEFAULT) ini.set("res3d", hires_key(s.hires));
 	if (s.border != LIB_BORDER_DEFAULT) ini.set("border", kBorderKeys[s.border]);
+	if (s.flicker != LIB_FLICKER_DEFAULT) ini.set("flicker_filter", libFlickerName(s.flicker));
 	if (s.curStyle != LIB_CURSTYLE_DEFAULT) ini.set("cursor_style", kCurStyleKeys[s.curStyle]);
 	if (s.curSpeed != LIB_CURSPEED_DEFAULT) ini.set("cursor_speed", libCursorSpeedName(s.curSpeed));
 	if (s.language != LIB_LANGUAGE_DEFAULT) ini.set("language", libLanguageName(s.language));
@@ -509,7 +531,7 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 	if (!s.oldVersion.empty()) ini.set("old_version", s.oldVersion);
 	for (int k = 0; k < BK_N; k++)
 		if (s.ownButtons[k]) ini.set(btnIniKey((BtnKind)k), btnToIni(s.buttons, (BtnKind)k));
-	return ini.save(join(dir, "game.ini").c_str(), "DiiS per-game settings (cpu/render/tv240/timing/skip3d/res3d/border/cursor_style/cursor_speed/language only when not the global default)");
+	return ini.save(join(dir, "game.ini").c_str(), "DiiS per-game settings (cpu/render/tv240/timing/skip3d/res3d/border/flicker_filter/cursor_style/cursor_speed/language only when not the global default)");
 }
 
 static void set_dir(const std::string &id, const std::string &dir)
@@ -899,6 +921,7 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 	out.skip3d = s_cfg.skip3d;
 	out.hires = s_cfg.hires;
 	out.border = s_cfg.border;
+	out.flicker = s_cfg.flicker;
 	out.curStyle = s_cfg.curStyle;
 	out.curSpeed = s_cfg.curSpeed;
 	out.language = s_cfg.language;
@@ -942,6 +965,7 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 	if (out.game.skip3d != LIB_SKIP3D_DEFAULT) out.skip3d = out.game.skip3d;
 	if (out.game.hires != LIB_HIRES_DEFAULT) out.hires = out.game.hires;
 	if (out.game.border != LIB_BORDER_DEFAULT) out.border = out.game.border;
+	if (out.game.flicker != LIB_FLICKER_DEFAULT) out.flicker = out.game.flicker;
 	if (out.game.curStyle != LIB_CURSTYLE_DEFAULT) out.curStyle = out.game.curStyle;
 	if (out.game.curSpeed != LIB_CURSPEED_DEFAULT) out.curSpeed = out.game.curSpeed;
 	if (out.game.language != LIB_LANGUAGE_DEFAULT) out.language = out.game.language;

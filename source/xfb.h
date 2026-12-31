@@ -43,6 +43,13 @@ void tvSetShape(int shape);   // before a game, or in the library: the next layo
 void wideTapsBegin(f32 width);   // after stage 0 is set up; width: of the texture, in pixels of the picture
 void wideTapsEnd();              // one stage, one texgen again
 
+// "Flicker filter" (the library's and the game's setting): the game's picture, and the menus', are copied to the XFB through it.
+extern bool g_flicker;     // the running game's
+// The vertical filter of a copy to the XFB. Off: none, each line of the XFB is one line of the EFB. On: 1/4 of the line above and
+// of the line below mixed in, so nothing one line high flickers on an interlaced TV. Only around GX_CopyDisp(): texture copies
+// go through the same filter.
+void xfbCopyFilter(bool on);
+
 // GX_CopyDisp() destination: the XFB's middle 640 columns.
 static inline void *xfbCopyDst(int i) { return (u8 *)xfb[i] + XFB_PAD * 2; }
 

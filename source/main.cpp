@@ -487,6 +487,7 @@ Mtx GXmodelView2D;
 unsigned int *xfb[2]; // Double framebuffer [frameBuffer[fb]], XFB_W wide (xfb.h)
 GXRModeObj viMode;    // rmode, XFB_W wide: the VI's mode and the XFBs' (xfb.h)
 bool g_tv240;         // 240p (tvMode240())
+bool g_flicker;       // "Flicker filter" (xfbCopyFilter())
 int currfb;           // Current framebuffer (0 or 1)
 
 static u8 gp_fifo[DEFAULT_FIFO_SIZE] __attribute__((aligned(32)));
@@ -1347,6 +1348,14 @@ void xfbFillEdges(int i, u32 yuyv)
 	}
 }
 
+void xfbCopyFilter(bool on)
+{
+	// The standard weights of the interlaced modes (rmode->vfilter there; the progressive modes' own is none): the lines above,
+	// the line itself and the line below get 16, 32 and 16 of 64, so the brightness stays.
+	static u8 kFlicker[7] = { 8, 8, 10, 12, 10, 8, 8 };
+	GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, on ? GX_TRUE : GX_FALSE, on ? kFlicker : rmode->vfilter);
+}
+
 void GxRestorePresentState(void)
 {
 	if (!rmode)
@@ -1973,13 +1982,11 @@ static void *draw_thread(void*){
 		borderEdges(currfb, 255);
 
 		GX_SetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);   // GxRestorePresentState's; Z update on so this clear resets Z too
-		// No vertical (deflicker) filter on the display copy (DS and GBA): vf=GX_FALSE loads
-		// {0,0,21,22,21,0,0}, all taps on the row itself (taps 0-1 / 5-6 are the rows above /
-		// below), i.e. 1:1. The interlaced modes' rmode->vfilter {8,8,10,12,10,8,8} mixes 1/4 of
-		// each neighbouring row in, which smears the DS screens' 1-pixel edges over 3 rows (NSMB
-		// pipe rims, the goal flag) and the GBA's 2x rows. The progressive modes' rmode->vfilter
-		// is already the 1:1 one.
-		GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_FALSE, rmode->vfilter);
+		// No vertical (deflicker) filter on the display copy (DS and GBA) unless "Flicker filter" asks for it: vf=GX_FALSE
+		// loads {0,0,21,22,21,0,0}, all taps on the row itself (taps 0-1 / 5-6 are the rows above / below), i.e. 1:1. The
+		// interlaced modes' rmode->vfilter {8,8,10,12,10,8,8} mixes 1/4 of each neighbouring row in, which smears the DS
+		// screens' 1-pixel edges over 3 rows (NSMB pipe rims, the goal flag) and the GBA's 2x rows.
+		xfbCopyFilter(g_flicker);
 		if (border) borderPresentCopy(currfb);
 		else GX_CopyDisp(xfbCopyDst(currfb),GX_TRUE);
 		GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_TRUE, rmode->vfilter);
@@ -3521,6 +3528,9 @@ static void autoShot(const AutoPlaylistEntry &e, u32 frame)
 	const int cur = drawcursor;
 	const bool borderCur = s_borderCursor;
 	drawfps = false; drawcursor = 0; s_borderCursor = false;
+	const bool flicker = g_flicker;   // the picture as made, not as filtered for the TV
+	g_flicker = false;
+	borderInvalidate();
 	const u32 seq = s_presentSeq = s_presentSeq + 1;
 	LWP_MutexUnlock(vidmutex);
 	LWP_ThreadSignal(s_presentQueue);
@@ -3542,6 +3552,8 @@ static void autoShot(const AutoPlaylistEntry &e, u32 frame)
 	if (f && fclose(f)) ok = false;
 	free(buf);
 	drawfps = fps; drawcursor = cur; s_borderCursor = borderCur;
+	g_flicker = flicker;
+	borderInvalidate();
 	presentUnpark();
 	autoLogStatus("SHOT %s frame=%u ok=%d%s ms=%u", e.tag, (unsigned)frame, ok && drawn ? 1 : 0, drawn ? "" : " (not drawn)", (unsigned)ticks_to_millisecs(gettime() - t0));
 #ifdef DIIS_PERFRUN
@@ -3577,6 +3589,11 @@ static void applyFirmwareUser()
 static void applyLaunchModes()
 {
 	const LibLaunch &L = s_launch;
+	const bool flicker = L.flicker == LIB_FLICKER_ON;
+	if (flicker != g_flicker) {
+		g_flicker = flicker;
+		borderInvalidate();   // (the XFBs keep the border from frame to frame)
+	}
 	s_cursorStyle = L.curStyle == LIB_CURSTYLE_SMALL ? 1 : L.curStyle == LIB_CURSTYLE_DOT ? 2 : 0;
 	ctrlsSetCursorGain(L.curSpeed == LIB_CURSPEED_SLOW ? 1.0f : L.curSpeed == LIB_CURSPEED_NORMAL ? 2.0f : 3.0f);
 	gxSetRenderMode(L.render == LIB_RENDER_SOFTWARE ? RenderMode::Software :
@@ -3615,6 +3632,7 @@ static bool menuApply(GameMenu &m)
 	L.border = L.game.border != LIB_BORDER_DEFAULT ? L.game.border : c.border;
 	L.curSpeed = L.game.curSpeed != LIB_CURSPEED_DEFAULT ? L.game.curSpeed : c.curSpeed;
 	L.curStyle = L.game.curStyle != LIB_CURSTYLE_DEFAULT ? L.game.curStyle : c.curStyle;
+	L.flicker = L.game.flicker != LIB_FLICKER_DEFAULT ? L.game.flicker : c.flicker;
 	L.language = L.game.language != LIB_LANGUAGE_DEFAULT ? L.game.language : c.language;   // (used at the next reset)
 #ifdef DIIS_JIT
 	if (L.cpu != cpu) jitRequestMode(L.cpu != LIB_CPU_INTERP);

@@ -159,6 +159,7 @@ static std::string fitName(const std::string &s, int maxW)
 #define GP_CURSPEED 11
 #define GP_CURSTYLE 12
 #define GP_LANGUAGE 13
+#define GP_FLICKER 14
 #define GP_SLOT 100   // + slot
 #define GP_LABEL_W 100
 #define GP_PLAY_H 18
@@ -228,6 +229,10 @@ public:
 		for (int b = LIB_BORDER_NONE; b <= LIB_BORDER_PURPLE; b++)
 			border.add(libBorderName((LibBorder)b));
 		border.sel = ov.border;   // DEFAULT, NONE, SILVER, GREY, PURPLE
+		flicker.add(std::string("Default (") + libFlickerName(c.flicker) + ")");
+		for (int v = LIB_FLICKER_OFF; v <= LIB_FLICKER_ON; v++)
+			flicker.add(libFlickerName((LibFlicker)v));
+		flicker.sel = ov.flicker;   // DEFAULT, OFF, ON
 		curStyle.add(std::string("Default (") + libCursorStyleName(c.curStyle) + ")");
 		for (int s = LIB_CURSTYLE_HAND; s <= LIB_CURSTYLE_DOT; s++)
 			curStyle.add(libCursorStyleName((LibCursorStyle)s));
@@ -262,7 +267,7 @@ public:
 			cheats = on.empty() ? "Cheats" : "Cheats (" + on + ")";
 		}
 		list = focus.addGroup(GuiRect(x, y + GUI_FOCUS_OUT + GP_PLAY_H + GUI_GAP, w, guiRowsH(nslots ? GP_ROWS : GP_ROWS_NOSLOTS)), GUI_ROW_H + GUI_GAP);
-		static const int kRows[] = { GP_CPU, GP_RENDER, GP_TV240, GP_TIMING, GP_SKIP3D, GP_HIRES, GP_BORDER };   // (240p among the first GP_ROWS)
+		static const int kRows[] = { GP_CPU, GP_RENDER, GP_TV240, GP_TIMING, GP_SKIP3D, GP_HIRES, GP_BORDER, GP_FLICKER };   // (240p among the first GP_ROWS)
 		for (int i = 0; i < (int)(sizeof(kRows) / sizeof(kRows[0])); i++)
 			focus.add(list, kRows[i], guiRow(i, w), !libTv240On(ov.tv240) || kRows[i] != GP_HIRES);
 		if (!gba) {
@@ -328,6 +333,8 @@ public:
 		              ov.hires != LIB_HIRES_DEFAULT, GP_LABEL_W, !libTv240On(ov.tv240));
 		guiChoiceDraw(at(GP_BORDER), "Screen border", border, focus.isFocused(GP_BORDER),
 		              ov.border != LIB_BORDER_DEFAULT, GP_LABEL_W);
+		guiChoiceDraw(at(GP_FLICKER), "Flicker filter", flicker, focus.isFocused(GP_FLICKER),
+		              ov.flicker != LIB_FLICKER_DEFAULT, GP_LABEL_W);
 		if (focus.has(GP_CURSTYLE))
 			guiChoiceDraw(at(GP_CURSTYLE), "Cursor style", curStyle, focus.isFocused(GP_CURSTYLE),
 			              ov.curStyle != LIB_CURSTYLE_DEFAULT, GP_LABEL_W);
@@ -350,6 +357,8 @@ public:
 			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, "None with both screens", kDlgDim, GUI_ALIGN_RIGHT);
 		else if (focus.isFocused(GP_HIRES) && !entry.game->info.isGba && (ov.hires ? ov.hires : libConfig().hires) == LIB_HIRES_DOUBLE)
 			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, "Needs an enlarged screen", kDlgDim, GUI_ALIGN_RIGHT);
+		else if (focus.isFocused(GP_FLICKER))
+			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, "Steadier, slightly softer", kDlgDim, GUI_ALIGN_RIGHT);
 		else if (focus.isFocused(GP_CURSPEED))
 			guiText(GUI_FONT_BODY, rowsV.x + rowsV.w, ty, "For a stick pushed far", kDlgDim, GUI_ALIGN_RIGHT);
 		else if (focus.isFocused(GP_LANGUAGE))
@@ -378,7 +387,7 @@ public:
 
 	bool step(int id, int dir)
 	{
-		if (!isOpen() || (id != GP_CPU && id != GP_RENDER && id != GP_TIMING && id != GP_SKIP3D && id != GP_HIRES && id != GP_BORDER && id != GP_TV240 && id != GP_CURSTYLE && id != GP_CURSPEED && id != GP_LANGUAGE && id != GP_SLOT2))
+		if (!isOpen() || (id != GP_CPU && id != GP_RENDER && id != GP_TIMING && id != GP_SKIP3D && id != GP_HIRES && id != GP_BORDER && id != GP_FLICKER && id != GP_TV240 && id != GP_CURSTYLE && id != GP_CURSPEED && id != GP_LANGUAGE && id != GP_SLOT2))
 			return !isOpen();   // no navigation while it moves
 		change(id, dir);
 		return true;
@@ -388,7 +397,7 @@ public:
 	{
 		if (!isOpen())
 			return;
-		if (id == GP_CPU || id == GP_RENDER || id == GP_TIMING || id == GP_SKIP3D || id == GP_HIRES || id == GP_BORDER || id == GP_TV240 || id == GP_CURSTYLE || id == GP_CURSPEED || id == GP_LANGUAGE || id == GP_SLOT2) {
+		if (id == GP_CPU || id == GP_RENDER || id == GP_TIMING || id == GP_SKIP3D || id == GP_HIRES || id == GP_BORDER || id == GP_FLICKER || id == GP_TV240 || id == GP_CURSTYLE || id == GP_CURSPEED || id == GP_LANGUAGE || id == GP_SLOT2) {
 			change(id, guiChoiceClick(focus.screenRect(id), GP_LABEL_W));
 			return;
 		}
@@ -425,7 +434,7 @@ private:
 	int slot[NUM_SLOTS];
 	char date[NUM_SLOTS][20];
 	LibGameSettings ov;
-	GuiChoice cpu, render, tv240, timing, skip3d, hires, border, curStyle, curSpeed, language, slot2;
+	GuiChoice cpu, render, tv240, timing, skip3d, hires, border, flicker, curStyle, curSpeed, language, slot2;
 	std::string error, cheats;
 
 	CheatsFor cheatsFor() const
@@ -466,6 +475,9 @@ private:
 		} else if (id == GP_BORDER) {
 			border.step(dir);
 			ov.border = (LibBorder)border.sel;
+		} else if (id == GP_FLICKER) {
+			flicker.step(dir);
+			ov.flicker = (LibFlicker)flicker.sel;
 		} else if (id == GP_CURSTYLE) {
 			curStyle.step(dir);
 			ov.curStyle = (LibCursorStyle)curStyle.sel;

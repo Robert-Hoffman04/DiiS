@@ -273,12 +273,13 @@ private:
 #define SET_CURSTYLE 14
 #define SET_LANGUAGE 15
 #define SET_NICKNAME 16
+#define SET_FLICKER 17
 #define SET_SUB 100   // + folder: include-subfolders toggle
 #define SET_DEL 200   // + folder: Remove
 
 // One list: the choices, the line "ROM folders", a row for each folder.
 #define SET_ROWS 8   // that fit
-static const int kChoices[] = { SET_CPU, SET_RENDER, SET_SHAPE, SET_TV240, SET_TIMING, SET_SKIP3D, SET_HIRES, SET_BORDER, SET_CURSTYLE, SET_CURSPEED, SET_LANGUAGE, SET_NICKNAME };
+static const int kChoices[] = { SET_CPU, SET_RENDER, SET_SHAPE, SET_TV240, SET_TIMING, SET_SKIP3D, SET_HIRES, SET_BORDER, SET_FLICKER, SET_CURSTYLE, SET_CURSPEED, SET_LANGUAGE, SET_NICKNAME };
 #define NUM_CHOICES (int)(sizeof(kChoices) / sizeof(kChoices[0]))
 
 // Same folder: case-insensitive (FAT), trailing '/' ignored except on a root.
@@ -462,6 +463,9 @@ public:
 		for (int b = LIB_BORDER_NONE; b <= LIB_BORDER_PURPLE; b++)
 			border.add(libBorderName((LibBorder)b));
 		border.sel = c.border - LIB_BORDER_NONE;
+		for (int v = LIB_FLICKER_OFF; v <= LIB_FLICKER_ON; v++)
+			flicker.add(libFlickerName((LibFlicker)v));
+		flicker.sel = c.flicker - LIB_FLICKER_OFF;
 		for (int s = LIB_CURSTYLE_HAND; s <= LIB_CURSTYLE_DOT; s++)
 			curStyle.add(libCursorStyleName((LibCursorStyle)s));
 		curStyle.sel = c.curStyle - LIB_CURSTYLE_HAND;
@@ -532,6 +536,7 @@ public:
 		guiChoiceDraw(focus.screenRect(SET_SKIP3D), "3D at 30 fps", skip3d, focus.isFocused(SET_SKIP3D), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_HIRES), "3D resolution", hires, focus.isFocused(SET_HIRES), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_BORDER), "Screen border", border, focus.isFocused(SET_BORDER), false, LABEL_W);
+		guiChoiceDraw(focus.screenRect(SET_FLICKER), "Flicker filter", flicker, focus.isFocused(SET_FLICKER), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_CURSTYLE), "Cursor style", curStyle, focus.isFocused(SET_CURSTYLE), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_CURSPEED), "Cursor speed", curSpeed, focus.isFocused(SET_CURSPEED), false, LABEL_W);
 
@@ -562,6 +567,7 @@ public:
 		        focus.isFocused(SET_TV240) ? "For CRT TVs. Many newer TVs cannot show it." :
 		        focus.isFocused(SET_HIRES) ? g_tv240 ? "Only for games that are not in 240p." : "Double needs a screen layout with an enlarged screen." :
 		        focus.isFocused(SET_BORDER) ? "There is none in the big, full, small and inset layouts." :
+		        focus.isFocused(SET_FLICKER) ? "Steadier on interlaced TVs, but slightly softer." :
 		        focus.isFocused(SET_CURSTYLE) ? "What marks the touch position in games." :
 		        focus.isFocused(SET_CURSPEED) ? "For a stick pushed far. Small pushes stay slow." :
 		        focus.isFocused(SET_LANGUAGE) ? "DS games start in it, if they have it." :
@@ -580,7 +586,7 @@ public:
 
 	bool step(int id, int dir)
 	{
-		if (id == SET_CPU || id == SET_RENDER || id == SET_TV240 || id == SET_SHAPE || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER || id == SET_CURSTYLE || id == SET_CURSPEED || id == SET_LANGUAGE) {
+		if (id == SET_CPU || id == SET_RENDER || id == SET_TV240 || id == SET_SHAPE || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER || id == SET_FLICKER || id == SET_CURSTYLE || id == SET_CURSPEED || id == SET_LANGUAGE) {
 			change(id, dir);
 			return true;
 		}
@@ -591,7 +597,7 @@ public:
 	{
 		if (id == SET_CPU)
 			change(id, guiChoiceClick(focus.screenRect(id), LABEL_W));
-		else if (id == SET_RENDER || id == SET_TV240 || id == SET_SHAPE || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER || id == SET_CURSTYLE || id == SET_CURSPEED || id == SET_LANGUAGE)
+		else if (id == SET_RENDER || id == SET_TV240 || id == SET_SHAPE || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER || id == SET_FLICKER || id == SET_CURSTYLE || id == SET_CURSPEED || id == SET_LANGUAGE)
 			change(id, guiChoiceClick(focus.screenRect(id), LABEL_W));
 		else if (id == SET_NICKNAME)
 			guiPush(new NicknameScreen(libConfig().nickname, [this](const std::string &s) { libConfig().nickname = s; save(); }));
@@ -632,7 +638,7 @@ public:
 	}
 
 private:
-	GuiChoice cpu, render, shape, tv240, timing, skip3d, hires, border, curStyle, curSpeed, language;
+	GuiChoice cpu, render, shape, tv240, timing, skip3d, hires, border, flicker, curStyle, curSpeed, language;
 	int nfolders;                 // rows built by the last enter()
 	std::string status, scanNote;   // scanNote: what led to the pending scan
 	int list;
@@ -687,6 +693,10 @@ private:
 		} else if (id == SET_BORDER) {
 			border.step(dir);
 			c.border = (LibBorder)(LIB_BORDER_NONE + border.sel);
+			save();
+		} else if (id == SET_FLICKER) {
+			flicker.step(dir);
+			c.flicker = (LibFlicker)(LIB_FLICKER_OFF + flicker.sel);
 			save();
 		} else if (id == SET_CURSTYLE) {
 			curStyle.step(dir);

@@ -385,6 +385,7 @@ static int s_copies;                     // -1: the whole screen
 static void addCopy(BorderRect r)
 {
 	const int ym = 2 * lineRows() - 1;
+	if (g_flicker) { r.y -= lineRows(); r.h += 2 * lineRows(); }   // the filter has spread it that far
 	int x0 = r.x & ~15, y0 = r.y & ~ym, x1 = (r.x + r.w + 15) & ~15, y1 = (r.y + r.h + ym) & ~ym;
 	if (x0 < 0) x0 = 0;
 	if (y0 < 0) y0 = 0;
@@ -431,14 +432,30 @@ void borderPresentBegin(int fb, const BorderOver *over, int n)
 	// 16:9, GBA games: the game's copy is wider than the game, and that much of the shell is needed every frame.
 	const BorderRect game = onCanvas(s_cur, s_cur->game[0]), copy = gameCopy(s_cur, 0);
 	const bool sides = s_copies >= 0 && game.w != copy.w;
-	if (!s_copies && !sides) return;
+	// "Flicker filter": the copy reads the line above and below each one it writes, so the shell goes a line further than
+	// what is copied, and round the game's rectangles, which are copied two lines larger, on every frame.
+	const bool strips = g_flicker && s_copies >= 0;
+	if (!s_copies && !sides && !strips) return;
 
 	GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
 	GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
 	begin();
 	if (s_copies < 0) drawShell(b);
 	for (int i = 0; i < s_copies; i++) {
-		GX_SetScissor(s_copy[i].x, s_copy[i].y / lineRows(), s_copy[i].w, s_copy[i].h / lineRows());
+		int y = s_copy[i].y / lineRows(), h = s_copy[i].h / lineRows();
+		if (g_flicker) {
+			if (y > 0) y--, h++;
+			if (y + h < CANVAS_H / lineRows()) h++;
+		}
+		GX_SetScissor(s_copy[i].x, y, s_copy[i].w, h);
+		drawShell(b);
+	}
+	for (int i = 0; strips && i < 2; i++) {
+		if (!s_cur->game[i].w) continue;
+		const BorderRect g = gameCopy(s_cur, i);
+		GX_SetScissor(g.x, g.y / lineRows() - 3, g.w, 3);
+		drawShell(b);
+		GX_SetScissor(g.x, (g.y + g.h) / lineRows(), g.w, 3);
 		drawShell(b);
 	}
 	if (sides) {
@@ -447,13 +464,15 @@ void borderPresentBegin(int fb, const BorderOver *over, int n)
 		GX_SetScissor(game.x + game.w, copy.y, copy.x + copy.w - game.x - game.w, copy.h);
 		drawShell(b);
 	}
-	if (s_copies > 0 || sides) GX_SetScissor(0, 0, CANVAS_W, CANVAS_H / lineRows());
+	if (s_copies > 0 || sides || strips) GX_SetScissor(0, 0, CANVAS_W, CANVAS_H / lineRows());
 	end();
 }
 
-static void copyRect(int fb, const BorderRect &r, u8 clear)
+static void copyRect(int fb, const BorderRect &r, u8 clear, int more = 0)
 {
-	const int y = r.y / lineRows(), h = r.h / lineRows();
+	const int y = r.y / lineRows() - more, h = r.h / lineRows() + 2 * more;
+	if (g_flicker)   // the filter reads on past the rectangle, as in a copy of the whole screen; only not past the screen
+		GX_SetCopyClamp((y == 0 ? GX_CLAMP_TOP : GX_CLAMP_NONE) | (y + h == CANVAS_H / lineRows() ? GX_CLAMP_BOTTOM : GX_CLAMP_NONE));
 	GX_SetDispCopySrc(r.x, y, r.w, h);
 	GX_CopyDisp((u8 *)xfbCopyDst(fb) + (y * XFB_W + r.x) * 2, clear);
 }
@@ -468,8 +487,9 @@ void borderPresentCopy(int fb)
 	for (int i = 0; i < s_copies; i++)
 		copyRect(fb, s_copy[i], GX_FALSE);
 	for (int i = 0; i < 2; i++)
-		if (s_cur->game[i].w) copyRect(fb, gameCopy(s_cur, i), GX_TRUE);
+		if (s_cur->game[i].w) copyRect(fb, gameCopy(s_cur, i), GX_TRUE, g_flicker ? 2 : 0);
 	GX_SetDispCopySrc(0, 0, CANVAS_W, CANVAS_H / lineRows());
+	if (g_flicker) GX_SetCopyClamp(GX_CLAMP_TOP | GX_CLAMP_BOTTOM);   // GX_Init's
 }
 
 // Two pixels as the XFB copy converts them (BT.601): each its own Y, U and V of their mean.
@@ -486,6 +506,25 @@ static u32 yuyv(const u8 *a, const u8 *b, int keep)
 	const u32 u = ((-38 * m[0] - 74 * m[1] + 112 * m[2] + 256) >> 9) + 128;
 	const u32 v = ((112 * m[0] - 94 * m[1] - 18 * m[2] + 256) >> 9) + 128;
 	return y0 << 24 | u << 16 | y1 << 8 | v;
+}
+
+// The edge columns are the CPU's: the flicker filter's 1/4, 1/2, 1/4 of the lines on them here, or the shell would change
+// along the seam. Byte by byte on the YUYV pairs, two at a time.
+static void filterEdges(int fb)
+{
+	const int lines = CANVAS_H / lineRows(), words = XFB_PAD / 2, stride = XFB_W / 2;
+	u32 above[XFB_PAD];
+	for (int line = 0; line < lines; line++) {
+		u32 *row = (u32 *)xfb[fb] + line * stride;
+		for (int k = 0; k < 2 * words; k++) {
+			const int at = k < words ? k : stride - 2 * words + k;
+			const u32 c = row[at], a = line ? above[k] : c, b = line < lines - 1 ? row[at + stride] : c, m = 0x00ff00ff;
+			above[k] = c;
+			const u32 lo = (a & m) + 2 * (c & m) + (b & m) + 0x00020002;
+			const u32 hi = ((a >> 8) & m) + 2 * ((c >> 8) & m) + ((b >> 8) & m) + 0x00020002;
+			row[at] = ((lo >> 2) & m) | (((hi >> 2) & m) << 8);
+		}
+	}
 }
 
 void borderEdges(int fb, int keep)
@@ -524,6 +563,7 @@ void borderEdges(int fb, int keep)
 		for (int x = 0; x < XFB_W; x += x == XFB_PAD - 2 ? XFB_W - 2 * XFB_PAD + 2 : 2)
 			row[x / 2] = yuyv(s_rgb[texel(x / s_scale, y / s_scale)], s_rgb[texel((x + 1) / s_scale, y / s_scale)], keep);
 	}
+	if (g_flicker) filterEdges(fb);
 }
 
 //---------------------------------------------------------------------------
