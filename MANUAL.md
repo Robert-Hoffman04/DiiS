@@ -40,6 +40,12 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
   off. See [Screen borders](#screen-borders).
 - **TV shape** (Settings): **Wii setting** by default, so DiiS follows the screen setting in the Wii's own menu. If games still look too
   wide or too narrow, choose **16:9** or **4:3** here. The big and full layouts always fill the picture.
+- **Check for updates** (Settings): **On** by default. While the Library is up DiiS asks GitHub (api.github.com, over
+  HTTPS) for the latest release of DiiS; when it is newer than this one a box offers **A: Update now** or **B: Later**.
+  Updating downloads the release (**B** cancels), replaces the files in the folder DiiS was started from
+  (`apps/DiiS/` on the SD card or USB drive; your settings and saves are not in it), and returns to the loader.
+  Start DiiS again afterwards. It checks once per start and stops when a game starts. **Off** means DiiS never
+  goes on the network by itself.
 - **240p (CRT TV)** (Settings and per game): **Off** by default. See [240p for CRT TVs](#240p-for-crt-tvs).
 - **Slot-2 accessory** (per game, DS only): what is plugged into the GBA slot. **None** by default.
   **Controller Pak** gives games made for it both sticks and analog triggers. See [Controller Pak](#controller-pak).

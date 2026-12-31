@@ -1,0 +1,3 @@
+[submodule "libwiiupdate"]
+	path = libwiiupdate
+	url = https://github.com/quatric/libwiiupdate.git

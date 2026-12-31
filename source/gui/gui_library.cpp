@@ -24,6 +24,7 @@
 #include "gui_menu.h"
 #include "../safe_file.h"
 #include "../xfb.h"
+#include "../update/diis_update.h"
 
 #define NUM_SLOTS 10
 
@@ -468,6 +469,7 @@ public:
 
 	void update(const GuiInput &in)
 	{
+		if (diisUpdateNotice()) guiPush(newUpdateScreen());   // a newer release is out: the popup, which has the buttons
 		// B held at the start turns 240p off for who sees nothing (main()). A Wiimote may connect only now: a second of it, in the first ten.
 		static int frames, held;
 		if (g_tv240 && frames < 600) {
