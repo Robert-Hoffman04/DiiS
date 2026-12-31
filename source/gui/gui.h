@@ -329,6 +329,7 @@ void guiToggleDraw(const GuiRect &r, const char *label, bool on, bool focused);
 int guiRun(GuiScreen *root, bool blockHeld = false);
 void guiPush(GuiScreen *s);      // takes effect after this frame
 void guiPop();
+const GuiScreen *guiTop();
 void guiQuit(int code);         // fades the screen to black first; it stays black
 
 // The same over a paused game: `picture` draws the game's last picture (the present state is set up; it

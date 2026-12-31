@@ -628,7 +628,7 @@ public:
 
 		// Grid, clipped to its view; a scroll bar when it scrolls.
 		const GuiRect view = focus.view(grid);
-		if (shown.empty()) {
+		if (shown.empty() && guiTop() == this) {
 			const char *msg = !all.empty() ? (filter == 1 ? "No DS games in the library." : "No GBA games in the library.") :
 			                  "No games found.\n\nAdd the folders that hold your .nds and .gba files in Settings > ROM folders.";
 			guiDialogBox(view);
@@ -657,19 +657,21 @@ public:
 			guiFocusFrame(focus.highlight());
 
 		// The games page's dialog box: the focused game's title lines as
-		// stored, and its id.
-		const GuiRect info = dialogRect(DLG_CLOSED_H);
-		guiDialogBox(info);
-		const GuiRect in = GuiRect(info.x + 12, info.y + 8, info.w - 24, info.h - 16);
-		const int f = focus.focused();
-		if (f >= 0 && f < TAB_BASE) {
-			drawGameHeader(all[f], info);
-		} else if (f == TAB_SETTINGS) {
-			guiTextBox(GUI_FONT_BODY, in, "Settings, controls, ROM folders, About", GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
-		} else if (f >= TAB_BASE && !shown.empty()) {
-			char buf[64];
-			snprintf(buf, sizeof(buf), "%d game%s shown", (int)shown.size(), shown.size() == 1 ? "" : "s");
-			guiTextBox(GUI_FONT_BODY, in, buf, GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
+		// stored, and its id. Hidden while a modal dialog is on top.
+		if (guiTop() == this) {
+			const GuiRect info = dialogRect(DLG_CLOSED_H);
+			guiDialogBox(info);
+			const GuiRect in = GuiRect(info.x + 12, info.y + 8, info.w - 24, info.h - 16);
+			const int f = focus.focused();
+			if (f >= 0 && f < TAB_BASE) {
+				drawGameHeader(all[f], info);
+			} else if (f == TAB_SETTINGS) {
+				guiTextBox(GUI_FONT_BODY, in, "Settings, controls, ROM folders, About", GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
+			} else if (f >= TAB_BASE && !shown.empty()) {
+				char buf[64];
+				snprintf(buf, sizeof(buf), "%d game%s shown", (int)shown.size(), shown.size() == 1 ? "" : "s");
+				guiTextBox(GUI_FONT_BODY, in, buf, GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
+			}
 		}
 	}
 

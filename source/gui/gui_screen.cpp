@@ -516,6 +516,7 @@ static int s_quitCode;
 
 void guiPush(GuiScreen *s) { s_pushed.push_back(s); }
 void guiPop() { s_pops++; }
+const GuiScreen *guiTop() { return s_stack.empty() ? nullptr : s_stack.back(); }
 void guiQuit(int code) { s_quit = true; s_quitCode = code; }
 
 #define LAUNCH_FADE_FRAMES 16

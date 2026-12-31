@@ -1,12 +1,13 @@
 /****************************************************************************
  * DiiS - gui_update.cpp
  *
- * The popup over the library when a newer release is out (update/diis_update.h):
- * "A: Update now  B: Later", the download's progress (B cancels), and "Updated" at
- * the end, after which DiiS leaves for the loader. The logic is libwiiupdate's
- * (WIIUPDATE_Popup()); this draws its box.
+ * The popup over the library when a newer release is out (update/diis_update.h),
+ * styled to match DiiS's standard message box (ConfirmBox in gui_ingame.cpp):
+ * auto-sized dialog box with focusable buttons ("Update now" / "Later",
+ * "Cancel" during download, "OK" at the end).
  ***************************************************************************/
 #include <string.h>
+#include <string>
 #include <wiiuse/wpad.h>
 #include <wiiupdate.h>
 #include "gui_internal.h"
@@ -14,35 +15,101 @@
 
 class UpdateScreen : public GuiScreen {
 public:
-	UpdateScreen() { memset(&pop, 0, sizeof pop); pop.title = ""; pop.detail = ""; pop.hint = ""; pop.progress = -1; }
-	bool raw() const { return true; }          // while it is up it has the buttons (B cancels a download; Home does too)
+	UpdateScreen() : lastMode(-1), pending(0)
+	{
+		memset(&pop, 0, sizeof pop);
+		pop.title = ""; pop.detail = ""; pop.hint = ""; pop.progress = -1;
+	}
 	bool opaque() const { return false; }
+
+	void enter() { syncLayout(true); }
+
 	void update(const GuiInput &in)
 	{
-		u32 w = 0;
-		if (in.down & GUI_BTN_A) w |= WPAD_BUTTON_A;
+		u32 w = pending;
+		pending = 0;
 		if (in.down & (GUI_BTN_B | GUI_BTN_HOME)) w |= WPAD_BUTTON_B;
 		const int st = WIIUPDATE_Popup(w, &pop);
-		if (st == WIIUPDATE_POPUP_EXIT) guiQuit(GUI_EXIT);   // installed: the menu's caller leaves for the loader
-		else if (st == WIIUPDATE_POPUP_CLOSED) guiPop();     // (this screen is gone)
+		if (st == WIIUPDATE_POPUP_EXIT) { guiQuit(GUI_EXIT); return; }
+		if (st == WIIUPDATE_POPUP_CLOSED) { guiPop(); return; }
+		syncLayout(false);
 	}
+
+	void activate(int id)
+	{
+		if (id == 1) pending |= WPAD_BUTTON_A;
+		else         pending |= WPAD_BUTTON_B;
+	}
+
 	void draw()
 	{
-		const GuiRect b(30, 76, 260, 88);
-		guiDialogBox(b);   // (over the library, which is drawn below it)
-		guiText(GUI_FONT_TITLE, b.x + 16, b.y + 10, pop.title, GUI_COL_TEXT_LIGHT);
-		const int h = guiTextWrap(GUI_FONT_BODY, GuiRect(b.x + 16, b.y + 36, b.w - 32, 28), pop.text, GUI_COL_TEXT_LIGHT);
-		if (pop.detail[0])
-			guiTextWrap(GUI_FONT_BODY, GuiRect(b.x + 16, b.y + 38 + h, b.w - 32, 14), pop.detail, GUI_COL_DIM);
+		guiDialogBox(box);
+		const int in = BOX_W - 2 * PAD;
+		const int textY = box.y + 12;
+		const int textH = guiTextWrap(GUI_FONT_BODY, GuiRect(box.x + PAD, textY, in, box.h - 12 - 14 - BUTTON_H), body.c_str(), GUI_COL_TEXT_LIGHT);
 		if (pop.progress >= 0) {
-			const GuiRect bar(b.x + 16, b.y + 56, b.w - 32, 8);
+			const int p = pop.progress > 100 ? 100 : pop.progress;
+			const GuiRect bar(box.x + PAD, textY + textH + 8, in, BAR_H);
 			guiRect(bar, guiRgba(60, 60, 60));
-			guiRect(GuiRect(bar.x, bar.y, bar.w * (pop.progress > 100 ? 100 : pop.progress) / 100, bar.h), GUI_COL_ACCENT);
+			guiRect(GuiRect(bar.x, bar.y, bar.w * p / 100, bar.h), GUI_COL_ACCENT);
 		}
-		guiText(GUI_FONT_BODY, b.x + b.w / 2, b.y + 68, pop.hint, GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
+		if (!yes.empty()) guiButton(focus.screenRect(1), yes.c_str(), true);
+		guiButton(focus.screenRect(0), no.c_str(), false);
+		guiFocusFrame(focus.highlight());
 	}
+
 private:
+	enum { BOX_W = 260, PAD = 16, BUTTON_H = 20, BAR_H = 8 };
+	static int buttonW(const std::string &s)
+	{
+		const int w = guiTextWidth(GUI_FONT_BODY, s.c_str()) + 24;
+		return w < 96 ? 96 : w;
+	}
+
+	int curMode() const
+	{
+		if (pop.progress >= 0) return 1;                 // downloading: Cancel only
+		if (pop.hint && strstr(pop.hint, "Later")) return 0;   // prompt: Update now / Later
+		return 2;                                        // finished / error: OK
+	}
+
+	void syncLayout(bool force)
+	{
+		std::string b;
+		if (pop.title && pop.title[0]) { b += pop.title; b += "\n"; }
+		if (pop.text && pop.text[0])   { b += pop.text; }
+		if (pop.detail && pop.detail[0]) { if (!b.empty()) b += "\n"; b += pop.detail; }
+		const int mode = curMode();
+		if (!force && mode == lastMode && b == body) return;
+		body = b;
+		lastMode = mode;
+
+		if (mode == 0)      { yes = "Update now"; no = "Later"; }
+		else if (mode == 1) { yes.clear();        no = "Cancel"; }
+		else                { yes.clear();        no = "OK"; }
+
+		const int in = BOX_W - 2 * PAD;
+		const int wy = yes.empty() ? 0 : buttonW(yes), wn = buttonW(no);
+		const bool stack = !yes.empty() && wy + GUI_GAP + wn > in;
+		const int textH = guiTextHeight(GUI_FONT_BODY, in, body.c_str());
+		const int barExtra = (mode == 1) ? (8 + BAR_H) : 0;
+		int h = 12 + textH + barExtra + 12 + (stack ? 2 * BUTTON_H + GUI_GAP : BUTTON_H) + 14;
+		h = h < 80 ? 80 : h > GUI_H - 8 ? GUI_H - 8 : (h + 1) & ~1;
+		box = GuiRect((GUI_W - BOX_W) / 2, (GUI_H - h) / 2 & ~1, BOX_W, h);
+
+		const int y = box.y + box.h - 14 - BUTTON_H, x = box.x + PAD;
+		focus.clear();
+		const int g = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
+		if (!yes.empty()) focus.add(g, 1, GuiRect(x, stack ? y - BUTTON_H - GUI_GAP : y, stack ? in : wy, BUTTON_H));
+		focus.add(g, 0, stack ? GuiRect(x, y, in, BUTTON_H) : GuiRect(yes.empty() ? box.x + (BOX_W - wn) / 2 : x + in - wn, y, wn, BUTTON_H));
+		focus.setFocus(0, true);
+	}
+
 	wiiupdate_popup pop;
+	GuiRect box;
+	std::string body, yes, no;
+	int lastMode;
+	u32 pending;
 };
 
 GuiScreen *newUpdateScreen() { return new UpdateScreen; }
