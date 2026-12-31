@@ -1089,17 +1089,18 @@ static void ge_ringFlush(){
 }
 static bool ge_laneAllocOne(GeLane &L, int i){
 	const u32 rb = GE_LANE_RCAP * sizeof(GeLaneRun);
-	u8 *const m = i < 2 ? moLaneMem() : NULL;
+	u8 *const m = i < 2 && moLaneBytes() == MO_LANE_BYTES ? moLaneMem() : NULL;
 	L.run = m ? (GeLaneRun *)(m + GE_LANE_RING * sizeof(GeLaneVtx) + i * rb) : (GeLaneRun *)memalign(32, rb);
 	L.key = (GeLaneKey *)memalign(32, GE_LANE_RCAP * sizeof(GeLaneKey));
 	return L.run && L.key;
 }
 static void ge_laneFreeOne(GeLane &L, int i){
-	if (i >= 2 || !moLaneMem()) free(L.run);
+	if (i >= 2 || moLaneBytes() != MO_LANE_BYTES) free(L.run);
 	free(L.key);
 	L.run = NULL; L.key = NULL;
 }
-static_assert(GE_LANE_RING * sizeof(GeLaneVtx) + 2 * GE_LANE_RCAP * sizeof(GeLaneRun) <= MO_LANE_BYTES, "the lane's MEM1 block");
+static_assert(GE_LANE_RING * sizeof(GeLaneVtx) <= MO_LANE_RING_BYTES &&
+              MO_LANE_RING_BYTES + 2 * GE_LANE_RCAP * sizeof(GeLaneRun) <= MO_LANE_BYTES, "the lane's MEM1 block");
 static bool s_laneTried = false;   // (once per ROM: a failed allocation leaves the lane off)
 static void ge_laneAlloc(){
 	if (s_laneTried || gameInfo.isGBA) return;
@@ -4851,15 +4852,18 @@ bool gfx3d_loadstate(EMUFILE* is, int size){
 			(i < VERTLIST_SIZE ? vertlist->list[i] : scratch).load(is);
 		}
 		OSREAD(polylist->count);
+		bool polyOverflow = polylist->count > POLYLIST_SIZE;   // (only with such an old state, as above)
 		for(int i=0;i<polylist->count;i++)
 		{
+			POLY scratch;
+			if (i >= POLYLIST_SIZE) { scratch.load(is); continue; }
 			polylist->list[i].load(is);
 			// Task gespeed: the matrices aren't in the state (they never were: a loaded
 			// polygon kept whatever its slot held). Zero, as in a fresh list.
 			polylist->list[i].projMatrix = s_polyMtxZero.proj;
 			polylist->list[i].mvMatrix = s_polyMtxZero.mv;
 		}
-		if(vertOverflow)
+		if(vertOverflow || polyOverflow)
 			vertlist->count = polylist->count = 0;
 	}
 	ge_zeroFreshReset(true);   // Task gpu-ge: the loaded lists' bytes above count are not ours to zero
