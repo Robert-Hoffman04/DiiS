@@ -2192,8 +2192,11 @@ static void arm7TraceRecordAndCheck()
 // the JIT mode pays no extra per-step mode test either. NDS_exec() picks the
 // instantiation once per frame from g_jitOn (see there). Always false in a
 // NOJIT=1 build, where the JIT branches below don't exist.
+// The DS's JIT loop has to be part of NDS_exec(): it is entered at every scheduler event, and a call of its own costs
+// ~50 instructions each time (1-2 % of a frame). Left to itself the compiler (LTO) inlined it in some builds and not in
+// others, so it is forced there; the other instantiations go through armInnerLoop(), where the compiler decides.
 template<bool doarm9, bool doarm7, bool jit>
-static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
+static FORCEINLINE std::pair<s32,s32> armInnerLoopBody(
 	const u64 nds_timer_base, const s32 s32next, s32 arm9, s32 arm7)
 {
 	s32 timer = minarmtime<doarm9,doarm7>(arm9,arm7);
@@ -2274,11 +2277,12 @@ static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
 				g_arm7WaitIRQHits++;
 #endif
 				arm7 = min(s32next, arm7 + kIrqWait);
-				if(arm7 == s32next)
-				{
-					nds_timer = nds_timer_base + minarmtime<doarm9,false>(arm9,arm7);
-					return armInnerLoop<doarm9,false,jit>(nds_timer_base, s32next, arm9, arm7);
-				}
+				if constexpr (doarm7)   // (the ARM7-less loop must not contain itself: it is forced inline)
+					if(arm7 == s32next)
+					{
+						nds_timer = nds_timer_base + minarmtime<doarm9,false>(arm9,arm7);
+						return armInnerLoopBody<doarm9,false,jit>(nds_timer_base, s32next, arm9, arm7);
+					}
 			}
 		}
 
@@ -2287,6 +2291,12 @@ static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
 	}
 
 	return std::make_pair(arm9, arm7);
+}
+
+template<bool doarm9, bool doarm7, bool jit>
+static std::pair<s32,s32> armInnerLoop(const u64 nds_timer_base, const s32 s32next, s32 arm9, s32 arm7)
+{
+	return armInnerLoopBody<doarm9,doarm7,jit>(nds_timer_base, s32next, arm9, arm7);
 }
 
 // roadmap #20 (GBA compat), §4.3 step 1 (peripherals): GBA video timing.
@@ -2593,7 +2603,7 @@ void NDS_exec(s32 nb)
 			std::pair<s32,s32> arm9arm7 = gameInfo.isGBA
 				? (jit ? armInnerLoop<false,true,true>(nds_timer_base,s32next,arm9,arm7)
 				       : armInnerLoop<false,true,false>(nds_timer_base,s32next,arm9,arm7))
-				: (jit ? armInnerLoop<true,true,true>(nds_timer_base,s32next,arm9,arm7)
+				: (jit ? armInnerLoopBody<true,true,true>(nds_timer_base,s32next,arm9,arm7)
 				       : armInnerLoop<true,true,false>(nds_timer_base,s32next,arm9,arm7));
 
 			arm9 = arm9arm7.first;
