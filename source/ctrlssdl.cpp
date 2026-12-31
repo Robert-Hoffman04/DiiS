@@ -30,6 +30,7 @@
 #include "NDSSystem.h"
 #include "mic.h"
 #include "input/wiiinput.h"
+#include "input/wiiinput_pads.h"
 #include "xfb.h"
 #include "screen_layouts.h"
 
@@ -183,7 +184,7 @@ static void dpadOff(BtnKind kind, u32 &offP, u32 &offW)
 {
 	offP = offW = 0;
 	if (!addon.sticks) { s_chordP = s_chordW = 0; return; }
-	offP = btnDpadOff(s_map, BK_GC, PAD_ButtonsHeld(0), PAD_ButtonsDown(0), s_chordP);
+	offP = btnDpadOff(s_map, BK_GC, pad0Held(), pad0Down(), s_chordP);
 	offW = btnDpadOff(s_map, kind, WPAD_ButtonsHeld(0), WPAD_ButtonsDown(0), s_chordW);
 }
 
@@ -194,26 +195,26 @@ static u32 heldActs(u32 pad, u32 wpad, BtnKind kind)
 	return btnHeld(s_map, pad & ~offP, wpad & ~offW, kind) | btnDpadKeys(s_map, BK_GC, pad, offP) | btnDpadKeys(s_map, kind, wpad, offW);
 }
 
-u32 ctrlsHeld() { return heldActs(PAD_ButtonsHeld(0), WPAD_ButtonsHeld(0), wpadKind()) | ctrlsWire(GECKO_ButtonsHeld()); }
+u32 ctrlsHeld() { return heldActs(pad0Held(), WPAD_ButtonsHeld(0), wpadKind()) | ctrlsWire(GECKO_ButtonsHeld()); }
 u32 ctrlsDown()
 {
 	const BtnKind kind = wpadKind();
 	u32 offP, offW;
 	dpadOff(kind, offP, offW);
-	return btnDown(s_map, PAD_ButtonsHeld(0) & ~offP, PAD_ButtonsDown(0) & ~offP, WPAD_ButtonsHeld(0) & ~offW, WPAD_ButtonsDown(0) & ~offW, kind);
+	return btnDown(s_map, pad0Held() & ~offP, pad0Down() & ~offP, WPAD_ButtonsHeld(0) & ~offW, WPAD_ButtonsDown(0) & ~offW, kind);
 }
-bool ctrlsDpadChord() { return ((s_chordP & PAD_ButtonsDown(0)) | (s_chordW & WPAD_ButtonsDown(0))) != 0; }
+bool ctrlsDpadChord() { return ((s_chordP & pad0Down()) | (s_chordW & WPAD_ButtonsDown(0))) != 0; }
 
 BtnKind ctrlsInHand()
 {
 	u32 type;
-	return PAD_ButtonsHeld(0) || WPAD_Probe(0, &type) != WPAD_ERR_NONE ? BK_GC : wpadKind();
+	return pad0Held() || WPAD_Probe(0, &type) != WPAD_ERR_NONE ? BK_GC : wpadKind();
 }
 
 u32 ctrlsPressed(BtnKind k)
 {
 	if (k != BK_GC && k != wpadKind()) return 0;
-	const u32 d = (k == BK_GC ? PAD_ButtonsDown(0) : WPAD_ButtonsDown(0)) & btnMappable(k);
+	const u32 d = (k == BK_GC ? pad0Down() : WPAD_ButtonsDown(0)) & btnMappable(k);
 	return d & -d;
 }
 
@@ -235,7 +236,7 @@ static u32 classicButtons(u32 w)
 		for (const auto &m : kMap) if (w & m.cc) p |= m.pad;
 	return p;
 }
-u32 ctrlsPadHeld() { return PAD_ButtonsHeld(0) | classicButtons(WPAD_ButtonsHeld(0)); }
+u32 ctrlsPadHeld() { return pad0Held() | classicButtons(WPAD_ButtonsHeld(0)); }
 // A Classic stick on the GameCube's scale (full deflection about 80), up positive.
 static void classicStick(const joystick_t &js, s32 &x, s32 &y)
 {
@@ -258,7 +259,7 @@ const ExtPad &ctrlsExtPad() { return s_extPad; }
 
 static void motor(bool pad, bool on)
 {
-	if (pad) PAD_ControlMotor(0, on ? PAD_MOTOR_RUMBLE : PAD_MOTOR_STOP);
+	if (pad) pad0Motor(on);
 	else WPAD_Rumble(0, on);
 }
 void ctrlsRumble(bool on)
@@ -313,10 +314,10 @@ static void fillExtPad(u32 pad_h, u32 wpad_h, BtnKind kind, bool left, bool righ
 	if (s_padInUse) {
 		const float kStick = 80.0f, kSub = 70.0f;
 		e.type = 2;
-		if (left) extStick(PAD_StickX(0) / kStick, PAD_StickY(0) / kStick, e.lx, e.ly);
-		if (right) extStick(PAD_SubStickX(0) / kSub, PAD_SubStickY(0) / kSub, e.rx, e.ry);
-		e.lt = extTrigger(PAD_TriggerL(0), pad_h & PAD_TRIGGER_L);
-		e.rt = extTrigger(PAD_TriggerR(0), pad_h & PAD_TRIGGER_R);
+		if (left) extStick(pad0StickX() / kStick, pad0StickY() / kStick, e.lx, e.ly);
+		if (right) extStick(pad0SubStickX() / kSub, pad0SubStickY() / kSub, e.rx, e.ry);
+		e.lt = extTrigger(pad0TriggerL(), pad_h & PAD_TRIGGER_L);
+		e.rt = extTrigger(pad0TriggerR(), pad_h & PAD_TRIGGER_R);
 		return;
 	}
 	const expansion_t &x = WPAD_Data(0)->exp;
@@ -373,9 +374,9 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 	u32 gecko_h = GECKO_ButtonsHeld() | harness_input_held();
 
 	u32 wpad_h = WPAD_ButtonsHeld(0);
-	u32 pad_h = PAD_ButtonsHeld(0);
-	s32 pad_stickx = PAD_StickX(0);
-	s32 pad_sticky = PAD_StickY(0);
+	u32 pad_h = pad0Held();
+	s32 pad_stickx = pad0StickX();
+	s32 pad_sticky = pad0StickY();
 	const BtnKind kind = wpadKind();
 	const bool classic = kind == BK_CLASSIC;
 	if (classic) classicStick(wd_one->exp.classic.ljs, pad_stickx, pad_sticky);
@@ -392,8 +393,8 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 	blockStickW = blockStickW && nunchuk && nunchukOut(0.45f);
 	blockStickP = blockStickP && (abs(pad_stickx) > 20 || abs(pad_sticky) > 20);
 	if (blockStickP) pad_stickx = pad_sticky = 0;
-	s32 pad_substickx = PAD_SubStickX(0);
-	s32 pad_substicky = PAD_SubStickY(0);
+	s32 pad_substickx = pad0SubStickX();
+	s32 pad_substicky = pad0SubStickY();
 	if (classic) classicStick(wd_one->exp.classic.rjs, pad_substickx, pad_substicky);
 
 	// The buttons (lib_buttons.h), and the sticks as the Control Pad.
@@ -403,7 +404,7 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 	if (addon.sticks) {
 		// They belong to the device in slot 2. Only while a hold or touch button is down the right one moves the stylus: pushed
 		// first, the button is no touch, so that the stylus can go somewhere and touch there with the next press.
-		findInUse(pad_h | gecko_h, wpad_h, PAD_StickX(0), PAD_StickY(0), PAD_SubStickX(0), PAD_SubStickY(0));
+		findInUse(pad_h | gecko_h, wpad_h, pad0StickX(), pad0StickY(), pad0SubStickX(), pad0SubStickY());
 		fillExtPad(pad_h, wpad_h, kind, !(s_padInUse || classic ? blockStickP : blockStickW), !stylus);
 		if (stylus && (abs(pad_substickx) > 20 || abs(pad_substicky) > 20)) ctrls_chord();
 		if (!stylus) pad_substickx = pad_substicky = 0;

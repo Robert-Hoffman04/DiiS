@@ -14,6 +14,7 @@
 #include "gui_internal.h"
 #include "../ctrlssdl.h"
 #include "../input/wiiinput.h"
+#include "../input/wiiinput_pads.h"
 #include "../stick.h"
 #include "../gekko_utils/geckoinput.h"
 #include "../xfb.h"
@@ -67,7 +68,7 @@ void guiPollInput()
 	u32 wh = WPAD_ButtonsHeld(0);
 	if (wd->exp.type != WPAD_EXP_CLASSIC)
 		wh &= 0xFFFF;   // the Nunchuk's C and Z have the bits of the Classic's Left and Up
-	const u32 ph = PAD_ButtonsHeld(0) | GECKO_ButtonsHeld();
+	const u32 ph = pad0Held() | GECKO_ButtonsHeld();
 
 	u32 held = 0;
 	if ((wh & (WPAD_BUTTON_A | WPAD_CLASSIC_BUTTON_A)) || (ph & PAD_BUTTON_A)) held |= GUI_BTN_A;
@@ -93,7 +94,7 @@ void guiPollInput()
 	if ((wh & (WPAD_BUTTON_DOWN | WPAD_CLASSIC_BUTTON_DOWN)) || (ph & PAD_BUTTON_DOWN)) dirs |= GUI_BTN_DOWN;
 	if ((wh & (WPAD_BUTTON_LEFT | WPAD_CLASSIC_BUTTON_LEFT)) || (ph & PAD_BUTTON_LEFT)) dirs |= GUI_BTN_LEFT;
 	if ((wh & (WPAD_BUTTON_RIGHT | WPAD_CLASSIC_BUTTON_RIGHT)) || (ph & PAD_BUTTON_RIGHT)) dirs |= GUI_BTN_RIGHT;
-	const int sx = PAD_StickX(0), sy = PAD_StickY(0);
+	const int sx = pad0StickX(), sy = pad0StickY();
 	if (sx > 40) dirs |= GUI_BTN_RIGHT;
 	if (sx < -40) dirs |= GUI_BTN_LEFT;
 	if (sy > 40) dirs |= GUI_BTN_UP;
@@ -137,7 +138,7 @@ void guiPollInput()
 		s_pfy = wd->ir.y * GUI_H / rmode->viHeight;
 		s_pointerIdle = POINTER_IDLE;
 	} else {
-		float dx = axisSpeed(PAD_SubStickX(0)), dy = -axisSpeed(PAD_SubStickY(0));
+		float dx = axisSpeed(pad0SubStickX()), dy = -axisSpeed(pad0SubStickY());
 		if (wd->exp.type == WPAD_EXP_CLASSIC && wd->exp.classic.rjs.mag > 0.2f) {
 			const float a = wd->exp.classic.rjs.ang * (float)M_PI / 180.0f, m = wd->exp.classic.rjs.mag;
 			dx += sinf(a) * m * 4.0f;
