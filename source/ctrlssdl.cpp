@@ -154,6 +154,8 @@ static_assert((int)ACT_A == KEY_A && (int)ACT_SELECT == KEY_SELECT && (int)ACT_R
 
 static BtnMap s_map;
 void ctrlsSetMap(const BtnMap &m) { s_map = m; }
+static float s_cursorGain = 3.0f;   // Fast, the default
+void ctrlsSetCursorGain(float gain) { s_cursorGain = gain; }
 
 static BtnKind wpadKind()
 {
@@ -428,7 +430,8 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 	}
 
 	// Cursor movement: C-stick is analog (speed scales with deflection past the
-	// dead zone, up to kCursorMaxSpeed DS px per 1/60 s); D-pad moves at full speed.
+	// dead zone, up to kCursorMaxSpeed DS px per 1/60 s, times up to s_cursorGain:
+	// "Cursor speed"); D-pad moves at kCursorMaxSpeed.
 	// Scaled by real elapsed time, so the speed doesn't depend on the emulated fps.
 	// Sub-pixel motion accumulates so slow pushes still move smoothly.
 	{
@@ -446,6 +449,12 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 			return (v < 0 ? -t : t) * kCursorMaxSpeed;
 		};
 		float dx = axis(pad_substickx), dy = -axis(pad_substicky);
+		// The faster speeds grow with the square of how far out the stick is: a small push aims as finely as ever.
+		// One factor for both axes, so the setting does not bend the direction.
+		const float r = sqrtf((float)(pad_substickx * pad_substickx + pad_substicky * pad_substicky));
+		const float t = r <= kDead ? 0.0f : r >= kFull ? 1.0f : (r - kDead) / (kFull - kDead);
+		const float gain = 1.0f + (s_cursorGain - 1.0f) * t * t;
+		dx *= gain; dy *= gain;
 		// Not with a Classic Controller: some adapters report its D-pad as the Wiimote's too.
 		// Nor with a button that is mapped to something, or is the Control Pad.
 		const u32 wd = classic ? 0 : wpad_h & ~btnUsed(s_map, kind) & ~(addon.sticks ? btnDpad(s_map, kind) : 0);
