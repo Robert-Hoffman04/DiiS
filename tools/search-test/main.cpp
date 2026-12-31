@@ -29,6 +29,15 @@ int main()
 	CHECK(!libSearchMatch("\xE3\x83\x9D\xE3\x82\xB1", "\xE3\x83\x9D\xE3\x82\xB2"));
 	CHECK(libSearchMatch("Pok\xC3\xA9mon", "pok\xC3\xA9"));   // 'é' is not folded: it matches as typed
 	CHECK(!libSearchMatch("Pok\xC3\xA9mon", "pokemon"));
+	// folded, as the library compares (both sides)
+	CHECK(libSearchFold("Pok\xC3\xA9mon \xC3\x89" "dition") == "Pokemon edition");
+	CHECK(libSearchFold("\xC3\x9F \xC3\x97") == "\xC3\x9F \xC3\x97");   // no plain letter: kept
+	CHECK(libSearchFold("\xEF\xBC\xAD\xEF\xBD\x81\xEF\xBC\x96") == "Ma6");   // full-width
+	CHECK(libSearchFold("\xE3\x83\x9D \xE2\x80\xA6") == "\xE3\x83\x9D \xE2\x80\xA6");
+	CHECK(libSearchFold("cut\xC3") == "cut\xC3");
+	CHECK(libSearchFold("cut\xEF\xBC") == "cut\xEF\xBC");
+	CHECK(libSearchMatch(libSearchFold("Pok\xC3\xA9mon").c_str(), libSearchFold("POKEMON").c_str()));
+	CHECK(libSearchMatch(libSearchFold("Pokemon").c_str(), libSearchFold("pok\xC3\xA9").c_str()));
 	printf("%d checks, %d failed\n", checks, failed);
 	return failed != 0;
 }

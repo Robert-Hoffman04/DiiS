@@ -63,6 +63,19 @@ GuiChoice menuSlot2Choice(const LibGameSettings &g);
 void menuSlot2Set(LibGameSettings &g, int sel);
 const char *menuSlot2Hint(const LibGameSettings &g);
 
+// gui_keyboard.cpp: the on-screen keyboard, a full page.
+struct KeyboardFor {
+	const char *title;
+	std::string text;            // what is in the box at the start
+	int max;                     // characters
+	bool clear;                  // a Clear key instead of Shift
+	const char *full, *hint;     // the line under the keys: at the max; else
+	// OK: 0 and the keyboard closes (Cancel calls nothing), else why not, to be shown.
+	std::function<const char *(const std::string &)> ok;
+	KeyboardFor() : title(""), max(0), clear(false), full(""), hint("") {}
+};
+GuiScreen *newKeyboard(const KeyboardFor &f);
+
 // gui_settings.cpp.
 GuiScreen *newSettingsScreen();
 // gui_update.cpp: the popup over the library for a newer release (update/diis_update.h).

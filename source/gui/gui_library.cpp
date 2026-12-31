@@ -40,7 +40,7 @@ static const char *s_note;   // guiLibraryRun's message, until it is shown
 struct LibEntry {
 	const LibGame *game;
 	GuiImage icon;   // empty: generic
-	std::string hay;   // what a search looks in: the title lines, the game id and the file name
+	std::string hay;   // what a search looks in: the title lines, the game id and the file name (libSearchFold()ed)
 	std::string name, row;   // the list view's: the whole name (its order), and cut to fit a line
 };
 
@@ -65,7 +65,7 @@ static const GuiImage &entryIcon(const LibEntry &e)
 #define SETTINGS_ICON 21   // icon_settings art: 21x21
 #define TAB_BASE 1000
 #define TAB_SETTINGS (TAB_BASE + 3)
-#define TAB_SEARCH (TAB_BASE + 4)   // beside the filters; Y opens it from anywhere on the screen
+#define TAB_SEARCH (TAB_BASE + 4)   // beside the filters; Y (Wiimote: 2) opens it from anywhere on the screen
 #define SEARCH_MAX_CHARS 40
 static const char *const kTabs[4] = { "All", "DS", "GBA", "Settings" };
 
@@ -521,7 +521,7 @@ private:
 
 class LibraryScreen : public GuiScreen {
 public:
-	LibraryScreen() : filter(0), grid(0), searchDone(false)
+	LibraryScreen() : filter(0), grid(0), lastGame(-1)
 	{
 		load(libScan(false));   // sorted by first title line
 	}
@@ -534,11 +534,7 @@ public:
 		if (generation != libGeneration()) {
 			unload();
 			load(libScan(false));
-			enter();
-		}
-		if (searchDone) {   // the keyboard closed with OK
-			searchDone = false;
-			search = typed;
+			lastGame = -1;   // (the numbers are the old scan's)
 			enter();
 		}
 	}
@@ -564,7 +560,7 @@ public:
 		shown.clear();
 		for (size_t i = 0; i < all.size(); i++) {
 			const bool gba = all[i].game->info.isGba;
-			if ((filter == 0 || (filter == 1 && !gba) || (filter == 2 && gba)) && libSearchMatch(all[i].hay.c_str(), search.c_str()))
+			if ((filter == 0 || (filter == 1 && !gba) || (filter == 2 && gba)) && libSearchMatch(all[i].hay.c_str(), words.c_str()))
 				shown.push_back((int)i);
 		}
 		if (list)   // by the name it shows
@@ -580,7 +576,11 @@ public:
 
 	void update(const GuiInput &in)
 	{
-		if (diisUpdateNotice()) guiPush(newUpdateScreen());   // a newer release is out: the popup, which has the buttons
+		if (diisUpdateNotice()) {   // a newer release is out: the popup, which has the buttons
+			guiPush(newUpdateScreen());
+			return;
+		}
+		if (focus.focused() >= 0 && focus.focused() < TAB_BASE) lastGame = focus.focused();
 		// B held at the start turns 240p off for who sees nothing (main()). A Wiimote may connect only now: a second of it, in the first ten.
 		static int frames, held;
 		if (g_tv240 && frames < 600) {
@@ -588,13 +588,7 @@ public:
 			held = in.held & GUI_BTN_B ? held + 1 : 0;
 			if (held == 60) menuTv240Off();
 		}
-		if (in.down & GUI_BTN_Y) {   // a search, or an end to it
-			if (search.empty()) openSearch();
-			else {
-				search.clear();
-				enter();
-			}
-		}
+		if (in.down & GUI_BTN_Y) openSearch();   // (B ends it: back())
 		if (in.down & GUI_BTN_X) {   // icons / list; the chosen game stays
 			libConfig().listView = !libConfig().listView;
 			if (!libSaveConfig()) guiWriteFailed("config.ini");
@@ -633,27 +627,39 @@ public:
 		}
 	}
 
-	bool back() { return false; }   // the root screen: Home leaves
+	// The root screen: Home leaves, B only ends a search.
+	bool back()
+	{
+		if (!search.empty()) setSearch("");
+		return false;
+	}
 
 	void draw()
 	{
 		menuBackground();
 		const BtnKind hand = ctrlsInHand();
-		const std::string key = hand == BK_WIIMOTE || hand == BK_NUNCHUK ? "1: " : "X: ";   // (short: not on the heap)
-		menuHeader("Library", (key + (libConfig().listView ? "Icons" : "List")).c_str());
+		const bool wiimote = hand == BK_WIIMOTE || hand == BK_NUNCHUK;
+		char keys[48];
+		snprintf(keys, sizeof(keys), "%s: %s   %s", wiimote ? "1" : "X", libConfig().listView ? "Icons" : "List",
+		         !search.empty() ? "B: Clear search" : wiimote ? "2: Search" : "Y: Search");
+		menuHeader("Library", keys);
 		for (int t = 0; t < 3; t++)
 			guiButton(focus.screenRect(TAB_BASE + t), kTabs[t], t == filter);
-		drawSearchBox(focus.screenRect(TAB_SEARCH));
+		// The words searched for, in the accent colour; what does not fit is cut, clear of the focus corners.
+		const GuiRect sb = focus.screenRect(TAB_SEARCH);
+		guiButton(sb, "", !search.empty());
+		guiTextBox(GUI_FONT_BODY, GuiRect(sb.x + 8, sb.y, sb.w - 16, sb.h), search.empty() ? "Search" : search.c_str(),
+		           search.empty() ? GUI_COL_TEXT : GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
 		const GuiRect sr = focus.screenRect(TAB_SETTINGS);
 		guiImage(guiGfx(GUI_GFX_ICON_SETTINGS, focus.isFocused(TAB_SETTINGS) ? 1 : 0), sr.x, sr.y, GUI_DS_SCALE);
 
 		// Grid, clipped to its view; a scroll bar when it scrolls.
 		const GuiRect view = focus.view(grid);
 		if (shown.empty() && guiTop() == this) {
-			char none[96];
-			snprintf(none, sizeof(none), "No game matches \"%s\".\n\nY clears the search.", search.c_str());
-			const char *msg = !all.empty() ? (!search.empty() ? none : filter == 1 ? "No DS games in the library." : "No GBA games in the library.") :
-			                  "No games found.\n\nAdd the folders that hold your .nds and .gba files in Settings > ROM folders.";
+			const std::string none = std::string(filter == 1 ? "No DS game" : filter == 2 ? "No GBA game" : "No game") +
+			                         " matches \"" + search + "\".\n\nB clears the search.";
+			const char *msg = all.empty() ? "No games found.\n\nAdd the folders that hold your .nds and .gba files in Settings > ROM folders." :
+			                  !search.empty() ? none.c_str() : filter == 1 ? "No DS games in the library." : "No GBA games in the library.";
 			guiDialogBox(view);
 			guiTextWrap(GUI_FONT_BODY, GuiRect(view.x + 20, view.y + 35, view.w - 40, view.h - 45), msg, GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
 		}
@@ -691,10 +697,10 @@ public:
 			} else if (f == TAB_SETTINGS) {
 				guiTextBox(GUI_FONT_BODY, in, "Settings, controls, ROM folders, About", GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
 			} else if (f == TAB_SEARCH) {
-				guiTextBox(GUI_FONT_BODY, in, "Type part of a title or a game id. X opens the keyboard, Y clears the search", GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
+				guiTextBox(GUI_FONT_BODY, in, "Search by title, file name or game id", GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
 			} else if (f >= TAB_BASE && !shown.empty()) {
 				char buf[64];
-				snprintf(buf, sizeof(buf), "%d game%s shown", (int)shown.size(), shown.size() == 1 ? "" : "s");
+				snprintf(buf, sizeof(buf), "%d game%s %s", (int)shown.size(), shown.size() == 1 ? "" : "s", search.empty() ? "shown" : "found");
 				guiTextBox(GUI_FONT_BODY, in, buf, GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
 			}
 		}
@@ -706,35 +712,33 @@ private:
 	int filter;   // 0 all, 1 DS, 2 GBA
 	int grid;
 	unsigned generation;
-	std::string search;   // shows the games whose title, id or file name has all its words
-	std::string typed;    // what the keyboard returned, until resume() takes it
-	bool searchDone;
+	std::string search;   // shows the games whose title, id or file name has all its words; "": all
+	std::string words;    // it as it is compared
+	int lastGame;         // the game that had the focus last, -1 none
 
-	static void searchClosed(const char *text, bool ok, void *self)
+	// The keyboard's Clear and OK with nothing typed end the search, as B here does.
+	void openSearch()
 	{
-		LibraryScreen *s = (LibraryScreen *)self;
-		if (!ok) return;
-		s->typed = text;
-		s->searchDone = true;
+		KeyboardFor k;
+		k.title = "Search games";
+		k.text = search;
+		k.max = SEARCH_MAX_CHARS;
+		k.clear = true;
+		k.full = "That is as long as a search can be.";
+		k.hint = "Title, file name or game id.  B: delete.  + or Start: OK.";
+		k.ok = [this](const std::string &typed) -> const char * { setSearch(typed); return 0; };
+		guiPush(newKeyboard(k));
 	}
-	void openSearch() { guiTextEntry("Search games", search.c_str(), SEARCH_MAX_CHARS, searchClosed, this); }
 
-	// "Search", or the words searched for (cut to the box) in the accent colour.
-	void drawSearchBox(const GuiRect &r)
+	// The chosen game stays if it is still shown, else the first one is chosen (none: the search box).
+	void setSearch(const std::string &typed)
 	{
-		std::string label = "Search";
-		if (!search.empty()) {
-			label = search;
-			bool cut = false;
-			while (label.size() > 1 && guiTextWidth(GUI_FONT_BODY, (label + (cut ? ".." : "")).c_str()) > r.w - 12) {
-				size_t n = label.size() - 1;
-				while (n > 0 && (label[n] & 0xC0) == 0x80) n--;   // whole code points
-				label.erase(n);
-				cut = true;
-			}
-			if (cut) label += "..";
-		}
-		guiButton(r, label.c_str(), !search.empty());
+		const int f = focus.focused(), keep = f >= 0 && f < TAB_BASE ? f : lastGame;
+		search = typed.find_first_not_of(' ') == std::string::npos ? "" : typed;
+		words = libSearchFold(search.c_str());
+		enter();
+		const bool kept = std::find(shown.begin(), shown.end(), keep) != shown.end();
+		focus.setFocus(kept ? keep : shown.empty() ? TAB_SEARCH : shown[0], true);
 	}
 
 	// A screenful of the list up or down, from the chosen line; from the tabs the list scrolls.
@@ -757,9 +761,12 @@ private:
 		for (size_t i = 0; i < games.size(); i++) {
 			LibEntry e;
 			e.game = &games[i];
+			// (without ".nds" / ".gba": "ds" would find every DS game)
+			std::string hay = libBaseName(games[i].path.c_str());
+			hay.erase(std::min(hay.size(), hay.rfind('.')));
 			for (int l = 0; l < games[i].info.nlines; l++)
-				e.hay += games[i].info.lines[l] + " ";
-			e.hay += games[i].info.id + " " + libBaseName(games[i].path.c_str());
+				hay += " " + games[i].info.lines[l];
+			e.hay = libSearchFold((hay + " " + games[i].info.id).c_str());
 			e.name = listName(games[i]);
 			e.row = fitName(e.name, room);
 			if (games[i].hasIcon)

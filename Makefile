@@ -115,16 +115,6 @@ DIIS_VERSION := $(or $(DIIS_VERSION),$(shell sed -n 's:.*<version>v\{0,1\}\([^<]
 CFLAGS      += -DDIIS_VERSION=\"$(DIIS_VERSION)\"
 
 #---------------------------------------------------------------------------------
-# libwiiosk (the libwiiosk/ submodule: git submodule update --init): the Wii system
-# keyboard's look and layouts on screen, for typing a search (source/gui/gui_osk.cpp).
-# It builds into libwiiosk/lib with mk/libwiiosk.mk, against the libogc this build links.
-#---------------------------------------------------------------------------------
-OSK_ROOT := $(patsubst %/,%,$(dir $(abspath $(firstword $(MAKEFILE_LIST)))))
-OSK_DIR  := $(OSK_ROOT)/libwiiosk
-LIBDIRS  += $(OSK_DIR)
-LIBS     := -lwiiosk $(LIBS)
-
-#---------------------------------------------------------------------------------
 # no real need to edit anything past this point unless you need to add additional
 # rules for different file extensions
 #---------------------------------------------------------------------------------
@@ -184,14 +174,6 @@ wiiupdate-lib:
 	@$(MAKE) --no-print-directory -C $(UPDATE_DIR)
 wiiupdate-clean:
 	@[ ! -f $(UPDATE_DIR)/Makefile ] || rm -rf $(UPDATE_DIR)/build $(UPDATE_DIR)/lib
-.PHONY: wiiosk-lib wiiosk-clean
-$(BUILD): wiiosk-lib
-clean: wiiosk-clean
-wiiosk-lib:
-	@[ -f $(OSK_DIR)/Makefile ] || { echo "libwiiosk is missing: run  git submodule update --init"; exit 1; }
-	@$(MAKE) --no-print-directory -C $(OSK_DIR) -f $(OSK_ROOT)/mk/libwiiosk.mk
-wiiosk-clean:
-	@[ ! -f $(OSK_DIR)/Makefile ] || rm -rf $(OSK_DIR)/build $(OSK_DIR)/lib
 
 #---------------------------------------------------------------------------------
 $(BUILD):

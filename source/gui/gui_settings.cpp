@@ -294,147 +294,23 @@ static std::string folderKey(const std::string &p)
 	return k;
 }
 
-//---------------------------------------------------------------------------
-// "DS nickname": a keyboard for the name in the DS's settings. A types the focused key, B deletes (and
-// leaves when there is nothing to delete), + / Start is OK.
-//---------------------------------------------------------------------------
-#define KB_COLS 10
-#define KB_ROWS 4
-#define KB_SHIFT 100
-#define KB_PAGE 101
-#define KB_SPACE 102
-#define KB_DEL 103
-#define KB_CANCEL 104
-#define KB_OK 105
-// Two pages of KB_COLS x KB_ROWS keys: letters and digits, then the accented letters of French, German, Italian
-// and Spanish and a few signs. In capitals with Shift (kbUpper()).
-static const char *const kbKeys[2][KB_ROWS] = {
-	{ "1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm.'_" },
-	{ "\u00e0\u00e1\u00e2\u00e4\u00e7\u00e8\u00e9\u00ea\u00eb\u00ec", "\u00ed\u00ee\u00ef\u00f1\u00f2\u00f3\u00f4\u00f6\u00f9\u00fa",
-	  "\u00fb\u00fc\u00df\u00bf\u00a1\u00aa\u00ab\u20ac,:", "!?&+=()@#*" },
-};
-static u32 kbUpper(u32 c)
+// The DS nickname on the menu's keyboard. An empty name is no OK.
+static GuiScreen *newNicknameKeyboard(const std::string &now, std::function<void(const std::string &)> done)
 {
-	if ((c >= 'a' && c <= 'z') || (c >= 0xE0 && c <= 0xFE && c != 0xF7)) return c - 0x20;
-	return c;
-}
-static std::string kbUtf8(u32 c)
-{
-	char b[4] = { 0 };
-	if (c < 0x80) b[0] = c;
-	else if (c < 0x800) { b[0] = 0xC0 | c >> 6; b[1] = 0x80 | (c & 0x3F); }
-	else { b[0] = 0xE0 | c >> 12; b[1] = 0x80 | (c >> 6 & 0x3F); b[2] = 0x80 | (c & 0x3F); }
-	return b;
-}
-
-class NicknameScreen : public GuiScreen {
-public:
-	NicknameScreen(const std::string &now, std::function<void(const std::string &)> f) : done(f), shift(false), page(0), why(0)
-	{
-		for (const char *p = now.c_str(); *p;)
-			name.push_back(guiUtf8Next(p));
-	}
-
-	void enter()
-	{
-		focus.clear();
-		const int g = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
-		for (int i = 0; i < KB_COLS * KB_ROWS; i++)
-			focus.add(g, i, GuiRect(22 + i % KB_COLS * (24 + GUI_GAP), 68 + i / KB_COLS * (19 + GUI_GAP), 24, 19));
-		static const int kW[] = { 40, 40, 56, 44, 44, 32 };   // Shift .. OK: they fill the width of the keys
-		for (int i = 0, x = 22; i <= KB_OK - KB_SHIFT; x += kW[i++] + GUI_GAP)
-			focus.add(g, KB_SHIFT + i, GuiRect(x, 164, kW[i], 20));
-		if (!focus.has(focus.focused()))
-			focus.setFocus(KB_COLS, true);   // q
-	}
-
-	void update(const GuiInput &in)
-	{
-		if (in.down & GUI_BTN_PLUS) ok();
-	}
-
-	void draw()
-	{
-		menuBackground();
-		menuHeader("DS nickname");
-		const GuiRect box(22, 36, 276, 22);
-		guiPanel(box, 3, GUI_COL_PANEL, GUI_COL_PANEL_EDGE, 1);
-		const std::string s = text();
-		guiTextBox(GUI_FONT_BODY, GuiRect(box.x + 8, box.y, box.w - 60, box.h), (s + "_").c_str(), GUI_COL_TEXT);
-		char n[16];
-		snprintf(n, sizeof(n), "%d of %d", (int)name.size(), LIB_NICKNAME_MAX);
-		guiTextBox(GUI_FONT_BODY, GuiRect(box.x, box.y, box.w - 8, box.h), n, GUI_COL_DIM, GUI_ALIGN_RIGHT);
-		for (int i = 0; i < KB_COLS * KB_ROWS; i++) {
-			const GuiRect r = focus.screenRect(i);
-			guiButton(r, "", false);
-			guiTextBox(GUI_FONT_BODY, r, kbUtf8(key(i)).c_str(), GUI_COL_TEXT, GUI_ALIGN_CENTER);
-		}
-		const char *const labels[] = { shift ? "abc" : "ABC", page ? "a-z" : "\u00e0\u00e9\u00f1", "Space", "Delete", "Cancel", "OK" };
-		for (int i = KB_SHIFT; i <= KB_OK; i++)
-			guiButton(focus.screenRect(i), labels[i - KB_SHIFT], i == KB_OK);
-		guiText(GUI_FONT_BODY, 22, 195, why ? why : "B: delete.  + or Start: OK.", why ? GUI_COL_ACCENT : GUI_COL_DIM, GUI_ALIGN_LEFT, 280);
-		guiFocusFrame(focus.highlight());
-	}
-
-	void activate(int id)
-	{
-		why = 0;
-		if (id < KB_COLS * KB_ROWS) type(key(id));
-		else if (id == KB_SHIFT) shift = !shift;
-		else if (id == KB_PAGE) page ^= 1;
-		else if (id == KB_SPACE) type(' ');
-		else if (id == KB_DEL) erase();
-		else if (id == KB_CANCEL) guiPop();
-		else ok();
-	}
-
-	bool back()
-	{
-		why = 0;
-		if (name.empty()) return true;
-		erase();
-		return false;
-	}
-
-private:
-	std::function<void(const std::string &)> done;
-	std::vector<u32> name;
-	bool shift;
-	int page;
-	const char *why;   // why the last key or OK did nothing
-
-	u32 key(int i) const
-	{
-		const char *p = kbKeys[page][i / KB_COLS];
-		for (int n = i % KB_COLS; n; n--)
-			guiUtf8Next(p);
-		const u32 c = guiUtf8Next(p);
-		return shift ? kbUpper(c) : c;
-	}
-	std::string text() const
-	{
-		std::string s;
-		for (size_t i = 0; i < name.size(); i++)
-			s += kbUtf8(name[i]);
-		return s;
-	}
-	void type(u32 c)
-	{
-		if ((int)name.size() >= LIB_NICKNAME_MAX) why = "A DS nickname has 10 characters at most.";
-		else name.push_back(c);
-	}
-	void erase()
-	{
-		if (!name.empty()) name.pop_back();
-	}
-	void ok()
-	{
-		const std::string s = libNickname(text());
-		if (s.empty()) { why = "The DS needs a name: type at least one character."; return; }
+	KeyboardFor k;
+	k.title = "DS nickname";
+	k.text = now;
+	k.max = LIB_NICKNAME_MAX;
+	k.full = "A DS nickname has 10 characters at most.";
+	k.hint = "B: delete.  + or Start: OK.";
+	k.ok = [done](const std::string &typed) -> const char * {
+		const std::string s = libNickname(typed);
+		if (s.empty()) return "The DS needs a name: type at least one character.";
 		done(s);
-		guiPop();
-	}
-};
+		return 0;
+	};
+	return newKeyboard(k);
+}
 
 class SettingsScreen : public GuiScreen {
 public:
@@ -606,7 +482,7 @@ public:
 		else if (id == SET_RENDER || id == SET_TV240 || id == SET_SHAPE || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER || id == SET_FLICKER || id == SET_CURSTYLE || id == SET_CURSPEED || id == SET_LANGUAGE || id == SET_UPDATES)
 			change(id, guiChoiceClick(focus.screenRect(id), LABEL_W));
 		else if (id == SET_NICKNAME)
-			guiPush(new NicknameScreen(libConfig().nickname, [this](const std::string &s) { libConfig().nickname = s; save(); }));
+			guiPush(newNicknameKeyboard(libConfig().nickname, [this](const std::string &s) { libConfig().nickname = s; save(); }));
 		else if (id >= SET_SUB && id < SET_SUB + nfolders)
 			toggleSubfolders(id - SET_SUB);
 		else if (id >= SET_DEL && id < SET_DEL + nfolders)
