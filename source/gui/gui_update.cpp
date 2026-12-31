@@ -21,6 +21,7 @@ public:
 		pop.title = ""; pop.detail = ""; pop.hint = ""; pop.progress = -1;
 	}
 	bool opaque() const { return false; }
+	bool back() { return false; }   // B is the popup's: update() closes it (a second pop would take the library with it)
 
 	void enter() { syncLayout(true); }
 
