@@ -24,6 +24,7 @@
 #include "gui_menu.h"
 #include "../safe_file.h"
 #include "../xfb.h"
+#include "../library/lib_search.h"
 
 #define NUM_SLOTS 10
 
@@ -35,6 +36,7 @@ static const char *s_note;   // guiLibraryRun's message, until it is shown
 struct LibEntry {
 	const LibGame *game;
 	GuiImage icon;   // empty: generic
+	std::string hay;   // what a search looks in: the title lines, the game id and the file name
 };
 
 static const GuiImage &entryIcon(const LibEntry &e)
@@ -58,6 +60,8 @@ static const GuiImage &entryIcon(const LibEntry &e)
 #define SETTINGS_ICON 21   // icon_settings art: 21x21
 #define TAB_BASE 1000
 #define TAB_SETTINGS (TAB_BASE + 3)
+#define TAB_SEARCH (TAB_BASE + 4)   // beside the filters; X opens it from anywhere on the screen
+#define SEARCH_MAX_CHARS 40
 static const char *const kTabs[4] = { "All", "DS", "GBA", "Settings" };
 
 // The games page's dialog box, anchored to the bottom safe edge: closed
@@ -421,7 +425,7 @@ private:
 
 class LibraryScreen : public GuiScreen {
 public:
-	LibraryScreen() : filter(0), grid(0)
+	LibraryScreen() : filter(0), grid(0), searchDone(false)
 	{
 		load(libScan(false));   // sorted by first title line
 	}
@@ -434,6 +438,11 @@ public:
 		if (generation != libGeneration()) {
 			unload();
 			load(libScan(false));
+			enter();
+		}
+		if (searchDone) {   // the keyboard closed with OK
+			searchDone = false;
+			search = typed;
 			enter();
 		}
 	}
@@ -451,11 +460,13 @@ public:
 			x += w + 6;
 		}
 		focus.add(bar, TAB_SETTINGS, GuiRect(GRID_X + GRID_COLS * CELL_W - SETTINGS_ICON, 27, SETTINGS_ICON, SETTINGS_ICON));
+		// The search box takes what is left between the filters and Settings.
+		focus.add(bar, TAB_SEARCH, GuiRect(x, 29, GRID_X + GRID_COLS * CELL_W - SETTINGS_ICON - 6 - x, 18));
 		grid = focus.addGroup(GuiRect(GRID_X, GRID_Y, GRID_COLS * CELL_W, GRID_ROWS * CELL_H), CELL_H);
 		shown.clear();
 		for (size_t i = 0; i < all.size(); i++) {
 			const bool gba = all[i].game->info.isGba;
-			if (filter == 0 || (filter == 1 && !gba) || (filter == 2 && gba))
+			if ((filter == 0 || (filter == 1 && !gba) || (filter == 2 && gba)) && libSearchMatch(all[i].hay.c_str(), search.c_str()))
 				shown.push_back((int)i);
 		}
 		for (size_t n = 0; n < shown.size(); n++)
@@ -477,12 +488,19 @@ public:
 		}
 		if (in.down & GUI_BTN_PLUS) focus.scrollBy(grid, 1);
 		if (in.down & GUI_BTN_MINUS) focus.scrollBy(grid, -1);
+		if (in.down & GUI_BTN_X) openSearch();
+		if ((in.down & GUI_BTN_Y) && !search.empty()) {   // clears it
+			search.clear();
+			enter();
+		}
 	}
 
 	void activate(int id)
 	{
 		if (id == TAB_SETTINGS) {
 			guiPush(newSettingsScreen());
+		} else if (id == TAB_SEARCH) {
+			openSearch();
 		} else if (id >= TAB_BASE) {
 			filter = id - TAB_BASE;
 			enter();
@@ -499,13 +517,16 @@ public:
 		menuHeader("Library");
 		for (int t = 0; t < 3; t++)
 			guiButton(focus.screenRect(TAB_BASE + t), kTabs[t], t == filter);
+		drawSearchBox(focus.screenRect(TAB_SEARCH));
 		const GuiRect sr = focus.screenRect(TAB_SETTINGS);
 		guiImage(guiGfx(GUI_GFX_ICON_SETTINGS, focus.isFocused(TAB_SETTINGS) ? 1 : 0), sr.x, sr.y, GUI_DS_SCALE);
 
 		// Grid, clipped to its view; a scroll bar when it scrolls.
 		const GuiRect view = focus.view(grid);
 		if (shown.empty()) {
-			const char *msg = !all.empty() ? (filter == 1 ? "No DS games in the library." : "No GBA games in the library.") :
+			char none[96];
+			snprintf(none, sizeof(none), "No game matches \"%s\".\n\nY clears the search.", search.c_str());
+			const char *msg = !all.empty() ? (!search.empty() ? none : filter == 1 ? "No DS games in the library." : "No GBA games in the library.") :
 			                  "No games found.\n\nAdd the folders that hold your .nds and .gba files in Settings > ROM folders.";
 			guiDialogBox(view);
 			guiTextWrap(GUI_FONT_BODY, GuiRect(view.x + 20, view.y + 35, view.w - 40, view.h - 45), msg, GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
@@ -534,6 +555,8 @@ public:
 			drawGameHeader(all[f], info);
 		} else if (f == TAB_SETTINGS) {
 			guiTextBox(GUI_FONT_BODY, in, "Settings, controls, ROM folders, About", GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
+		} else if (f == TAB_SEARCH) {
+			guiTextBox(GUI_FONT_BODY, in, "Type part of a title or a game id. X opens the keyboard, Y clears the search", GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
 		} else if (f >= TAB_BASE && !shown.empty()) {
 			char buf[64];
 			snprintf(buf, sizeof(buf), "%d game%s shown", (int)shown.size(), shown.size() == 1 ? "" : "s");
@@ -547,6 +570,36 @@ private:
 	int filter;   // 0 all, 1 DS, 2 GBA
 	int grid;
 	unsigned generation;
+	std::string search;   // shows the games whose title, id or file name has all its words
+	std::string typed;    // what the keyboard returned, until resume() takes it
+	bool searchDone;
+
+	static void searchClosed(const char *text, bool ok, void *self)
+	{
+		LibraryScreen *s = (LibraryScreen *)self;
+		if (!ok) return;
+		s->typed = text;
+		s->searchDone = true;
+	}
+	void openSearch() { guiTextEntry("Search games", search.c_str(), SEARCH_MAX_CHARS, searchClosed, this); }
+
+	// "Search", or the words searched for (cut to the box) in the accent colour.
+	void drawSearchBox(const GuiRect &r)
+	{
+		std::string label = "Search";
+		if (!search.empty()) {
+			label = search;
+			bool cut = false;
+			while (label.size() > 1 && guiTextWidth(GUI_FONT_BODY, (label + (cut ? ".." : "")).c_str()) > r.w - 12) {
+				size_t n = label.size() - 1;
+				while (n > 0 && (label[n] & 0xC0) == 0x80) n--;   // whole code points
+				label.erase(n);
+				cut = true;
+			}
+			if (cut) label += "..";
+		}
+		guiButton(r, label.c_str(), !search.empty());
+	}
 
 	void load(const std::vector<LibGame> &games)
 	{
@@ -554,6 +607,9 @@ private:
 		for (size_t i = 0; i < games.size(); i++) {
 			LibEntry e;
 			e.game = &games[i];
+			for (int l = 0; l < games[i].info.nlines; l++)
+				e.hay += games[i].info.lines[l] + " ";
+			e.hay += games[i].info.id + " " + libBaseName(games[i].path.c_str());
 			if (games[i].hasIcon)
 				guiImageCreate(e.icon, games[i].icon, LIB_ICON_W, LIB_ICON_H);
 			all.push_back(e);

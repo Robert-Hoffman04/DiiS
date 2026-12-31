@@ -68,6 +68,9 @@ static inline GuiColor guiWithAlpha(GuiColor c, u8 a) { c.a = (u8)(c.a * a / 255
 void guiBeginFrame(GuiColor clear);       // takes GX over (GUI vertex format, TEV, no Z)
 void guiEndFrame();                       // copy to the XFB, flip, wait for vsync
 void guiRestoreGx();                      // hand GX back to the emulator's present state
+// draw: called inside guiEndFrame(), once the canvas has been scaled over the screen and before the pointer,
+// with the whole EFB as viewport; it may leave GX in any state (the on-screen keyboard draws itself there). NULL: none.
+void guiSetOverlay(void (*draw)());
 
 void guiSetAlpha(u8 a);                   // global alpha multiplier for everything drawn (fades)
 u8 guiAlpha();
@@ -327,6 +330,11 @@ int guiRun(GuiScreen *root);
 void guiPush(GuiScreen *s);      // takes effect after this frame
 void guiPop();
 void guiQuit(int code);         // fades the screen to black first; it stays black
+
+// gui_osk.cpp: the on-screen keyboard over the current screen. When it closes done(text, ok, user) is
+// called with the UTF-8 text, ok false after Cancel (text is then empty). The screen below gets resume().
+typedef void (*GuiTextDone)(const char *text, bool ok, void *user);
+void guiTextEntry(const char *title, const char *initial, unsigned maxChars, GuiTextDone done, void *user);
 
 // The same over a paused game: `picture` draws the game's last picture (the present state is set up; it
 // is called for the 640x480 screen and, for what shows through at the edges of a box, for the canvas).

@@ -20,6 +20,12 @@ DiiS opens on the **Library**: an icon grid of every game in your ROM
 folders, filtered by All / DS / GBA. Pick a game to see its details, then
 **Play**, or **Load state** to jump straight into one of its save states.
 
+- **Search** (the box beside the filters, or **X** anywhere on the Library) opens the on-screen keyboard.
+  Type part of a title, the game id or the file name and press **OK** (**+**, GC pad **Start**): only the games
+  that have every word you typed stay in the grid. Words can come in any order and capitals do not matter.
+  **Y** clears the search. The keyboard takes a USB keyboard too (Enter, Esc, Backspace, the arrow keys).
+  Keyboard buttons: **A** types the key (or the key under the pointer), **B** Backspace, **-** (GC pad **Z**) Shift,
+  **L** More, **R** Space, **X** / **Y** move the text cursor, **Home** (GC pad **Z + Start**) cancels.
 - **Settings** (top right) sets the defaults for every game: CPU emulation
   (**JIT**, the default and fastest, or **Interpreter**, slower, for
   troubleshooting a game the JIT gets wrong) and render mode (**GxFast**,
