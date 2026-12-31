@@ -119,7 +119,8 @@ struct AutoPlaylistEntry {
 	char save[128];   // optional 16th field: the .sav the game starts with, empty = none (each entry has its saves in its own folder)
 	char cheats[128]; // optional 17th field: a cheats.txt (library/lib_cheats.h), all of it on from power-on, empty = none
 	u32  tv;          // optional 18th field, a sum: 1 = 240p (layouts 5, 6, 2 and 9-12 only), 2 = no game but the overscan ruler, for so many frames,
-	                  // 4 = for a 16:9 TV; else for 4:3, whatever the Wii is set to: pictures of two runs are comparable
+	                  // 4 = for a 16:9 TV; else for 4:3, whatever the Wii is set to: pictures of two runs are comparable,
+	                  // 8 = "Flicker filter" On (the saved pictures are without it)
 	u32  shots[6];    // optional 19th field, "300,900": after these frames (ascending) the finished TV picture is saved
 	                  // (shot_<frame>_704x480.yuy2 in the entry's folder), 0 = no more. Not for the sample and zones passes
 	char slot2[24];   // optional 20th field: the device in slot 2 by its name (addonTable, addons.cpp: "ControllerPak"), empty = an empty slot
@@ -131,6 +132,7 @@ static int s_autoCount = 0;
 static int s_autoIdx = 0;
 
 static void autoRuler(const AutoPlaylistEntry &e);
+static void autoFlicker(bool on);
 static void autoLogStatus(const char *fmt, ...) {
 	char path[256];
 	snprintf(path, sizeof(path), "%sstatus.log", DIIS_AUTO_OUTDIR);
@@ -253,6 +255,7 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	gxHiRequest(e.hires);
 	tvSetShape(e.tv & 4 ? TV_SHAPE_169 : TV_SHAPE_43);
 	autoTvMode(e.tv & 1);
+	autoFlicker(e.tv & 8);
 	autoLayout(e.layout);
 	borderRequest(e.border);
 	gxSetOldDraws(e.gxOld);
@@ -274,6 +277,31 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	if (!prParseMode(e.pass, &mode, &arg)) autoLogStatus("ERROR %s: unknown pass %s", e.tag, e.pass);
 	prEntryBegin(e.tag, dir, e.pass, mode, arg, e.frames);
 #endif
+}
+
+// Where the card's files lie (status.log, once a run; only reads): libfat reads pages of 32 KB aligned on the card, so clusters
+// off that grid cost a GBA ROM's page two SD commands instead of one. FAT16 / FAT32, with or without a partition table.
+static void autoLogCard() {
+	u8 *const s = (u8 *)memalign(32, 512);
+	u32 part = 0;
+	bool ok = s && __io_wiisd.readSectors(0, 1, s);
+	const auto le16 = [s](int at) { return (u32)(s[at] | s[at + 1] << 8); };
+	const auto le32 = [&le16](int at) { return le16(at) | le16(at + 2) << 16; };
+	const auto fat = [s, &le16]() { return (s[0] == 0xEB || s[0] == 0xE9) && le16(11) == 512 && s[13] && (s[16] == 1 || s[16] == 2); };
+	if (ok && !fat()) {   // a partition table: the first partition with a FAT in it
+		u32 start[4];
+		for (int i = 0; i < 4; i++) start[i] = s[446 + i * 16 + 4] ? le32(446 + i * 16 + 8) : 0;
+		ok = false;
+		for (int i = 0; i < 4 && !ok; i++) ok = start[i] && __io_wiisd.readSectors(part = start[i], 1, s) && fat();
+	}
+	if (ok) {
+		const u32 cluster = s[13], fatSize = le16(22) ? le16(22) : le32(36), root = (le16(17) * 32 + 511) / 512;
+		const u32 data = part + le16(14) + s[16] * fatSize + root;
+		autoLogStatus("SD ok=1 cluster_bytes=%u partition_start=%u data_start=%u partition_mod64=%u data_mod64=%u", (unsigned)(cluster * 512),
+		              (unsigned)part, (unsigned)data, (unsigned)(part & 63), (unsigned)(data & 63));
+	} else
+		autoLogStatus("SD ok=0 (no FAT found)");
+	free(s);
 }
 
 // A console that crashed or was switched off goes on where it was: status.log (written before and
@@ -1014,6 +1042,7 @@ int main(int argc, char **argv){
 		moBootInfo(buf, sizeof(buf));
 		autoLogStatus("MEM1 %s", buf);
 	}
+	autoLogCard();
 	if (s_autoCount == 0) {
 		printf("Auto-playlist empty.\n");
 		exit(0);
@@ -1557,6 +1586,7 @@ static int layoutIndex(u32 l)
 }
 #ifdef DIIS_AUTO_PLAYLIST
 static void autoLayout(int l) { want_screen_layout = layoutAt(layoutIndex(l)); change_screen_layout = true; }
+static void autoFlicker(bool on) { if (on != g_flicker) { g_flicker = on; borderInvalidate(); } }   // (as applyLaunchModes())
 #endif
 
 // The DS screens a layout shows, bit 0 top, 1 bottom. Only those are drawn (gx_ds_present.h), so a new layout waits for the
@@ -2087,8 +2117,9 @@ void Execute() {
 			if (shot < sizeof(e.shots) / sizeof(e.shots[0]) && romFrame == e.shots[shot]) { shot++; autoShot(e, romFrame); }
 			if (!stateLoaded && e.state[0] && romFrame >= 90) {
 				stateLoaded = true;
+				const u64 t0 = gettime();
 				bool ok = savestate_load(e.state);
-				autoLogStatus("STATE %s ok=%d path=%s", e.tag, ok ? 1 : 0, e.state);
+				autoLogStatus("STATE %s ok=%d ms=%u path=%s", e.tag, ok ? 1 : 0, (unsigned)ticks_to_millisecs(gettime() - t0), e.state);
 				gxFallbackSum(NULL, 0);
 			}
 		}
@@ -2105,9 +2136,9 @@ void Execute() {
 #endif
 		{	// what was really on, and why frames left GX or 2x (from the state on)
 			char why[400];
-			autoLogStatus("SET %s layout=%u border=%d hires=%d relaxed=%u skip3d=%d gxold=%u tv240=%d tv169=%d cheats=%d movie=%u label=%d slot2=%s", e.tag, (unsigned)screen_layout,
+			autoLogStatus("SET %s layout=%u border=%d hires=%d relaxed=%u skip3d=%d gxold=%u tv240=%d tv169=%d cheats=%d movie=%u label=%d slot2=%s flicker=%d", e.tag, (unsigned)screen_layout,
 			              borderOn(gameInfo.isGBA, (int)screen_layout) ? e.border : 0, g_gxHiMode, (unsigned)g_rtFlags, g_skip3dMode, (unsigned)gxOldDraws(), (int)g_tv240, (int)g_tv169,
-			              (int)g_cheatsOn, harness_input_movie_frames(), e.label[0] != 0, addonTable[addon_index].key);
+			              (int)g_cheatsOn, harness_input_movie_frames(), e.label[0] != 0, addonTable[addon_index].key, (int)g_flicker);
 			gxFallbackSum(why, sizeof(why));
 			autoLogStatus("FALLBACK %s %s", e.tag, why);
 		}
