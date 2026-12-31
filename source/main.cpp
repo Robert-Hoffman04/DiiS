@@ -282,28 +282,14 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 }
 
 // Where the card's files lie (status.log, once a run; only reads): libfat reads pages of 32 KB aligned on the card, so clusters
-// off that grid cost a GBA ROM's page two SD commands instead of one. FAT16 / FAT32, with or without a partition table.
+// off that grid cost two SD commands for 32 KB of a file (gba_rom.cpp shifts a GBA ROM's pages to it).
 static void autoLogCard() {
-	u8 *const s = (u8 *)memalign(32, 512);
-	u32 part = 0;
-	bool ok = s && __io_wiisd.readSectors(0, 1, s);
-	const auto le16 = [s](int at) { return (u32)(s[at] | s[at + 1] << 8); };
-	const auto le32 = [&le16](int at) { return le16(at) | le16(at + 2) << 16; };
-	const auto fat = [s, &le16]() { return (s[0] == 0xEB || s[0] == 0xE9) && le16(11) == 512 && s[13] && (s[16] == 1 || s[16] == 2); };
-	if (ok && !fat()) {   // a partition table: the first partition with a FAT in it
-		u32 start[4];
-		for (int i = 0; i < 4; i++) start[i] = s[446 + i * 16 + 4] ? le32(446 + i * 16 + 8) : 0;
-		ok = false;
-		for (int i = 0; i < 4 && !ok; i++) ok = start[i] && __io_wiisd.readSectors(part = start[i], 1, s) && fat();
-	}
-	if (ok) {
-		const u32 cluster = s[13], fatSize = le16(22) ? le16(22) : le32(36), root = (le16(17) * 32 + 511) / 512;
-		const u32 data = part + le16(14) + s[16] * fatSize + root;
+	u32 part, data, cluster;
+	if (sdCardLayout(&part, &data, &cluster))
 		autoLogStatus("SD ok=1 cluster_bytes=%u partition_start=%u data_start=%u partition_mod64=%u data_mod64=%u", (unsigned)(cluster * 512),
 		              (unsigned)part, (unsigned)data, (unsigned)(part & 63), (unsigned)(data & 63));
-	} else
+	else
 		autoLogStatus("SD ok=0 (no FAT found)");
-	free(s);
 }
 
 // A console that crashed or was switched off goes on where it was: status.log (written before and

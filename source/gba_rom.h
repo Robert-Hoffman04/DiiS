@@ -24,19 +24,24 @@
 // The GBA cartridge ROM: read from the card in pages of 32 KB when the game first touches them, and kept while there
 // is memory (docs/ARCHITECTURE.md §7, "ROM pages").
 //
-// gbaRomPage[] has one entry for each page of the 32 MB window: the page's place in memory minus its offset in the
-// window, so that base + offset is the byte; 0 while the page is not mapped. A page may go at any later access to
+// gbaRomPage[] has one entry for each 8 KB of the 32 MB window: its page's place in memory minus the page's offset in
+// the window, so that base + offset is the byte; 0 while it is not mapped. A page may go at any later access to
 // another one, so nobody keeps such a pointer. For the emulation thread only.
-enum { GBA_ROM_SHIFT = 15, GBA_ROM_PAGE = 1 << GBA_ROM_SHIFT, GBA_ROM_WINDOW = 0x02000000 };
-extern u8* gbaRomPage[GBA_ROM_WINDOW >> GBA_ROM_SHIFT];
+// The entries are smaller than the pages because a page does not always begin on a multiple of 32 KB (gba_rom.cpp).
+enum { GBA_ROM_SHIFT = 15, GBA_ROM_PAGE = 1 << GBA_ROM_SHIFT, GBA_ROM_MAP_SHIFT = 13, GBA_ROM_WINDOW = 0x02000000 };
+extern u8* gbaRomPage[GBA_ROM_WINDOW >> GBA_ROM_MAP_SHIFT];
 u8* gbaRomMiss(u32 offset);
 
 // What to add the window offset to for the aligned byte, halfword or word there (valid for this access only).
 static inline u8* gbaRomAt(u32 offset)
 {
-	u8* const p = gbaRomPage[offset >> GBA_ROM_SHIFT];
+	u8* const p = gbaRomPage[offset >> GBA_ROM_MAP_SHIFT];
 	return __builtin_expect(p != 0, 1) ? p : gbaRomMiss(offset);
 }
+
+// Where the SD card's data area begins and its cluster size, in sectors of 512 bytes (only reads). FAT16 / FAT32, with
+// or without a partition table.
+bool sdCardLayout(u32* partition, u32* data, u32* cluster);
 
 // `skip`: bytes in the file before the ROM. 0, or an error of NDS_LoadROM() with nothing left open.
 int  gbaRomOpen(const char* file, u32 skip, u32 size);

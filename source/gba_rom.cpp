@@ -27,6 +27,7 @@
 #include <ogc/lwp_watchdog.h>
 #include <fcntl.h>
 #include <malloc.h>
+#include <sdcard/wiisd_io.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,7 +35,10 @@
 #include <unistd.h>
 #include <zlib.h>
 
-enum { PAGES = GBA_ROM_WINDOW >> GBA_ROM_SHIFT, NONE = 0xFFFF };
+// PAGES: one more than the window holds, for a ROM of 32 MB whose pages begin early.
+enum { PAGES = (GBA_ROM_WINDOW >> GBA_ROM_SHIFT) + 1, ENTRIES = GBA_ROM_WINDOW >> GBA_ROM_MAP_SHIFT, NONE = 0xFFFF };
+// Entries of gbaRomPage[] in a page.
+enum { PER_PAGE = GBA_ROM_PAGE >> GBA_ROM_MAP_SHIFT };
 enum { BLOCK_SHIFT = 3, BLOCK = 1 << BLOCK_SHIFT };   // slots are allocated in pieces of 256 KB: no large one is needed
 // Memory left to the rest: the GBA renderer's textures (9 MB, made with the first frames) and what the menu, savestates
 // and the other threads take.
@@ -42,14 +46,16 @@ static const s32 KEEP = 17 * 1024 * 1024;
 // Never fewer slots than this (2 MB): in the traces of Ruby and Minish Cap 1 MB reads pages again and again.
 static const u32 MIN_SLOTS = 64;
 
-u8* gbaRomPage[PAGES];
+u8* gbaRomPage[ENTRIES];
 bool g_gbaRomPreload = false;
 
 static int  s_fd = -1;
 static char s_file[512];
 static u32  s_skip, s_size, s_pages;
+static u32  s_lead;                 // how early the pages after the first begin, see cardLead()
+static u32  s_entries;              // of gbaRomPage[], as far as the ROM goes
 static bool s_mirrored;             // Classic NES Series: the 1 MB repeats
-static u8*  s_block[PAGES >> BLOCK_SHIFT];
+static u8*  s_block[(PAGES + (u32)BLOCK - 1) >> BLOCK_SHIFT];
 static u32  s_slots, s_used;        // slots there are / in use
 static u16  s_slotOf[PAGES];        // by page
 static u16  s_pageIn[PAGES];        // by slot
@@ -61,7 +67,20 @@ static u32  s_readTicks;            // what one page takes, for gbaRomFill()
 static struct { u32 misses, soft, evicted, filled, errors, ticks, frame, worst, worstMisses, frameMisses; } s_st;
 
 static u8* slotMem(u32 s) { return s_block[s >> BLOCK_SHIFT] + ((s & (BLOCK - 1)) << GBA_ROM_SHIFT); }
-static void map(u32 page, u32 slot) { gbaRomPage[page] = slotMem(slot) - (page << GBA_ROM_SHIFT); }
+
+// Page 0 is the first 32 KB. Page p > 0 is the 32 KB from p * 32 KB - s_lead; what it holds below 32 KB is page 0's.
+static u32 pageStart(u32 page) { return page ? (page << GBA_ROM_SHIFT) - s_lead : 0; }
+static u32 pageOf(u32 offset)  { return offset < GBA_ROM_PAGE ? 0 : (offset + s_lead) >> GBA_ROM_SHIFT; }
+static u32 firstEntry(u32 page) { return page > 1 ? pageStart(page) >> GBA_ROM_MAP_SHIFT : page * PER_PAGE; }
+
+static void setEntries(u32 page, u8* base)
+{
+	u32 end = (pageStart(page) + GBA_ROM_PAGE) >> GBA_ROM_MAP_SHIFT;
+	if (end > s_entries) end = s_entries;
+	for (u32 e = firstEntry(page); e < end; e++) gbaRomPage[e] = base;
+}
+
+static void map(u32 page, u32 slot) { setEntries(page, slotMem(slot) - pageStart(page)); }
 
 // Past the end of the cartridge the bus still holds the address: each halfword reads as its own number.
 static void openBus(u8* dst, u32 offset, u32 bytes)
@@ -83,7 +102,7 @@ static bool readFile(u32 offset, u8* dst, u32 bytes)
 
 static bool readPage(u32 page, u8* dst)
 {
-	const u32 at = page << GBA_ROM_SHIFT, n = s_size - at < GBA_ROM_PAGE ? s_size - at : (u32)GBA_ROM_PAGE;
+	const u32 at = pageStart(page), n = s_size - at < GBA_ROM_PAGE ? s_size - at : (u32)GBA_ROM_PAGE;
 	if (!readFile(at, dst, n)) { s_st.errors++; return false; }
 	openBus(dst + n, at + n, GBA_ROM_PAGE - n);
 	return true;
@@ -100,7 +119,7 @@ static u32 takeSlot()
 		if (++s_hand >= s_slots) s_hand = 1;   // (slot 0: the header, gbaRomHeader())
 		const u32 old = s_pageIn[s_hand];
 		if (old == NONE) return s_hand;
-		if (gbaRomPage[old]) { gbaRomPage[old] = NULL; continue; }
+		if (gbaRomPage[firstEntry(old)]) { setEntries(old, NULL); continue; }
 		s_slotOf[old] = s_pageIn[s_hand] = NONE;
 		s_st.evicted++;
 		return s_hand;
@@ -157,13 +176,61 @@ u8* __attribute__((noinline)) gbaRomMiss(u32 offset)
 		}
 		o &= 0xFFFFF;
 	}
-	const u32 page = o >> GBA_ROM_SHIFT;
-	if (!gbaRomPage[page])
+	const u32 entry = o >> GBA_ROM_MAP_SHIFT;
+	if (!gbaRomPage[entry])
 	{
+		const u32 page = pageOf(o);
 		if (s_slotOf[page] == NONE) demandPage(page); else s_st.soft++;
 		map(page, s_slotOf[page]);
 	}
-	return gbaRomPage[page] + o - offset;
+	return gbaRomPage[entry] + o - offset;
+}
+
+bool sdCardLayout(u32* partition, u32* data, u32* cluster)
+{
+	u8* const s = (u8*)memalign(32, 512);
+	u32 part = 0;
+	bool ok = s && __io_wiisd.readSectors(0, 1, s);
+	const auto le16 = [s](int at) { return (u32)(s[at] | s[at + 1] << 8); };
+	const auto le32 = [&le16](int at) { return le16(at) | le16(at + 2) << 16; };
+	const auto fat = [s, &le16]() { return (s[0] == 0xEB || s[0] == 0xE9) && le16(11) == 512 && s[13] && (s[16] == 1 || s[16] == 2); };
+	if (ok && !fat())   // a partition table: the first partition with a FAT in it
+	{
+		u32 start[4];
+		for (int i = 0; i < 4; i++) start[i] = s[446 + i * 16 + 4] ? le32(446 + i * 16 + 8) : 0;
+		ok = false;
+		for (int i = 0; i < 4 && !ok; i++) ok = start[i] && __io_wiisd.readSectors(part = start[i], 1, s) && fat();
+	}
+	if (ok)
+	{
+		const u32 fatSize = le16(22) ? le16(22) : le32(36), root = (le16(17) * 32 + 511) / 512;
+		*partition = part;
+		*data = part + le16(14) + s[16] * fatSize + root;
+		*cluster = s[13];
+	}
+	free(s);
+	return ok;
+}
+
+// libfat reads the SD card in pages of 32 KB aligned on the card, one command each. A piece of a file that lies on one
+// of them costs one command, a piece across two of them two. So the ROM's pages are cut where the card's are: they begin
+// s_lead bytes before a multiple of 32 KB. 0 (pages on multiples of 32 KB) if the card's layout is not known, not on the
+// SD card, or not in steps of 8 KB. Only what is read where depends on it, never the bytes the game sees.
+static u32 cardLead()
+{
+	struct stat st;
+	u32 part, data, cluster;
+	// With clusters below 32 KB the place on the card's pages changes from one piece of the file to the next.
+	if (fstat(s_fd, &st) || (u32)st.st_dev != __io_wiisd.ioType || st.st_ino < 2
+	    || !sdCardLayout(&part, &data, &cluster) || cluster % (GBA_ROM_PAGE / 512)) return 0;
+	const u32 lead = (data * 512 + s_skip) & (GBA_ROM_PAGE - 1);
+	if (!lead || lead & ((1 << GBA_ROM_MAP_SHIFT) - 1)) return 0;
+	// The file's first sector has to be where the layout says, else the layout read is not this file's volume.
+	u8* const s = (u8*)memalign(32, 1024);
+	const bool there = s && lseek(s_fd, 0, SEEK_SET) == 0 && read(s_fd, s, 512) == 512
+	    && __io_wiisd.readSectors(data + (st.st_ino - 2) * cluster, 1, s + 512) && !memcmp(s, s + 512, 512);
+	free(s);
+	return there ? lead : 0;
 }
 
 int gbaRomOpen(const char* file, u32 skip, u32 size)
@@ -174,7 +241,9 @@ int gbaRomOpen(const char* file, u32 skip, u32 size)
 	s_fd = open(s_file, O_RDONLY);
 	if (s_fd < 0) return -1;
 	s_skip = skip;
-	s_pages = (size + GBA_ROM_PAGE - 1) >> GBA_ROM_SHIFT;
+	s_lead = cardLead();
+	s_entries = (size + (1 << GBA_ROM_MAP_SHIFT) - 1) >> GBA_ROM_MAP_SHIFT;
+	s_pages = size <= GBA_ROM_PAGE ? 1 : (size + s_lead + GBA_ROM_PAGE - 1) >> GBA_ROM_SHIFT;
 
 	const s32 room = (s32)(SYS_GetArena2Size() + mallinfo().fordblks) - KEEP;
 	u32 want = room > 0 ? (u32)room >> GBA_ROM_SHIFT : 0;
@@ -208,10 +277,10 @@ void gbaRomClose()
 {
 	if (s_fd >= 0) close(s_fd);
 	s_fd = -1;
-	for (u32 b = 0; b < PAGES >> BLOCK_SHIFT; b++) { free(s_block[b]); s_block[b] = NULL; }
+	for (u32 b = 0; b < sizeof(s_block) / sizeof(s_block[0]); b++) { free(s_block[b]); s_block[b] = NULL; }
 	memset(gbaRomPage, 0, sizeof(gbaRomPage));
 	memset(&s_st, 0, sizeof(s_st));
-	s_size = s_pages = s_slots = s_used = s_hand = s_next = 0;
+	s_size = s_pages = s_slots = s_used = s_hand = s_next = s_lead = s_entries = 0;
 	s_mirrored = s_fillOff = false;
 }
 
@@ -242,7 +311,7 @@ void gbaRomFill(u64 until)
 
 void gbaRomDrop()
 {
-	memset(gbaRomPage + 1, 0, sizeof(gbaRomPage) - sizeof(gbaRomPage[0]));
+	memset(gbaRomPage + PER_PAGE, 0, sizeof(gbaRomPage) - PER_PAGE * sizeof(gbaRomPage[0]));
 	memset(s_slotOf + 1, 0xFF, sizeof(s_slotOf) - sizeof(s_slotOf[0]));
 	memset(s_pageIn + 1, 0xFF, sizeof(s_pageIn) - sizeof(s_pageIn[0]));
 	memset(&s_st, 0, sizeof(s_st));
@@ -256,8 +325,9 @@ bool gbaRomRead(u32 offset, u8* dst, u32 bytes)
 {
 	while (bytes)
 	{
-		const u32 page = offset >> GBA_ROM_SHIFT, in = offset & (GBA_ROM_PAGE - 1);
-		const u32 n = bytes < GBA_ROM_PAGE - in ? bytes : GBA_ROM_PAGE - in;
+		const u32 page = pageOf(offset), in = offset - pageStart(page);
+		const u32 end = page ? pageStart(page) + GBA_ROM_PAGE : (u32)GBA_ROM_PAGE;
+		const u32 n = bytes < end - offset ? bytes : end - offset;
 		if (page >= s_pages) return false;
 		if (page == s_next) fillOne();
 		if (s_slotOf[page] != NONE) memcpy(dst, slotMem(s_slotOf[page]) + in, n);
@@ -318,8 +388,9 @@ void gbaRomFrame()
 
 void gbaRomStats(char* text, u32 n)
 {
-	snprintf(text, n, "rom_kb=%u cache_kb=%u held_kb=%u misses=%u waited_us=%u worst_frame_us=%u worst_frame_misses=%u filled=%u evicted=%u remapped=%u read_us=%u errors=%u",
+	snprintf(text, n, "rom_kb=%u cache_kb=%u held_kb=%u misses=%u waited_us=%u worst_frame_us=%u worst_frame_misses=%u filled=%u evicted=%u remapped=%u read_us=%u errors=%u lead_kb=%u",
 	         (unsigned)(s_size >> 10), (unsigned)(s_slots << (GBA_ROM_SHIFT - 10)), (unsigned)(s_used << (GBA_ROM_SHIFT - 10)), (unsigned)s_st.misses,
 	         (unsigned)ticks_to_microsecs((u64)s_st.ticks), (unsigned)ticks_to_microsecs((u64)s_st.worst), (unsigned)s_st.worstMisses, (unsigned)s_st.filled,
-	         (unsigned)s_st.evicted, (unsigned)s_st.soft, (unsigned)ticks_to_microsecs((u64)s_readTicks), (unsigned)s_st.errors);
+	         (unsigned)s_st.evicted, (unsigned)s_st.soft, (unsigned)ticks_to_microsecs((u64)s_readTicks), (unsigned)s_st.errors,
+	         (unsigned)(s_lead >> 10));
 }
