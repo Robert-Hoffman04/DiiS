@@ -1,0 +1,3 @@
+[submodule "libwiiinput"]
+	path = libwiiinput
+	url = https://github.com/quatric/libwiiinput.git
