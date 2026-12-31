@@ -262,6 +262,27 @@ While it is plugged in, the sticks belong to the game:
 
 A save state made with it does not load in DiiS v0.1.7 and older.
 
+## GBA games you tilt or turn
+
+Some GBA cartridges have a sensor or a motor in them. DiiS knows them by their game code; there is nothing to set.
+
+| Game | The cartridge has |
+|---|---|
+| Yoshi Topsy-Turvy (Yoshi's Universal Gravitation), Koro Koro Puzzle | a tilt sensor |
+| WarioWare: Twisted! | a turning sensor and rumble |
+| Drill Dozer | rumble |
+
+| Controller | Tilt | Turn |
+|---|---|---|
+| Wiimote alone | hold it sideways, the D-pad on the left, and tilt it | hold it sideways with the buttons towards you and turn it like a steering wheel |
+| Wiimote + Nunchuk | point the Wiimote at the TV and tilt it | roll the Wiimote |
+| GameCube, Classic Controller | the right stick | the right stick, left and right |
+
+If several are connected, the one you touched last counts. A Wiimote alone has no A and B for the game at first: choose them in **Controls**.
+Turning a Wiimote that lies flat is not noticed, and MotionPlus is not used.
+
+A save state of these games does not load in older versions of DiiS.
+
 ## Files on the SD card
 
 DiiS keeps its own files in `DiiS/` on the device it starts from:
