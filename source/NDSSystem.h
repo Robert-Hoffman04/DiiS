@@ -241,15 +241,16 @@ void NDS_DeInit(void);
 BOOL NDS_SetROM(u8 * rom, u32 mask);
 NDS_header * NDS_getROMHeader(void);
 extern u8* MMU_CART_ROM(u32 position);
-// MMU_CART_ROM()'s window hit, inline: the bytes at ROM offset position if they are
-// in the current streaming window (same test as MMU_CART_ROM()), else NULL.
+// MMU_CART_ROM()'s hit in the current block, inline: the 4 bytes at ROM offset
+// position, or NULL if they are not all in it.
+#define VMEM_BLOCK	(0x4000)		// cached ROM block (NDSSystem.cpp)
+#define VMEM_NO_BASE	(0xF0000000u)	// no current block: beyond any ROM offset
 extern u8* vmem_buf;
 extern u32 vmem_base;
-extern int vmem_read;
 static inline u8* MMU_CART_ROM_window(u32 position)
 {
 	const u32 off = position - vmem_base;
-	return (position >= vmem_base && vmem_read > 8 && off < (u32)vmem_read - 8) ? vmem_buf + off : 0;
+	return off <= VMEM_BLOCK - 4 ? vmem_buf + off : 0;
 }
 // read and save a small amount of the rom for decrypt and header. Must be
 // at least 0x8000: DecryptSecureArea()'s decrypt_arm9() path (decrypt.cpp)
