@@ -43,7 +43,7 @@ static std::string kbUtf8(u32 c)
 
 class KeyboardScreen : public GuiScreen {
 public:
-	KeyboardScreen(const KeyboardFor &f) : use(f), shift(false), page(0), why(0)
+	KeyboardScreen(const KeyboardFor &f) : use(f), shift(true), page(0), why(0)
 	{
 		for (const char *p = use.text.c_str(); *p;)
 			name.push_back(guiUtf8Next(p));

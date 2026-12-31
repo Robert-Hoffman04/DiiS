@@ -29,7 +29,8 @@ public:
 	{
 		u32 w = pending;
 		pending = 0;
-		if (in.down & (GUI_BTN_B | GUI_BTN_HOME)) w |= WPAD_BUTTON_B;
+		// A message with only OK: WIIUPDATE_Popup() leaves "installed" on A alone, so B and HOME press OK too.
+		if (in.down & (GUI_BTN_B | GUI_BTN_HOME)) w |= curMode() == 2 ? WPAD_BUTTON_A : WPAD_BUTTON_B;
 		const int st = WIIUPDATE_Popup(w, &pop);
 		if (st == WIIUPDATE_POPUP_EXIT) { guiQuit(GUI_EXIT); return; }
 		if (st == WIIUPDATE_POPUP_CLOSED) { guiPop(); return; }
@@ -38,7 +39,7 @@ public:
 
 	void activate(int id)
 	{
-		if (id == 1) pending |= WPAD_BUTTON_A;
+		if (id == 1 || curMode() == 2) pending |= WPAD_BUTTON_A;   // Update now, or OK
 		else         pending |= WPAD_BUTTON_B;
 	}
 

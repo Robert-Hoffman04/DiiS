@@ -65,7 +65,6 @@ static const GuiImage &entryIcon(const LibEntry &e)
 #define SETTINGS_ICON 21   // icon_settings art: 21x21
 #define TAB_BASE 1000
 #define TAB_SETTINGS (TAB_BASE + 3)
-#define TAB_SEARCH (TAB_BASE + 4)   // beside the filters; Y (Wiimote: 2) opens it from anywhere on the screen
 #define SEARCH_MAX_CHARS 40
 static const char *const kTabs[4] = { "All", "DS", "GBA", "Settings" };
 
@@ -552,8 +551,8 @@ public:
 			x += w + 6;
 		}
 		focus.add(bar, TAB_SETTINGS, GuiRect(GRID_X + GRID_COLS * CELL_W - SETTINGS_ICON, 27, SETTINGS_ICON, SETTINGS_ICON));
-		// The search box takes what is left between the filters and Settings.
-		focus.add(bar, TAB_SEARCH, GuiRect(x, 29, GRID_X + GRID_COLS * CELL_W - SETTINGS_ICON - 6 - x, 18));
+		// What is searched for is written in what is left between the filters and Settings.
+		wordsRect = GuiRect(x, 29, GRID_X + GRID_COLS * CELL_W - SETTINGS_ICON - 6 - x, 18);
 		const bool list = libConfig().listView;
 		grid = list ? focus.addGroup(GuiRect(LIST_X, LIST_Y, LIST_W, guiRowsH(LIST_ROWS, LIST_ROW_H)), LIST_STEP) :
 		       focus.addGroup(GuiRect(GRID_X, GRID_Y, GRID_COLS * CELL_W, GRID_ROWS * CELL_H), CELL_H);
@@ -617,8 +616,6 @@ public:
 	{
 		if (id == TAB_SETTINGS) {
 			guiPush(newSettingsScreen());
-		} else if (id == TAB_SEARCH) {
-			openSearch();
 		} else if (id >= TAB_BASE) {
 			filter = id - TAB_BASE;
 			enter();
@@ -645,11 +642,8 @@ public:
 		menuHeader("Library", keys);
 		for (int t = 0; t < 3; t++)
 			guiButton(focus.screenRect(TAB_BASE + t), kTabs[t], t == filter);
-		// The words searched for, in the accent colour; what does not fit is cut, clear of the focus corners.
-		const GuiRect sb = focus.screenRect(TAB_SEARCH);
-		guiButton(sb, "", !search.empty());
-		guiTextBox(GUI_FONT_BODY, GuiRect(sb.x + 8, sb.y, sb.w - 16, sb.h), search.empty() ? "Search" : search.c_str(),
-		           search.empty() ? GUI_COL_TEXT : GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
+		if (!search.empty())   // in the accent colour; what does not fit is cut
+			guiTextBox(GUI_FONT_BODY, wordsRect, ("\"" + search + "\"").c_str(), GUI_COL_ACCENT, GUI_ALIGN_CENTER);
 		const GuiRect sr = focus.screenRect(TAB_SETTINGS);
 		guiImage(guiGfx(GUI_GFX_ICON_SETTINGS, focus.isFocused(TAB_SETTINGS) ? 1 : 0), sr.x, sr.y, GUI_DS_SCALE);
 
@@ -696,8 +690,6 @@ public:
 				drawGameHeader(all[f], info);
 			} else if (f == TAB_SETTINGS) {
 				guiTextBox(GUI_FONT_BODY, in, "Settings, controls, ROM folders, About", GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
-			} else if (f == TAB_SEARCH) {
-				guiTextBox(GUI_FONT_BODY, in, "Search by title, file name or game id", GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
 			} else if (f >= TAB_BASE && !shown.empty()) {
 				char buf[64];
 				snprintf(buf, sizeof(buf), "%d game%s %s", (int)shown.size(), shown.size() == 1 ? "" : "s", search.empty() ? "shown" : "found");
@@ -714,6 +706,7 @@ private:
 	unsigned generation;
 	std::string search;   // shows the games whose title, id or file name has all its words; "": all
 	std::string words;    // it as it is compared
+	GuiRect wordsRect;    // where draw() writes it
 	int lastGame;         // the game that had the focus last, -1 none
 
 	// The keyboard's Clear and OK with nothing typed end the search, as B here does.
@@ -730,7 +723,7 @@ private:
 		guiPush(newKeyboard(k));
 	}
 
-	// The chosen game stays if it is still shown, else the first one is chosen (none: the search box).
+	// The chosen game stays if it is still shown, else the first one is chosen (none: the filter).
 	void setSearch(const std::string &typed)
 	{
 		const int f = focus.focused(), keep = f >= 0 && f < TAB_BASE ? f : lastGame;
@@ -738,7 +731,7 @@ private:
 		words = libSearchFold(search.c_str());
 		enter();
 		const bool kept = std::find(shown.begin(), shown.end(), keep) != shown.end();
-		focus.setFocus(kept ? keep : shown.empty() ? TAB_SEARCH : shown[0], true);
+		focus.setFocus(kept ? keep : shown.empty() ? TAB_BASE + filter : shown[0], true);
 	}
 
 	// A screenful of the list up or down, from the chosen line; from the tabs the list scrolls.

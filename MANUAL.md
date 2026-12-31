@@ -21,9 +21,9 @@ DiiS opens on the **Library**: an icon grid of every game in your ROM
 folders, filtered by All / DS / GBA. Pick a game to see its details, then
 **Play**, or **Load state** to jump straight into one of its save states.
 
-- **Search:** press **Y** (Wiimote: **2**), or pick the box beside the filters, and type on the keyboard part of a title,
+- **Search:** press **Y** (Wiimote: **2**) and type on the keyboard part of a title,
   the file name or the game id. **OK** (**+**, GC pad **Start**) shows only the games that have every word you typed, in any
-  order; capitals and accents do not matter. The filters and both views work on what was found. The box shows the words;
+  order; capitals and accents do not matter. The filters and both views work on what was found. The words are shown beside the filters;
   **B** ends the search (so does **Clear**, then **OK**, on the keyboard). On the keyboard **B** deletes, and leaves the
   search as it was when there is nothing to delete. A search lasts until you start a game or quit.
 - **Icons or list:** press **X** (Wiimote, also with a Nunchuk: **1**) to see the games as a list of names instead, and again
