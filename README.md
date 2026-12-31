@@ -67,7 +67,7 @@ Average speed on a real Wii with default settings and no frame limit. 100 % is t
 | Mario Kart DS, full field | 99 % |
 | Zelda: The Minish Cap (GBA) | 405 % |
 
-One scene per game, measured with v0.1.10. All 21 games and the details are in the [benchmarks](BENCHMARKS.md).
+One scene per game, measured with v0.1.11. All 21 games and the details are in the [benchmarks](BENCHMARKS.md).
 
 ## Installation
 
