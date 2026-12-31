@@ -73,7 +73,10 @@ Without one, the Wiimote's D-pad also moves the touch cursor. Games that need X,
 Select need a Classic or GameCube controller. In the layouts that hide the bottom screen (Top only, Top full)
 there is no touch.
 
-There is no voice input: the microphone button only makes the sound of someone blowing.
+The microphone button makes the sound of someone blowing. Games also hear a real microphone: any USB microphone, or a Wii Speak,
+plugged in before the game starts (it is looked for each time a game starts). DiiS does not have the Wii Speak's firmware, which is
+Nintendo's: to use one, copy your own `pmic_firm.bin` (from the Wii SDK's `pmic.a`) into the `DiiS/` folder. A microphone is much quieter
+than a DS's, so DiiS turns it up four times.
 
 ## Hotkeys
 
@@ -272,6 +275,7 @@ DiiS/library.cache              - so the library doesn't re-read every ROM on ea
 DiiS/games/<id> <title>/        - one folder per game: battery save, save states,
                                   per-game settings
 DiiS/crash.txt                  - written if a game freezes; attach it when you report the freeze
+DiiS/pmic_firm.bin              - optional: the Wii Speak's firmware, for using one as the microphone
 ```
 
 Saves from older versions in `sd:/DS/SAVES/` are moved into the game's folder the first time you play it.
