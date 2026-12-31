@@ -63,3 +63,7 @@ bisect-log.csv
 !/BENCHMARKS.md
 /docs/*.md
 .claude/
+
+# Local only: Wii test runs and release builds (logs, results, binaries), and analysis notes
+/hw-runs/
+/docs/performance-bound/
