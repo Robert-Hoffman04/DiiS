@@ -43,6 +43,13 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
 - **240p (CRT TV)** (Settings and per game): **Off** by default. See [240p for CRT TVs](#240p-for-crt-tvs).
 - **Slot-2 accessory** (per game, DS only): what is plugged into the GBA slot. **None** by default.
   **Controller Pak** gives games made for it both sticks and analog triggers. See [Controller Pak](#controller-pak).
+- **DS language** (Settings and per game, DS only): the language set in the DS itself: **English** (the default), **French**,
+  **German**, **Italian**, **Spanish** or **Japanese**. A game that has that language starts in it; others stay as they are (some
+  only offer their own few, or ask in their own menu). Games read it when they start: a change in the in-game menu takes effect
+  with **Reset game** or at the next start. A save state keeps the language the game had when it was saved.
+- **DS nickname** (Settings, for all games): the name set in the DS itself, up to 10 characters, **DiiS** unless changed. Some games
+  take it as the player's name, usually when they start without a save. Type it on the keyboard that opens: A types, B deletes,
+  + or Start is OK. Like the language, games see it from their next start.
 - **Game settings** on a game's page overrides these settings for
   just that game; "Default" follows Settings.
 
@@ -143,7 +150,8 @@ pointer, A selects, B goes back.
   fill the picture with that screen and put the other one small over a corner. The pointer works on the bottom screen in all four, large or small.
   In Bottom, inset you can also touch what lies under the small picture
 - **Settings** - DS timing, 3D at 30 fps, 3D resolution, screen border, 240p, render mode, CPU,
-  frame skip, FPS display, touch cursor, cursor style, cursor speed and slot-2 accessory. They work at once, without a restart, and are kept for this game
+  frame skip, FPS display, touch cursor, cursor style, cursor speed, DS language and slot-2 accessory. They work at once, without a restart (except
+  DS language, which needs Reset game), and are kept for this game
 - **Cheats** - DS games; see [Cheats](#cheats)
 - **Controls** - what every button does, and [changing it](#changing-the-buttons)
 - **Reset game**, **Quit to library** and **Quit DiiS** - ask first. If the game is writing its

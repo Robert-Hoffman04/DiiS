@@ -497,7 +497,7 @@ const char *menuSlot2Hint(const LibGameSettings &g) { return addonTable[addonsOf
 //---------------------------------------------------------------------------
 class SettingsPage : public MenuPage {
 public:
-	SettingsPage() : MenuPage("Settings for this game", 292), failed(false), hiresRow(-1), borderRow(-1), tvRow(-1), speedRow(-1), slot2Row(-1) {}
+	SettingsPage() : MenuPage("Settings for this game", 292), failed(false), hiresRow(-1), borderRow(-1), tvRow(-1), speedRow(-1), langRow(-1), slot2Row(-1) {}
 
 	void build()
 	{
@@ -537,6 +537,8 @@ public:
 			override("Cursor style", g.curStyle, libCursorStyleName(c.curStyle), LIB_CURSTYLE_DOT, libCursorStyleName);
 			speedRow = (int)rows.size();
 			override("Cursor speed", g.curSpeed, libCursorSpeedName(c.curSpeed), LIB_CURSPEED_FAST, libCursorSpeedName);
+			langRow = (int)rows.size();
+			override("DS language", g.language, libLanguageName(c.language), LIB_LANGUAGE_JAPANESE, libLanguageName);
 			const GuiChoice c = menuSlot2Choice(g);
 			slot2Row = (int)rows.size();
 			choice("Slot-2 accessory", c, [this](int v) { menuSlot2Set(*s_m->game, v); apply(); }, c.sel != 0);
@@ -547,6 +549,7 @@ public:
 		if (failed) return "Could not write game.ini.";
 		if (focus.isFocused(tvRow)) return "For CRT TVs. Many newer TVs cannot show it.";
 		if (speedRow >= 0 && focus.isFocused(speedRow)) return "For a stick pushed far. Small pushes stay slow.";
+		if (langRow >= 0 && focus.isFocused(langRow)) return "After Reset game, or at the next start.";
 		if (slot2Row >= 0 && focus.isFocused(slot2Row)) return "Some games look for it only when they start.";
 		if (hiresRow >= 0 && focus.isFocused(hiresRow)) return hiresNote();
 		if (!s_m->gba && focus.isFocused(borderRow))
@@ -557,7 +560,7 @@ public:
 
 private:
 	bool failed;
-	int hiresRow, borderRow, tvRow, speedRow, slot2Row;
+	int hiresRow, borderRow, tvRow, speedRow, langRow, slot2Row;
 	// Why Double does nothing now, if it does not.
 	static std::string hiresNote()
 	{

@@ -147,6 +147,65 @@ const char *libCursorSpeedName(LibCursorSpeed s)
 	}
 }
 
+const char *libLanguageName(LibLanguage l)
+{
+	switch (l) {
+	case LIB_LANGUAGE_ENGLISH:  return "English";
+	case LIB_LANGUAGE_FRENCH:   return "French";
+	case LIB_LANGUAGE_GERMAN:   return "German";
+	case LIB_LANGUAGE_ITALIAN:  return "Italian";
+	case LIB_LANGUAGE_SPANISH:  return "Spanish";
+	case LIB_LANGUAGE_JAPANESE: return "Japanese";
+	default:                    return "Default";
+	}
+}
+
+int libLanguageCode(LibLanguage l)
+{
+	return l == LIB_LANGUAGE_JAPANESE ? 0 : l == LIB_LANGUAGE_DEFAULT ? 1 : (int)l;   // (English to Spanish are 1 to 5 here too)
+}
+
+// The next character of a UTF-8 string (p advances); 0xFFFD for a bad sequence.
+static unsigned utf8_next(const char *&p)
+{
+	const unsigned char c = (unsigned char)*p++;
+	int n = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : -1;
+	if (n < 0) return 0xFFFD;
+	unsigned cp = n == 0 ? c : c & (0x3F >> n);
+	for (; n; n--, p++) {
+		if (((unsigned char)*p & 0xC0) != 0x80) return 0xFFFD;
+		cp = (cp << 6) | (*p & 0x3F);
+	}
+	return cp;
+}
+
+std::string libNickname(const std::string &utf8)
+{
+	std::string out;
+	int chars = 0;
+	size_t end = 0;   // behind the last that is not a space
+	for (const char *p = utf8.c_str(); *p && chars < LIB_NICKNAME_MAX;) {
+		const char *from = p;
+		const unsigned c = utf8_next(p);
+		if (c < 0x20 || (c >= 0x7F && c < 0xA0) || (c >= 0xD800 && c < 0xE000) || c >= 0xFFFD) continue;
+		if (c == ' ' && !chars) continue;
+		out.append(from, p - from);
+		chars++;
+		if (c != ' ') end = out.size();
+	}
+	out.resize(end);
+	return out;
+}
+
+int libNicknameUtf16(const std::string &utf8, unsigned short out[LIB_NICKNAME_MAX])
+{
+	const std::string s = libNickname(utf8);
+	int n = 0;
+	for (const char *p = s.c_str(); *p && n < LIB_NICKNAME_MAX;)
+		out[n++] = (unsigned short)utf8_next(p);
+	return n;
+}
+
 static LibCpu parse_cpu(const std::string &s)
 {
 	if (!strcasecmp(s.c_str(), "JIT")) return LIB_CPU_JIT;
@@ -211,6 +270,13 @@ static LibCursorSpeed parse_curspeed(const std::string &s)
 	return LIB_CURSPEED_DEFAULT;
 }
 
+static LibLanguage parse_language(const std::string &s)
+{
+	for (int i = LIB_LANGUAGE_ENGLISH; i <= LIB_LANGUAGE_JAPANESE; i++)
+		if (!strcasecmp(s.c_str(), libLanguageName((LibLanguage)i))) return (LibLanguage)i;
+	return LIB_LANGUAGE_DEFAULT;
+}
+
 //---------------------------------------------------------------------------
 // config.ini
 //---------------------------------------------------------------------------
@@ -226,6 +292,8 @@ static void default_config(LibConfig &c)
 	c.border = LIB_BORDER_SILVER;
 	c.curStyle = LIB_CURSTYLE_HAND;
 	c.curSpeed = LIB_CURSPEED_FAST;
+	c.language = LIB_LANGUAGE_ENGLISH;
+	c.nickname = LIB_NICKNAME_DEFAULT;
 	c.buttons = BtnMap();
 	c.folders.clear();
 	LibFolder f;
@@ -259,6 +327,8 @@ void libInit(const char *root, const char *legacySaves)
 	const LibBorder border = parse_border(ini.get("border"));
 	const LibCursorStyle curStyle = parse_curstyle(ini.get("cursor_style"));
 	const LibCursorSpeed curSpeed = parse_curspeed(ini.get("cursor_speed"));
+	const LibLanguage language = parse_language(ini.get("language"));
+	const std::string nickname = libNickname(ini.get("nickname"));
 	if (cpu != LIB_CPU_DEFAULT) s_cfg.cpu = cpu;
 	if (render != LIB_RENDER_DEFAULT) s_cfg.render = render;
 	if (tv240 != LIB_TV240_DEFAULT) s_cfg.tv240 = tv240;
@@ -269,6 +339,8 @@ void libInit(const char *root, const char *legacySaves)
 	if (border != LIB_BORDER_DEFAULT) s_cfg.border = border;
 	if (curStyle != LIB_CURSTYLE_DEFAULT) s_cfg.curStyle = curStyle;
 	if (curSpeed != LIB_CURSPEED_DEFAULT) s_cfg.curSpeed = curSpeed;
+	if (language != LIB_LANGUAGE_DEFAULT) s_cfg.language = language;
+	if (!nickname.empty()) s_cfg.nickname = nickname;
 	for (int k = 0; k < BK_N; k++) btnFromIni(s_cfg.buttons, (BtnKind)k, ini.get(btnIniKey((BtnKind)k)));
 	std::vector<LibFolder> folders;
 	bool anyFolderKey = false;
@@ -304,6 +376,8 @@ bool libSaveConfig()
 	ini.set("border", kBorderKeys[s_cfg.border]);
 	ini.set("cursor_style", kCurStyleKeys[s_cfg.curStyle]);
 	ini.set("cursor_speed", libCursorSpeedName(s_cfg.curSpeed));
+	ini.set("language", libLanguageName(s_cfg.language));
+	ini.set("nickname", s_cfg.nickname);
 	for (int k = 0; k < BK_N; k++)
 		if (!s_cfg.buttons.isDefault((BtnKind)k)) ini.set(btnIniKey((BtnKind)k), btnToIni(s_cfg.buttons, (BtnKind)k));
 	for (size_t i = 0; i < s_cfg.folders.size() && i < LIB_MAX_FOLDERS; i++) {
@@ -313,7 +387,7 @@ bool libSaveConfig()
 		snprintf(k, sizeof(k), "folder%d_subfolders", (int)i + 1);
 		ini.set(k, s_cfg.folders[i].subfolders ? "1" : "0");
 	}
-	return ini.save(config_path().c_str(), "DiiS settings (cpu: JIT|Interpreter, render: Software|GxAccurate|GxFast, tv240: Off|On, tvshape: Wii setting|4:3|16:9, timing: Exact|Relaxed, skip3d: Off|Auto, res3d: Normal|Double, border: None|Silver|Grey|Purple, cursor_style: Hand|Small|Dot, cursor_speed: Slow|Normal|Fast)");
+	return ini.save(config_path().c_str(), "DiiS settings (cpu: JIT|Interpreter, render: Software|GxAccurate|GxFast, tv240: Off|On, tvshape: Wii setting|4:3|16:9, timing: Exact|Relaxed, skip3d: Off|Auto, res3d: Normal|Double, border: None|Silver|Grey|Purple, cursor_style: Hand|Small|Dot, cursor_speed: Slow|Normal|Fast, language: English|French|German|Italian|Spanish|Japanese, nickname: up to 10 characters)");
 }
 
 //---------------------------------------------------------------------------
@@ -387,6 +461,7 @@ static bool load_settings(const std::string &dir, LibGameSettings &out, bool rep
 	out.border = parse_border(ini.get("border"));
 	out.curStyle = parse_curstyle(ini.get("cursor_style"));
 	out.curSpeed = parse_curspeed(ini.get("cursor_speed"));
+	out.language = parse_language(ini.get("language"));
 	out.layout240 = atoi(ini.get("layout240", "0").c_str());
 	out.layout = atoi(ini.get("layout", "0").c_str());
 	out.layoutsOff = parse_bits(ini.get("layouts_off"));
@@ -419,6 +494,7 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 	if (s.border != LIB_BORDER_DEFAULT) ini.set("border", kBorderKeys[s.border]);
 	if (s.curStyle != LIB_CURSTYLE_DEFAULT) ini.set("cursor_style", kCurStyleKeys[s.curStyle]);
 	if (s.curSpeed != LIB_CURSPEED_DEFAULT) ini.set("cursor_speed", libCursorSpeedName(s.curSpeed));
+	if (s.language != LIB_LANGUAGE_DEFAULT) ini.set("language", libLanguageName(s.language));
 	char num[16];
 	if (s.layout240) { snprintf(num, sizeof(num), "%d", s.layout240); ini.set("layout240", num); }
 	if (s.layout) { snprintf(num, sizeof(num), "%d", s.layout); ini.set("layout", num); }
@@ -430,7 +506,7 @@ bool libSaveGameSettings(const std::string &dir, const LibRomInfo &info, const c
 	if (!s.oldVersion.empty()) ini.set("old_version", s.oldVersion);
 	for (int k = 0; k < BK_N; k++)
 		if (s.ownButtons[k]) ini.set(btnIniKey((BtnKind)k), btnToIni(s.buttons, (BtnKind)k));
-	return ini.save(join(dir, "game.ini").c_str(), "DiiS per-game settings (cpu/render/tv240/timing/skip3d/res3d/border/cursor_style/cursor_speed only when not the global default)");
+	return ini.save(join(dir, "game.ini").c_str(), "DiiS per-game settings (cpu/render/tv240/timing/skip3d/res3d/border/cursor_style/cursor_speed/language only when not the global default)");
 }
 
 static void set_dir(const std::string &id, const std::string &dir)
@@ -822,6 +898,7 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 	out.border = s_cfg.border;
 	out.curStyle = s_cfg.curStyle;
 	out.curSpeed = s_cfg.curSpeed;
+	out.language = s_cfg.language;
 	if (!libProbeRom(romPath, out.info)) return false;
 	out.dir = libEnsureGameDir(out.info);
 	if (out.dir.empty()) {
@@ -864,5 +941,6 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 	if (out.game.border != LIB_BORDER_DEFAULT) out.border = out.game.border;
 	if (out.game.curStyle != LIB_CURSTYLE_DEFAULT) out.curStyle = out.game.curStyle;
 	if (out.game.curSpeed != LIB_CURSPEED_DEFAULT) out.curSpeed = out.game.curSpeed;
+	if (out.game.language != LIB_LANGUAGE_DEFAULT) out.language = out.game.language;
 	return true;
 }

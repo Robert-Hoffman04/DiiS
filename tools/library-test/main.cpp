@@ -503,6 +503,47 @@ static void test_cursor_speed(const std::string &root, const std::string &legacy
 	CHECK(libSaveConfig());
 }
 
+// language= and nickname=: English and DiiS in a file without the keys; the language also per game.
+static void test_language_nickname(const std::string &root, const std::string &legacy)
+{
+	const std::string dir = root + "/games/LANG/", ini = dir + "game.ini", cfg = root + "/config.ini";
+	mkdir(dir.c_str(), 0777);
+	const LibConfig was = libConfig();
+	LibIni f;
+	f.set("render", "GxFast");   // an old config.ini
+	CHECK(f.save(cfg.c_str(), 0));
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().language == LIB_LANGUAGE_ENGLISH && libConfig().nickname == "DiiS");
+	libConfig().language = LIB_LANGUAGE_SPANISH;
+	libConfig().nickname = "Jos\xc3\xa9 #=1";
+	CHECK(libSaveConfig());
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().language == LIB_LANGUAGE_SPANISH && libConfig().nickname == "Jos\xc3\xa9 #=1");
+	f.set("nickname", "   ");
+	CHECK(f.save(cfg.c_str(), 0));
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().nickname == "DiiS");
+	LibGameSettings g, h;
+	LibRomInfo info;
+	info.id = "LANG";
+	LibIni e;
+	CHECK(libSaveGameSettings(dir, info, "x", g) && e.load(ini.c_str()) && !e.find("language") && !e.find("nickname"));
+	CHECK(libLoadGameSettings(dir, h) && h.language == LIB_LANGUAGE_DEFAULT);
+	g.language = LIB_LANGUAGE_JAPANESE;
+	CHECK(libSaveGameSettings(dir, info, "x", g) && libLoadGameSettings(dir, h) && h.language == LIB_LANGUAGE_JAPANESE);
+
+	// The DS's numbers, and what a nickname may be.
+	CHECK(libLanguageCode(LIB_LANGUAGE_JAPANESE) == 0 && libLanguageCode(LIB_LANGUAGE_ENGLISH) == 1 && libLanguageCode(LIB_LANGUAGE_SPANISH) == 5);
+	CHECK(libNickname(" abcdefghijklm ") == "abcdefghij" && libNickname("abcdefghi jk") == "abcdefghi");
+	CHECK(libNickname("a\x01\xf0\x9f\x98\x80\xff" "b") == "ab" && libNickname("") == "");
+	unsigned short u[LIB_NICKNAME_MAX];
+	CHECK(libNicknameUtf16("\xc3\xa9\xe2\x82\xac", u) == 2 && u[0] == 0xE9 && u[1] == 0x20AC);
+	remove(ini.c_str());
+	rmdir(dir.c_str());
+	libConfig() = was;
+	CHECK(libSaveConfig());
+}
+
 // config.ini / game.ini. Leaves the config as it was.
 static void test_button_files(const std::string &root, const std::string &legacy)
 {
@@ -564,6 +605,7 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 	test_button_files(sd + "/DiiS", saves);
 	test_layouts_off(sd + "/DiiS");
 	test_cursor_speed(sd + "/DiiS", saves);
+	test_language_nickname(sd + "/DiiS", saves);
 	test_cursor_style(sd + "/DiiS", saves);
 	CHECK(libConfig().folders.size() == 1 && libConfig().render == LIB_RENDER_GXACCURATE && libConfig().tv240 == LIB_TV240_OFF);
 	CHECK(libScan(false).size() == 1);

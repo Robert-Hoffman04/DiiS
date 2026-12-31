@@ -3565,6 +3565,14 @@ static void autoFinished()
 }
 #endif
 
+// "DS language" and "DS nickname": before a game starts or is reset, which is when it reads them.
+static void applyFirmwareUser()
+{
+	u16 name[LIB_NICKNAME_MAX];
+	const int n = libNicknameUtf16(libConfig().nickname, name);
+	NDS_SetFirmwareUser(libLanguageCode(s_launch.language), name, n);
+}
+
 // The render, timing, 3D-skip and 3D-resolution modes of s_launch: the core takes them over at its next frame.
 static void applyLaunchModes()
 {
@@ -3607,6 +3615,7 @@ static bool menuApply(GameMenu &m)
 	L.border = L.game.border != LIB_BORDER_DEFAULT ? L.game.border : c.border;
 	L.curSpeed = L.game.curSpeed != LIB_CURSPEED_DEFAULT ? L.game.curSpeed : c.curSpeed;
 	L.curStyle = L.game.curStyle != LIB_CURSTYLE_DEFAULT ? L.game.curStyle : c.curStyle;
+	L.language = L.game.language != LIB_LANGUAGE_DEFAULT ? L.game.language : c.language;   // (used at the next reset)
 #ifdef DIIS_JIT
 	if (L.cpu != cpu) jitRequestMode(L.cpu != LIB_CPU_INTERP);
 #endif
@@ -3800,6 +3809,9 @@ static void gameActionDo()
 		}
 		break;
 	case GM_RESET:
+#ifdef DIIS_USE_LIBRARY
+		applyFirmwareUser();
+#endif
 		NDS_Reset();
 #ifdef DIIS_JIT
 		jitFlushAllCaches();   // (it clears main RAM without the MMU's hooks)
@@ -3899,6 +3911,7 @@ static void ApplyLibrary(const char *rom)
 	jitSetEnabled(L.cpu != LIB_CPU_INTERP);
 #endif
 	applyLaunchModes();
+	applyFirmwareUser();
 	tvMode240(L.tv240 == LIB_TV240_ON);
 	want_screen_layout = layoutAt(g_tv240 ? L.game.layout240 : L.game.layout);
 	s_otherLayout = layoutAt(g_tv240 ? L.game.layout : L.game.layout240, !g_tv240);
@@ -4016,12 +4029,9 @@ bool PickDevice(){
 
 //needed for some games
 void create_dummy_firmware(){
-	// Create the dummy firmware
-	NDS_fw_config_data dummy;
-	
-	NDS_FillDefaultFirmwareConfigData(&dummy);
-
-	NDS_CreateDummyFirmware( &dummy);
+	// Create the dummy firmware. CommonSettings holds the defaults, or the library's "DS language" and
+	// "DS nickname" (applyFirmwareUser()).
+	NDS_CreateDummyFirmware(&CommonSettings.InternalFirmConf);
 }
 
 /*

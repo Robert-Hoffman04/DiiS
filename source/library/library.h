@@ -8,12 +8,12 @@
  *
  * On the app's device (sd: or usb:, whichever boot.dol was started from):
  *
- *   DiiS/config.ini               cpu=, render=, tv240=, tvshape=, timing=, skip3d=, res3d=, border=, cursor_style=, cursor_speed=,
+ *   DiiS/config.ini               cpu=, render=, tv240=, tvshape=, timing=, skip3d=, res3d=, border=, cursor_style=, cursor_speed=, language=, nickname=,
  *                                 folderN= / folderN_subfolders=,
  *                                 buttons_<controller>= when not the default (lib_buttons.h)
  *   DiiS/library.cache            path, size, mtime, id, titles, icon per ROM
  *   DiiS/games/<id> <title>/      one per game, found by its id prefix:
- *       game.ini                  id=, rom= (last seen), cpu= / render= / tv240= / timing= / skip3d= / res3d= / border= / cursor_style= / cursor_speed= overrides only,
+ *       game.ini                  id=, rom= (last seen), cpu= / render= / tv240= / timing= / skip3d= / res3d= / border= / cursor_style= / cursor_speed= / language= overrides only,
  *                                 layout= / layout240= / layouts_off= / frameskip= / fps= / cursor= / slot2= when not the default,
  *                                 buttons_<controller>= when the game has its own ("Default": which are the default ones),
  *                                 old_version= the id whose save or settings were copied here, or None (set at the first start)
@@ -52,6 +52,12 @@ enum LibBorder { LIB_BORDER_DEFAULT, LIB_BORDER_NONE, LIB_BORDER_SILVER, LIB_BOR
 enum LibCursorStyle { LIB_CURSTYLE_DEFAULT, LIB_CURSTYLE_HAND, LIB_CURSTYLE_SMALL, LIB_CURSTYLE_DOT };
 // "Cursor speed": how fast a stick moves the touch cursor (ctrlssdl.cpp).
 enum LibCursorSpeed { LIB_CURSPEED_DEFAULT, LIB_CURSPEED_SLOW, LIB_CURSPEED_NORMAL, LIB_CURSPEED_FAST };
+// "DS language": the language in the DS's own settings, which games with several go by. libLanguageCode(): the DS's number.
+enum LibLanguage { LIB_LANGUAGE_DEFAULT, LIB_LANGUAGE_ENGLISH, LIB_LANGUAGE_FRENCH, LIB_LANGUAGE_GERMAN, LIB_LANGUAGE_ITALIAN,
+	LIB_LANGUAGE_SPANISH, LIB_LANGUAGE_JAPANESE };
+// "DS nickname": the DS takes this many characters (UTF-16 units).
+#define LIB_NICKNAME_MAX 10
+#define LIB_NICKNAME_DEFAULT "DiiS"
 
 struct LibFolder {
 	std::string path;
@@ -69,6 +75,8 @@ struct LibConfig {
 	LibBorder border;   // never DEFAULT
 	LibCursorStyle curStyle;   // never DEFAULT
 	LibCursorSpeed curSpeed;   // never DEFAULT
+	LibLanguage language;      // never DEFAULT
+	std::string nickname;      // UTF-8, as libNickname() leaves it, never empty; for all games only
 	BtnMap buttons;     // the default when not in the file
 	std::vector<LibFolder> folders;
 };
@@ -83,6 +91,7 @@ struct LibGameSettings {
 	LibBorder border;
 	LibCursorStyle curStyle;
 	LibCursorSpeed curSpeed;
+	LibLanguage language;
 	// No global value: 0 / on is the default, and not written. Set in the in-game menu only.
 	int layout240;      // the layout in 240p (main.cpp kLayouts240), from 2 on: both screens, which leaves no room for a border
 	int layout;         // screen layout (main.cpp SCREEN_*)
@@ -95,7 +104,7 @@ struct LibGameSettings {
 	bool ownButtons[BK_N];
 	std::string oldVersion;   // not a setting: the first start looked for an older version of the game (libPrepareLaunch())
 	LibGameSettings() : cpu(LIB_CPU_DEFAULT), render(LIB_RENDER_DEFAULT), tv240(LIB_TV240_DEFAULT),
-		timing(LIB_TIMING_DEFAULT), skip3d(LIB_SKIP3D_DEFAULT), hires(LIB_HIRES_DEFAULT), border(LIB_BORDER_DEFAULT), curStyle(LIB_CURSTYLE_DEFAULT), curSpeed(LIB_CURSPEED_DEFAULT), layout240(0), layout(0), layoutsOff(0), frameskip(0), fps(true), cursor(true), ownButtons() {}
+		timing(LIB_TIMING_DEFAULT), skip3d(LIB_SKIP3D_DEFAULT), hires(LIB_HIRES_DEFAULT), border(LIB_BORDER_DEFAULT), curStyle(LIB_CURSTYLE_DEFAULT), curSpeed(LIB_CURSPEED_DEFAULT), language(LIB_LANGUAGE_DEFAULT), layout240(0), layout(0), layoutsOff(0), frameskip(0), fps(true), cursor(true), ownButtons() {}
 };
 
 struct LibGame {
@@ -121,6 +130,7 @@ struct LibLaunch {
 	LibBorder border;
 	LibCursorStyle curStyle;
 	LibCursorSpeed curSpeed;
+	LibLanguage language;
 	std::vector<std::string> messages;            // notes for the screen: files moved, a save taken over
 };
 
@@ -180,5 +190,11 @@ const char *libHiresName(LibHires h);       // for the menu; the ini files hold 
 const char *libBorderName(LibBorder b);     // for the menu; the ini files hold None / Silver / Grey / Purple
 const char *libCursorStyleName(LibCursorStyle s);   // for the menu; the ini files hold Hand / Small / Dot
 const char *libCursorSpeedName(LibCursorSpeed s);   // Slow / Normal / Fast, in the ini files too
+const char *libLanguageName(LibLanguage l);         // English / French / ... / Japanese, in the ini files too
+int libLanguageCode(LibLanguage l);                 // firmware user settings: 0 Japanese, 1 English ... 5 Spanish
+// A nickname as typed or read from the file: at most LIB_NICKNAME_MAX characters, without control characters,
+// characters above U+FFFF and spaces at the ends. "" if nothing is left.
+std::string libNickname(const std::string &utf8);
+int libNicknameUtf16(const std::string &utf8, unsigned short out[LIB_NICKNAME_MAX]);   // of libNickname(utf8); the length
 
 #endif // DIIS_LIBRARY_H
