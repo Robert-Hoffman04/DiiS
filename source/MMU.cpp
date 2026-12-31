@@ -1661,9 +1661,9 @@ u32 MMU_readFromGC()
 }
 
 // MMU_readFromGC's common case, inline: a data-read word (command 0x00, or 0xB7 at or above
-// 0x8000) that does not end the transfer and lies in MMU_CART_ROM()'s current streaming
-// window. Same data, address and counter update. The last word of a transfer (ROMCTRL
-// busy/ready clear, transfer-complete IRQ), window misses and every other command take
+// 0x8000) that does not end the transfer and lies in MMU_CART_ROM()'s current block.
+// Same data, address and counter update. The last word of a transfer (ROMCTRL
+// busy/ready clear, transfer-complete IRQ), block misses and every other command take
 // MMU_readFromGC().
 template<int PROCNUM>
 static FORCEINLINE u32 MMU_readFromGCFast()

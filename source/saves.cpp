@@ -1442,7 +1442,7 @@ bool savestate_load(EMUFILE* is)
 	//the full reset wipes more things, so we can make sure that they are being restored correctly
 	extern bool _HACK_DONT_STOPMOVIE;
 	_HACK_DONT_STOPMOVIE = true;
-	NDS_Reset();
+	NDS_Reset(true);
 	_HACK_DONT_STOPMOVIE = false;
 #ifdef DSHEAP_STATS
 	// Test hook (Task heap): heap headroom at the savestate-load peak (after NDS_Reset()).
@@ -1474,6 +1474,14 @@ bool savestate_load(EMUFILE* is)
 	if(!x && !SAV_silent_fail_flag)
 	{
 		printf("Error loading savestate. It failed halfway through;\nSince there is no savestate backup system, your current game session is wrecked");
+		if (!MMU.isGBA)
+		{
+			// Main RAM may not have come: the game starts again, with its binaries.
+			NDS_Reset();
+#ifdef DIIS_JIT
+			jitFlushAllCaches();
+#endif
+		}
 		return false;
 	}
 
