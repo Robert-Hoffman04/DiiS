@@ -508,7 +508,7 @@ static u16 GbaTopScreen[256*192] __attribute__((aligned(32)));
 
 static GXTexObj TopTex;
 static GXTexObj BottomTex;
-static GXTexObj CursorTex, CursorShadowTex;
+static GXTexObj CursorTex[3], CursorShadowTex[3];   // by cursor style; the dot has no shadow
 static GXTexObj GbaTopTex;
 // GBA mode's CPU-rendered frames: TopScreen (Draw()'s GPU_screen conversion) sampled GX_NEAR for the
 // 2x present below; TopTex itself keeps the DS screens' filtering.
@@ -587,6 +587,15 @@ static void presentRetraceCb(u32)
 }
 
 #include "cursor_tex.h"   // Wii pointer + shadow (res/Wii_homebrew_cursors)
+#include "cursor_small_tex.h"   // the same smaller, and the dot
+// "Cursor style" (LibCursorStyle - 1): texture, size, the pixel that touches, and where the shadow lies.
+struct CursorArt { u16 *data, *shadow; int w, h, hotX, hotY, shadowX, shadowY; };
+static const CursorArt kCursorArt[3] = {
+	{ CursorData, CursorShadowData, CURSOR_TEX_W, CURSOR_TEX_H, CURSOR_HOT_X, CURSOR_HOT_Y, 1, 2 },
+	{ CursorSmallData, CursorSmallShadowData, CURSOR_SMALL_W, CURSOR_SMALL_H, CURSOR_SMALL_HOT_X, CURSOR_SMALL_HOT_Y, 1, 1 },
+	{ CursorDotData, NULL, CURSOR_DOT_SIZE, CURSOR_DOT_SIZE, CURSOR_DOT_HOT, CURSOR_DOT_HOT, 0, 0 },
+};
+static int s_cursorStyle;
 static int drawcursor = 1;
 static volatile bool s_cursorIdle;     // a device in slot 2 has the sticks and the stylus is not in use: no cursor (cursorTick())
 static volatile bool s_borderCursor;   // with a screen border: the cursor is shown (borderTick())
@@ -1081,8 +1090,10 @@ bool g_tv169 = false;
 static void cursorFilter()
 {
 	const u8 filter = g_tv240 || g_tv169 ? GX_LINEAR : GX_NEAR;   // two of its rows on one line in 240p; 3/4 as wide on 16:9
-	GX_InitTexObjFilterMode(&CursorTex, filter, filter);
-	GX_InitTexObjFilterMode(&CursorShadowTex, filter, filter);
+	for (int i = 0; i < 3; i++) {
+		GX_InitTexObjFilterMode(&CursorTex[i], filter, filter);
+		GX_InitTexObjFilterMode(&CursorShadowTex[i], filter, filter);
+	}
 }
 
 void tvSetShape(int shape)
@@ -1275,10 +1286,16 @@ void init(){
 	// two quads that serve as our DS screens.
 	GX_InitTexObj(&TopTex, TopScreen, 256, 192, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObj(&BottomTex, BottomScreen, 256, 192, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObj(&CursorTex, CursorData, CURSOR_TEX_W, CURSOR_TEX_H, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObjLOD(&CursorTex, GX_NEAR, GX_NEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);   // crisp pixels
-	GX_InitTexObj(&CursorShadowTex, CursorShadowData, CURSOR_TEX_W, CURSOR_TEX_H, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObjLOD(&CursorShadowTex, GX_NEAR, GX_NEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);
+	for (int i = 0; i < 3; i++)
+		for (int pass = 0; pass < 2; pass++) {
+			const CursorArt &a = kCursorArt[i];
+			u16 *data = pass ? a.data : a.shadow;
+			if (!data) continue;
+			GXTexObj *tex = pass ? &CursorTex[i] : &CursorShadowTex[i];
+			DCFlushRange(data, a.w * a.h * 2);
+			GX_InitTexObj(tex, data, a.w, a.h, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+			GX_InitTexObjLOD(tex, GX_NEAR, GX_NEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);   // crisp pixels
+		}
 	GX_InitTexObj(&GbaTopTex, GbaTopScreen, 256, 192, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObjLOD(&GbaTopTex, GX_NEAR, GX_NEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);   // exact 2x blocks
 	GX_InitTexObj(&GbaCpuTopTex, TopScreen, 256, 192, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
@@ -1291,8 +1308,6 @@ void init(){
 	memset(BottomScreen, 0, 256*192*sizeof(*BottomScreen));
 	DCFlushRange(TopScreen, sizeof(TopScreen));   // (draw_thread may present them before the first Draw())
 	DCFlushRange(BottomScreen, sizeof(BottomScreen));
-	DCFlushRange(CursorData, sizeof(CursorData));
-	DCFlushRange(CursorShadowData, sizeof(CursorShadowData));
 	// cleared once, here, and never touched
 	// again outside the top-left [0,240)x[0,160) region gxGbaBlitNativeTop()
 	// overwrites each frame -- see GbaTopScreen's own comment above.
@@ -1682,27 +1697,29 @@ static void do_screen_layout()
 	}
 }
 
-// The pointing hand, its fingertip at canvas pixel (px, py), blue while over a shell button. Shadow first, offset (+1,+2).
+// The touch cursor (the hand or the dot), its fingertip / centre at canvas pixel (px, py), blue while over a shell button.
+// The hands' shadow first, offset.
 static void drawCursor(f32 px, f32 py, bool hover)
 {
-	const f32 z = tvWide() ? 0.75f : 1.0f, w = CURSOR_TEX_W * z;
+	const CursorArt &a = kCursorArt[s_cursorStyle];
+	const f32 z = tvWide() ? 0.75f : 1.0f, w = a.w * z;
 	GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
-	for (int pass = 0; pass < 2; pass++) {
-		const f32 x = px - CURSOR_HOT_X * z + (pass ? 0 : z);
-		const f32 y = py - CURSOR_HOT_Y + (pass ? 0 : 2);
+	for (int pass = a.shadow ? 0 : 1; pass < 2; pass++) {
+		const f32 x = px - a.hotX * z + (pass ? 0 : a.shadowX * z);
+		const f32 y = py - a.hotY + (pass ? 0 : a.shadowY);
 		if (pass && hover) {
 			static const GXColor blue = { 120, 205, 255, 255 };
 			GX_SetTevKColor(GX_KCOLOR3, blue);
 			GX_SetTevKColorSel(GX_TEVSTAGE0, GX_TEV_KCSEL_K3);
 			GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_TEXC, GX_CC_KONST, GX_CC_ZERO);
 		}
-		GX_LoadTexObj(pass ? &CursorTex : &CursorShadowTex, GX_TEXMAP0);
+		GX_LoadTexObj(pass ? &CursorTex[s_cursorStyle] : &CursorShadowTex[s_cursorStyle], GX_TEXMAP0);
 		GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 			GX_Position2f32(x, y);
 			GX_TexCoord2f32(0, 0);
-			GX_Position2f32(x, y + CURSOR_TEX_H);
+			GX_Position2f32(x, y + a.h);
 			GX_TexCoord2f32(0, 1);
-			GX_Position2f32(x + w, y + CURSOR_TEX_H);
+			GX_Position2f32(x + w, y + a.h);
 			GX_TexCoord2f32(1, 1);
 			GX_Position2f32(x + w, y);
 			GX_TexCoord2f32(1, 0);
@@ -1845,7 +1862,8 @@ static void drawWithBorder()
 	cursorCanvas(cx, cy);
 	if (cur) {
 		// (16:9: it is 3/4 as wide, and lies within that)
-		const BorderOver o = { { cx - CURSOR_HOT_X, cy - CURSOR_HOT_Y, CURSOR_TEX_W + 1, CURSOR_TEX_H + 2 }, hover };
+		const CursorArt &a = kCursorArt[s_cursorStyle];
+		const BorderOver o = { { cx - a.hotX, cy - a.hotY, a.w + 1, a.h + 2 }, hover };
 		over[n++] = o;
 	}
 	borderPresentBegin(currfb, over, n);
@@ -3551,6 +3569,7 @@ static void autoFinished()
 static void applyLaunchModes()
 {
 	const LibLaunch &L = s_launch;
+	s_cursorStyle = L.curStyle == LIB_CURSTYLE_SMALL ? 1 : L.curStyle == LIB_CURSTYLE_DOT ? 2 : 0;
 	ctrlsSetCursorGain(L.curSpeed == LIB_CURSPEED_SLOW ? 1.0f : L.curSpeed == LIB_CURSPEED_NORMAL ? 2.0f : 3.0f);
 	gxSetRenderMode(L.render == LIB_RENDER_SOFTWARE ? RenderMode::Software :
 	                L.render == LIB_RENDER_GXACCURATE ? RenderMode::GxAccurate : RenderMode::GxFast);
@@ -3587,6 +3606,7 @@ static bool menuApply(GameMenu &m)
 	L.hires = L.game.hires != LIB_HIRES_DEFAULT ? L.game.hires : c.hires;
 	L.border = L.game.border != LIB_BORDER_DEFAULT ? L.game.border : c.border;
 	L.curSpeed = L.game.curSpeed != LIB_CURSPEED_DEFAULT ? L.game.curSpeed : c.curSpeed;
+	L.curStyle = L.game.curStyle != LIB_CURSTYLE_DEFAULT ? L.game.curStyle : c.curStyle;
 #ifdef DIIS_JIT
 	if (L.cpu != cpu) jitRequestMode(L.cpu != LIB_CPU_INTERP);
 #endif

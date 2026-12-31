@@ -73,6 +73,10 @@ Without one, the Wiimote's D-pad also moves the touch cursor. Games that need X,
 Select need a Classic or GameCube controller. In the layouts that hide the bottom screen (Top only, Top full)
 there is no touch.
 
+**Cursor style** (in the library's Settings, in a game's panel and in the in-game menu) sets what marks the touch position in a
+game: **Hand** (the default), **Small hand**, or **Dot**, a small white dot with a black outline. The game is touched at the
+hand's fingertip or at the dot's centre. The menus keep their hand.
+
 **Cursor speed** (in the library's Settings, in a game's panel and in the in-game menu) sets how fast the C-Stick or right stick
 moves the cursor when pushed far: **Slow** (as in DiiS v0.1.9 and older), **Normal** (twice that) or **Fast** (three times, the
 default). A small push moves it about as slowly in all three, for aiming. The D-pad and the Wiimote's pointer do not change.
@@ -139,7 +143,7 @@ pointer, A selects, B goes back.
   fill the picture with that screen and put the other one small over a corner. The pointer works on the bottom screen in all four, large or small.
   In Bottom, inset you can also touch what lies under the small picture
 - **Settings** - DS timing, 3D at 30 fps, 3D resolution, screen border, 240p, render mode, CPU,
-  frame skip, FPS display, touch cursor, cursor speed and slot-2 accessory. They work at once, without a restart, and are kept for this game
+  frame skip, FPS display, touch cursor, cursor style, cursor speed and slot-2 accessory. They work at once, without a restart, and are kept for this game
 - **Cheats** - DS games; see [Cheats](#cheats)
 - **Controls** - what every button does, and [changing it](#changing-the-buttons)
 - **Reset game**, **Quit to library** and **Quit DiiS** - ask first. If the game is writing its

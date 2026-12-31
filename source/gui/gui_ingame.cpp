@@ -534,6 +534,7 @@ public:
 		onOff("FPS display", s_m->fps, g.fps);
 		if (!s_m->gba) {
 			onOff("Touch cursor", s_m->cursor, g.cursor);
+			override("Cursor style", g.curStyle, libCursorStyleName(c.curStyle), LIB_CURSTYLE_DOT, libCursorStyleName);
 			speedRow = (int)rows.size();
 			override("Cursor speed", g.curSpeed, libCursorSpeedName(c.curSpeed), LIB_CURSPEED_FAST, libCursorSpeedName);
 			const GuiChoice c = menuSlot2Choice(g);
