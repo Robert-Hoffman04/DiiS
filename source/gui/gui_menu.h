@@ -65,6 +65,8 @@ const char *menuSlot2Hint(const LibGameSettings &g);
 
 // gui_settings.cpp.
 GuiScreen *newSettingsScreen();
+// gui_update.cpp: the popup over the library for a newer release (update/diis_update.h).
+GuiScreen *newUpdateScreen();
 // The CPU choices (JIT if built in, Interpreter), for a GuiChoice.
 void menuAddCpuValues(GuiChoice &c);
 

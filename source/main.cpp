@@ -44,6 +44,7 @@
 #include "aud_rec.h"
 #include "lwp_entry.h"
 #include "ctrlssdl.h"
+#include "update/diis_update.h"
 #include "GPU.h"
 #include "render3D.h"
 #include "FrontEnd.h"
@@ -833,6 +834,7 @@ int main(int argc, char **argv){
 				sleep(1);
 		}
 		tvSetShape(libConfig().tvShape);
+		diisUpdateStart(argc > 0 ? argv[0] : NULL);   // the check runs while the menu is up
 		if (libConfig().tv240 == LIB_TV240_ON) {
 			if (startHeldB()) menuTv240Off();
 			else tvMode240(true);
@@ -857,6 +859,7 @@ int main(int argc, char **argv){
 		} else if (dolphin) {
 			guiNote(dolphin);
 		}
+		diisUpdateStop();   // no network thread while a game runs
 		strncpy(rom_filename, rom.c_str(), MAXPATHLEN - 1);
 		rom_filename[MAXPATHLEN - 1] = 0;
 	}
