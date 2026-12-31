@@ -20,6 +20,7 @@
 */
 
 #include "../addons.h"
+#include "../ctrlssdl.h"
 #include "../mem.h"
 #include "../MMU.h"
 #include <string.h>
@@ -28,7 +29,14 @@ u16 old_val_rumble = 0;
 
 void (*FeedbackON)(BOOL enable) = NULL;
 
-static BOOL RumblePak_init(void) { return (TRUE); }
+// The motor of the controller in hand: the GameCube controller's, or the Wiimote's (ctrlssdl.cpp).
+static void controllerMotor(BOOL enable) { ctrlsRumble(enable != 0); }
+
+static BOOL RumblePak_init(void)
+{
+	FeedbackON = controllerMotor;
+	return (TRUE);
+}
 
 static void RumblePak_reset(void)
 {
@@ -37,7 +45,13 @@ static void RumblePak_reset(void)
 	FeedbackON(false);
 }
 
-static void RumblePak_close(void) {}
+// (another device is going into the slot, or the game ends: the motor must not stay on)
+static void RumblePak_close(void)
+{
+	old_val_rumble = 0;
+	if (FeedbackON) FeedbackON(false);
+	FeedbackON = NULL;
+}
 
 static void RumblePak_config(void) {}
 
