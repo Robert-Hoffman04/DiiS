@@ -1,8 +1,9 @@
 /****************************************************************************
  * DiiS - gui_library.cpp
  *
- * The menu's home (menu rework phase 3): the Library screen (icon grid of
- * the scanned games, All / DS / GBA filter, Settings) and the game panel
+ * The menu's home (menu rework phase 3): the Library screen (the scanned
+ * games as an icon grid or a list of names, All / DS / GBA filter,
+ * Settings) and the game panel
  * (its dialog box grown up over the grid: Play, the game's CPU / render
  * overrides, Load state). Laid out in the look of the DS system menu, 1:1:
  * the games page's 4-wide grid of placeholder boxes over a dialog box with
@@ -20,8 +21,10 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <string>
+#include <algorithm>
 
 #include "gui_menu.h"
+#include "../ctrlssdl.h"
 #include "../safe_file.h"
 #include "../xfb.h"
 
@@ -35,6 +38,7 @@ static const char *s_note;   // guiLibraryRun's message, until it is shown
 struct LibEntry {
 	const LibGame *game;
 	GuiImage icon;   // empty: generic
+	std::string name, row;   // the list view's: the whole name (its order), and cut to fit a line
 };
 
 static const GuiImage &entryIcon(const LibEntry &e)
@@ -59,6 +63,15 @@ static const GuiImage &entryIcon(const LibEntry &e)
 #define TAB_BASE 1000
 #define TAB_SETTINGS (TAB_BASE + 3)
 static const char *const kTabs[4] = { "All", "DS", "GBA", "Settings" };
+
+// The list view (config.ini view=List): a line per game between the tabs and
+// the dialog box, wider than the grid for long names.
+#define LIST_X 20
+#define LIST_W (GUI_W - 2 * LIST_X)
+#define LIST_Y 51
+#define LIST_ROWS 7
+#define LIST_ROW_H (GUI_ROW_H - 1)   // (seven fit so)
+#define LIST_STEP (LIST_ROW_H + GUI_GAP)
 
 // The games page's dialog box, anchored to the bottom safe edge: closed
 // under the grid; the game panel grows it up over the top bar to the safe edge.
@@ -95,6 +108,36 @@ static void drawGameHeader(const LibEntry &e, const GuiRect &box)
 		guiText(GUI_FONT_BODY, tx, ty + l * lh, ri.lines[l].c_str(), l ? kDlgDim : GUI_COL_TEXT_LIGHT,
 		        GUI_ALIGN_LEFT, tw - idW - 8);
 	guiText(GUI_FONT_BODY, in.x + in.w, in.y, ri.id.c_str(), kDlgDim, GUI_ALIGN_RIGHT);
+}
+
+// A game's name for the list: the DS banner's title lines without the publisher
+// (the last of them), a GBA game's file name (the header has 12 capitals) or
+// the first line of its banner.ini.
+static std::string listName(const LibGame &g)
+{
+	const LibRomInfo &ri = g.info;
+	const std::string file = libBaseName(g.path.c_str());
+	if (ri.lines[0].empty() || (ri.isGba && ri.lines[1] == file))
+		return file;
+	return !ri.isGba && ri.nlines == 3 && !ri.lines[1].empty() ? ri.lines[0] + " " + ri.lines[1] : ri.lines[0];
+}
+
+// s cut to maxW with an ellipsis, once: guiText() would do it every frame.
+static std::string fitName(const std::string &s, int maxW)
+{
+	if (guiTextWidth(GUI_FONT_BODY, s.c_str()) <= maxW)
+		return s;
+	std::string cut = "\xE2\x80\xA6";
+	for (const char *p = s.c_str(); *p;) {
+		guiUtf8Next(p);
+		std::string t(s.c_str(), p - s.c_str());
+		t.erase(t.find_last_not_of(' ') + 1);
+		t += "\xE2\x80\xA6";
+		if (guiTextWidth(GUI_FONT_BODY, t.c_str()) > maxW)
+			break;
+		cut = t;
+	}
+	return cut;
 }
 
 //---------------------------------------------------------------------------
@@ -493,15 +536,20 @@ public:
 			x += w + 6;
 		}
 		focus.add(bar, TAB_SETTINGS, GuiRect(GRID_X + GRID_COLS * CELL_W - SETTINGS_ICON, 27, SETTINGS_ICON, SETTINGS_ICON));
-		grid = focus.addGroup(GuiRect(GRID_X, GRID_Y, GRID_COLS * CELL_W, GRID_ROWS * CELL_H), CELL_H);
+		const bool list = libConfig().listView;
+		grid = list ? focus.addGroup(GuiRect(LIST_X, LIST_Y, LIST_W, guiRowsH(LIST_ROWS, LIST_ROW_H)), LIST_STEP) :
+		       focus.addGroup(GuiRect(GRID_X, GRID_Y, GRID_COLS * CELL_W, GRID_ROWS * CELL_H), CELL_H);
 		shown.clear();
 		for (size_t i = 0; i < all.size(); i++) {
 			const bool gba = all[i].game->info.isGba;
 			if (filter == 0 || (filter == 1 && !gba) || (filter == 2 && gba))
 				shown.push_back((int)i);
 		}
+		if (list)   // by the name it shows
+			std::stable_sort(shown.begin(), shown.end(), [this](int a, int b) { return strcasecmp(all[a].name.c_str(), all[b].name.c_str()) < 0; });
 		for (size_t n = 0; n < shown.size(); n++)
-			focus.add(grid, shown[n], GuiRect((n % GRID_COLS) * CELL_W + BOX_ART, (n / GRID_COLS) * CELL_H + BOX_ART, BOX_SIZE, BOX_SIZE));
+			focus.add(grid, shown[n], list ? guiRow(n, LIST_W, LIST_ROW_H) :
+			          GuiRect((n % GRID_COLS) * CELL_W + BOX_ART, (n / GRID_COLS) * CELL_H + BOX_ART, BOX_SIZE, BOX_SIZE));
 		if (!focus.has(focus.focused()))
 			focus.setFocus(shown.empty() ? TAB_BASE + filter : shown[0], true);
 		if (s_note) guiPush(newMessageBox(s_note));
@@ -517,8 +565,28 @@ public:
 			held = in.held & GUI_BTN_B ? held + 1 : 0;
 			if (held == 60) menuTv240Off();
 		}
-		if (in.down & GUI_BTN_PLUS) focus.scrollBy(grid, 1);
-		if (in.down & GUI_BTN_MINUS) focus.scrollBy(grid, -1);
+		if (in.down & GUI_BTN_X) {   // icons / list; the chosen game stays
+			libConfig().listView = !libConfig().listView;
+			libSaveConfig();
+			enter();
+			focus.setFocus(focus.focused(), true);
+		}
+		if (libConfig().listView) {
+			if (in.down & (GUI_BTN_PLUS | GUI_BTN_R)) page(1);
+			if (in.down & (GUI_BTN_MINUS | GUI_BTN_L)) page(-1);
+		} else {
+			if (in.down & GUI_BTN_PLUS) focus.scrollBy(grid, 1);
+			if (in.down & GUI_BTN_MINUS) focus.scrollBy(grid, -1);
+		}
+	}
+
+	// Left / Right on a line of the list: a page.
+	bool step(int id, int dir)
+	{
+		if (!libConfig().listView || id >= TAB_BASE)
+			return false;
+		page(dir);
+		return true;
 	}
 
 	void activate(int id)
@@ -538,7 +606,9 @@ public:
 	void draw()
 	{
 		menuBackground();
-		menuHeader("Library");
+		const BtnKind hand = ctrlsInHand();
+		const std::string key = hand == BK_WIIMOTE || hand == BK_NUNCHUK ? "1: " : "X: ";   // (short: not on the heap)
+		menuHeader("Library", (key + (libConfig().listView ? "Icons" : "List")).c_str());
 		for (int t = 0; t < 3; t++)
 			guiButton(focus.screenRect(TAB_BASE + t), kTabs[t], t == filter);
 		const GuiRect sr = focus.screenRect(TAB_SETTINGS);
@@ -553,7 +623,15 @@ public:
 			guiTextWrap(GUI_FONT_BODY, GuiRect(view.x + 20, view.y + 35, view.w - 40, view.h - 45), msg, GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
 		}
 		guiPushClip(GuiRect(0, view.y, GUI_W, view.h));
-		for (size_t n = 0; n < shown.size(); n++) {
+		if (libConfig().listView) {
+			// Only the lines in the view.
+			const int s = focus.scroll(grid), f = focus.focused();
+			for (size_t n = s / LIST_STEP; n < shown.size() && (int)n * LIST_STEP - s < view.h; n++) {
+				const LibEntry &e = all[shown[n]];
+				guiRowDraw(GuiRect(view.x, view.y + (int)n * LIST_STEP - s, view.w, LIST_ROW_H), e.row.c_str(),
+				           e.game->info.isGba ? "GBA" : "DS", true, shown[n] == f);
+			}
+		} else for (size_t n = 0; n < shown.size(); n++) {
 			const int id = shown[n];
 			if (!focus.visible(id))
 				continue;
@@ -590,12 +668,28 @@ private:
 	int grid;
 	unsigned generation;
 
+	// A screenful of the list up or down, from the chosen line; from the tabs the list scrolls.
+	void page(int dir)
+	{
+		const std::vector<int>::iterator it = std::find(shown.begin(), shown.end(), focus.focused());
+		if (it == shown.end()) {
+			focus.scrollBy(grid, dir * LIST_ROWS);
+			return;
+		}
+		const int n = (int)(it - shown.begin()) + dir * LIST_ROWS, last = (int)shown.size() - 1;
+		focus.setFocus(shown[n < 0 ? 0 : n > last ? last : n]);
+	}
+
 	void load(const std::vector<LibGame> &games)
 	{
 		generation = libGeneration();
+		// (a line's room: its margins, and the DS / GBA mark at the right)
+		const int room = LIST_W - 2 * GUI_ROW_PAD - 8 - guiTextWidth(GUI_FONT_BODY, "GBA");
 		for (size_t i = 0; i < games.size(); i++) {
 			LibEntry e;
 			e.game = &games[i];
+			e.name = listName(games[i]);
+			e.row = fitName(e.name, room);
 			if (games[i].hasIcon)
 				guiImageCreate(e.icon, games[i].icon, LIB_ICON_W, LIB_ICON_H);
 			all.push_back(e);

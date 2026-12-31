@@ -294,6 +294,7 @@ static void default_config(LibConfig &c)
 	c.curSpeed = LIB_CURSPEED_FAST;
 	c.language = LIB_LANGUAGE_ENGLISH;
 	c.nickname = LIB_NICKNAME_DEFAULT;
+	c.listView = false;
 	c.buttons = BtnMap();
 	c.folders.clear();
 	LibFolder f;
@@ -341,6 +342,7 @@ void libInit(const char *root, const char *legacySaves)
 	if (curSpeed != LIB_CURSPEED_DEFAULT) s_cfg.curSpeed = curSpeed;
 	if (language != LIB_LANGUAGE_DEFAULT) s_cfg.language = language;
 	if (!nickname.empty()) s_cfg.nickname = nickname;
+	s_cfg.listView = !strcasecmp(ini.get("view").c_str(), "List");
 	for (int k = 0; k < BK_N; k++) btnFromIni(s_cfg.buttons, (BtnKind)k, ini.get(btnIniKey((BtnKind)k)));
 	std::vector<LibFolder> folders;
 	bool anyFolderKey = false;
@@ -378,6 +380,7 @@ bool libSaveConfig()
 	ini.set("cursor_speed", libCursorSpeedName(s_cfg.curSpeed));
 	ini.set("language", libLanguageName(s_cfg.language));
 	ini.set("nickname", s_cfg.nickname);
+	ini.set("view", s_cfg.listView ? "List" : "Icons");
 	for (int k = 0; k < BK_N; k++)
 		if (!s_cfg.buttons.isDefault((BtnKind)k)) ini.set(btnIniKey((BtnKind)k), btnToIni(s_cfg.buttons, (BtnKind)k));
 	for (size_t i = 0; i < s_cfg.folders.size() && i < LIB_MAX_FOLDERS; i++) {
@@ -387,7 +390,7 @@ bool libSaveConfig()
 		snprintf(k, sizeof(k), "folder%d_subfolders", (int)i + 1);
 		ini.set(k, s_cfg.folders[i].subfolders ? "1" : "0");
 	}
-	return ini.save(config_path().c_str(), "DiiS settings (cpu: JIT|Interpreter, render: Software|GxAccurate|GxFast, tv240: Off|On, tvshape: Wii setting|4:3|16:9, timing: Exact|Relaxed, skip3d: Off|Auto, res3d: Normal|Double, border: None|Silver|Grey|Purple, cursor_style: Hand|Small|Dot, cursor_speed: Slow|Normal|Fast, language: English|French|German|Italian|Spanish|Japanese, nickname: up to 10 characters)");
+	return ini.save(config_path().c_str(), "DiiS settings (cpu: JIT|Interpreter, render: Software|GxAccurate|GxFast, tv240: Off|On, tvshape: Wii setting|4:3|16:9, timing: Exact|Relaxed, skip3d: Off|Auto, res3d: Normal|Double, border: None|Silver|Grey|Purple, cursor_style: Hand|Small|Dot, cursor_speed: Slow|Normal|Fast, language: English|French|German|Italian|Spanish|Japanese, nickname: up to 10 characters, view: Icons|List)");
 }
 
 //---------------------------------------------------------------------------

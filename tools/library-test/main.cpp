@@ -474,6 +474,24 @@ static void test_cursor_style(const std::string &root, const std::string &legacy
 	CHECK(libSaveConfig());
 }
 
+// view=: icons in a file without the key, the list kept.
+static void test_view(const std::string &root, const std::string &legacy)
+{
+	const std::string cfg = root + "/config.ini";
+	const LibConfig was = libConfig();
+	LibIni f;
+	f.set("render", "GxFast");   // an old config.ini
+	CHECK(f.save(cfg.c_str(), 0));
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(!libConfig().listView);
+	libConfig().listView = true;
+	CHECK(libSaveConfig());
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().listView);
+	libConfig() = was;
+	CHECK(libSaveConfig());
+}
+
 // cursor_speed=: Fast in a file without the key, kept per game and for all games.
 static void test_cursor_speed(const std::string &root, const std::string &legacy)
 {
@@ -607,6 +625,7 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 	test_cursor_speed(sd + "/DiiS", saves);
 	test_language_nickname(sd + "/DiiS", saves);
 	test_cursor_style(sd + "/DiiS", saves);
+	test_view(sd + "/DiiS", saves);
 	CHECK(libConfig().folders.size() == 1 && libConfig().render == LIB_RENDER_GXACCURATE && libConfig().tv240 == LIB_TV240_OFF);
 	CHECK(libScan(false).size() == 1);
 

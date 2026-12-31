@@ -8,7 +8,7 @@
  *
  * On the app's device (sd: or usb:, whichever boot.dol was started from):
  *
- *   DiiS/config.ini               cpu=, render=, tv240=, tvshape=, timing=, skip3d=, res3d=, border=, cursor_style=, cursor_speed=, language=, nickname=,
+ *   DiiS/config.ini               cpu=, render=, tv240=, tvshape=, timing=, skip3d=, res3d=, border=, cursor_style=, cursor_speed=, language=, nickname=, view=,
  *                                 folderN= / folderN_subfolders=,
  *                                 buttons_<controller>= when not the default (lib_buttons.h)
  *   DiiS/library.cache            path, size, mtime, id, titles, icon per ROM
@@ -77,6 +77,7 @@ struct LibConfig {
 	LibCursorSpeed curSpeed;   // never DEFAULT
 	LibLanguage language;      // never DEFAULT
 	std::string nickname;      // UTF-8, as libNickname() leaves it, never empty; for all games only
+	bool listView;             // view=: the library as a list of names, else icons; for all games only
 	BtnMap buttons;     // the default when not in the file
 	std::vector<LibFolder> folders;
 };
