@@ -2630,7 +2630,15 @@ void execHardware_interrupts()
 
 static void resetUserInput();
 
-void NDS_Reset()
+// A state brings all of main RAM with it, so a binary that goes there need not be read before a state load (14 to 54
+// card commands of about 3.5 ms on a Wii, in PH, Mario Kart DS and GTA). One that goes anywhere else is copied as at any
+// start.
+static bool binaryFromState(bool stateFollows, u32 dst, u32 size)
+{
+	return stateFollows && dst >= 0x02000000 && dst < 0x03000000 && size <= 0x03000000 - dst;
+}
+
+void NDS_Reset(bool stateFollows)
 {
 	u32 src = 0;
 	u32 dst = 0;
@@ -2830,8 +2838,9 @@ void NDS_Reset()
 	{
 		src = header->ARM9src;
 		dst = header->ARM9cpy;
+		u32 words = binaryFromState(stateFollows, dst, header->ARM9binSize) ? 0 : header->ARM9binSize >> 2;
 
-		for(u32 i = 0; i < (header->ARM9binSize>>2); ++i)
+		for(u32 i = 0; i < words; ++i)
 		{
 // 				_MMU_write32<ARMCPU_ARM9>(dst, T1ReadLong(MMU.CART_ROM, src));
 			_MMU_write32<ARMCPU_ARM9>(dst, T1ReadLong(MMU_CART_ROM(src),0));
@@ -2841,8 +2850,9 @@ void NDS_Reset()
 
 		src = header->ARM7src;
 		dst = header->ARM7cpy;
+		words = binaryFromState(stateFollows, dst, header->ARM7binSize) ? 0 : header->ARM7binSize >> 2;
 
-		for(u32 i = 0; i < (header->ARM7binSize>>2); ++i)
+		for(u32 i = 0; i < words; ++i)
 		{
 // 			_MMU_write32<ARMCPU_ARM7>(dst, T1ReadLong(MMU.CART_ROM, src));
 			_MMU_write32<ARMCPU_ARM7>(dst, T1ReadLong(MMU_CART_ROM(src),0));

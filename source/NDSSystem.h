@@ -377,7 +377,8 @@ enum { NDS_LOAD_NOMEM = -2 };
 int NDS_LoadROM(const char *filename, const char* logicalFilename=0);
 void NDS_FreeROM(void);
 void NDS_CloseROM();
-void NDS_Reset();
+// stateFollows: a savestate is read right after; the binaries it would overwrite are not read from the card.
+void NDS_Reset(bool stateFollows = false);
 
 // roadmap #20 (GBA compat): sets gameInfo.isGBA (+ MMU.isGBA and the ARM7
 // JIT profile), which NDS_Reset() and NDS_exec() consult to skip ARM9
