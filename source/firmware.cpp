@@ -831,6 +831,19 @@ int NDS_CreateDummyFirmware( struct NDS_fw_config_data *user_settings)
 	return TRUE ;
 }
 
+void NDS_SetFirmwareUser(u8 language, const u16 *nickname, int length)
+{
+	NDS_fw_config_data &c = CommonSettings.InternalFirmConf;
+	c.language = language;
+	c.nickname_len = length < MAX_FW_NICKNAME_LENGTH ? length : MAX_FW_NICKNAME_LENGTH;
+	for (int i = 0; i < MAX_FW_NICKNAME_LENGTH; i++)
+		c.nickname[i] = i < c.nickname_len ? nickname[i] : 0;
+	if (MMU.fw.data) {
+		fill_user_data_area(&c, &MMU.fw.data[0x3FE00], 0);
+		fill_user_data_area(&c, &MMU.fw.data[0x3FF00], 1);
+	}
+}
+
 void NDS_FillDefaultFirmwareConfigData( struct NDS_fw_config_data *fw_config) {
 	const char *default_nickname = "DiiS";
 	const char *default_message = "DiiS makes you happy!";

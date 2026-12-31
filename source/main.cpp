@@ -120,7 +120,8 @@ struct AutoPlaylistEntry {
 	char save[128];   // optional 16th field: the .sav the game starts with, empty = none (each entry has its saves in its own folder)
 	char cheats[128]; // optional 17th field: a cheats.txt (library/lib_cheats.h), all of it on from power-on, empty = none
 	u32  tv;          // optional 18th field, a sum: 1 = 240p (layouts 5, 6, 2 and 9-12 only), 2 = no game but the overscan ruler, for so many frames,
-	                  // 4 = for a 16:9 TV; else for 4:3, whatever the Wii is set to: pictures of two runs are comparable
+	                  // 4 = for a 16:9 TV; else for 4:3, whatever the Wii is set to: pictures of two runs are comparable,
+	                  // 8 = "Flicker filter" On (the saved pictures are without it)
 	u32  shots[6];    // optional 19th field, "300,900": after these frames (ascending) the finished TV picture is saved
 	                  // (shot_<frame>_704x480.yuy2 in the entry's folder), 0 = no more. Not for the sample and zones passes
 	char slot2[24];   // optional 20th field: the device in slot 2 by its name (addonTable, addons.cpp: "ControllerPak"), empty = an empty slot
@@ -132,6 +133,7 @@ static int s_autoCount = 0;
 static int s_autoIdx = 0;
 
 static void autoRuler(const AutoPlaylistEntry &e);
+static void autoFlicker(bool on);
 static void autoLogStatus(const char *fmt, ...) {
 	char path[256];
 	snprintf(path, sizeof(path), "%sstatus.log", DIIS_AUTO_OUTDIR);
@@ -254,6 +256,7 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	gxHiRequest(e.hires);
 	tvSetShape(e.tv & 4 ? TV_SHAPE_169 : TV_SHAPE_43);
 	autoTvMode(e.tv & 1);
+	autoFlicker(e.tv & 8);
 	autoLayout(e.layout);
 	borderRequest(e.border);
 	gxSetOldDraws(e.gxOld);
@@ -275,6 +278,31 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 	if (!prParseMode(e.pass, &mode, &arg)) autoLogStatus("ERROR %s: unknown pass %s", e.tag, e.pass);
 	prEntryBegin(e.tag, dir, e.pass, mode, arg, e.frames);
 #endif
+}
+
+// Where the card's files lie (status.log, once a run; only reads): libfat reads pages of 32 KB aligned on the card, so clusters
+// off that grid cost a GBA ROM's page two SD commands instead of one. FAT16 / FAT32, with or without a partition table.
+static void autoLogCard() {
+	u8 *const s = (u8 *)memalign(32, 512);
+	u32 part = 0;
+	bool ok = s && __io_wiisd.readSectors(0, 1, s);
+	const auto le16 = [s](int at) { return (u32)(s[at] | s[at + 1] << 8); };
+	const auto le32 = [&le16](int at) { return le16(at) | le16(at + 2) << 16; };
+	const auto fat = [s, &le16]() { return (s[0] == 0xEB || s[0] == 0xE9) && le16(11) == 512 && s[13] && (s[16] == 1 || s[16] == 2); };
+	if (ok && !fat()) {   // a partition table: the first partition with a FAT in it
+		u32 start[4];
+		for (int i = 0; i < 4; i++) start[i] = s[446 + i * 16 + 4] ? le32(446 + i * 16 + 8) : 0;
+		ok = false;
+		for (int i = 0; i < 4 && !ok; i++) ok = start[i] && __io_wiisd.readSectors(part = start[i], 1, s) && fat();
+	}
+	if (ok) {
+		const u32 cluster = s[13], fatSize = le16(22) ? le16(22) : le32(36), root = (le16(17) * 32 + 511) / 512;
+		const u32 data = part + le16(14) + s[16] * fatSize + root;
+		autoLogStatus("SD ok=1 cluster_bytes=%u partition_start=%u data_start=%u partition_mod64=%u data_mod64=%u", (unsigned)(cluster * 512),
+		              (unsigned)part, (unsigned)data, (unsigned)(part & 63), (unsigned)(data & 63));
+	} else
+		autoLogStatus("SD ok=0 (no FAT found)");
+	free(s);
 }
 
 // A console that crashed or was switched off goes on where it was: status.log (written before and
@@ -488,6 +516,7 @@ Mtx GXmodelView2D;
 unsigned int *xfb[2]; // Double framebuffer [frameBuffer[fb]], XFB_W wide (xfb.h)
 GXRModeObj viMode;    // rmode, XFB_W wide: the VI's mode and the XFBs' (xfb.h)
 bool g_tv240;         // 240p (tvMode240())
+bool g_flicker;       // "Flicker filter" (xfbCopyFilter())
 int currfb;           // Current framebuffer (0 or 1)
 
 static u8 gp_fifo[DEFAULT_FIFO_SIZE] __attribute__((aligned(32)));
@@ -509,7 +538,7 @@ static u16 GbaTopScreen[256*192] __attribute__((aligned(32)));
 
 static GXTexObj TopTex;
 static GXTexObj BottomTex;
-static GXTexObj CursorTex, CursorShadowTex;
+static GXTexObj CursorTex[3], CursorShadowTex[3];   // by cursor style; the dot has no shadow
 static GXTexObj GbaTopTex;
 // GBA mode's CPU-rendered frames: TopScreen (Draw()'s GPU_screen conversion) sampled GX_NEAR for the
 // 2x present below; TopTex itself keeps the DS screens' filtering.
@@ -588,6 +617,15 @@ static void presentRetraceCb(u32)
 }
 
 #include "cursor_tex.h"   // Wii pointer + shadow (res/Wii_homebrew_cursors)
+#include "cursor_small_tex.h"   // the same smaller, and the dot
+// "Cursor style" (LibCursorStyle - 1): texture, size, the pixel that touches, and where the shadow lies.
+struct CursorArt { u16 *data, *shadow; int w, h, hotX, hotY, shadowX, shadowY; };
+static const CursorArt kCursorArt[3] = {
+	{ CursorData, CursorShadowData, CURSOR_TEX_W, CURSOR_TEX_H, CURSOR_HOT_X, CURSOR_HOT_Y, 1, 2 },
+	{ CursorSmallData, CursorSmallShadowData, CURSOR_SMALL_W, CURSOR_SMALL_H, CURSOR_SMALL_HOT_X, CURSOR_SMALL_HOT_Y, 1, 1 },
+	{ CursorDotData, NULL, CURSOR_DOT_SIZE, CURSOR_DOT_SIZE, CURSOR_DOT_HOT, CURSOR_DOT_HOT, 0, 0 },
+};
+static int s_cursorStyle;
 static int drawcursor = 1;
 static volatile bool s_cursorIdle;     // a device in slot 2 has the sticks and the stylus is not in use: no cursor (cursorTick())
 static volatile bool s_borderCursor;   // with a screen border: the cursor is shown (borderTick())
@@ -1006,6 +1044,7 @@ int main(int argc, char **argv){
 		moBootInfo(buf, sizeof(buf));
 		autoLogStatus("MEM1 %s", buf);
 	}
+	autoLogCard();
 	if (s_autoCount == 0) {
 		printf("Auto-playlist empty.\n");
 		exit(0);
@@ -1083,8 +1122,10 @@ bool g_tv169 = false;
 static void cursorFilter()
 {
 	const u8 filter = g_tv240 || g_tv169 ? GX_LINEAR : GX_NEAR;   // two of its rows on one line in 240p; 3/4 as wide on 16:9
-	GX_InitTexObjFilterMode(&CursorTex, filter, filter);
-	GX_InitTexObjFilterMode(&CursorShadowTex, filter, filter);
+	for (int i = 0; i < 3; i++) {
+		GX_InitTexObjFilterMode(&CursorTex[i], filter, filter);
+		GX_InitTexObjFilterMode(&CursorShadowTex[i], filter, filter);
+	}
 }
 
 void tvSetShape(int shape)
@@ -1278,10 +1319,16 @@ void init(){
 	// two quads that serve as our DS screens.
 	GX_InitTexObj(&TopTex, TopScreen, 256, 192, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObj(&BottomTex, BottomScreen, 256, 192, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObj(&CursorTex, CursorData, CURSOR_TEX_W, CURSOR_TEX_H, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObjLOD(&CursorTex, GX_NEAR, GX_NEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);   // crisp pixels
-	GX_InitTexObj(&CursorShadowTex, CursorShadowData, CURSOR_TEX_W, CURSOR_TEX_H, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
-	GX_InitTexObjLOD(&CursorShadowTex, GX_NEAR, GX_NEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);
+	for (int i = 0; i < 3; i++)
+		for (int pass = 0; pass < 2; pass++) {
+			const CursorArt &a = kCursorArt[i];
+			u16 *data = pass ? a.data : a.shadow;
+			if (!data) continue;
+			GXTexObj *tex = pass ? &CursorTex[i] : &CursorShadowTex[i];
+			DCFlushRange(data, a.w * a.h * 2);
+			GX_InitTexObj(tex, data, a.w, a.h, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+			GX_InitTexObjLOD(tex, GX_NEAR, GX_NEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);   // crisp pixels
+		}
 	GX_InitTexObj(&GbaTopTex, GbaTopScreen, 256, 192, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObjLOD(&GbaTopTex, GX_NEAR, GX_NEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);   // exact 2x blocks
 	GX_InitTexObj(&GbaCpuTopTex, TopScreen, 256, 192, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
@@ -1294,8 +1341,6 @@ void init(){
 	memset(BottomScreen, 0, 256*192*sizeof(*BottomScreen));
 	DCFlushRange(TopScreen, sizeof(TopScreen));   // (draw_thread may present them before the first Draw())
 	DCFlushRange(BottomScreen, sizeof(BottomScreen));
-	DCFlushRange(CursorData, sizeof(CursorData));
-	DCFlushRange(CursorShadowData, sizeof(CursorShadowData));
 	// cleared once, here, and never touched
 	// again outside the top-left [0,240)x[0,160) region gxGbaBlitNativeTop()
 	// overwrites each frame -- see GbaTopScreen's own comment above.
@@ -1333,6 +1378,14 @@ void xfbFillEdges(int i, u32 yuyv)
 		for (int k = 0; k < pairs; k++)
 			row[k] = row[stride - pairs + k] = yuyv;
 	}
+}
+
+void xfbCopyFilter(bool on)
+{
+	// The standard weights of the interlaced modes (rmode->vfilter there; the progressive modes' own is none): the lines above,
+	// the line itself and the line below get 16, 32 and 16 of 64, so the brightness stays.
+	static u8 kFlicker[7] = { 8, 8, 10, 12, 10, 8, 8 };
+	GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, on ? GX_TRUE : GX_FALSE, on ? kFlicker : rmode->vfilter);
 }
 
 void GxRestorePresentState(void)
@@ -1536,6 +1589,7 @@ static int layoutIndex(u32 l)
 }
 #ifdef DIIS_AUTO_PLAYLIST
 static void autoLayout(int l) { want_screen_layout = layoutAt(layoutIndex(l)); change_screen_layout = true; }
+static void autoFlicker(bool on) { if (on != g_flicker) { g_flicker = on; borderInvalidate(); } }   // (as applyLaunchModes())
 #endif
 
 // The DS screens a layout shows, bit 0 top, 1 bottom. Only those are drawn (gx_ds_present.h), so a new layout waits for the
@@ -1685,27 +1739,29 @@ static void do_screen_layout()
 	}
 }
 
-// The pointing hand, its fingertip at canvas pixel (px, py), blue while over a shell button. Shadow first, offset (+1,+2).
+// The touch cursor (the hand or the dot), its fingertip / centre at canvas pixel (px, py), blue while over a shell button.
+// The hands' shadow first, offset.
 static void drawCursor(f32 px, f32 py, bool hover)
 {
-	const f32 z = tvWide() ? 0.75f : 1.0f, w = CURSOR_TEX_W * z;
+	const CursorArt &a = kCursorArt[s_cursorStyle];
+	const f32 z = tvWide() ? 0.75f : 1.0f, w = a.w * z;
 	GX_LoadPosMtxImm(GXmodelView2D, GX_PNMTX0);
-	for (int pass = 0; pass < 2; pass++) {
-		const f32 x = px - CURSOR_HOT_X * z + (pass ? 0 : z);
-		const f32 y = py - CURSOR_HOT_Y + (pass ? 0 : 2);
+	for (int pass = a.shadow ? 0 : 1; pass < 2; pass++) {
+		const f32 x = px - a.hotX * z + (pass ? 0 : a.shadowX * z);
+		const f32 y = py - a.hotY + (pass ? 0 : a.shadowY);
 		if (pass && hover) {
 			static const GXColor blue = { 120, 205, 255, 255 };
 			GX_SetTevKColor(GX_KCOLOR3, blue);
 			GX_SetTevKColorSel(GX_TEVSTAGE0, GX_TEV_KCSEL_K3);
 			GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_TEXC, GX_CC_KONST, GX_CC_ZERO);
 		}
-		GX_LoadTexObj(pass ? &CursorTex : &CursorShadowTex, GX_TEXMAP0);
+		GX_LoadTexObj(pass ? &CursorTex[s_cursorStyle] : &CursorShadowTex[s_cursorStyle], GX_TEXMAP0);
 		GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 			GX_Position2f32(x, y);
 			GX_TexCoord2f32(0, 0);
-			GX_Position2f32(x, y + CURSOR_TEX_H);
+			GX_Position2f32(x, y + a.h);
 			GX_TexCoord2f32(0, 1);
-			GX_Position2f32(x + w, y + CURSOR_TEX_H);
+			GX_Position2f32(x + w, y + a.h);
 			GX_TexCoord2f32(1, 1);
 			GX_Position2f32(x + w, y);
 			GX_TexCoord2f32(1, 0);
@@ -1848,7 +1904,8 @@ static void drawWithBorder()
 	cursorCanvas(cx, cy);
 	if (cur) {
 		// (16:9: it is 3/4 as wide, and lies within that)
-		const BorderOver o = { { cx - CURSOR_HOT_X, cy - CURSOR_HOT_Y, CURSOR_TEX_W + 1, CURSOR_TEX_H + 2 }, hover };
+		const CursorArt &a = kCursorArt[s_cursorStyle];
+		const BorderOver o = { { cx - a.hotX, cy - a.hotY, a.w + 1, a.h + 2 }, hover };
 		over[n++] = o;
 	}
 	borderPresentBegin(currfb, over, n);
@@ -1958,13 +2015,11 @@ static void *draw_thread(void*){
 		borderEdges(currfb, 255);
 
 		GX_SetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);   // GxRestorePresentState's; Z update on so this clear resets Z too
-		// No vertical (deflicker) filter on the display copy (DS and GBA): vf=GX_FALSE loads
-		// {0,0,21,22,21,0,0}, all taps on the row itself (taps 0-1 / 5-6 are the rows above /
-		// below), i.e. 1:1. The interlaced modes' rmode->vfilter {8,8,10,12,10,8,8} mixes 1/4 of
-		// each neighbouring row in, which smears the DS screens' 1-pixel edges over 3 rows (NSMB
-		// pipe rims, the goal flag) and the GBA's 2x rows. The progressive modes' rmode->vfilter
-		// is already the 1:1 one.
-		GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_FALSE, rmode->vfilter);
+		// No vertical (deflicker) filter on the display copy (DS and GBA) unless "Flicker filter" asks for it: vf=GX_FALSE
+		// loads {0,0,21,22,21,0,0}, all taps on the row itself (taps 0-1 / 5-6 are the rows above / below), i.e. 1:1. The
+		// interlaced modes' rmode->vfilter {8,8,10,12,10,8,8} mixes 1/4 of each neighbouring row in, which smears the DS
+		// screens' 1-pixel edges over 3 rows (NSMB pipe rims, the goal flag) and the GBA's 2x rows.
+		xfbCopyFilter(g_flicker);
 		if (border) borderPresentCopy(currfb);
 		else GX_CopyDisp(xfbCopyDst(currfb),GX_TRUE);
 		GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_TRUE, rmode->vfilter);
@@ -2065,8 +2120,9 @@ void Execute() {
 			if (shot < sizeof(e.shots) / sizeof(e.shots[0]) && romFrame == e.shots[shot]) { shot++; autoShot(e, romFrame); }
 			if (!stateLoaded && e.state[0] && romFrame >= 90) {
 				stateLoaded = true;
+				const u64 t0 = gettime();
 				bool ok = savestate_load(e.state);
-				autoLogStatus("STATE %s ok=%d path=%s", e.tag, ok ? 1 : 0, e.state);
+				autoLogStatus("STATE %s ok=%d ms=%u path=%s", e.tag, ok ? 1 : 0, (unsigned)ticks_to_millisecs(gettime() - t0), e.state);
 				gxFallbackSum(NULL, 0);
 			}
 		}
@@ -2083,9 +2139,9 @@ void Execute() {
 #endif
 		{	// what was really on, and why frames left GX or 2x (from the state on)
 			char why[400];
-			autoLogStatus("SET %s layout=%u border=%d hires=%d relaxed=%u skip3d=%d gxold=%u tv240=%d tv169=%d cheats=%d movie=%u label=%d slot2=%s", e.tag, (unsigned)screen_layout,
+			autoLogStatus("SET %s layout=%u border=%d hires=%d relaxed=%u skip3d=%d gxold=%u tv240=%d tv169=%d cheats=%d movie=%u label=%d slot2=%s flicker=%d", e.tag, (unsigned)screen_layout,
 			              borderOn(gameInfo.isGBA, (int)screen_layout) ? e.border : 0, g_gxHiMode, (unsigned)g_rtFlags, g_skip3dMode, (unsigned)gxOldDraws(), (int)g_tv240, (int)g_tv169,
-			              (int)g_cheatsOn, harness_input_movie_frames(), e.label[0] != 0, addonTable[addon_index].key);
+			              (int)g_cheatsOn, harness_input_movie_frames(), e.label[0] != 0, addonTable[addon_index].key, (int)g_flicker);
 			gxFallbackSum(why, sizeof(why));
 			autoLogStatus("FALLBACK %s %s", e.tag, why);
 		}
@@ -3504,6 +3560,9 @@ static void autoShot(const AutoPlaylistEntry &e, u32 frame)
 	const int cur = drawcursor;
 	const bool borderCur = s_borderCursor;
 	drawfps = false; drawcursor = 0; s_borderCursor = false;
+	const bool flicker = g_flicker;   // the picture as made, not as filtered for the TV
+	g_flicker = false;
+	borderInvalidate();
 	const u32 seq = s_presentSeq = s_presentSeq + 1;
 	LWP_MutexUnlock(vidmutex);
 	LWP_ThreadSignal(s_presentQueue);
@@ -3525,6 +3584,8 @@ static void autoShot(const AutoPlaylistEntry &e, u32 frame)
 	if (f && fclose(f)) ok = false;
 	free(buf);
 	drawfps = fps; drawcursor = cur; s_borderCursor = borderCur;
+	g_flicker = flicker;
+	borderInvalidate();
 	presentUnpark();
 	autoLogStatus("SHOT %s frame=%u ok=%d%s ms=%u", e.tag, (unsigned)frame, ok && drawn ? 1 : 0, drawn ? "" : " (not drawn)", (unsigned)ticks_to_millisecs(gettime() - t0));
 #ifdef DIIS_PERFRUN
@@ -3548,10 +3609,25 @@ static void autoFinished()
 }
 #endif
 
+// "DS language" and "DS nickname": before a game starts or is reset, which is when it reads them.
+static void applyFirmwareUser()
+{
+	u16 name[LIB_NICKNAME_MAX];
+	const int n = libNicknameUtf16(libConfig().nickname, name);
+	NDS_SetFirmwareUser(libLanguageCode(s_launch.language), name, n);
+}
+
 // The render, timing, 3D-skip and 3D-resolution modes of s_launch: the core takes them over at its next frame.
 static void applyLaunchModes()
 {
 	const LibLaunch &L = s_launch;
+	const bool flicker = L.flicker == LIB_FLICKER_ON;
+	if (flicker != g_flicker) {
+		g_flicker = flicker;
+		borderInvalidate();   // (the XFBs keep the border from frame to frame)
+	}
+	s_cursorStyle = L.curStyle == LIB_CURSTYLE_SMALL ? 1 : L.curStyle == LIB_CURSTYLE_DOT ? 2 : 0;
+	ctrlsSetCursorGain(L.curSpeed == LIB_CURSPEED_SLOW ? 1.0f : L.curSpeed == LIB_CURSPEED_NORMAL ? 2.0f : 3.0f);
 	gxSetRenderMode(L.render == LIB_RENDER_SOFTWARE ? RenderMode::Software :
 	                L.render == LIB_RENDER_GXACCURATE ? RenderMode::GxAccurate : RenderMode::GxFast);
 #ifdef DIIS_RELAXED_UNSET
@@ -3586,6 +3662,10 @@ static bool menuApply(GameMenu &m)
 	L.skip3d = L.game.skip3d != LIB_SKIP3D_DEFAULT ? L.game.skip3d : c.skip3d;
 	L.hires = L.game.hires != LIB_HIRES_DEFAULT ? L.game.hires : c.hires;
 	L.border = L.game.border != LIB_BORDER_DEFAULT ? L.game.border : c.border;
+	L.curSpeed = L.game.curSpeed != LIB_CURSPEED_DEFAULT ? L.game.curSpeed : c.curSpeed;
+	L.curStyle = L.game.curStyle != LIB_CURSTYLE_DEFAULT ? L.game.curStyle : c.curStyle;
+	L.flicker = L.game.flicker != LIB_FLICKER_DEFAULT ? L.game.flicker : c.flicker;
+	L.language = L.game.language != LIB_LANGUAGE_DEFAULT ? L.game.language : c.language;   // (used at the next reset)
 #ifdef DIIS_JIT
 	if (L.cpu != cpu) jitRequestMode(L.cpu != LIB_CPU_INTERP);
 #endif
@@ -3779,6 +3859,9 @@ static void gameActionDo()
 		}
 		break;
 	case GM_RESET:
+#ifdef DIIS_USE_LIBRARY
+		applyFirmwareUser();
+#endif
 		NDS_Reset();
 #ifdef DIIS_JIT
 		jitFlushAllCaches();   // (it clears main RAM without the MMU's hooks)
@@ -3878,6 +3961,7 @@ static void ApplyLibrary(const char *rom)
 	jitSetEnabled(L.cpu != LIB_CPU_INTERP);
 #endif
 	applyLaunchModes();
+	applyFirmwareUser();
 	tvMode240(L.tv240 == LIB_TV240_ON);
 	want_screen_layout = layoutAt(g_tv240 ? L.game.layout240 : L.game.layout);
 	s_otherLayout = layoutAt(g_tv240 ? L.game.layout : L.game.layout240, !g_tv240);
@@ -3994,12 +4078,9 @@ bool PickDevice(){
 
 //needed for some games
 void create_dummy_firmware(){
-	// Create the dummy firmware
-	NDS_fw_config_data dummy;
-	
-	NDS_FillDefaultFirmwareConfigData(&dummy);
-
-	NDS_CreateDummyFirmware( &dummy);
+	// Create the dummy firmware. CommonSettings holds the defaults, or the library's "DS language" and
+	// "DS nickname" (applyFirmwareUser()).
+	NDS_CreateDummyFirmware(&CommonSettings.InternalFirmConf);
 }
 
 /*

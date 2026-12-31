@@ -445,6 +445,152 @@ static void test_layouts_off(const std::string &root)
 	rmdir(dir.c_str());
 }
 
+// flicker_filter=: Off in a file without the key, kept per game and for all games.
+static void test_flicker(const std::string &root, const std::string &legacy)
+{
+	const std::string dir = root + "/games/FLIT/", ini = dir + "game.ini", cfg = root + "/config.ini";
+	mkdir(dir.c_str(), 0777);
+	const LibConfig was = libConfig();
+	LibIni f;
+	f.set("render", "GxFast");   // an old config.ini
+	CHECK(f.save(cfg.c_str(), 0));
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().flicker == LIB_FLICKER_OFF);
+	libConfig().flicker = LIB_FLICKER_ON;
+	CHECK(libSaveConfig());
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().flicker == LIB_FLICKER_ON);
+	LibGameSettings g, h;
+	LibRomInfo info;
+	info.id = "FLIT";
+	LibIni e;
+	CHECK(libSaveGameSettings(dir, info, "x", g) && e.load(ini.c_str()) && !e.find("flicker_filter"));
+	CHECK(libLoadGameSettings(dir, h) && h.flicker == LIB_FLICKER_DEFAULT);
+	g.flicker = LIB_FLICKER_OFF;   // a game kept off under a global On
+	CHECK(libSaveGameSettings(dir, info, "x", g) && libLoadGameSettings(dir, h) && h.flicker == LIB_FLICKER_OFF);
+	remove(ini.c_str());
+	rmdir(dir.c_str());
+	libConfig() = was;
+	CHECK(libSaveConfig());
+}
+
+// cursor_style=: Hand in a file without the key, kept per game and for all games.
+static void test_cursor_style(const std::string &root, const std::string &legacy)
+{
+	const std::string dir = root + "/games/CURT/", ini = dir + "game.ini", cfg = root + "/config.ini";
+	mkdir(dir.c_str(), 0777);
+	const LibConfig was = libConfig();
+	LibIni f;
+	f.set("render", "GxFast");   // an old config.ini
+	CHECK(f.save(cfg.c_str(), 0));
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().curStyle == LIB_CURSTYLE_HAND);
+	libConfig().curStyle = LIB_CURSTYLE_DOT;
+	CHECK(libSaveConfig());
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().curStyle == LIB_CURSTYLE_DOT);
+	LibGameSettings g, h;
+	LibRomInfo info;
+	info.id = "CURT";
+	LibIni e;
+	CHECK(libSaveGameSettings(dir, info, "x", g) && e.load(ini.c_str()) && !e.find("cursor_style"));
+	CHECK(libLoadGameSettings(dir, h) && h.curStyle == LIB_CURSTYLE_DEFAULT);
+	g.curStyle = LIB_CURSTYLE_SMALL;
+	CHECK(libSaveGameSettings(dir, info, "x", g) && libLoadGameSettings(dir, h) && h.curStyle == LIB_CURSTYLE_SMALL);
+	remove(ini.c_str());
+	rmdir(dir.c_str());
+	libConfig() = was;
+	CHECK(libSaveConfig());
+}
+
+// view=: icons in a file without the key, the list kept.
+static void test_view(const std::string &root, const std::string &legacy)
+{
+	const std::string cfg = root + "/config.ini";
+	const LibConfig was = libConfig();
+	LibIni f;
+	f.set("render", "GxFast");   // an old config.ini
+	CHECK(f.save(cfg.c_str(), 0));
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(!libConfig().listView);
+	libConfig().listView = true;
+	CHECK(libSaveConfig());
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().listView);
+	libConfig() = was;
+	CHECK(libSaveConfig());
+}
+
+// cursor_speed=: Fast in a file without the key, kept per game and for all games.
+static void test_cursor_speed(const std::string &root, const std::string &legacy)
+{
+	const std::string dir = root + "/games/CURS/", ini = dir + "game.ini", cfg = root + "/config.ini";
+	mkdir(dir.c_str(), 0777);
+	const LibConfig was = libConfig();
+	LibIni f;
+	f.set("render", "GxFast");   // an old config.ini
+	CHECK(f.save(cfg.c_str(), 0));
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().curSpeed == LIB_CURSPEED_FAST);
+	libConfig().curSpeed = LIB_CURSPEED_NORMAL;
+	CHECK(libSaveConfig());
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().curSpeed == LIB_CURSPEED_NORMAL);
+	LibGameSettings g, h;
+	LibRomInfo info;
+	info.id = "CURS";
+	LibIni e;
+	CHECK(libSaveGameSettings(dir, info, "x", g) && e.load(ini.c_str()) && !e.find("cursor_speed"));
+	CHECK(libLoadGameSettings(dir, h) && h.curSpeed == LIB_CURSPEED_DEFAULT);
+	g.curSpeed = LIB_CURSPEED_SLOW;
+	CHECK(libSaveGameSettings(dir, info, "x", g) && libLoadGameSettings(dir, h) && h.curSpeed == LIB_CURSPEED_SLOW);
+	remove(ini.c_str());
+	rmdir(dir.c_str());
+	libConfig() = was;
+	CHECK(libSaveConfig());
+}
+
+// language= and nickname=: English and DiiS in a file without the keys; the language also per game.
+static void test_language_nickname(const std::string &root, const std::string &legacy)
+{
+	const std::string dir = root + "/games/LANG/", ini = dir + "game.ini", cfg = root + "/config.ini";
+	mkdir(dir.c_str(), 0777);
+	const LibConfig was = libConfig();
+	LibIni f;
+	f.set("render", "GxFast");   // an old config.ini
+	CHECK(f.save(cfg.c_str(), 0));
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().language == LIB_LANGUAGE_ENGLISH && libConfig().nickname == "DiiS");
+	libConfig().language = LIB_LANGUAGE_SPANISH;
+	libConfig().nickname = "Jos\xc3\xa9 #=1";
+	CHECK(libSaveConfig());
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().language == LIB_LANGUAGE_SPANISH && libConfig().nickname == "Jos\xc3\xa9 #=1");
+	f.set("nickname", "   ");
+	CHECK(f.save(cfg.c_str(), 0));
+	libInit(root.c_str(), legacy.c_str());
+	CHECK(libConfig().nickname == "DiiS");
+	LibGameSettings g, h;
+	LibRomInfo info;
+	info.id = "LANG";
+	LibIni e;
+	CHECK(libSaveGameSettings(dir, info, "x", g) && e.load(ini.c_str()) && !e.find("language") && !e.find("nickname"));
+	CHECK(libLoadGameSettings(dir, h) && h.language == LIB_LANGUAGE_DEFAULT);
+	g.language = LIB_LANGUAGE_JAPANESE;
+	CHECK(libSaveGameSettings(dir, info, "x", g) && libLoadGameSettings(dir, h) && h.language == LIB_LANGUAGE_JAPANESE);
+
+	// The DS's numbers, and what a nickname may be.
+	CHECK(libLanguageCode(LIB_LANGUAGE_JAPANESE) == 0 && libLanguageCode(LIB_LANGUAGE_ENGLISH) == 1 && libLanguageCode(LIB_LANGUAGE_SPANISH) == 5);
+	CHECK(libNickname(" abcdefghijklm ") == "abcdefghij" && libNickname("abcdefghi jk") == "abcdefghi");
+	CHECK(libNickname("a\x01\xf0\x9f\x98\x80\xff" "b") == "ab" && libNickname("") == "");
+	unsigned short u[LIB_NICKNAME_MAX];
+	CHECK(libNicknameUtf16("\xc3\xa9\xe2\x82\xac", u) == 2 && u[0] == 0xE9 && u[1] == 0x20AC);
+	remove(ini.c_str());
+	rmdir(dir.c_str());
+	libConfig() = was;
+	CHECK(libSaveConfig());
+}
+
 // config.ini / game.ini. Leaves the config as it was.
 static void test_button_files(const std::string &root, const std::string &legacy)
 {
@@ -505,6 +651,11 @@ static void test_library(const std::string &romDir, const std::string &outDir, c
 	libInit((sd + "/DiiS").c_str(), saves.c_str());   // reload from disk
 	test_button_files(sd + "/DiiS", saves);
 	test_layouts_off(sd + "/DiiS");
+	test_cursor_speed(sd + "/DiiS", saves);
+	test_language_nickname(sd + "/DiiS", saves);
+	test_cursor_style(sd + "/DiiS", saves);
+	test_flicker(sd + "/DiiS", saves);
+	test_view(sd + "/DiiS", saves);
 	CHECK(libConfig().folders.size() == 1 && libConfig().render == LIB_RENDER_GXACCURATE && libConfig().tv240 == LIB_TV240_OFF);
 	CHECK(libScan(false).size() == 1);
 

@@ -134,6 +134,8 @@ void ctrls_chord();
 bool ctrlsDpadChord();
 // The buttons in use (libButtons()).
 void ctrlsSetMap(const BtnMap &m);
+// "Cursor speed": what a stick pushed all the way moves the cursor by, times the slow speed (small pushes stay slow).
+void ctrlsSetCursorGain(float gain);
 // The actions (ACT_BIT, lib_buttons.h) of the buttons held / newly pressed, all controllers.
 u32 ctrlsHeld();
 u32 ctrlsDown();

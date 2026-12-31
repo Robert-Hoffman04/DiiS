@@ -80,6 +80,10 @@ public:
 
 int copy_firmware_user_data( u8 *dest_buffer, const u8 *fw_data);
 int NDS_CreateDummyFirmware( struct NDS_fw_config_data *user_settings);
+// "DS language" (0 Japanese, 1 English, 2 French, 3 German, 4 Italian, 5 Spanish) and "DS nickname": into
+// CommonSettings.InternalFirmConf and, once the firmware image exists, both copies of its user settings.
+// A game sees them from its next start or reset on.
+void NDS_SetFirmwareUser(u8 language, const u16 *nickname, int length);
 void NDS_FillDefaultFirmwareConfigData( struct NDS_fw_config_data *fw_config);
 
 #endif

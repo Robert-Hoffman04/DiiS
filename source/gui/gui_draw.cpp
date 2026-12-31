@@ -14,6 +14,7 @@
 #include <math.h>
 
 #include "gui_internal.h"
+#include "../library/library.h"
 #include "../cursor_tex.h"   // Wii pointer + shadow (same art as the in-game cursor)
 #include "../xfb.h"
 #include "../mem_opt.h"
@@ -311,11 +312,16 @@ void guiEndFrame()
 	currfb ^= 1;
 	GX_SetDispCopySrc(0, 0, rmode->fbWidth, rmode->efbHeight);
 	GX_SetDispCopyDst(XFB_W, GX_SetDispCopyYScale(GX_GetYScaleFactor(rmode->efbHeight, rmode->xfbHeight)));
-	if (s_picture) {   // as draw_thread's own copy: no filter, and the clear resets Z too
+	// "Flicker filter": over the game the game's setting, as draw_thread has it; in the library the one for all games (Off
+	// there: the mode's own filter, which the interlaced modes have).
+	const bool flicker = s_picture ? g_flicker : libConfig().flicker == LIB_FLICKER_ON;
+	if (s_picture) {   // as draw_thread's own copy, and the clear resets Z too
 		GX_SetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
-		GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_FALSE, rmode->vfilter);
-	}
+		xfbCopyFilter(flicker);
+	} else if (flicker)
+		xfbCopyFilter(true);
 	GX_CopyDisp(xfbCopyDst(currfb), GX_TRUE);
+	if (flicker) GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_TRUE, rmode->vfilter);
 	GX_DrawDone();
 	// The XFB's edge columns continue the backdrop, under the same fade:
 	// every frame a fade runs, then once more per XFB.
