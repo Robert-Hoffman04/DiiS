@@ -73,6 +73,9 @@ Without one, the Wiimote's D-pad also moves the touch cursor. Games that need X,
 Select need a Classic or GameCube controller. In the layouts that hide the bottom screen (Top only, Top full)
 there is no touch.
 
+A USB mouse also works as the touch screen: moving it moves the cursor, the left button touches. In the menus the left button is A.
+Plug it in before DiiS starts or at any time; it shows its cursor for a few seconds after you last used it.
+
 There is no voice input: the microphone button only makes the sound of someone blowing.
 
 ## Hotkeys
