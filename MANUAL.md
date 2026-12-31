@@ -333,6 +333,27 @@ in the menu during the game; the game then rumbles the controller you touched la
 Some games look for the pak only when they start: restart the game after choosing it. The motor stops when the game stops asking, when you
 open the menu's accessory choice to another device, and when the game ends.
 
+## GBA games you tilt or turn
+
+Some GBA cartridges have a sensor or a motor in them. DiiS knows them by their game code; there is nothing to set.
+
+| Game | The cartridge has |
+|---|---|
+| Yoshi Topsy-Turvy (Yoshi's Universal Gravitation), Koro Koro Puzzle | a tilt sensor |
+| WarioWare: Twisted! | a turning sensor and rumble |
+| Drill Dozer | rumble |
+
+| Controller | Tilt | Turn |
+|---|---|---|
+| Wiimote alone | hold it sideways, the D-pad on the left, and tilt it | hold it sideways with the buttons towards you and turn it like a steering wheel |
+| Wiimote + Nunchuk | point the Wiimote at the TV and tilt it | roll the Wiimote |
+| GameCube, Classic Controller | the right stick | the right stick, left and right |
+
+If several are connected, the one you touched last counts. A Wiimote alone has no A and B for the game at first: choose them in **Controls**.
+Turning a Wiimote that lies flat is not noticed, and MotionPlus is not used.
+
+A save state of these games does not load in older versions of DiiS.
+
 ## Files on the SD card
 
 DiiS keeps its own files in `DiiS/` on the device it starts from:

@@ -51,6 +51,7 @@
 #include "log_console.h"
 #include "gba_backup.h"
 #include "gba_rom.h"
+#include "gba_motion.h"
 #include "cheats.h"
 #include "library/lib_cheats.h"
 #include "saves.h"
@@ -2073,6 +2074,9 @@ static void startThreads()
 #endif
 }
 
+// Whatever shakes the controller (a device in slot 2, a GBA cartridge) stands still, or goes on.
+static void motorPause(bool on) { addonsPause(on); gbaMotionPause(on); }
+
 void Execute() {
 	if(vidthread == LWP_THREAD_NULL) {
 		s_presentDispFb = currfb;   // the menu's last flip (gui_draw.cpp) is on screen
@@ -2197,7 +2201,7 @@ void Execute() {
 	//*/
 	
 
-	addonsPause(true);
+	motorPause(true);
 	abort_thread = true;
 	LWP_JoinThread(vidthread, NULL);
 	vidthread = LWP_THREAD_NULL;
@@ -3798,7 +3802,7 @@ static void gameMenu(GameMenuPage page)
 {
 	const u64 t0 = gettime();
 	spuOutPause(true);
-	addonsPause(true);
+	motorPause(true);
 	presentPark();
 	log_console_enable_video(false);
 
@@ -3851,7 +3855,7 @@ static void gameMenu(GameMenuPage page)
 #if !defined(DIIS_HARNESS) && !defined(DIIS_BENCH)
 	if (s_limiterDue) s_limiterDue += dt;
 #endif
-	addonsPause(false);
+	motorPause(false);
 	spuOutPause(false);
 }
 
@@ -3944,7 +3948,7 @@ static bool __attribute__((cold, noinline)) cardLost(const char *file)
 static void __attribute__((cold, noinline)) changeGame()
 {
 	spuOutPause(true);
-	addonsPause(true);
+	motorPause(true);
 	presentPark();
 	g_cardLost = NULL;   // (loading: a card error there is NDS_LoadROM()'s)
 	NDS_CloseROM();

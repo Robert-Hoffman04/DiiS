@@ -77,6 +77,7 @@
 // gbaBackupLoadFile().
 
 #include "gba_backup.h"
+#include "gba_motion.h"
 #include "gba_rom.h"
 #include "MMU.h"
 #include "NDSSystem.h"
@@ -426,14 +427,14 @@ static void flashWrite8(u32 offset, u8 val)
 u8 gbaSramRead8(u32 offset)
 {
 	if (s_type == GBA_BACKUP_FLASH) return flashRead8(offset & 0xFFFF);
-	if (s_type != GBA_BACKUP_SRAM) return 0xFF;
+	if (s_type != GBA_BACKUP_SRAM) return gbaTiltRead8(offset);   // (the games that tilt save to an EEPROM)
 	return s_sram[offset & 0x7FFF];
 }
 
 void gbaSramWrite8(u32 offset, u8 val)
 {
 	if (s_type == GBA_BACKUP_FLASH) { flashWrite8(offset & 0xFFFF, val); return; }
-	if (s_type != GBA_BACKUP_SRAM) return;
+	if (s_type != GBA_BACKUP_SRAM) { gbaTiltWrite8(offset, val); return; }
 	offset &= 0x7FFF;
 	if (s_sram[offset] == val) return;
 	s_sram[offset] = val;

@@ -24,6 +24,7 @@
 #include "ctrlssdl.h"
 #include "stick.h"
 #include "addons.h"
+#include "gba_motion.h"
 #include "harness/harness.h"
 #include "saves.h"
 #include "SPU.h"
@@ -282,6 +283,52 @@ static void findInUse(u32 pad_h, u32 wpad_h, s32 x, s32 y, s32 cx, s32 cy)
 	if (s_rumble) ctrlsRumble(true);       // (goes along)
 }
 
+//---------------------------------------------------------------------------
+// A GBA cartridge with motion sensors (gba_motion.h): what the controller in use feels, else its right stick
+//---------------------------------------------------------------------------
+
+// A turn from the direction of gravity: how fast `angle` changed over the last polls, in rad/s. An accelerometer's noise is a few
+// hundredths of a radian, so one poll's difference is too rough. `ok`: gravity has a direction there to go by.
+static float turnRate(float angle, bool ok)
+{
+	enum { N = 4 };
+	static float old[N];
+	static int have, at;
+	if (!ok) { have = 0; return 0; }
+	float d = have == N ? angle - old[at] : 0;
+	if (d > (float)M_PI) d -= 2 * (float)M_PI;
+	else if (d < -(float)M_PI) d += 2 * (float)M_PI;
+	old[at] = angle;
+	at = (at + 1) % N;
+	if (have < N) have++;
+	const float r = d * (60.0f / N);
+	return fabsf(r) < 0.15f ? 0 : r;
+}
+
+static void motionInput(BtnKind kind, u32 pad_h, u32 wpad_h, s32 cx, s32 cy)
+{
+	if (!gbaMotionHas()) return;
+	findInUse(pad_h, wpad_h, PAD_StickX(0), PAD_StickY(0), PAD_SubStickX(0), PAD_SubStickY(0));
+	if (s_padInUse || kind == BK_CLASSIC) {
+		// all the way: 30 degrees, or half a turn in a second
+		auto axis = [](s32 v) { const float a = std::min((float)abs(v), 80.0f); return a <= 12 ? 0.0f : (v < 0 ? 12 - a : a - 12) / 68.0f; };
+		const float x = axis(cx), y = axis(cy);
+		gbaMotionInput(x * 0.5f, y * 0.5f, x * (float)M_PI);
+		turnRate(0, false);
+		return;
+	}
+	// libogc: x is positive with the Wiimote's right side down, y with its front up, z lying on its back. With a Nunchuk it points
+	// at the TV; alone it is held sideways, the D-pad on the left.
+	// No MotionPlus: libogc 3.1 asks for its id while it still starts, and then waits for good, for a Nunchuk plugged in later too.
+	const gforce_t &g = WPAD_Data(0)->gforce;
+	if (kind == BK_NUNCHUK) {
+		gbaMotionInput(g.x, -g.y, turnRate(atan2f(g.x, g.z), g.x * g.x + g.z * g.z > 0.25f));
+		return;
+	}
+	// turned like a steering wheel, the buttons towards you
+	gbaMotionInput(g.y, g.x, turnRate(atan2f(g.y, -g.x), g.x * g.x + g.y * g.y > 0.25f));
+}
+
 // x right, y up, 1 = as far as every controller gets. Further out the direction stays; the device's y is positive downwards.
 static void extStick(float x, float y, s16 &ox, s16 &oy)
 {
@@ -410,6 +457,7 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 		if (!stylus) pad_substickx = pad_substicky = 0;
 		pad_stickx = pad_sticky = 0;
 	}
+	motionInput(kind, pad_h | gecko_h, wpad_h, pad_substickx, pad_substicky);
 	if (pad_stickx > 20)  keys |= KEYMASK_(KEY_RIGHT);
 	if (pad_stickx < -20) keys |= KEYMASK_(KEY_LEFT);
 	if (pad_sticky > 20)  keys |= KEYMASK_(KEY_UP);
