@@ -1722,6 +1722,12 @@ static int s_shMarkRuns = 0, s_shMarkN0[kShMarkMax], s_shMarkN1[kShMarkMax];
 // indexlist position of the first of them (-1 none), s_shMarkBox their box (1/16 px).
 static int s_shMarkPre[kShMarkMax];
 static float s_shMarkBox[kShMarkMax][4];
+// Task mkds-shchain: a run of shadow draws alone may also overlap earlier such runs of its ID, with other polygons
+// between (Mario Kart DS's mission bosses: the boss's shadow volumes, all ID 3, among sprites of ID 63; was bail
+// `shwhy` 11). Those runs are marked runs with it (gxDs3dShadowChain). s_shMarkChain: the ID + 1 of a run linked so,
+// else 0; the draws of one chain are meant to see each other's marks. s_shChainBox: where they must (1/16 px).
+static u8 s_shMarkChain[kShMarkMax];
+static float s_shChainBox[4];
 static inline void gxDs3dBoxNone(float *b) { b[0] = b[1] = 1e30f; b[2] = b[3] = -1e30f; }
 static inline void gxDs3dBoxAdd(float *b, float x0, float y0, float x1, float y1)
 {
@@ -1789,15 +1795,104 @@ static inline bool gxDs3dCarryBlocks(const POLY &p)
 }
 
 // May the polygons at indexlist positions n to before end mark their pixels (s_shMarkPre)? Only if
-// every fragment of theirs stamps the translucent ID (no alpha 31) and they leave the depth alone
-// (no bit 11): the marks are drawn later, against the depth the run's draws see.
+// every fragment of theirs stamps the translucent ID (no alpha 31). The marks are drawn later, against
+// the depth the run's draws see: one that writes depth (bit 11; Mario Kart DS, the sand and splash
+// sprites under a boss's volumes) is tested less-or-equal there, its own depth being where it was the
+// last to write (only its own ID follows it, which writes none there). Not with depth-equal (bit 14)
+// or with late lane runs.
 static bool gxDs3dShadowPreOk(int n, int end)
 {
 	for (; n < end; ++n) {
 		POLY &p = gfx3d.polylist->list[gfx3d.indexlist[n]];
 		if (!p.isTranslucent() || !gxDs3dTransDraws(p) || gxDs3dShadowMask(p)) continue;
-		if (gxDs3dPolyAlpha(p) == 31 || ((p.polyAttr >> 11) & 1)) return false;
+		if (gxDs3dPolyAlpha(p) == 31) return false;
+#ifdef DSA_GXGEOM_MUTATE_SHPREZW
+		if ((p.polyAttr >> 11) & 1) return false;   // mutation: the pre-change rule, for A/B
+#else
+		if (((p.polyAttr >> 11) & 1) && (((p.polyAttr >> 14) & 1) || s_lnLate)) return false;
+#endif
 	}
+	return true;
+}
+
+static inline bool gxDs3dShadowBoxMeet(const float *a, const float *b)
+{
+	return a[2] >= b[0] && a[0] <= b[2] && a[3] >= b[1] && a[1] <= b[3];
+}
+
+// The marked run of the draws at indexlist positions n0..n1, inserted in position order if it is not one; -1 full.
+static int gxDs3dShadowMarkAt(int n0, int n1)
+{
+	int i = s_shMarkRuns;
+	if (i > kShMarkMax) return -1;
+	while (i && s_shMarkN0[i - 1] > n0) --i;
+	if (i && s_shMarkN0[i - 1] == n0) return i - 1;
+	if (s_shMarkRuns == kShMarkMax) return -1;
+	for (int k = s_shMarkRuns; k > i; --k) {
+		s_shMarkN0[k] = s_shMarkN0[k - 1]; s_shMarkN1[k] = s_shMarkN1[k - 1];
+		s_shMarkPre[k] = s_shMarkPre[k - 1]; s_shMarkChain[k] = s_shMarkChain[k - 1];
+		memcpy(s_shMarkBox[k], s_shMarkBox[k - 1], sizeof(s_shMarkBox[k]));
+	}
+	s_shMarkN0[i] = n0; s_shMarkN1[i] = n1; s_shMarkPre[i] = -1; s_shMarkChain[i] = 0;
+	gxDs3dBoxNone(s_shMarkBox[i]);
+	++s_shMarkRuns;
+	return i;
+}
+
+// Task mkds-shchain: may the open run of shadow draws (shapes runStart to before nt) take the earlier draws of its ID
+// that it overlaps as marked? The CPU rejects its draws where theirs left the ID, so every one of those shapes must be
+// of a run of shadow draws alone (runFirst: its first shape, -1 not such a run; runEnd: by first shape, its last), and
+// no translucent polygon of another ID since the first of them may meet the overlaps: it would leave its own ID there,
+// which the marks do not follow (nor a late lane run with translucent texels). The plain run split off in front of this
+// one (preFrom: its first shape, -1 none) may be among the overlapped too, if it can mark its pixels: usePre. true:
+// the earlier runs and this one are marked, linked.
+static bool gxDs3dShadowChain(const GxDs3dTransShape *sh, const int *shN, const u16 *shPoly, const s16 *next, int head,
+                              const s16 *runFirst, const s16 *runEnd, int runStart, int nt, int id, const GeLaneRun *lr, int nlr,
+                              int preFrom, bool &usePre)
+{
+	if (gxOldDraws() & kGxOldShadowMarks) return false;
+	static u16 first[kShMarkMax];
+	int n = 0, kmin = runStart;
+	usePre = false;
+	float u[4];
+	gxDs3dBoxNone(u);
+	for (int k = head; k >= 0; k = next[k]) {
+		bool hit = false;
+		for (int j = runStart; j < nt; ++j) {
+			if (sh[k].x1 < sh[j].x0 || sh[k].x0 > sh[j].x1 || sh[k].y1 < sh[j].y0 || sh[k].y0 > sh[j].y1) continue;
+			if (gxDs3dTransShapesDisjoint(sh[k], sh[j])) continue;
+			hit = true;
+			gxDs3dBoxAdd(u, fmaxf(sh[k].x0, sh[j].x0) - 16.0f, fmaxf(sh[k].y0, sh[j].y0) - 16.0f,
+			             fminf(sh[k].x1, sh[j].x1) + 16.0f, fminf(sh[k].y1, sh[j].y1) + 16.0f);
+		}
+		if (!hit) continue;
+		kmin = k < kmin ? k : kmin;
+		if (runFirst[k] < 0) {
+			if (preFrom < 0 || k < preFrom || !(usePre || gxDs3dShadowPreOk(shN[preFrom], shN[runStart]))) return false;
+			usePre = true;
+			continue;
+		}
+		int i = 0;
+		while (i < n && first[i] != runFirst[k]) ++i;
+		if (i < n) continue;
+		if (n == kShMarkMax) return false;
+		first[n++] = (u16)runFirst[k];
+	}
+#ifndef DSA_GXGEOM_MUTATE_SHCHAINOVER   // mutation: polygons of other IDs between are not looked at
+	for (int k = kmin; k < runStart; ++k) {
+		const float b[4] = { sh[k].x0, sh[k].y0, sh[k].x1, sh[k].y1 };
+		if (sh[k].id != id && gxDs3dShadowBoxMeet(b, u)) return false;
+	}
+	for (int k = 0; k < nlr; ++k)
+		if (gxDs3dLaneLate(lr[k].texParam) && lr[k].ins > shPoly[kmin] && lr[k].ins <= shPoly[runStart]) return false;
+#endif
+	for (int i = -1; i < n; ++i) {
+		const int a = i < 0 ? runStart : first[i];
+		const int m = gxDs3dShadowMarkAt(shN[a], shN[i < 0 ? nt - 1 : runEnd[a]]);
+		if (m < 0) return false;
+		s_shMarkChain[m] = (u8)(id + 1);
+	}
+	gxDs3dBoxAdd(s_shChainBox, u[0], u[1], u[2], u[3]);
 	return true;
 }
 
@@ -1829,6 +1924,8 @@ static int gxDs3dTransIdPlan()
 	s_tagCarryAny = false;
 	s_tagCarrySh = false;
 	s_shMarkRuns = 0;
+	gxDs3dBoxNone(s_shChainBox);
+	static s16 s_runFirst[kMaxTrans], s_runEnd[kMaxTrans];   // closed runs of shadow draws alone (gxDs3dShadowChain)
 	bool runAllSh = true;
 	int preFrom = -1;   // shape where the plain run split off in front of this one begins (s_shMarkPre)
 	s_planPolyCount = 0;
@@ -1901,8 +1998,22 @@ static int gxDs3dTransIdPlan()
 			// close the current run [runStart, nt)
 #ifndef DSA_GXGEOM_MUTATE_SHMARKOFF
 			const bool pre = runTag && runAllSh && runS0 >= 0 && preFrom >= 0 && runS0 >= preFrom && gxDs3dShadowPreOk(s_shN[preFrom], s_shN[runStart]);
+			// (Task mkds-shchain: or the earlier draws it overlaps are shadow draws too, and get marked with it)
+			bool chainPre = false;
+			const bool chain = runTag && runAllSh && runS0 >= 0 && !pre &&
+			                   gxDs3dShadowChain(s_sh, s_shN, s_shPoly, s_next, head[curId], s_runFirst, s_runEnd, runStart, nt, curId, lr, nlr,
+			                                     preFrom, chainPre);
+			if (chain) {
+				runTag = false;
+				if (chainPre) {   // the current run's marked run (inserted by the chain)
+					const int m = gxDs3dShadowMarkAt(s_shN[runStart], s_shN[nt - 1]);
+					s_shMarkPre[m] = s_shN[preFrom];
+					for (int k = preFrom; k < runStart; ++k) gxDs3dBoxAdd(s_shMarkBox[m], s_sh[k].x0, s_sh[k].y0, s_sh[k].x1, s_sh[k].y1);
+				}
+			}
 			if (runTag && (runS0 < 0 || pre) && runAllSh) {   // shadow draws only: the counter marks them (Task shadow-gate)
 				if (s_shMarkRuns < kShMarkMax) {
+					s_shMarkChain[s_shMarkRuns] = 0;
 					s_shMarkN0[s_shMarkRuns] = s_shN[runStart]; s_shMarkN1[s_shMarkRuns] = s_shN[nt - 1];
 					s_shMarkPre[s_shMarkRuns] = pre ? s_shN[preFrom] : -1;
 					float *const b = s_shMarkBox[s_shMarkRuns];
@@ -1983,7 +2094,9 @@ static int gxDs3dTransIdPlan()
 					}
 				}
 			}
+			if (nt > runStart) s_runEnd[runStart] = (s16)(nt - 1);
 			for (int k = runStart; k < nt; ++k) {
+				s_runFirst[k] = runAllSh ? (s16)runStart : -1;
 				s_next[k] = head[s_sh[k].id];
 				head[s_sh[k].id] = (s16)k;
 			}
@@ -2128,6 +2241,8 @@ static int gxDs3dTransIdPlan()
 // rejected there (gxDs3dShadowPrepass); a same-ID polygon after such draws starts a carried
 // run of its own, and shadow draws after plain polygons of their ID that they overlap get those polygons'
 // pixels marked too (Task mkds-shpre, s_shMarkPre; was bail 11).
+// (Task mkds-shchain: shadow draws over earlier shadow draws of their ID, with other polygons between, make those
+// runs and their own marked runs of one chain, gxDs3dShadowChain.)
 // The marks stay in the counter, so (Task shadow-cases) a group marks only
 // the draws of its marked run. Where a later group's draw outside that run meets a marked draw's outline
 // (1 px margin), or one group holds draws of two (Mario Kart DS's fake item box: its volume's layers overlap,
@@ -2193,11 +2308,6 @@ static void gxDs3dShadowPolyBox(const POLY &p, float *b)
 		x0 = fminf(x0, x); y0 = fminf(y0, y); x1 = fmaxf(x1, x); y1 = fmaxf(y1, y);
 	}
 	b[0] = 16.0f * x0 - 16.0f; b[1] = 16.0f * y0 - 16.0f; b[2] = 16.0f * x1 + 16.0f; b[3] = 16.0f * y1 + 16.0f;
-}
-
-static inline bool gxDs3dShadowBoxMeet(const float *a, const float *b)
-{
-	return a[2] >= b[0] && a[0] <= b[2] && a[3] >= b[1] && a[1] <= b[3];
 }
 
 // A translucent polygon that can write alpha-31 fragments (opaque colour, depth and ID).
@@ -2526,6 +2636,11 @@ static bool gxDs3dShadowPlanTry(bool planOk, bool splitRuns, bool &again)
 		for (int b = a + 1; b < ndb; ++b) {
 			if (s_db[b].g < s_db[a].g || (!pre && s_db[b].g == s_db[a].g)) continue;
 			if (s_db[b].n >= s_shMarkN0[run] && s_db[b].n <= s_shMarkN1[run]) continue;   // its own run: the marks are meant for it
+			if (s_shMarkChain[run]) {   // (nor for a run of the same chain)
+				int m = run + 1;
+				while (m < s_shMarkRuns && s_db[b].n > s_shMarkN1[m]) ++m;
+				if (m < s_shMarkRuns && s_db[b].n >= s_shMarkN0[m] && s_shMarkChain[m] == s_shMarkChain[run]) continue;
+			}
 			if (gxDs3dShadowBoxMeet(s_db[a].b, s_db[b].b)) {
 #ifdef DSA_GXGEOM_SHADOWDBG
 				harness_profile_emitf("shdbg12 n=%d meets marked n=%d run=%d", s_db[b].n, s_db[a].n, run);
@@ -2547,6 +2662,8 @@ static bool gxDs3dShadowPlanTry(bool planOk, bool splitRuns, bool &again)
 		for (int l = k; l < s_shGroupCount && (l == k || (h.stripRun >= 0 && s_shGroups[l].m0 <= s_shMarkN1[h.stripRun])); ++l)
 			if (s_shGroups[l].box[0] <= s_shGroups[l].box[2])
 				gxDs3dBoxAdd(h.sbox, s_shGroups[l].box[0], s_shGroups[l].box[1], s_shGroups[l].box[2], s_shGroups[l].box[3]);
+		// (a strip takes every mark there, a chain's too)
+		if (gxDs3dShadowBoxMeet(h.sbox, s_shChainBox)) { GXDS3D_SHWHY(12); return false; }
 	}
 	return true;
 }
@@ -7190,9 +7307,12 @@ static void gxDs3dShadowPrepass(GxDs3dFastCtx &c, int gi, int ge, int level, boo
 			POLY &pp = gfx3d.polylist->list[gfx3d.indexlist[n]];
 			if (!pp.isTranslucent() || gxDs3dShadowMask(pp) || !gxDs3dTransDraws(pp)) continue;
 			c.shCount = false;
+			c.carryMask = true;   // (a depth-writing one's own depth is there already: less or equal)
 			gxDs3dFastPoly(c, pp, -128);
+			c.carryMask = false;
 			c.shCount = true;
 		}
+		GX_SetZMode(GX_TRUE, GX_LESS, GX_FALSE);   // (the count's own, as before the loop)
 		GX_SetAlphaCompare(GX_ALWAYS, 0, GX_AOP_AND, GX_ALWAYS, 0);
 		c.first = true; c.tagMode = -1;
 	}
