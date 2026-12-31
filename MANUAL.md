@@ -21,6 +21,12 @@ DiiS opens on the **Library**: an icon grid of every game in your ROM
 folders, filtered by All / DS / GBA. Pick a game to see its details, then
 **Play**, or **Load state** to jump straight into one of its save states.
 
+- **Search** (the box beside the filters, or **Y** anywhere on the Library; Wiimote: **2**) opens the on-screen keyboard.
+  Type part of a title, the game id or the file name and press **OK** (**+**, GC pad **Start**): only the games
+  that have every word you typed stay. Words can come in any order and capitals do not matter.
+  **Y** again clears the search. The keyboard takes a USB keyboard too (Enter, Esc, Backspace, the arrow keys).
+  Keyboard buttons: **A** types the key (or the key under the pointer), **B** Backspace, **-** (GC pad **Z**) Shift,
+  **L** More, **R** Space, **X** / **Y** move the text cursor, **Home** (GC pad **Z + Start**) cancels.
 - **Icons or list:** press **X** (Wiimote, also with a Nunchuk: **1**) to see the games as a list of names instead, and again
   for the icons; the top right corner says so. DiiS remembers it. The list is in alphabetical order, each line marked DS or
   GBA. A GBA game is listed by its file name (or by the first line of its `banner.ini`). Left / Right, Plus / Minus (GameCube:

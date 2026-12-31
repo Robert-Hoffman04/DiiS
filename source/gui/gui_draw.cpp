@@ -55,6 +55,7 @@ static std::vector<GuiRect> s_clip;
 // Over a paused game (guiRunOverlay()): the game's picture, and the boxes to show of the canvas.
 #define DIM 150              // black over the picture, of 255
 static void (*s_picture)();
+static void (*s_overlay)();
 static void (*s_edges)(int fb, int keep);
 // Canvas x -> pixels of the 640x480 screen.
 static inline f32 scrX(f32 x) { return tvWide() ? 80 + x * 1.5f : x * 2; }
@@ -291,6 +292,14 @@ void guiEndFrame()
 		GX_End();
 	}
 	if (wide) wideTapsEnd();
+	if (s_overlay) {
+		s_overlay();
+		// It left GX as it liked: the pointer needs the GUI's state and the screen's projection again.
+		guiState();
+		GX_SetViewport(0, 0, rmode->fbWidth, rmode->efbHeight, 0, 1);
+		GX_LoadProjectionMtx(perspective, GX_ORTHOGRAPHIC);
+		GX_SetScissor(0, 0, rmode->fbWidth, rmode->efbHeight);
+	}
 	GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
 	if (s_ptrShow) {
 		const u8 f = g_tv240 || wide ? GX_LINEAR : GX_NEAR;   // (240p: two of its rows on one line)
@@ -388,6 +397,7 @@ void guiRestoreGx()
 	GxRestorePresentState();
 }
 
+void guiSetOverlay(void (*draw)()) { s_overlay = draw; }
 void guiSetAlpha(u8 a) { s_alpha = a; }
 u8 guiAlpha() { return s_alpha; }
 
