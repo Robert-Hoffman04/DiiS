@@ -393,6 +393,33 @@ should say "Connection successful". The other two connections are left empty.
 - Not there: encryption (WEP, WPA): the access point is open. Local wireless between two DSs is not there either.
 - Tested so far in the Dolphin emulator with Mario Kart DS (up to Test Connection). Not tried on a real Wii.
 
+## Local wireless (two consoles running DiiS)
+
+Two Wiis running DiiS can play a DS game's local wireless modes against each other (multi-card play, for instance the wireless
+lobby of Mario Kart DS), over the Wiis' network. Both have to be on the same network. Off by default, for DS games only.
+
+Each console needs the other one's address. In `DiiS/config.ini` on both SD cards (DiiS writes `wifi = off` there; change it) and
+restart the game:
+
+```
+wifi = local
+wifi_peer = 192.168.1.20:12345
+wifi_listen = 12345
+```
+
+- `wifi = local` turns it on. It replaces `wifi = online`: the DS has either the internet connection or the other console, not both.
+- `wifi_peer` is the other console: its address, and its port after a colon (12345 if left out).
+- `wifi_listen` is the port this console listens on (12345 if left out). Use the same port on both consoles, or two different ones;
+  the consoles tell themselves apart by port and, if those are equal, by address.
+- On one computer (two emulators), use two different ports and `127.0.0.1` as the address.
+
+Each console waits up to a tenth of a second for the other one's answer, so a game runs slower than usual while the other console is
+slow, and stalls for short moments if the network drops frames. Two consoles only.
+
+**Tested so far:** two copies of DiiS in the Dolphin emulator on one computer with Mario Kart DS: one creates a group, the other
+finds it in its list and joins, and both lobbies show the two players. **Not tried:** starting a race, other games, Download Play,
+two real Wiis, and a real DS talking to a Wii.
+
 ## Files on the SD card
 
 DiiS keeps its own files in `DiiS/` on the device it starts from:

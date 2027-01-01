@@ -12,6 +12,7 @@
 #include "../registers.h"
 #include "../MMU.h"
 #include "../net/hostnet.h"
+#include "../net/mplink.h"
 #include "../NDSSystem.h"
 #ifdef GEKKO
 #   include <network.h>
@@ -29,6 +30,8 @@ NDS g_nds;
 Wifi *g_wifi;
 Firmware g_fw;
 bool g_netUp;
+MpLink g_mp;          // "wifi = local": the other console
+bool g_mpUp;
 
 struct Ev { EventFunc fn; void *self; u64 time; bool active; } g_ev;
 
@@ -85,15 +88,16 @@ namespace melonDS { namespace Platform {
 
 void Log(LogLevel, const char*, ...) {}
 
-void MP_Begin(void*) {}
-void MP_End(void*) {}
-int MP_SendPacket(u8*, int, u64, void*) { return 0; }
-int MP_RecvPacket(u8*, u64*, void*) { return 0; }
-int MP_SendCmd(u8*, int, u64, void*) { return 0; }
-int MP_SendReply(u8*, int, u64, u16, void*) { return 0; }
-int MP_SendAck(u8*, int, u64, void*) { return 0; }
-int MP_RecvHostPacket(u8*, u64*, void*) { return 0; }
-u16 MP_RecvReplies(u8*, u64, u16, void*) { return 0; }
+// local wireless: the frames to and from the other console (net/mplink.cpp)
+void MP_Begin(void*) { if (g_mpUp) g_mp.begin(); }
+void MP_End(void*) { if (g_mpUp) g_mp.end(); }
+int MP_SendPacket(u8* data, int len, u64 ts, void*) { return g_mpUp ? g_mp.sendPacket(0, data, len, ts) : 0; }
+int MP_RecvPacket(u8* data, u64* ts, void*) { return g_mpUp ? g_mp.recvPacket(data, ts, false) : 0; }
+int MP_SendCmd(u8* data, int len, u64 ts, void*) { return g_mpUp ? g_mp.sendPacket(1, data, len, ts) : 0; }
+int MP_SendReply(u8* data, int len, u64 ts, u16 aid, void*) { return g_mpUp ? g_mp.sendPacket(2 | ((u32)aid << 16), data, len, ts) : 0; }
+int MP_SendAck(u8* data, int len, u64 ts, void*) { return g_mpUp ? g_mp.sendPacket(3, data, len, ts) : 0; }
+int MP_RecvHostPacket(u8* data, u64* ts, void*) { return g_mpUp ? g_mp.recvHostPacket(data, ts) : 0; }
+u16 MP_RecvReplies(u8* data, u64 ts, u16 aidmask, void*) { return g_mpUp ? g_mp.recvReplies(data, ts, aidmask) : 0; }
 
 int Net_SendPacket(u8* data, int len, void*)
 {
@@ -126,7 +130,21 @@ bool mwInit()
     if (!tried) { tried = true; ok = net_init() >= 0; }
     if (!ok) { printf("wifi: the Wii's network did not start\n"); return false; }
 #endif
-    g_netUp = hostnetInit(CommonSettings.wifi.dns);
+    if (CommonSettings.wifi.mode == 2)
+    {
+        // which of the two consoles is 0 and which is 1 has to come out the same on both: the lower port, and with equal ports
+        // the lower address
+        const u32 lp = CommonSettings.wifi.listenPort, pp = CommonSettings.wifi.peerPort;
+        u32 myIp = 0;
+#ifdef GEKKO
+        myIp = ntohl(net_gethostip());
+#endif
+        const int id = lp != pp ? (lp < pp ? 0 : 1) : (myIp < CommonSettings.wifi.peerIp ? 0 : 1);
+        g_mpUp = CommonSettings.wifi.peerIp != 0 && g_mp.open((u16)lp, CommonSettings.wifi.peerIp, (u16)pp, id);
+        if (!g_mpUp) printf("wifi: local wireless did not start (peer address, or port %u busy)\n", lp);
+    }
+    else
+        g_netUp = hostnetInit(CommonSettings.wifi.dns);
     g_wifi = new Wifi(g_nds);
     g_wifi->Reset();
     return true;
@@ -137,12 +155,14 @@ void mwShutdown()
     if (g_wifi) { delete g_wifi; g_wifi = NULL; }
     if (g_netUp) hostnetShutdown();
     g_netUp = false;
+    if (g_mpUp) g_mp.close();
+    g_mpUp = false;
 }
 
 void mwReset()
 {
     if (!g_wifi) return;
-    hostnetReset();
+    if (g_netUp) hostnetReset();
     g_wifi->Reset();
 }
 

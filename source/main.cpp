@@ -4114,9 +4114,16 @@ static void ApplyLibrary(const char *rom)
 #endif
 	applyLaunchModes();
 	applyFirmwareUser();
-	{   // config.ini "wifi = online": the DS gets an access point that goes out through the Wii's network (melonwifi/, net/hostnet.h)
+	{   // config.ini "wifi = online": the DS gets an access point that goes out through the Wii's network (melonwifi/, net/hostnet.h); "wifi = local": it talks to another console (net/mplink.h)
 		const LibConfig &c = libConfig();
-		CommonSettings.wifi.mode = c.wifiOnline && !L.info.isGba ? 1 : 0;
+		CommonSettings.wifi.mode = L.info.isGba ? 0 : c.wifiOnline ? 1 : c.wifiLocal ? 2 : 0;
+		{   // "wifi = local": our port, and the other console's address and port
+			unsigned lp = atoi(c.wifiListen.c_str()), ip[4] = {0, 0, 0, 0}, pp = 0;
+			const int n = sscanf(c.wifiPeer.c_str(), "%u.%u.%u.%u:%u", &ip[0], &ip[1], &ip[2], &ip[3], &pp);
+			CommonSettings.wifi.listenPort = (lp > 0 && lp < 65536) ? lp : 12345;
+			CommonSettings.wifi.peerPort = (n == 5 && pp > 0 && pp < 65536) ? pp : 12345;
+			CommonSettings.wifi.peerIp = (n >= 4 && ip[0] < 256 && ip[1] < 256 && ip[2] < 256 && ip[3] < 256) ? (ip[0] << 24) | (ip[1] << 16) | (ip[2] << 8) | ip[3] : 0;
+		}
 		unsigned a = 0, b = 0, cc = 0, d = 0;
 		CommonSettings.wifi.dns = (sscanf(c.wifiDns.c_str(), "%u.%u.%u.%u", &a, &b, &cc, &d) == 4 && a < 256 && b < 256 && cc < 256 && d < 256)
 			? (a << 24) | (b << 16) | (cc << 8) | d : 0;

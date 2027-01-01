@@ -308,6 +308,9 @@ static void default_config(LibConfig &c)
 	c.border = LIB_BORDER_SILVER;
 	c.checkUpdates = true;
 	c.wifiOnline = false;
+	c.wifiLocal = false;
+	c.wifiListen.clear();
+	c.wifiPeer.clear();
 	c.wifiDns.clear();
 	c.flicker = LIB_FLICKER_OFF;
 	c.curStyle = LIB_CURSTYLE_HAND;
@@ -361,6 +364,9 @@ void libInit(const char *root, const char *legacySaves)
 	if (border != LIB_BORDER_DEFAULT) s_cfg.border = border;
 	if (!strcasecmp(ini.get("checkupdates").c_str(), "off")) s_cfg.checkUpdates = false;
 	s_cfg.wifiOnline = !strcasecmp(ini.get("wifi").c_str(), "online");
+	s_cfg.wifiLocal = !strcasecmp(ini.get("wifi").c_str(), "local");
+	s_cfg.wifiListen = ini.get("wifi_listen");
+	s_cfg.wifiPeer = ini.get("wifi_peer");
 	s_cfg.wifiDns = ini.get("wifi_dns");
 	if (flicker != LIB_FLICKER_DEFAULT) s_cfg.flicker = flicker;
 	if (curStyle != LIB_CURSTYLE_DEFAULT) s_cfg.curStyle = curStyle;
@@ -400,7 +406,9 @@ bool libSaveConfig()
 	ini.set("timing", libTimingName(s_cfg.timing));
 	ini.set("skip3d", skip3d_key(s_cfg.skip3d));
 	ini.set("res3d", hires_key(s_cfg.hires));
-	ini.set("wifi", s_cfg.wifiOnline ? "online" : "off");
+	ini.set("wifi", s_cfg.wifiOnline ? "online" : s_cfg.wifiLocal ? "local" : "off");
+	if (!s_cfg.wifiListen.empty()) ini.set("wifi_listen", s_cfg.wifiListen);
+	if (!s_cfg.wifiPeer.empty()) ini.set("wifi_peer", s_cfg.wifiPeer);
 	if (!s_cfg.wifiDns.empty()) ini.set("wifi_dns", s_cfg.wifiDns);
 	ini.set("border", kBorderKeys[s_cfg.border]);
 	ini.set("checkupdates", s_cfg.checkUpdates ? "On" : "Off");
