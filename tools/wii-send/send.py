@@ -83,7 +83,11 @@ def main():
                           stdout=subprocess.DEVNULL, timeout=60).returncode:
             sys.exit(f'could not reach the Homebrew Channel at {a.wii}')
     srv.settimeout(90)
-    conn, _ = srv.accept()
+    print('waiting for the Wii...', flush=True)
+    try:
+        conn, _ = srv.accept()
+    except TimeoutError:
+        sys.exit('the Wii never connected; nothing was changed on it. The TV and sd:/wiisend.txt say why.')
     conn.settimeout(120)
     failed = 0
     if a.saves:

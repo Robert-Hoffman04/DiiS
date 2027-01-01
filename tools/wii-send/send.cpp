@@ -22,6 +22,10 @@
 #include <zlib.h>
 #include <string>
 
+#ifndef PC_HOST
+#define PC_HOST "127.0.0.1"
+#endif
+
 // The network fills these while the card takes them, so neither waits for the other.
 enum { SLOTS = 24, SLOT = 128 * 1024 };
 static u8 *s_buf[SLOTS];
@@ -218,11 +222,6 @@ static std::string receive(s32 s, const std::string &path, u32 bytes, u32 want)
 
 int main(int argc, char **argv)
 {
-#ifdef TEST_HOST                                  // (Dolphin cannot pass arguments)
-	static char *test[] = { (char *)"send", (char *)TEST_HOST, (char *)"4310" };
-	argc = 3;
-	argv = test;
-#endif
 	VIDEO_Init();
 	PAD_Init();
 	GXRModeObj *vm = VIDEO_GetPreferredMode(NULL);
@@ -237,19 +236,32 @@ int main(int argc, char **argv)
 
 	std::string end = "done";
 	for (int i = 0; i < SLOTS; i++) if (!(s_buf[i] = (u8 *)memalign(32, SLOT))) end = "out of memory";
-	char ip[16], mask[16], gw[16];
+	// The PC: send.py's arguments, else the one it was built on.
+	const char *host = argc >= 3 ? argv[1] : PC_HOST;
+	const int port = argc >= 3 ? atoi(argv[2]) : 4310;
 	sockaddr_in a;
 	memset(&a, 0, sizeof(a));
-	s32 s = -1;
-	if (argc < 3) end = "start me with send.py";
-	else if (!fatInitDefault()) end = "no SD card";
-	else if (if_config(ip, mask, gw, true, 20) < 0) end = "no network";
+	s32 s = -1, err = 0;
+	const bool card = fatInitDefault();
+	printf("  connecting to %s:%d (%d arguments)...\n\n", host, port, argc);
+	// (as source/harness/harness_net.cpp: DHCP takes some seconds, and a connect may need another try)
+	bool up = false;
+	for (int i = 0; i < 3 && !up; i++) {
+		char ip[16] = "", mask[16] = "", gw[16] = "";
+		up = net_gethostip() || (err = if_config(ip, mask, gw, true, 20)) >= 0;
+	}
+	if (!card) end = "no SD card";
+	else if (!up) end = "no network";
 	else {
 		a.sin_family = AF_INET;
-		a.sin_port = htons(atoi(argv[2]));
-		a.sin_addr.s_addr = inet_addr(argv[1]);
-		s = net_socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
-		if (s < 0 || net_connect(s, (sockaddr *)&a, sizeof(a)) < 0) end = "cannot reach the PC";
+		a.sin_port = htons(port);
+		a.sin_addr.s_addr = inet_addr(host);
+		for (int i = 0; i < 12 && s < 0; i++) {
+			s = net_socket(AF_INET, SOCK_STREAM, 0);
+			if (s >= 0 && (err = net_connect(s, (sockaddr *)&a, sizeof(a))) < 0) { net_close(s); s = -1; }
+			if (s < 0) usleep(500 * 1000);
+		}
+		if (s < 0) end = "cannot reach the PC";
 		else {
 			std::string l;
 			while (readLine(s, l) && (l.compare(0, 5, "FILE ") == 0 || l.compare(0, 6, "SAVES ") == 0)) {
@@ -277,10 +289,16 @@ int main(int argc, char **argv)
 		}
 	}
 	if (s >= 0) net_close(s);
+	if (end != "done" && card) {
+		if (FILE *f = fopen("sd:/wiisend.txt", "a")) {
+			fprintf(f, "%s: err=%d host=%s:%d argc=%d\n", end.c_str(), (int)err, host, port, argc);
+			fclose(f);
+		}
+	}
 	fatUnmount("sd:");
 	printf("  %s - back to the Homebrew Channel\n", end.c_str());
 	sleep(end == "done" ? 3 : 10);
-#ifdef TEST_HOST
+#ifdef TEST_WAIT
 	printf("  (test copy: waiting to be stopped)\n");
 	for (;;) sleep(60);
 #endif
