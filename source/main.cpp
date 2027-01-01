@@ -44,6 +44,7 @@
 #include "aud_rec.h"
 #include "lwp_entry.h"
 #include "ctrlssdl.h"
+#include "input/wiiinput.h"
 #include "update/diis_update.h"
 #include "GPU.h"
 #include "render3D.h"
@@ -641,6 +642,7 @@ bool sys_exit_requested() { return sys_power_requested || sys_reset_requested; }
 // Power: turn the console off. Reset or a normal quit: back to the loader.
 static void sys_exit()
 {
+	wiiinput_shutdown();
 	if (sys_power_requested)
 		SYS_ResetSystem(SYS_POWEROFF, 0, 0);
 	exit(0);
@@ -1243,6 +1245,7 @@ void init(){
 
 	setViMode();
 
+	wiiinput_init(on_wpad_power);   // before the Wii Remotes' format: it sets its own
 	WPAD_SetDataFormat(WPAD_CHAN_ALL, WPAD_FMT_BTNS_ACC_IR);
 	WPAD_SetVRes(WPAD_CHAN_ALL,viMode.viWidth,viMode.viHeight);
 	WPAD_SetIdleTimeout(200);
@@ -3021,8 +3024,7 @@ static bool __attribute__((cold, noinline)) menuClosed()
 {
 	gameActionTick();
 	if (s_noGame) return false;
-	PAD_ScanPads();
-	WPAD_ScanPads();
+	wiiinput_scan();
 	acts = 0;
 	process_ctrls_event(&keypad, nds_screen_size_ratio);
 	return true;
@@ -3036,8 +3038,7 @@ void DSExec(){
 	}
 #endif
 
-	PAD_ScanPads();
-	WPAD_ScanPads();
+	wiiinput_scan();
 	
 	const bool home = (WPAD_ButtonsDown(WPAD_CHAN_0) & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME)) != 0;
 	acts = ctrlsDown();
