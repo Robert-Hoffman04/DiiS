@@ -21,7 +21,7 @@ BUILD		:=	build
 SOURCES		:=	source \
 				source/addons source/utils source/gekko_utils \
 				source/jit source/harness source/gx source/library \
-				source/gui
+				source/gui source/input
 DATA		:=	data/gui data/borders
 INCLUDES	:=
 
@@ -91,13 +91,27 @@ endif
 #---------------------------------------------------------------------------------
 # any extra libraries we wish to link with the project
 #---------------------------------------------------------------------------------
-LIBS        := -lz -lfat -lwiiuse -lbte -logc -lm -lwiikeyboard
+LIBS        := -lz -lfat -linput-wii -lwiiuse -lbte -logc -lm -lwiikeyboard
+
+#---------------------------------------------------------------------------------
+# libwiiinput (the libwiiinput/ submodule: git submodule update --init): the
+# controllers beyond the Wii's own, a USB mouse, pen tablets and microphones.
+# The library is built by its own Makefile into libwiiinput/lib. What it
+# builds in is set in mk/wiiinput-*.mk, one small file for each part:
+# each adds its libwiiinput option to WIIINPUT_OPTS, its DIIS_WIIINPUT_*
+# define to CFLAGS, and any link flags it needs to LDFLAGS. Without a
+# file its driver is left out, and so is the source that uses it.
+#---------------------------------------------------------------------------------
+DIIS_ROOT   := $(patsubst %/,%,$(dir $(abspath $(firstword $(MAKEFILE_LIST)))))
+WIIINPUT_DIR := $(DIIS_ROOT)/libwiiinput
+WIIINPUT_OPTS :=
+-include $(wildcard $(DIIS_ROOT)/mk/wiiinput-*.mk)
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing
 # include and lib
 #---------------------------------------------------------------------------------
-LIBDIRS	:= $(PORTLIBS)
+LIBDIRS	:= $(PORTLIBS) $(WIIINPUT_DIR)
 
 #---------------------------------------------------------------------------------
 # libwiiupdate (the libwiiupdate/ submodule: git submodule update --init): looks on
@@ -176,14 +190,22 @@ wiiupdate-clean:
 	@[ ! -f $(UPDATE_DIR)/Makefile ] || rm -rf $(UPDATE_DIR)/build $(UPDATE_DIR)/lib
 
 #---------------------------------------------------------------------------------
-$(BUILD):
+$(BUILD): wiiinput-lib
 	@[ -d $@ ] || mkdir -p $@
 	@make --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
+#---------------------------------------------------------------------------------
+# libwiiinput, against the libogc this build links (the one wii_rules names)
+#---------------------------------------------------------------------------------
+.PHONY: wiiinput-lib
+wiiinput-lib:
+	@[ -f $(WIIINPUT_DIR)/Makefile ] || { echo "libwiiinput is missing: run  git submodule update --init"; exit 1; }
+	@$(MAKE) --no-print-directory -C $(WIIINPUT_DIR) LIBOGC=$(patsubst %/include,%,$(LIBOGC_INC)) $(WIIINPUT_OPTS)
 
 #---------------------------------------------------------------------------------
 clean:
 	@echo clean ...
 	@rm -fr $(BUILD) $(OUTPUT).elf $(OUTPUT).dol
+	@[ ! -f $(WIIINPUT_DIR)/Makefile ] || $(MAKE) --no-print-directory -C $(WIIINPUT_DIR) clean
 
 #---------------------------------------------------------------------------------
 run:
