@@ -675,7 +675,7 @@ public:
 			guiImage(entryIcon(all[id]), r.x + (r.w - 32 * GUI_DS_SCALE) / 2, r.y + (r.h - 32 * GUI_DS_SCALE) / 2, GUI_DS_SCALE);
 		}
 		guiPopClip();
-		menuScrollBar(focus, grid, guiRgba(200, 200, 200));
+		menuScrollBar(focus, grid, guiPal(PAL_FAINT));
 		if (focus.visible(focus.focused()))
 			guiFocusFrame(focus.highlight());
 

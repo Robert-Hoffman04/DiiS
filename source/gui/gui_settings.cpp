@@ -149,7 +149,7 @@ public:
 			guiRowDraw(r, dirs[i].c_str());
 		}
 		guiPopClip();
-		menuScrollBar(focus, list, guiRgba(200, 200, 200));
+		menuScrollBar(focus, list, guiPal(PAL_FAINT));
 
 		// What's in the current folder, to tell the right one.
 		if (!cur.empty()) {
@@ -275,12 +275,13 @@ private:
 #define SET_NICKNAME 16
 #define SET_FLICKER 17
 #define SET_UPDATES 18
+#define SET_DARK 19
 #define SET_SUB 100   // + folder: include-subfolders toggle
 #define SET_DEL 200   // + folder: Remove
 
 // One list: the choices, the line "ROM folders", a row for each folder.
 #define SET_ROWS 8   // that fit
-static const int kChoices[] = { SET_CPU, SET_RENDER, SET_SHAPE, SET_TV240, SET_TIMING, SET_SKIP3D, SET_HIRES, SET_BORDER, SET_FLICKER, SET_CURSTYLE, SET_CURSPEED, SET_LANGUAGE, SET_NICKNAME, SET_UPDATES };
+static const int kChoices[] = { SET_CPU, SET_RENDER, SET_SHAPE, SET_TV240, SET_TIMING, SET_SKIP3D, SET_HIRES, SET_BORDER, SET_FLICKER, SET_CURSTYLE, SET_CURSPEED, SET_LANGUAGE, SET_NICKNAME, SET_UPDATES, SET_DARK };
 #define NUM_CHOICES (int)(sizeof(kChoices) / sizeof(kChoices[0]))
 
 // Same folder: case-insensitive (FAT), trailing '/' ignored except on a root.
@@ -343,6 +344,9 @@ public:
 		updates.add("Off");
 		updates.add("On");
 		updates.sel = c.checkUpdates ? 1 : 0;
+		darkMenu.add("Off");
+		darkMenu.add("On");
+		darkMenu.sel = c.darkMenu ? 1 : 0;
 		for (int v = LIB_FLICKER_OFF; v <= LIB_FLICKER_ON; v++)
 			flicker.add(libFlickerName((LibFlicker)v));
 		flicker.sel = c.flicker - LIB_FLICKER_OFF;
@@ -417,6 +421,7 @@ public:
 		guiChoiceDraw(focus.screenRect(SET_HIRES), "3D resolution", hires, focus.isFocused(SET_HIRES), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_BORDER), "Screen border", border, focus.isFocused(SET_BORDER), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_UPDATES), "Check for updates", updates, focus.isFocused(SET_UPDATES), false, LABEL_W);
+		guiChoiceDraw(focus.screenRect(SET_DARK), "Dark menu", darkMenu, focus.isFocused(SET_DARK), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_FLICKER), "Flicker filter", flicker, focus.isFocused(SET_FLICKER), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_CURSTYLE), "Cursor style", curStyle, focus.isFocused(SET_CURSTYLE), false, LABEL_W);
 		guiChoiceDraw(focus.screenRect(SET_CURSPEED), "Cursor speed", curSpeed, focus.isFocused(SET_CURSPEED), false, LABEL_W);
@@ -441,7 +446,7 @@ public:
 			guiTextBox(GUI_FONT_BODY, d, "Remove", GUI_COL_TEXT, GUI_ALIGN_CENTER);
 		}
 		guiPopClip();
-		menuScrollBar(focus, list, guiRgba(200, 200, 200));
+		menuScrollBar(focus, list, guiPal(PAL_FAINT));
 
 		guiText(GUI_FONT_BODY, 20, 187, scanPending ? "Scanning..." :
 		        focus.isFocused(SET_SHAPE) ? g_tv240 ? "Only when 240p is off." : "Games look too wide or too narrow? Change it." :
@@ -449,6 +454,7 @@ public:
 		        focus.isFocused(SET_HIRES) ? g_tv240 ? "Only for games that are not in 240p." : "Double needs a screen layout with an enlarged screen." :
 		        focus.isFocused(SET_BORDER) ? "There is none in the big, full, small and inset layouts." :
 		        focus.isFocused(SET_UPDATES) ? "Asks GitHub for a newer DiiS when this menu opens." :
+		        focus.isFocused(SET_DARK) ? "Dark colours for the menus, as on pict.chat." :
 		        focus.isFocused(SET_FLICKER) ? "Steadier on interlaced TVs, but slightly softer." :
 		        focus.isFocused(SET_CURSTYLE) ? "What marks the touch position in games." :
 		        focus.isFocused(SET_CURSPEED) ? "For a stick pushed far. Small pushes stay slow." :
@@ -468,7 +474,7 @@ public:
 
 	bool step(int id, int dir)
 	{
-		if (id == SET_CPU || id == SET_RENDER || id == SET_TV240 || id == SET_SHAPE || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER || id == SET_FLICKER || id == SET_CURSTYLE || id == SET_CURSPEED || id == SET_LANGUAGE || id == SET_UPDATES) {
+		if (id == SET_CPU || id == SET_RENDER || id == SET_TV240 || id == SET_SHAPE || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER || id == SET_FLICKER || id == SET_CURSTYLE || id == SET_CURSPEED || id == SET_LANGUAGE || id == SET_UPDATES || id == SET_DARK) {
 			change(id, dir);
 			return true;
 		}
@@ -479,7 +485,7 @@ public:
 	{
 		if (id == SET_CPU)
 			change(id, guiChoiceClick(focus.screenRect(id), LABEL_W));
-		else if (id == SET_RENDER || id == SET_TV240 || id == SET_SHAPE || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER || id == SET_FLICKER || id == SET_CURSTYLE || id == SET_CURSPEED || id == SET_LANGUAGE || id == SET_UPDATES)
+		else if (id == SET_RENDER || id == SET_TV240 || id == SET_SHAPE || id == SET_TIMING || id == SET_SKIP3D || id == SET_HIRES || id == SET_BORDER || id == SET_FLICKER || id == SET_CURSTYLE || id == SET_CURSPEED || id == SET_LANGUAGE || id == SET_UPDATES || id == SET_DARK)
 			change(id, guiChoiceClick(focus.screenRect(id), LABEL_W));
 		else if (id == SET_NICKNAME)
 			guiPush(newNicknameKeyboard(libConfig().nickname, [this](const std::string &s) { libConfig().nickname = s; save(); }));
@@ -520,7 +526,7 @@ public:
 	}
 
 private:
-	GuiChoice cpu, render, shape, tv240, timing, skip3d, hires, border, updates, flicker, curStyle, curSpeed, language;
+	GuiChoice cpu, render, shape, tv240, timing, skip3d, hires, border, updates, darkMenu, flicker, curStyle, curSpeed, language;
 	int nfolders;                 // rows built by the last enter()
 	std::string status, scanNote;   // scanNote: what led to the pending scan
 	int list;
@@ -579,6 +585,10 @@ private:
 		} else if (id == SET_UPDATES) {
 			updates.step(dir);
 			c.checkUpdates = updates.sel == 1;
+			save();
+		} else if (id == SET_DARK) {
+			darkMenu.step(dir);
+			c.darkMenu = darkMenu.sel == 1;
 			save();
 		} else if (id == SET_FLICKER) {
 			flicker.step(dir);

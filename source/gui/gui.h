@@ -260,11 +260,21 @@ public:
 // the look of the DS (Lite) system menu, 1:1 on the canvas: a light lined grid,
 // dark text, the slate-blue top bar, orange cursor and accents.
 //---------------------------------------------------------------------------
-static const GuiColor GUI_COL_TEXT = guiRgba(40, 40, 40), GUI_COL_DIM = guiRgba(120, 120, 120);
-static const GuiColor GUI_COL_PANEL = guiRgba(248, 248, 248), GUI_COL_PANEL_EDGE = guiRgba(120, 120, 120);
-static const GuiColor GUI_COL_ACCENT = guiRgba(251, 105, 0);   // the dialog box's orange (the cursor's too)
-static const GuiColor GUI_COL_ROW_FOCUS = guiRgba(255, 228, 204);   // focused choice / toggle row
-static const GuiColor GUI_COL_TEXT_LIGHT = guiRgba(248, 248, 248);   // on the top bar / dialog box
+// Settings > Dark menu (config.ini darkmenu=On) swaps the light set for a dark
+// one, as pict.chat's dark mode does on the website. Each colour is read from
+// the set in use (guiPal, gui_widgets.cpp), so every screen follows the switch.
+// The top bar and the dialog box keep their own colours in both sets.
+enum GuiPal { PAL_TEXT, PAL_DIM, PAL_PANEL, PAL_PANEL_EDGE, PAL_ACCENT, PAL_ROW_FOCUS, PAL_TEXT_LIGHT,
+              PAL_KNOB, PAL_TRACK_OFF, PAL_FAINT, PAL_COUNT };
+GuiColor guiPal(int which);
+bool guiMenuDark();
+#define GUI_COL_TEXT guiPal(PAL_TEXT)
+#define GUI_COL_DIM guiPal(PAL_DIM)
+#define GUI_COL_PANEL guiPal(PAL_PANEL)
+#define GUI_COL_PANEL_EDGE guiPal(PAL_PANEL_EDGE)
+#define GUI_COL_ACCENT guiPal(PAL_ACCENT)   // the dialog box's orange (the cursor's too)
+#define GUI_COL_ROW_FOCUS guiPal(PAL_ROW_FOCUS)   // focused choice / toggle row
+#define GUI_COL_TEXT_LIGHT guiPal(PAL_TEXT_LIGHT)   // on the top bar / dialog box
 
 #define GUI_DS_SCALE 1       // DS pixels -> canvas pixels for the menu's art
 // The space between neighbouring rows and buttons, on every page: the focus corners reach

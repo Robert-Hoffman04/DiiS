@@ -307,6 +307,7 @@ static void default_config(LibConfig &c)
 	c.hires = LIB_HIRES_NORMAL;
 	c.border = LIB_BORDER_SILVER;
 	c.checkUpdates = true;
+	c.darkMenu = false;
 	c.flicker = LIB_FLICKER_OFF;
 	c.curStyle = LIB_CURSTYLE_HAND;
 	c.curSpeed = LIB_CURSPEED_FAST;
@@ -358,6 +359,7 @@ void libInit(const char *root, const char *legacySaves)
 	if (hires != LIB_HIRES_DEFAULT) s_cfg.hires = hires;
 	if (border != LIB_BORDER_DEFAULT) s_cfg.border = border;
 	if (!strcasecmp(ini.get("checkupdates").c_str(), "off")) s_cfg.checkUpdates = false;
+	if (!strcasecmp(ini.get("darkmenu").c_str(), "on")) s_cfg.darkMenu = true;
 	if (flicker != LIB_FLICKER_DEFAULT) s_cfg.flicker = flicker;
 	if (curStyle != LIB_CURSTYLE_DEFAULT) s_cfg.curStyle = curStyle;
 	if (curSpeed != LIB_CURSPEED_DEFAULT) s_cfg.curSpeed = curSpeed;
@@ -398,6 +400,7 @@ bool libSaveConfig()
 	ini.set("res3d", hires_key(s_cfg.hires));
 	ini.set("border", kBorderKeys[s_cfg.border]);
 	ini.set("checkupdates", s_cfg.checkUpdates ? "On" : "Off");
+	ini.set("darkmenu", s_cfg.darkMenu ? "On" : "Off");
 	ini.set("flicker_filter", libFlickerName(s_cfg.flicker));
 	ini.set("cursor_style", kCurStyleKeys[s_cfg.curStyle]);
 	ini.set("cursor_speed", libCursorSpeedName(s_cfg.curSpeed));
