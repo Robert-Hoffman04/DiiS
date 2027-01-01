@@ -138,6 +138,9 @@ void ctrlsSetMap(const BtnMap &m);
 void ctrlsSetCursorGain(float gain);
 // The actions (ACT_BIT, lib_buttons.h) of the buttons held / newly pressed, all controllers.
 u32 ctrlsHeld();
+// DS L, R and Start as the hotkeys take them, held / newly pressed (lib_buttons.h btnChordHeld()).
+u32 ctrlsChordHeld();
+u32 ctrlsChordDown();
 u32 ctrlsDown();
 // The same for PAD_* bits that come over a wire (USB Gecko, harness): always the default ones, so that scripts work with any mapping.
 u32 ctrlsWire(u32 pad);

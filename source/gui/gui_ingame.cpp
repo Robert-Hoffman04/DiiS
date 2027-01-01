@@ -651,7 +651,7 @@ public:
 	bool raw() const { return true; }
 	void update(const GuiInput &in)
 	{
-		const u32 b = ctrlsPressed(kind);
+		const u32 b = ctrlsPressed(btnBase(kind));
 		if (b) set(b);
 		if (b || (in.down & GUI_BTN_HOME) || left() <= 0) guiPop();
 	}
@@ -695,6 +695,8 @@ public:
 	{
 		for (int k = 0; k < BK_N; k++) hadOwn[k] = false;
 		if (!g.running) bar = g.game ? "Controls - " + g.title : "Controls";
+		if (g.game && !g.gba && addonTable[addonsOffered(g.game->slot2.c_str())].dev->sticks)
+			kind = hand == BK_GC ? BK_GC_PAK : hand == BK_CLASSIC ? BK_CLASSIC_PAK : hand;
 	}
 
 	void build()
@@ -712,32 +714,42 @@ public:
 		}
 		const u32 *m = map().b[kind];
 		// The sticks may belong to the slot-2 accessory (ctrlssdl.cpp). The D-pad is the Control Pad then, and its jobs need the hold button.
-		const bool taken = g.game && !g.gba && addonTable[addonsOffered(g.game->slot2.c_str())].dev->sticks;
+		const bool taken = kind == BK_GC_PAK || kind == BK_CLASSIC_PAK || kind == BK_NUNCHUK ? g.game && !g.gba && addonTable[addonsOffered(g.game->slot2.c_str())].dev->sticks : false;
 		const u32 dpad = taken ? btnDpad(map(), kind) : 0;
+		const BtnKind pad = btnBase(kind);
 		for (const ControlRow &r : kControls) {
 			if (g.gba && r.dsOnly) continue;
 			const int a = r.act;
-			const u32 pad = dpad && a >= ACT_RIGHT && a <= ACT_DOWN ? dpad & btnDpadBit(kind, a) : 0;
-			std::string v = btnNames(kind, (m[a] & ~dpad) | pad, " or ");
+			const u32 way = dpad && a >= ACT_RIGHT && a <= ACT_DOWN ? dpad & btnDpadBit(kind, a) : 0;
+			std::string v = btnNames(kind, (m[a] & ~dpad) | way, " or ");
 			if ((m[a] & dpad) && m[ACT_HOLD]) {
 				const std::string c = btnNames(kind, m[ACT_HOLD], "/") + " and " + btnNames(kind, m[a] & dpad, "/");
 				v = v == "-" ? c : v + " or " + c;
 			}
-			if (a >= ACT_RIGHT && a <= ACT_DOWN && kind != BK_WIIMOTE && !taken) {
-				const char *stick = kind == BK_GC ? "Control Stick" : kind == BK_CLASSIC ? "Left stick" : "Nunchuk stick";
+			if (a >= ACT_RIGHT && a <= ACT_DOWN && pad != BK_WIIMOTE && !taken) {
+				const char *stick = pad == BK_GC ? "Control Stick" : pad == BK_CLASSIC ? "Left stick" : "Nunchuk stick";
 				v = m[a] ? std::string(stick) + " or " + v : stick;
 			}
 			acts.resize(rows.size(), -1);
 			acts.push_back(a);
-			button(r.what, [this, a]() { guiPush(new PressBox(kind, name(a), [this, a](u32 b) { pick(a, b); })); }, true, v.c_str());
+			button(r.what, [this, a]() { guiPush(new PressBox(kind, name(a), [this, a](u32 b) { assign(a, b, false); })); }, true, v.c_str());
 			if (a == ACT_TOUCH)
-				button("Move the cursor", 0, false, kind == BK_GC ? taken ? "Hold and C-Stick" : "C-Stick" : kind == BK_CLASSIC ? taken ? "Hold and right stick" : "Right stick" : (~(btnUsed(map(), kind) | dpad) & kWiiDpad) ? "Pointer or D-pad" : "Pointer");
+				{
+				const std::string stick = pad == BK_GC ? "C-Stick" : "Right stick";
+				const bool sticks = pad == BK_GC || pad == BK_CLASSIC;
+				const std::string how = !sticks ? ((~(btnUsed(map(), kind) | dpad) & kWiiDpad) ? "Pointer or D-pad" : "Pointer")
+				                        : !taken ? stick : m[a] ? btnNames(kind, m[a], "/") + " and " + stick : "Pointer";
+				button("Move the cursor", 0, false, how.c_str());
+			}
 		}
 		// The hotkeys, and the one way to the menu that is always there (btnDown()).
-		const std::string h = btnNames(kind, m[ACT_HOLD], "/"), l = btnNames(kind, m[ACT_L], "/"), r = btnNames(kind, m[ACT_R], "/");
-		const bool lr = m[ACT_HOLD] && m[ACT_L] && m[ACT_R], menu = m[ACT_HOLD] && m[ACT_START];
-		std::string open = menu ? h + " and " + btnNames(kind, m[ACT_START], "/") : kind == BK_GC ? "Z and Start" : kind == BK_CLASSIC ? "ZL/ZR and Plus" : "";
-		if (kind != BK_GC) open = open.empty() ? "HOME" : "HOME, or " + open;
+		// L and R of the hotkeys are the ones without the pak (btnChordHeld()).
+		const u32 *const n = (g.game && g.game->ownButtons[pad] ? g.game->buttons : libConfig().buttons).b[pad];
+		const u32 hl = n[ACT_L] & ~m[ACT_HOLD], hr = n[ACT_R] & ~m[ACT_HOLD], hs = m[ACT_START] & ~m[ACT_HOLD];
+		const std::string h = btnNames(kind, m[ACT_HOLD], "/"), l = btnNames(kind, hl, "/"), r = btnNames(kind, hr, "/");
+		const bool lr = m[ACT_HOLD] && hl && hr, menu = m[ACT_HOLD] && hs;
+		std::string open = menu ? h + " and " + btnNames(kind, hs, "/") : pad == BK_GC ? "Z and Start" : pad == BK_CLASSIC ? "ZL/ZR and Plus" : "";
+		if (pad != BK_GC) open = open.empty() ? "HOME" : "HOME, or " + open;
 		button("Menu during a game", 0, false, open.c_str());
 		button("Save / load slot 0", 0, false, lr ? (h + " and " + l + " / " + r).c_str() : "-");
 		button("Quit at once", 0, false, lr ? (h + ", " + l + " and " + r).c_str() : "-");
@@ -757,15 +769,20 @@ public:
 		const int f = focus.focused();
 		if (g.game && f == 1) return own() ? "This game has its own buttons." : g.running ? "A change here is for all games." : "If you change one, it is for this game only.";
 		if (f >= 0 && f < (int)acts.size() && acts[f] >= 0)
-			return hand == BK_WIIMOTE || hand == BK_NUNCHUK ? "A: another button    1: no button" : "A: another button    X: no button";
+			return hand == BK_WIIMOTE || hand == BK_NUNCHUK ? "A: change    2: add a button    1: none" : "A: change    Y: add a button    X: none";
 		return "What the buttons do in a game.";
 	}
 	void focusChanged(int) { note = ""; }
 	void update(const GuiInput &in)
 	{
 		const int f = focus.focused();
-		if (!(in.down & GUI_BTN_X) || f < 0 || f >= (int)acts.size() || acts[f] < 0) return;
+		if (!(in.down & (GUI_BTN_X | GUI_BTN_Y)) || f < 0 || f >= (int)acts.size() || acts[f] < 0) return;
 		note = "";
+		const int a = acts[f];
+		if (in.down & GUI_BTN_Y) {
+			guiPush(new PressBox(kind, name(a), [this, a](u32 b) { assign(a, b, true); }));
+			return;
+		}
 		forThisGame();
 		map().b[kind][acts[f]] = 0;
 		save();
@@ -786,26 +803,12 @@ private:
 		for (const ControlRow &r : kControls) if (r.act == a) return r.what;
 		return "";
 	}
-	static std::string quoted(int a) { return std::string("\"") + name(a) + "\""; }
-	// Button b for action a. If another action is on a's button too (Touch and the hold button on Z) and b is taken, that is asked about first.
-	void pick(int a, u32 b)
-	{
-		const int with = btnPartner(map(), kind, a, b);
-		if (with < 0) { assign(a, b, false); return; }
-		const std::string to = btnNames(kind, b, "/");
-		BtnMap m = map();
-		const int lost = btnAssign(m, kind, a, b, true);
-		std::string t = quoted(with) + " is on " + btnNames(kind, map().b[kind][with], "/") + " as well. Move both to " + to + "?";
-		if (!m.b[kind][lost]) t += "\nWith only this one, " + quoted(lost) + " has no button.";
-		guiPush(new ConfirmBox(t, "Move both", [this, a, b]() { assign(a, b, false); }, "Only this one", [this, a, b]() { assign(a, b, true); }));
-	}
-	void assign(int a, u32 b, bool alone)
+	// Button b for action a, in place of its buttons or (add) with them. No other action changes: a button may do any number.
+	void assign(int a, u32 b, bool add)
 	{
 		note = "";
 		forThisGame();
-		const int lost = btnAssign(map(), kind, a, b, alone);
-		const u32 now = lost >= 0 ? map().b[kind][lost] : 0;
-		if (lost >= 0) note = quoted(lost) + (now ? " is now on: " + btnNames(kind, now, " or ") : " has no button now.");
+		btnAssign(map(), kind, a, b, add);
 		save();
 	}
 	// On a game's page in the library: what is shown is the game's own from its first change on.

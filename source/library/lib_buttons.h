@@ -11,7 +11,9 @@
 #include <stdint.h>
 #include <string>
 
-enum BtnKind { BK_GC, BK_CLASSIC, BK_WIIMOTE, BK_NUNCHUK, BK_N };
+// The _PAK kinds: the same controller while a device in slot 2 has the sticks (the Controller Pak), with its own table.
+enum BtnKind { BK_GC, BK_CLASSIC, BK_WIIMOTE, BK_NUNCHUK, BK_GC_PAK, BK_CLASSIC_PAK, BK_N };
+inline BtnKind btnBase(BtnKind k) { return k == BK_GC_PAK ? BK_GC : k == BK_CLASSIC_PAK ? BK_CLASSIC : k; }   // the controller itself
 
 enum BtnAct {
 	// the DS keys, in the order of ds_keys (ctrlssdl.h)
@@ -39,6 +41,15 @@ uint32_t btnHeld(const BtnMap &m, uint32_t pad, uint32_t wpad, BtnKind kind);
 uint32_t btnDown(const BtnMap &m, uint32_t padHeld, uint32_t padDown, uint32_t wpadHeld, uint32_t wpadDown, BtnKind kind);
 uint32_t btnUsed(const BtnMap &m, BtnKind k);      // the buttons that do something
 
+// The table to play with: the _PAK ones in the places of theirs while a device in slot 2 has the sticks.
+BtnMap btnEffective(const BtnMap &m, bool sticks);
+
+// DS L, R and Start as the hotkeys take them (hold + L / R / Start). L and R are where they are without the pak (the pak moves
+// DS R to the hold button and leaves the triggers to the game), and no hold button counts: one button that is both hold and R
+// is not that chord.
+uint32_t btnChordHeld(const BtnMap &m, const BtnMap &eff, uint32_t pad, uint32_t wpad, BtnKind kind);
+uint32_t btnChordDown(const BtnMap &m, const BtnMap &eff, uint32_t padHeld, uint32_t padDown, uint32_t wpadHeld, uint32_t wpadDown, BtnKind kind);
+
 // The D-pad while the sticks belong to the device in slot 2 (ADDONINTERFACE::sticks), so that nothing else is the Control Pad.
 // It is that then; what the table has on it (DiiS's jobs, Select by default) needs the hold button. Not a direction the player gave
 // a DS key, the touch or the hold button, nor one that does something on the Nunchuk's Wiimote. Not the Wiimote alone: it has no stick.
@@ -50,12 +61,9 @@ uint32_t btnDpadBit(BtnKind k, int a);             // the direction of ACT_RIGHT
 
 uint32_t btnMappable(BtnKind k);                   // the buttons that can be used
 
-// Gives action a the button b (one bit). If b did something else, that gets a's old button: the two swap. Returns the
-// action that lost b, or -1.
-// alone: only a moves; what shares its old button stays there, and what was on b goes without (or keeps a second button).
-int btnAssign(BtnMap &m, BtnKind k, int a, uint32_t b, bool alone = false);
-// The action that shares a's button and would go along to b, a button that is taken; else -1.
-int btnPartner(const BtnMap &m, BtnKind k, int a, uint32_t b);
+// Gives action a the button b (one bit). Nothing else changes: a button may do any number of things.
+// add: a keeps what it has as well.
+void btnAssign(BtnMap &m, BtnKind k, int a, uint32_t b, bool add = false);
 
 const char *btnKindName(BtnKind k);                // "GameCube controller"
 std::string btnNames(BtnKind k, uint32_t buttons, const char *sep);   // "ZL or ZR", "-" for none

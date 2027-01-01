@@ -3056,14 +3056,15 @@ void DSExec(){
 		const u32 down = acts | ctrlsWire(GECKO_ButtonsDown());
 		if (const char *const note = gxHiRefusedNow()) menuTell(note);
 		const u32 chords = ACT_BIT(ACT_START) | ACT_BIT(ACT_L) | ACT_BIT(ACT_R);
-		const u32 held = ctrlsHeld();
+		const u32 held = ctrlsChordHeld() | (ctrlsHeld() & ACT_BIT(ACT_HOLD));
+		const u32 pressed = ctrlsChordDown();   // Start, L, R
 		// Pressed together, Start, L or R is often a frame or two ahead of Z: up to 3 frames count.
 		static u32 before[3];
-		if (down & ACT_BIT(ACT_HOLD)) zLate = held & chords & (down | before[0] | before[1] | before[2]);
-		before[2] = before[1]; before[1] = before[0]; before[0] = down & chords;
-		const bool chord = zLate || ((down & chords) && (held & ACT_BIT(ACT_HOLD)));
+		if (down & ACT_BIT(ACT_HOLD)) zLate = held & chords & (pressed | before[0] | before[1] | before[2]);
+		before[2] = before[1]; before[1] = before[0]; before[0] = pressed & chords;
+		const bool chord = zLate || ((pressed & chords) && (held & ACT_BIT(ACT_HOLD)));
 		if (chord || ctrlsDpadChord()) { ctrls_chord(); borderCancel(); }
-		if (s_menuDue || (zLate & ACT_BIT(ACT_START)) || (chord && (down & ACT_BIT(ACT_START))) || (down & ACT_BIT(ACT_MENU)) || home || menuTestDue()) {
+		if (s_menuDue || (zLate & ACT_BIT(ACT_START)) || (chord && (pressed & ACT_BIT(ACT_START))) || (down & ACT_BIT(ACT_MENU)) || home || menuTestDue()) {
 			openMenu(s_menuDue ? s_menuPage : GM_PAGE_MENU);
 			if (!menuClosed()) return;
 			zLate = 0;
@@ -3137,9 +3138,10 @@ void DSExec(){
 	// that trigger is released, and is dropped if the chord became Z+L+R meanwhile
 	// (otherwise Z, L, R in sequence would overwrite slot 0 on the way to quitting).
 	static u32 pendingQuickState = 0;	// ACT_BIT(ACT_L) (save) / ACT_BIT(ACT_R) (load) / 0
-	const u32 held = ctrlsHeld();
+	const u32 held = ctrlsChordHeld() | (ctrlsHeld() & ACT_BIT(ACT_HOLD));
+	const u32 hot = ctrlsChordDown() | (acts & ACT_BIT(ACT_HOLD));
 	const u32 quitChord = ACT_BIT(ACT_HOLD) | ACT_BIT(ACT_L) | ACT_BIT(ACT_R);
-	const bool padQuit = (held & quitChord) == quitChord && (acts & quitChord);
+	const bool padQuit = (held & quitChord) == quitChord && (hot & quitChord);
 	if ((held & quitChord) == quitChord)
 		pendingQuickState = 0;
 	else if (pendingQuickState && !(held & pendingQuickState) && (g_gxDsHas == 3 || nds.sleeping)) {
@@ -3150,9 +3152,9 @@ void DSExec(){
 		pendingQuickState = 0;
 	}
 	else if (!pendingQuickState && (held & ACT_BIT(ACT_HOLD))) {
-		if ((acts | zLate) & ACT_BIT(ACT_L))
+		if ((hot | zLate) & ACT_BIT(ACT_L))
 			pendingQuickState = ACT_BIT(ACT_L);
-		else if ((acts | zLate) & ACT_BIT(ACT_R))
+		else if ((hot | zLate) & ACT_BIT(ACT_R))
 			pendingQuickState = ACT_BIT(ACT_R);
 	}
 #ifdef DIIS_AUTOLOADSTATE

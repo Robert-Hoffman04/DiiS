@@ -154,6 +154,13 @@ static_assert((int)ACT_A == KEY_A && (int)ACT_SELECT == KEY_SELECT && (int)ACT_R
 
 static BtnMap s_map;
 void ctrlsSetMap(const BtnMap &m) { s_map = m; }
+// The table to play with now: a device in slot 2 that has the sticks has its own.
+static const BtnMap &eff()
+{
+	static BtnMap e;
+	e = btnEffective(s_map, addon.sticks);
+	return e;
+}
 static float s_cursorGain = 3.0f;   // Fast, the default
 void ctrlsSetCursorGain(float gain) { s_cursorGain = gain; }
 
@@ -185,24 +192,41 @@ static void dpadOff(BtnKind kind, u32 &offP, u32 &offW)
 {
 	offP = offW = 0;
 	if (!addon.sticks) { s_chordP = s_chordW = 0; return; }
-	offP = btnDpadOff(s_map, BK_GC, PAD_ButtonsHeld(0), PAD_ButtonsDown(0), s_chordP);
-	offW = btnDpadOff(s_map, kind, WPAD_ButtonsHeld(0), WPAD_ButtonsDown(0), s_chordW);
+	offP = btnDpadOff(eff(), BK_GC, PAD_ButtonsHeld(0), PAD_ButtonsDown(0), s_chordP);
+	offW = btnDpadOff(eff(), kind, WPAD_ButtonsHeld(0), WPAD_ButtonsDown(0), s_chordW);
 }
 
 static u32 heldActs(u32 pad, u32 wpad, BtnKind kind)
 {
 	u32 offP, offW;
 	dpadOff(kind, offP, offW);
-	return btnHeld(s_map, pad & ~offP, wpad & ~offW, kind) | btnDpadKeys(s_map, BK_GC, pad, offP) | btnDpadKeys(s_map, kind, wpad, offW);
+	return btnHeld(eff(), pad & ~offP, wpad & ~offW, kind) | btnDpadKeys(eff(), BK_GC, pad, offP) | btnDpadKeys(eff(), kind, wpad, offW);
 }
 
+// L, R and Start for the hotkeys (btnChordHeld()).
+u32 ctrlsChordHeld()
+{
+	const BtnKind kind = wpadKind();
+	u32 offP, offW;
+	dpadOff(kind, offP, offW);
+	return btnChordHeld(s_map, eff(), PAD_ButtonsHeld(0) & ~offP, WPAD_ButtonsHeld(0) & ~offW, kind) |
+	       (ctrlsWire(GECKO_ButtonsHeld()) & (ACT_BIT(ACT_L) | ACT_BIT(ACT_R) | ACT_BIT(ACT_START)));
+}
+u32 ctrlsChordDown()
+{
+	const BtnKind kind = wpadKind();
+	u32 offP, offW;
+	dpadOff(kind, offP, offW);
+	return btnChordDown(s_map, eff(), PAD_ButtonsHeld(0) & ~offP, PAD_ButtonsDown(0) & ~offP, WPAD_ButtonsHeld(0) & ~offW, WPAD_ButtonsDown(0) & ~offW, kind) |
+	       (ctrlsWire(GECKO_ButtonsDown()) & (ACT_BIT(ACT_L) | ACT_BIT(ACT_R) | ACT_BIT(ACT_START)));
+}
 u32 ctrlsHeld() { return heldActs(PAD_ButtonsHeld(0), WPAD_ButtonsHeld(0), wpadKind()) | ctrlsWire(GECKO_ButtonsHeld()); }
 u32 ctrlsDown()
 {
 	const BtnKind kind = wpadKind();
 	u32 offP, offW;
 	dpadOff(kind, offP, offW);
-	return btnDown(s_map, PAD_ButtonsHeld(0) & ~offP, PAD_ButtonsDown(0) & ~offP, WPAD_ButtonsHeld(0) & ~offW, WPAD_ButtonsDown(0) & ~offW, kind);
+	return btnDown(eff(), PAD_ButtonsHeld(0) & ~offP, PAD_ButtonsDown(0) & ~offP, WPAD_ButtonsHeld(0) & ~offW, WPAD_ButtonsDown(0) & ~offW, kind);
 }
 bool ctrlsDpadChord() { return ((s_chordP & PAD_ButtonsDown(0)) | (s_chordW & WPAD_ButtonsDown(0))) != 0; }
 
@@ -446,7 +470,9 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 
 	// The buttons (lib_buttons.h), and the sticks as the Control Pad.
 	const u32 acts = heldActs(pad_h, wpad_h, kind) | ctrlsWire(gecko_h);
-	const bool stylus = (acts & (ACT_BIT(ACT_HOLD) | ACT_BIT(ACT_TOUCH) | ACT_BIT(ACT_TOUCH_LATE))) != 0;
+	// (a hold button that is L or R as well, Z with the pak: the right stick stays the game's unless that button touches too)
+	const bool stylus = (acts & (ACT_BIT(ACT_TOUCH) | ACT_BIT(ACT_TOUCH_LATE))) != 0 ||
+	                    ((acts & ACT_BIT(ACT_HOLD)) && !(addon.sticks && (acts & (ACT_BIT(ACT_L) | ACT_BIT(ACT_R)))));
 	u16 keys = acts & ACT_DS_KEYS;
 	if (addon.sticks) {
 		// They belong to the device in slot 2. Only while a hold or touch button is down the right one moves the stylus: pushed

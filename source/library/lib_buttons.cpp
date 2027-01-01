@@ -29,8 +29,8 @@ static const Btn kWiimote[] = {
 	{ 0x0002u << 16, "C", 0 }, { 0x0001u << 16, "Z", 0 }, { 0, 0, 0 }   // (these two: the Nunchuk's)
 };
 #define WM_DPAD 0x0F00u
-static const Btn *const kBtns[BK_N] = { kGc, kClassic, kWiimote, kWiimote };
-static const uint32_t kBits[BK_N] = { 0x1F7F, 0xF6FF0000u, 0x1F1F, 0x31F1F };
+static const Btn *const kBtns[BK_N] = { kGc, kClassic, kWiimote, kWiimote, kGc, kClassic };
+static const uint32_t kBits[BK_N] = { 0x1F7F, 0xF6FF0000u, 0x1F1F, 0x31F1F, 0x1F7F, 0xF6FF0000u };
 
 static const char *const kActKeys[ACT_N] = {
 	"A", "B", "Select", "Start", "Right", "Left", "Up", "Down", "R", "L", "X", "Y",
@@ -40,12 +40,12 @@ static const char *const kActKeys[ACT_N] = {
 uint32_t btnMappable(BtnKind k) { return kBits[k]; }
 const char *btnKindName(BtnKind k)
 {
-	static const char *const n[BK_N] = { "GameCube controller", "Classic Controller", "Wiimote alone", "Wiimote + Nunchuk" };
+	static const char *const n[BK_N] = { "GameCube controller", "Classic Controller", "Wiimote alone", "Wiimote + Nunchuk", "GameCube + Pak", "Classic + Pak" };
 	return n[k];
 }
 const char *btnIniKey(BtnKind k)
 {
-	static const char *const n[BK_N] = { "buttons_gamecube", "buttons_classic", "buttons_wiimote", "buttons_nunchuk" };
+	static const char *const n[BK_N] = { "buttons_gamecube", "buttons_classic", "buttons_wiimote", "buttons_nunchuk", "buttons_gamecube_pak", "buttons_classic_pak" };
 	return n[k];
 }
 
@@ -77,7 +77,10 @@ void BtnMap::setDefault(BtnKind k)
 		"A:A B:B X:X Y:Y L:L R:R Start:Start Select:Right Touch:Z Mic:Down Layout:Up Cursor:Right Hold:Z",
 		"A:A B:B X:X Y:Y L:L R:R Start:Plus Select:Right+Minus Touch:ZL+ZR Mic:Down Layout:Up Cursor:Right Hold:ZL+ZR",
 		"Touch:A Mic:B Layout:2 SkipMore:Plus SkipLess:Minus",
-		"A:C B:Z Touch:A Mic:B Layout:2 SkipMore:Plus SkipLess:Minus"
+		"A:C B:Z Touch:A Mic:B Layout:2 SkipMore:Plus SkipLess:Minus",
+		// With the pak the triggers are the game's. A GameCube controller's only shoulder button is Z: DS R.
+		"A:A B:B X:X Y:Y R:Z Start:Start Select:Right Mic:Down Layout:Up Cursor:Right Hold:Z",
+		"A:A B:B X:X Y:Y L:ZL R:ZR Start:Plus Select:Right+Minus Mic:Down Layout:Up Cursor:Right Hold:ZL+ZR"
 	};
 	static uint32_t def[BK_N][ACT_N];
 	static bool have[BK_N];
@@ -99,57 +102,10 @@ uint32_t btnUsed(const BtnMap &m, BtnKind k)
 	return u;
 }
 
-// Two actions one button may do.
-static bool mayShare(int a, int b)
+void btnAssign(BtnMap &m, BtnKind k, int a, uint32_t b, bool add)
 {
-	return (a == ACT_TOUCH && b == ACT_HOLD) || (a == ACT_HOLD && b == ACT_TOUCH) || (a == ACT_SELECT && b == ACT_CURSOR) || (a == ACT_CURSOR && b == ACT_SELECT);
-}
-
-int btnPartner(const BtnMap &map, BtnKind k, int a, uint32_t b)
-{
-	const uint32_t *m = map.b[k];
-	int with = -1;
-	bool taken = false;
-	if (m[a] & b) return -1;
-	for (int i = 0; i < ACT_N; i++) {
-		if (i == a) continue;
-		if (m[i] & b) taken = true;
-		else if (m[a] && m[i] == m[a]) with = i;
-	}
-	return taken ? with : -1;
-}
-
-int btnAssign(BtnMap &map, BtnKind k, int a, uint32_t b, bool alone)
-{
-	uint32_t *m = map.b[k];
-	const uint32_t old = m[a];
-	if (!b || (b & ~kBits[k]) || (b & (b - 1))) return -1;
-	int lost = -1, users = 0;
-	for (int i = 0; i < ACT_N; i++)
-		if (i != a && (m[i] & b)) { users++; if (lost < 0) lost = i; }
-	if ((old & b) || !users || (users == 1 && mayShare(a, lost))) { m[a] = b; return -1; }
-	if (alone) {
-		for (int i = 0; i < ACT_N; i++) m[i] &= ~b;
-		m[a] = b;
-		return lost;
-	}
-	// What shares a's old button goes along with it (Z: the touch and the chords), or keeps a second button it has.
-	uint32_t others = 0;
-	for (int i = 0; i < ACT_N; i++)
-		if (i != a && !(m[i] & b) && m[i] != old) others |= m[i];
-	uint32_t give = old & ~others;
-	if (!give) {
-		give = old;
-		for (int i = 0; i < ACT_N; i++)
-			if (i != a && (m[i] & old) && (m[i] & ~old)) m[i] &= ~old;
-	}
-	for (int i = 0; i < ACT_N; i++) {
-		if (i == a) continue;
-		if (m[i] & b) { if (!(m[i] &= ~b)) m[i] = give; }
-		else if (old && m[i] == old) m[i] = b;
-	}
-	m[a] = b;
-	return lost;
+	if (!b || (b & ~kBits[k]) || (b & (b - 1))) return;
+	m.b[k][a] = add ? m.b[k][a] | b : b;
 }
 
 //---------------------------------------------------------------------------
@@ -174,7 +130,7 @@ static uint32_t downOf(const uint32_t *m, uint32_t h, uint32_t d)
 // Z + Start as it is by default, when the table has no button for one of the two.
 static uint32_t menuOf(const uint32_t *m, uint32_t h, uint32_t d, uint32_t z, uint32_t start)
 {
-	return !(m[ACT_HOLD] && m[ACT_START]) && (h & z) && (d & start) ? ACT_BIT(ACT_MENU) : 0;
+	return !(m[ACT_HOLD] && (m[ACT_START] & ~m[ACT_HOLD])) && (h & z) && (d & start) ? ACT_BIT(ACT_MENU) : 0;
 }
 
 uint32_t btnHeld(const BtnMap &m, uint32_t pad, uint32_t wpad, BtnKind kind)
@@ -199,6 +155,33 @@ uint32_t btnDown(const BtnMap &m, uint32_t ph, uint32_t pd, uint32_t wh, uint32_
 	return r;
 }
 
+BtnMap btnEffective(const BtnMap &m, bool sticks)
+{
+	BtnMap e = m;
+	if (sticks) {
+		memcpy(e.b[BK_GC], m.b[BK_GC_PAK], sizeof(e.b[BK_GC]));
+		memcpy(e.b[BK_CLASSIC], m.b[BK_CLASSIC_PAK], sizeof(e.b[BK_CLASSIC]));
+	}
+	return e;
+}
+
+#define CHORD_LR (ACT_BIT(ACT_L) | ACT_BIT(ACT_R))
+static uint32_t holdOf(const BtnMap &eff, BtnKind kind) { return eff.b[kind][ACT_HOLD] | (kind == BK_CLASSIC ? eff.b[BK_WIIMOTE][ACT_HOLD] : 0); }
+
+uint32_t btnChordHeld(const BtnMap &m, const BtnMap &eff, uint32_t pad, uint32_t wpad, BtnKind kind)
+{
+	pad &= ~eff.b[BK_GC][ACT_HOLD];
+	wpad &= ~holdOf(eff, kind);
+	return (btnHeld(m, pad, wpad, kind) & CHORD_LR) | (btnHeld(eff, pad, wpad, kind) & ACT_BIT(ACT_START));
+}
+
+uint32_t btnChordDown(const BtnMap &m, const BtnMap &eff, uint32_t ph, uint32_t pd, uint32_t wh, uint32_t wd, BtnKind kind)
+{
+	const uint32_t hp = eff.b[BK_GC][ACT_HOLD], hw = holdOf(eff, kind);
+	ph &= ~hp; pd &= ~hp; wh &= ~hw; wd &= ~hw;
+	return (btnDown(m, ph, pd, wh, wd, kind) & CHORD_LR) | (btnDown(eff, ph, pd, wh, wd, kind) & ACT_BIT(ACT_START));
+}
+
 //---------------------------------------------------------------------------
 // The D-pad as the Control Pad (a device in slot 2 has the sticks)
 //---------------------------------------------------------------------------
@@ -206,7 +189,8 @@ uint32_t btnDpadBit(BtnKind k, int a)
 {
 	static const uint32_t kDir[BK_N][4] = {   // right, left, up, down
 		{ 0x0002, 0x0001, 0x0008, 0x0004 }, { 0x8000u << 16, 0x0002u << 16, 0x0001u << 16, 0x4000u << 16 },
-		{ 0x0200, 0x0100, 0x0800, 0x0400 }, { 0x0200, 0x0100, 0x0800, 0x0400 }
+		{ 0x0200, 0x0100, 0x0800, 0x0400 }, { 0x0200, 0x0100, 0x0800, 0x0400 },
+		{ 0x0002, 0x0001, 0x0008, 0x0004 }, { 0x8000u << 16, 0x0002u << 16, 0x0001u << 16, 0x4000u << 16 }
 	};
 	return kDir[k][a - ACT_RIGHT];
 }
@@ -286,9 +270,6 @@ static bool parseLine(uint32_t *m, BtnKind k, const std::string &s)
 		while (a < ACT_N && strcasecmp(kActKeys[a], t.substr(0, c).c_str())) a++;
 		if (a == ACT_N || !parseButtons(k, t.substr(c + 1), m[a])) return false;
 	}
-	for (int a = 0; a < ACT_N; a++)
-		for (int i = 0; i < a; i++)
-			if ((m[a] & m[i]) && !mayShare(a, i)) return false;
 	return true;
 }
 

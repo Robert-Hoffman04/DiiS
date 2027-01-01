@@ -178,14 +178,15 @@ slot 0. What the hotkeys change is not kept; what the menu changes is.
 
 Open **Controls** in **Settings**, on a game's page in the library, or in the menu during a game. It shows what every button does.
 
-1. Choose the controller: GameCube, Classic, Wiimote alone, or Wiimote + Nunchuk. The one in your hand is shown first.
+1. Choose the controller: GameCube, Classic, Wiimote alone, Wiimote + Nunchuk, or a controller with the
+   [Controller Pak](#controller-pak) in. The one in your hand is shown first.
 2. Go to a line, press A, then press the new button. Without a press nothing changes after 5 seconds.
-3. If that button was already used, the two swap. The second line says what moved.
-4. **Touch** and **Hold for the hotkeys** are both on Z (ZL and ZR). If you give one of them a button that is in use, DiiS asks:
-   **Move both**, or **Only this one**. With "Only this one" the other stays where it is, and what was on the new button has none until you
-   give it one. On a Classic Controller you can also split them without losing a button: ZL for one, ZR for the other.
 
-- X (Wiimote: 1) takes the button away from a line, so that it has none.
+- Any button can do any number of things: giving a line a button changes no other line. You can put every line on Z if you like.
+- Y (Wiimote: 2) **adds** a button to a line, so that either one does it.
+- X (Wiimote: 1) takes the buttons away from a line, so that it has none.
+- A hold button that is also L, R or Start does not count as the other half of its own hotkey: pressing it alone saves,
+  loads, quits and opens nothing.
 - **Buttons for**, during a game and on a game's page: **All games**, or **This game only**. A game's own buttons win over those for
   all games. What you change on a game's page in the library is always for that game only.
 - **Back to default** is at the end of the list, and is for the controller shown.
@@ -331,16 +332,21 @@ Games that do not know it gain nothing from it, so leave it at **None** for them
 | Wiimote + Nunchuk | the Nunchuk's stick, rumble |
 | Wiimote alone | rumble |
 
-If several are connected, the one you touched last counts. The buttons work as always, with your own choices from **Controls**.
+If several are connected, the one you touched last counts. The pak has its own button tables (**Controls**: "GameCube + Pak" and
+"Classic + Pak"), and the analog triggers are the game's:
+
+- GameCube: **Z is DS R**, and still the button you hold for the hotkeys. There is no DS L.
+- Classic Controller: **ZL is DS L, ZR is DS R**, both still hold buttons.
+- Save / load a quicksave is still Z (ZL or ZR) and a trigger.
 
 While it is plugged in, the sticks belong to the game:
 
 - The D-pad is the DS's Control Pad instead of the stick (GameCube and Classic Controller, Wiimote + Nunchuk). What the D-pad does
   otherwise (screen layout, blowing, touch cursor and Select) needs Z (ZL or ZR) held as well: hold Z, then press the direction.
   A DS button you put on the D-pad yourself (**Controls**) stays as it is.
-- To move the touch cursor, hold Z (ZL or ZR on a Classic Controller) and use the right stick. Push the stick first, or at once, and
-  it only moves; hold Z alone and it touches, and the stick then drags. The Wiimote's pointer works as always.
-- The touch cursor shows only while you use it: Z held, or the Wiimote pointing at the screen.
+- The Wiimote's pointer works as always. No other button touches the screen with the pak: put **Touch** on one in **Controls**
+  if you want it, and hold that with the right stick to move the cursor.
+- The touch cursor shows only while you use it: the touch button held, or the Wiimote pointing at the screen.
 
 A save state made with it does not load in DiiS v0.1.7 and older.
 
