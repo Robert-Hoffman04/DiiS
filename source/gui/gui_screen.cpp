@@ -13,6 +13,7 @@
 
 #include "gui_internal.h"
 #include "../ctrlssdl.h"
+#include "../input/wiiinput.h"
 #include "../stick.h"
 #include "../gekko_utils/geckoinput.h"
 #include "../xfb.h"
@@ -58,8 +59,7 @@ static float axisSpeed(int v)   // GC stick units -> pointer px/frame
 
 void guiPollInput()
 {
-	PAD_ScanPads();
-	WPAD_ScanPads();
+	wiiinput_scan();
 	GECKO_Update();
 
 	WPADData *wd = WPAD_Data(0);
@@ -82,6 +82,10 @@ void guiPollInput()
 	const u32 pc = ph | ctrlsPadHeld();
 	if ((pc & (PAD_TRIGGER_Z | PAD_TRIGGER_L | PAD_TRIGGER_R)) == (PAD_TRIGGER_Z | PAD_TRIGGER_L | PAD_TRIGGER_R)) held |= GUI_BTN_QUIT;
 	if ((pc & (PAD_TRIGGER_Z | PAD_BUTTON_START)) == (PAD_TRIGGER_Z | PAD_BUTTON_START)) held |= GUI_BTN_MENU;
+
+	// A USB mouse, pen tablet or the uDraw, if one is built in (source/input/wiiinput.h): its button is A.
+	const WiiPointer &wp = wiiinput_pointer();
+	if (wp.touch) held |= GUI_BTN_A;
 
 	u32 dirs = 0;
 	if ((wh & (WPAD_BUTTON_UP | WPAD_CLASSIC_BUTTON_UP)) || (ph & PAD_BUTTON_UP)) dirs |= GUI_BTN_UP;
@@ -147,6 +151,17 @@ void guiPollInput()
 		}
 		if (dirs)
 			s_pointerIdle = 0;
+	}
+	// A pen tablet's pen is where it is on the screen (the whole screen here, in a game the touch screen); a mouse moves it by what it
+	// moved, in the 640x480 canvas's pixels.
+	if (wp.abs) {
+		s_pfx = wp.ax * GUI_W;
+		s_pfy = wp.ay * GUI_H;
+		s_pointerIdle = POINTER_IDLE;
+	} else if (wp.dx || wp.dy) {
+		s_pfx += wp.dx / (tvWide() ? 1.5f : 2.0f);   // TV pixels per canvas pixel
+		s_pfy += wp.dy / 2.0f;
+		s_pointerIdle = POINTER_IDLE;
 	}
 	if (s_pfx < 0) s_pfx = 0;
 	if (s_pfx > GUI_W - 1) s_pfx = GUI_W - 1;
