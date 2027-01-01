@@ -4,6 +4,8 @@
 // PC -> Wii, per file: "FILE <bytes> <crc32 hex> <path>\n"; Wii: "HAVE\n" (same file there already) or "SEND\n", then the
 // bytes come, and the Wii answers "OK <note>\n" or "ERR <why>\n". "END\n": exit.
 // A DS ROM that replaces one with another header CRC takes the DiiS save folder along (sd:/DiiS/games/<code-crc name>).
+// Before a DS ROM is replaced, and for "SAVES <code>\n", the Wii sends the game's save folders and the installed DiiS to the PC:
+// "KEEP <bytes> <name>\n" and the bytes, per file; "SAVES" ends with "KEPT\n".
 #include <gccore.h>
 #include <network.h>
 #include <fat.h>
@@ -84,6 +86,50 @@ static std::string dsId(const char *path)
 	char id[16];
 	snprintf(id, sizeof(id), "%.4s-%04X", (const char *)h + 12, h[0x15E] | h[0x15F] << 8);
 	return id;
+}
+
+static bool sendFile(s32 s, const std::string &path, const std::string &as)
+{
+	struct stat st;
+	if (stat(path.c_str(), &st) || !S_ISREG(st.st_mode)) return false;
+	FILE *f = fopen(path.c_str(), "rb");
+	if (!f) return false;
+	char head[32];
+	snprintf(head, sizeof(head), "KEEP %u ", (unsigned)st.st_size);
+	bool ok = sendLine(s, head + as);
+	for (u32 left = st.st_size; ok && left; ) {
+		const u32 n = left < 16384 ? left : 16384;
+		if (fread(s_buf[0], 1, n, f) != n) memset(s_buf[0], 0, n), s_fail = true;   // (the count stays right)
+		for (u32 at = 0; ok && at < n; ) {
+			const s32 w = net_write(s, s_buf[0] + at, n - at);
+			if (w <= 0) ok = false;
+			else at += w;
+		}
+		left -= n;
+	}
+	fclose(f);
+	return ok;
+}
+
+// The save folders of one game (its 4-letter code), and the DiiS that wrote them.
+static void backUp(s32 s, const std::string &code)
+{
+	printf("  copying your saves to the PC...\n");
+	DIR *d = opendir("sd:/DiiS/games");
+	while (d) {
+		dirent *e = readdir(d);
+		if (!e) break;
+		if (strncasecmp(e->d_name, code.c_str(), 4) || e->d_name[4] != '-') continue;
+		const std::string name = e->d_name, dir = "sd:/DiiS/games/" + name;
+		if (DIR *in = opendir(dir.c_str())) {
+			while (dirent *g = readdir(in))
+				if (g->d_name[0] != '.') sendFile(s, dir + "/" + g->d_name, name + "/" + g->d_name);
+			closedir(in);
+		}
+	}
+	if (d) closedir(d);
+	sendFile(s, "sd:/apps/DiiS/boot.dol", "boot.dol");
+	sendFile(s, "sd:/DiiS/config.ini", "config.ini");
 }
 
 static std::string moveSaves(const std::string &from, const std::string &to)
@@ -206,7 +252,12 @@ int main(int argc, char **argv)
 		if (s < 0 || net_connect(s, (sockaddr *)&a, sizeof(a)) < 0) end = "cannot reach the PC";
 		else {
 			std::string l;
-			while (readLine(s, l) && l.compare(0, 5, "FILE ") == 0) {
+			while (readLine(s, l) && (l.compare(0, 5, "FILE ") == 0 || l.compare(0, 6, "SAVES ") == 0)) {
+				if (l[0] == 'S') {
+					backUp(s, l.substr(6));
+					sendLine(s, "KEPT");
+					continue;
+				}
 				unsigned bytes = 0, want = 0;
 				int at = 0;
 				if (sscanf(l.c_str() + 5, "%u %x %n", &bytes, &want, &at) < 2 || !at) break;
@@ -218,6 +269,8 @@ int main(int argc, char **argv)
 					sendLine(s, "HAVE");
 					continue;
 				}
+				const std::string old = dsId(path.c_str());
+				if (!old.empty()) backUp(s, old.substr(0, 4));
 				const std::string moved = receive(s, path, bytes, want);
 				printf("  %s\n\n", moved.c_str());
 			}

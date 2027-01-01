@@ -2,10 +2,12 @@
 """Copy files to the Wii's SD card over the network (a test tool, not part of DiiS).
 
   send.py GAME.nds [more files...] [--wii IP] [--to sd:/FOLDER]
+  send.py --saves CODE        only fetch a game's saves (AZEE: Phantom Hourglass), for a bug report
 
 The Wii has to be in the Homebrew Channel. .nds and .gba go to sd:/ROMS/DS, anything else needs --to.
-A file of the same name is replaced; a DS ROM with a new header CRC takes its DiiS saves along."""
-import argparse, os, socket, subprocess, sys, zlib
+A file of the same name is replaced; a DS ROM with a new header CRC takes its DiiS saves along. Before a DS ROM is
+replaced, its save folders, the installed boot.dol and config.ini are copied to hw-runs/wii_saves/<time>/."""
+import argparse, os, socket, subprocess, sys, time, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -25,14 +27,41 @@ def line(conn):
         b += c
     return b[:-1].decode('utf-8', 'replace')
 
+def keep(conn, reply, into):
+    """Takes the files the Wii sends before its answer; returns that answer."""
+    n = 0
+    while reply.startswith('KEEP '):
+        _, size, name = reply.split(' ', 2)
+        parts = [p for p in name.split('/') if p not in ('', '.', '..')]
+        path = os.path.join(into, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        left = int(size)
+        with open(path, 'wb') as f:
+            while left:
+                d = conn.recv(min(left, 65536))
+                if not d:
+                    sys.exit('the Wii closed the connection during the backup: nothing was replaced')
+                f.write(d)
+                left -= len(d)
+        n += 1
+        reply = line(conn)
+    if n:
+        print(f'  {n} files of yours saved to {os.path.relpath(into)}', flush=True)
+    return reply
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('files', nargs='+')
+    p.add_argument('files', nargs='*')
+    p.add_argument('--saves', metavar='CODE')
+    p.add_argument('--backups', default=os.path.join(HERE, '../../hw-runs/wii_saves'))
     p.add_argument('--wii', default=os.environ.get('WII_IP', '192.168.0.79'))
     p.add_argument('--to')
     p.add_argument('--port', type=int, default=4310)
     p.add_argument('--no-launch', action='store_true', help='the receiver is started by hand (Dolphin)')
     a = p.parse_args()
+    if not a.files and not a.saves:
+        p.error('nothing to do')
+    into = os.path.abspath(os.path.join(a.backups, time.strftime('%Y%m%d_%H%M%S')))
     for f in a.files:
         if not os.path.isfile(f):
             sys.exit(f'no such file: {f}')
@@ -57,13 +86,17 @@ def main():
     conn, _ = srv.accept()
     conn.settimeout(120)
     failed = 0
+    if a.saves:
+        conn.sendall(f'SAVES {a.saves[:4]}\n'.encode())
+        if keep(conn, line(conn), into) != 'KEPT' or not os.path.isdir(into):
+            print('  nothing found to copy', flush=True)
     for f in a.files:
         name = os.path.basename(f)
         dest = (a.to or 'sd:/ROMS/DS').rstrip('/') + '/' + name
         size = os.path.getsize(f)
         print(f'{name} ({size / 1048576:.0f} MB) -> {dest}', flush=True)
         conn.sendall(f'FILE {size} {crc_of(f):08x} {dest}\n'.encode())
-        reply = line(conn)
+        reply = keep(conn, line(conn), into)
         if reply == 'SEND':
             with open(f, 'rb') as src:
                 conn.sendfile(src)
