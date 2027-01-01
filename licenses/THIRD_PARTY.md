@@ -14,6 +14,7 @@ permits that; each keeps its own copyright and licence.
 | log console | `source/log_console.{h,cpp}` | (c) 2008 dhewg | zlib licence (in the file headers) |
 | USB 2.0 storage | `source/gekko_utils/usb2storage.c` | (c) 2008 Kwiirk | zlib licence (in the file header) |
 | ConvertUTF | `source/utils/ConvertUTF.{h,c}` | (c) 2001-2004 Unicode, Inc. | Unicode, Inc. licence (in the file headers) |
+| libwiiinput | `libwiiinput/` (submodule: quatric/libwiiinput) | quatric and contributors | AGPL v3 (`AGPL-3.txt` here) |
 
 DiiS's own code (the GX renderer, the JIT port, the menu, the library and
 test harness) is (c) Robert Hoffman, licensed GPL v2 or later as its file
