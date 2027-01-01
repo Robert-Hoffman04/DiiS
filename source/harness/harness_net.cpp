@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <unistd.h>
 
+enum { NET_PIECE = 4096 };
 static s32  s_sock = INVALID_SOCKET;
 static bool s_ok   = false;
 
@@ -24,22 +25,35 @@ static bool s_ok   = false;
 static u8  s_rx[4096];
 static u32 s_rxlen = 0;
 
-static void net_set_nonblocking(s32 s)
+static void net_set_nonblocking(s32 s, u32 on)
 {
-	u32 on = 1;
 	net_ioctl(s, FIONBIO, &on);
 }
 
-// libogc's net_init() can return -EAGAIN while the IOS stack is still coming
-// up; retry a few times. On Dolphin it succeeds on the first call.
+// On a Wii the stack has no address until DHCP is done, some seconds after net_init()
+// would return: wait for one, as the updater does (libwiiupdate net_up). The result
+// of the last try is kept for the note on the SD card.
+static s32 s_netErr;
 static bool net_stack_up(void)
 {
-	for (int i = 0; i < 20; i++) {
-		s32 r = net_init();
-		if (r >= 0) return true;
-		usleep(200 * 1000);
+	for (int i = 0; i < 3; i++) {
+		if (net_gethostip()) return true;
+		char ip[16] = "", mask[16] = "", gw[16] = "";
+		s_netErr = if_config(ip, mask, gw, true, 20);
+		if (s_netErr >= 0) return true;
 	}
 	return false;
+}
+
+// Why there is no connection, for a Wii with nothing else to tell it with.
+static void net_note(const char *what, s32 err)
+{
+	FILE *f = fopen("sd:/harness_net.txt", "a");
+	if (!f) return;
+	const u32 ip = net_gethostip();
+	fprintf(f, "%s err=%d ip=%u.%u.%u.%u host=%s:%d\n", what, (int)err, (unsigned)(ip >> 24), (unsigned)(ip >> 16) & 255,
+		(unsigned)(ip >> 8) & 255, (unsigned)ip & 255, HARNESS_HOST, HARNESS_PORT);
+	fclose(f);
 }
 
 static bool resolve_host(struct sockaddr_in *sa)
@@ -66,6 +80,7 @@ bool harness_net_init(void)
 
 	if (!net_stack_up()) {
 		printf("harness: net_init() failed; harness disabled\n");
+		net_note("no network", s_netErr);
 		return false;
 	}
 
@@ -73,12 +88,13 @@ bool harness_net_init(void)
 	if (!resolve_host(&sa))
 		return false;
 
+	s32 err = 0;
 	for (int attempt = 0; attempt < HARNESS_CONNECT_RETRIES; attempt++) {
 		s32 sock = net_socket(AF_INET, SOCK_STREAM, 0);
 		if (sock < 0) { usleep(250 * 1000); continue; }
 
-		if (net_connect(sock, (struct sockaddr *)&sa, sizeof(sa)) >= 0) {
-			net_set_nonblocking(sock);
+		if ((err = net_connect(sock, (struct sockaddr *)&sa, sizeof(sa))) >= 0) {
+			net_set_nonblocking(sock, 1);
 			s_sock = sock;
 			s_rxlen = 0;
 			s_ok   = true;
@@ -92,24 +108,28 @@ bool harness_net_init(void)
 
 	printf("harness: connect to %s:%d failed; harness disabled\n",
 	       HARNESS_HOST, HARNESS_PORT);
+	net_note("connect failed", err);
 	return false;
 }
 
+// With the socket blocking: one that does not block takes part of a write and then answers EAGAIN
+// without saying how much (seen on a Wii), so a retry sends those bytes twice. In pieces, for libogc
+// copies each write into its small network heap.
 static bool write_all(const void *data, s32 len)
 {
 	const u8 *p = (const u8 *)data;
+	net_set_nonblocking(s_sock, 0);
 	while (len > 0) {
-		s32 n = net_write(s_sock, p, len);
+		s32 n = net_write(s_sock, p, len < NET_PIECE ? len : NET_PIECE);
 		if (n <= 0) {
 			// peer gone / fatal - drop the transport, keep the app alive
-			net_close(s_sock);
-			s_sock = INVALID_SOCKET;
-			s_ok   = false;
+			harness_net_close();
 			return false;
 		}
 		p   += n;
 		len -= n;
 	}
+	net_set_nonblocking(s_sock, 1);
 	return true;
 }
 
@@ -117,6 +137,8 @@ void harness_net_send(u8 packet_type, const void *payload, u32 len)
 {
 	if (!s_ok) return;
 
+	// A small packet goes in one write: header and payload apart would wait for an ACK in between.
+	static u8 one[NET_PIECE];
 	u8 hdr[HARNESS_WIRE_HEADER_LEN];
 	hdr[0] = HARNESS_WIRE_MAGIC0;
 	hdr[1] = HARNESS_WIRE_MAGIC1;
@@ -129,8 +151,15 @@ void harness_net_send(u8 packet_type, const void *payload, u32 len)
 	hdr[8] = (u8)(len >> 8);
 	hdr[9] = (u8)(len);
 
+	if (!payload) len = 0;
+	if (len <= sizeof(one) - sizeof(hdr)) {
+		memcpy(one, hdr, sizeof(hdr));
+		if (len) memcpy(one + sizeof(hdr), payload, len);
+		write_all(one, (s32)(sizeof(hdr) + len));
+		return;
+	}
 	if (!write_all(hdr, sizeof(hdr))) return;
-	if (len && payload) write_all(payload, (s32)len);
+	write_all(payload, (s32)len);
 }
 
 void harness_net_log(const char *line)

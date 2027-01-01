@@ -41,7 +41,7 @@ u32 gxHiRoom();                                // bytes to leave free for the 2x
 bool gxHiRefused();                            // Double is on, but there is not enough memory for it
 bool gxHiEnlarged();                           // the layout shows a screen large enough for it
 bool gxHiEnlarged(int slot);                   // this one is
-const char *gxHiRefusedNow();                  // once after each refusal (also gxHiCapMissed's): what the player is told, else NULL
+const char *gxHiRefusedNow();                  // once per game and setting (each of the two refusals): what the player is told, else NULL
 void gxHiReset();                              // ROM change: the buffers are freed
 
 #endif // GX_HIRES_H

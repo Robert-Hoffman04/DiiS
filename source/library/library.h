@@ -75,6 +75,7 @@ struct LibConfig {
 	LibSkip3d skip3d;   // never DEFAULT
 	LibHires hires;     // never DEFAULT
 	LibBorder border;   // never DEFAULT
+	bool checkUpdates;  // look on GitHub for a newer release when the menu opens (update/diis_update.h)
 	LibFlicker flicker;   // never DEFAULT
 	LibCursorStyle curStyle;   // never DEFAULT
 	LibCursorSpeed curSpeed;   // never DEFAULT

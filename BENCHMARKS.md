@@ -11,30 +11,30 @@ or more is full speed on average; the slowest frames can still cause brief dips.
 
 | Game | Scene | fps *(uncapped)* | ms/frame | Slowest 5 % of frames | Of full speed | Build |
 |---|---|--:|--:|--:|--:|---|
-| Super Mario 64 DS | Castle garden, running and swimming | 129.4 | 7.7 | 10.9 ms | 216 % | b28b198 |
-| Mario Kart DS | Desert Hills, race start with the whole field | 59.2 | 16.9 | 18.7 ms | 99 % | b28b198 |
-| New Super Mario Bros. | World 1-1, jumping | 132.2 | 7.6 | 8.5 ms | 221 % | b28b198 |
-| Kirby: Canvas Curse (demo) | Plant Plain, drawing lines | 182.7 | 5.5 | 12.1 ms | 305 % | b28b198 |
-| LEGO Indiana Jones | Jungle level, walking | 116.4 | 8.6 | 13.7 ms | 195 % | b28b198 |
-| Zelda: Spirit Tracks | Aboda Village, on foot | 96.5 | 10.4 | 16.5 ms | 161 % | b28b198 |
-| Zelda: Phantom Hourglass | Mercay Island, running | 90.1 | 11.1 | 15.7 ms | 151 % | b28b198 |
-| Pokémon HeartGold | New Bark Town, running | 79.5 | 12.6 | 14.7 ms | 133 % | b28b198 |
-| The Sims 2 | Strangetown street, walking | 58.6 | 17.1 | 25.1 ms | 98 % | b28b198 |
-| How to Train Your Dragon | Map of Berk, walking | 79.4 | 12.6 | 19.5 ms | 133 % | b28b198 |
-| Volumetric shadow demo | Figure with a shadow volume, turning | 75.0 | 13.3 | 13.7 ms | 125 % | b28b198 |
-| Zelda: The Minish Cap (GBA) | Hyrule Town, walking | 241.7 | 4.1 | 5.9 ms | 405 % | b28b198 |
-| Pokémon Black 2 | Aspertia City, walking | 88.2 | 11.3 | 12.0 ms | 147 % | b28b198 |
-| Pokémon Ruby (GBA) | Littleroot Town, walking | 328.9 | 3.0 | 5.5 ms | 551 % | b28b198 |
-| GTA: Chinatown Wars | Streets of BOABO, on foot among cars and people | 62.7 | 16.0 | 26.7 ms | 105 % | b28b198 |
-| Sonic Rush | Leaf Storm, running and boosting, collecting rings | 83.8 | 11.9 | 15.8 ms | 140 % | b28b198 |
-| Mario & Luigi: Bowser's Inside Story | Castle garden, walking and jumping by the fountain | 74.8 | 13.4 | 14.2 ms | 125 % | b28b198 |
-| Zelda: Phantom Hourglass with sticks (mod) | Mercay Island, running with the stick of the Controller Pak | 93.9 | 10.6 | 14.4 ms | 157 % | b28b198 |
-| Diddy Kong Racing DS | Ancient Lake, race start with the whole field, driving | 84.3 | 11.9 | 16.0 ms | 141 % | b28b198 |
-| C.O.P. The Recruit | City street, driving in traffic | 49.8 | 20.1 | 24.6 ms | 83 % | b28b198 |
-| Fantasy Aquarium | Full 90 cm tank (10 fish, 10 decorations), view turned, then feeding | 81.6 | 12.3 | 16.9 ms | 136 % | b28b198 |
+| Super Mario 64 DS | Castle garden, running and swimming | 128.9 | 7.8 | 10.9 ms | 216 % | 8e7702d |
+| Mario Kart DS | Desert Hills, race start with the whole field | 59.1 | 16.9 | 18.7 ms | 99 % | 8e7702d |
+| New Super Mario Bros. | World 1-1, jumping | 131.7 | 7.6 | 8.5 ms | 220 % | 8e7702d |
+| Kirby: Canvas Curse (demo) | Plant Plain, drawing lines | 183.8 | 5.4 | 12.1 ms | 307 % | 8e7702d |
+| LEGO Indiana Jones | Jungle level, walking | 116.8 | 8.6 | 13.6 ms | 195 % | 8e7702d |
+| Zelda: Spirit Tracks | Aboda Village, on foot | 97.1 | 10.3 | 16.4 ms | 162 % | 8e7702d |
+| Zelda: Phantom Hourglass | Mercay Island, running | 90.6 | 11.0 | 15.5 ms | 151 % | 8e7702d |
+| Pokémon HeartGold | New Bark Town, running | 79.8 | 12.5 | 14.8 ms | 133 % | 8e7702d |
+| The Sims 2 | Strangetown street, walking | 59.3 | 16.9 | 24.7 ms | 99 % | 8e7702d |
+| How to Train Your Dragon | Map of Berk, walking | 79.5 | 12.6 | 19.4 ms | 133 % | 8e7702d |
+| Volumetric shadow demo | Figure with a shadow volume, turning | 74.9 | 13.3 | 13.7 ms | 125 % | 8e7702d |
+| Zelda: The Minish Cap (GBA) | Hyrule Town, walking | 241.9 | 4.1 | 5.9 ms | 405 % | 8e7702d |
+| Pokémon Black 2 | Aspertia City, walking | 88.0 | 11.4 | 12.0 ms | 147 % | 8e7702d |
+| Pokémon Ruby (GBA) | Littleroot Town, walking | 329.2 | 3.0 | 5.5 ms | 551 % | 8e7702d |
+| GTA: Chinatown Wars | Streets of BOABO, on foot among cars and people | 62.7 | 15.9 | 26.8 ms | 105 % | 8e7702d |
+| Sonic Rush | Leaf Storm, running and boosting, collecting rings | 84.1 | 11.9 | 15.7 ms | 141 % | 8e7702d |
+| Mario & Luigi: Bowser's Inside Story | Castle garden, walking and jumping by the fountain | 74.9 | 13.4 | 14.2 ms | 125 % | 8e7702d |
+| Zelda: Phantom Hourglass with sticks (mod) | Mercay Island, running with the stick of the Controller Pak | 94.1 | 10.6 | 14.3 ms | 157 % | 8e7702d |
+| Diddy Kong Racing DS | Ancient Lake, race start with the whole field, driving | 84.5 | 11.8 | 16.0 ms | 141 % | 8e7702d |
+| C.O.P. The Recruit | City street, driving in traffic | 50.1 | 20.0 | 24.5 ms | 84 % | 8e7702d |
+| Fantasy Aquarium | Full 90 cm tank (10 fish, 10 decorations), view turned, then feeding | 81.0 | 12.3 | 17.1 ms | 135 % | 8e7702d |
 
 Averages from frame 200 to the end of each scene (1194 frames; Mario Kart DS 914, New Super Mario
-Bros. 494). The scenes are listed in `tools/benchmark/perfset/perfset.txt`.
+Bros. 494). Build 8e7702d is v0.1.11 without the pull requests merged just before its release. The scenes are listed in `tools/benchmark/perfset/perfset.txt`.
 
 ## Before and after
 

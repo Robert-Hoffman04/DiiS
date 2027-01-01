@@ -8,6 +8,7 @@
  ***************************************************************************/
 #pragma GCC optimize ("Os")   // menu code: small, or the static data takes MEM1 from the 3D lane (docs/ARCHITECTURE.md "Memory over a session")
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 #include <sys/stat.h>
 #include <functional>
@@ -168,25 +169,41 @@ private:
 };
 
 //---------------------------------------------------------------------------
-// Yes / no, over the page that asks. No has the focus. With a second action the right button does that, and B is the no.
-// Without a yes: a message, and `no` is its only button.
+// The standard message box, and the menu's yes / no questions, over the page that asks. It is as high as its text needs.
+// `no` is the safe button: it has the focus, and B is it without its action. With a second action the right button does
+// that, and B is the no. Without a yes: a message, and `no` is its only button. Two that do not fit side by side are stacked.
+// lib: over the library's backdrop, as the screen itself (guiMessage()).
 //---------------------------------------------------------------------------
 class ConfirmBox : public GuiScreen {
 public:
-	ConfirmBox(const std::string &t, const char *y, std::function<void()> f, const char *n = "Cancel", std::function<void()> f2 = 0) : text(t), yes(y), no(n), act(f), act2(f2) {}
-	bool opaque() const { return false; }
+	ConfirmBox(const std::string &t, const char *y, std::function<void()> f, const char *n = "Cancel", std::function<void()> f2 = 0) :
+		lib(false), text(t), yes(y), no(n), act(f), act2(f2) {}
+	bool lib;
+	bool opaque() const { return lib; }
 	void enter()
 	{
+		const int in = BOX_W - 2 * PAD;
+		const int wy = yes.empty() ? 0 : buttonW(yes), wn = buttonW(no);
+		const bool stack = !yes.empty() && wy + GUI_GAP + wn > in;
+		const int textH = guiTextHeight(GUI_FONT_BODY, in, text.c_str());
+		int h = 12 + textH + 12 + (stack ? 2 * BUTTON_H + GUI_GAP : BUTTON_H) + 14;
+		h = h < 80 ? 80 : h > GUI_H - 8 ? GUI_H - 8 : (h + 1) & ~1;
+		box = GuiRect((GUI_W - BOX_W) / 2, (GUI_H - h) / 2 & ~1, BOX_W, h);
+		const int y = box.y + box.h - 14 - BUTTON_H, x = box.x + PAD;
 		focus.clear();
 		const int g = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
-		if (!yes.empty()) focus.add(g, 1, GuiRect(kBox.x + 16, kBox.y + 62, 96, 20));
-		focus.add(g, 0, GuiRect(yes.empty() ? kBox.x + (kBox.w - 96) / 2 : kBox.x + kBox.w - 112, kBox.y + 62, 96, 20));
+		if (!yes.empty()) focus.add(g, 1, GuiRect(x, stack ? y - BUTTON_H - GUI_GAP : y, stack ? in : wy, BUTTON_H));
+		focus.add(g, 0, stack ? GuiRect(x, y, in, BUTTON_H) : GuiRect(yes.empty() ? box.x + (BOX_W - wn) / 2 : x + in - wn, y, wn, BUTTON_H));
 		focus.setFocus(0, true);
 	}
 	void draw()
 	{
-		guiDialogBox(kBox);
-		guiTextWrap(GUI_FONT_BODY, GuiRect(kBox.x + 16, kBox.y + 12, kBox.w - 32, 48), text.c_str(), GUI_COL_TEXT_LIGHT);
+		if (lib) {
+			menuBackground();
+			menuHeader("Library");
+		}
+		guiDialogBox(box);
+		guiTextWrap(GUI_FONT_BODY, GuiRect(box.x + PAD, box.y + 12, box.w - 2 * PAD, box.h - 12 - 14 - BUTTON_H), text.c_str(), GUI_COL_TEXT_LIGHT);
 		if (!yes.empty()) guiButton(focus.screenRect(1), yes.c_str(), true);
 		guiButton(focus.screenRect(0), no.c_str(), false);
 		guiFocusFrame(focus.highlight());
@@ -198,12 +215,29 @@ public:
 		else if (act2) act2();
 	}
 private:
-	static const GuiRect kBox;
+	enum { BOX_W = 260, PAD = 16, BUTTON_H = 20 };
+	static int buttonW(const std::string &s) { const int w = guiTextWidth(GUI_FONT_BODY, s.c_str()) + 24; return w < 96 ? 96 : w; }
+	GuiRect box;
 	std::string text, yes, no;
 	std::function<void()> act, act2;
 };
-const GuiRect ConfirmBox::kBox(42, 72, 236, 96);
-GuiScreen *newMessageBox(const char *text) { return new ConfirmBox(text, "", 0, "OK"); }
+GuiScreen *newMessageBox(const char *text, const char *safe, const char *other, std::function<void()> onOther)
+{
+	return new ConfirmBox(text, other ? other : "", onOther, safe);
+}
+int guiMessage(const char *text, const char *safe, const char *other)
+{
+	ConfirmBox *const b = new ConfirmBox(text, other ? other : "", []() { guiQuit(1); }, safe);
+	b->lib = true;
+	return guiRun(b, true);
+}
+void guiWriteFailed(const char *file)
+{
+	std::string t = !strcmp(file, "cheats_on.txt") ? "Your cheat choice couldn't be saved.\n" : "Your setting couldn't be saved.\n";
+	t += !strcmp(file, "config.ini") ? "It may be lost when you close DiiS.\n" : "It may be lost when you leave the game.\n";
+	t += libRoot().compare(0, 4, "usb:") ? "Check the SD card." : "Check the USB drive.";
+	guiPush(newMessageBox(t.c_str()));
+}
 
 //---------------------------------------------------------------------------
 // 240p was switched on (gui_menu.h).
@@ -296,7 +330,8 @@ public:
 		const char *error = s_m->saveState(pending);
 		char buf[32];
 		snprintf(buf, sizeof(buf), "Saved in slot %d.", pending);
-		*s_note = error ? error : buf;
+		if (error) guiPush(newMessageBox(error));
+		else *s_note = buf;
 		pending = -1;
 		guiPop();
 	}
@@ -323,7 +358,7 @@ private:
 };
 
 //---------------------------------------------------------------------------
-// The same for slot 0 only, without the menu (GM_PAGE_QUICKSAVE / QUICKLOAD): the question, then a message. "Saved" goes away by itself.
+// The same for slot 0 only, without the menu (GM_PAGE_QUICKSAVE / QUICKLOAD): the question, then "Saved", which goes away by itself.
 //---------------------------------------------------------------------------
 class QuickSlot : public GuiScreen {
 public:
@@ -332,8 +367,7 @@ public:
 	{
 		char date[40];
 		const bool used = stateDate(0, date, sizeof(date));
-		if (!save && !used) message("There is no state in slot 0 yet.", 0);
-		else if (!save) askLoad(0);
+		if (!save) askLoad(0);   // (guiGameMenu() tells of an empty slot itself)
 		else if (used) askReplace(0, [this]() { pending = true; });
 		else pending = true;
 	}
@@ -343,7 +377,7 @@ public:
 		if (pending && drawn) {
 			const char *error = s_m->saveState(0);
 			pending = false;
-			if (error) message(error, 0);
+			if (error) { guiPush(newMessageBox(error)); guiPop(); }
 			else message("Saved in slot 0.", 75);
 		} else if (left && !--left)
 			guiPop();
@@ -352,28 +386,20 @@ public:
 	{
 		if (!pending && text.empty())
 			return;
-		const GuiRect b(70, 96, 180, text.empty() || left ? 48 : 72);
+		const GuiRect b(70, 96, 180, 48);
 		guiDialogBox(b);
 		guiTextBox(GUI_FONT_BODY, GuiRect(b.x + 10, b.y + 16, b.w - 20, 16), pending ? "Saving..." : text.c_str(), GUI_COL_TEXT_LIGHT, GUI_ALIGN_CENTER);
 		drawn = pending;
-		if (text.empty() || left)
-			return;
-		guiButton(focus.screenRect(0), "OK", false);
-		guiFocusFrame(focus.highlight());
 	}
-	void activate(int) { guiPop(); }
 	bool back() { return !pending; }
 private:
 	bool save, pending, drawn;
-	int left;                                    // frames, 0: until a button is pressed
+	int left;                                    // frames "Saved" stays
 	std::string text;
 	void message(const char *t, int frames)
 	{
 		text = t;
 		left = frames;
-		focus.clear();
-		const int g = focus.addGroup(GuiRect(0, 0, GUI_W, GUI_H));
-		focus.add(g, 0, GuiRect(130, 138, 60, 20));
 	}
 };
 
@@ -444,7 +470,7 @@ public:
 		if (p.pointerOn && checkBox(focus.screenRect(id)).inset(-2).contains(p.px, p.py)) { toggle(id); return; }
 		note = "";
 		s_m->layout = (g_tv240 ? s_m->game->layout240 : s_m->game->layout) = id;
-		s_m->apply(*s_m);
+		if (!s_m->apply(*s_m)) guiWriteFailed("game.ini");
 	}
 private:
 	enum { COLS = 3, ROWS = 3, CELL_W = 81 + GUI_GAP, CELL_H = 53 + GUI_GAP };
@@ -456,8 +482,9 @@ private:
 	void toggle(int id)
 	{
 		focus.setFocus(id, false, false);
-		note = !layoutToggle(s_m->game->layoutsOff, id, s_m->layouts, g_tv240) ? "The layout button needs at least one." :
-		       !s_m->apply(*s_m) ? "Could not write game.ini." : "";
+		const bool toggled = layoutToggle(s_m->game->layoutsOff, id, s_m->layouts, g_tv240);
+		note = toggled ? "" : "The layout button needs at least one.";
+		if (toggled && !s_m->apply(*s_m)) guiWriteFailed("game.ini");
 	}
 	// Beside the small TV, under the focus corner.
 	static GuiRect checkBox(const GuiRect &r) { return GuiRect(r.x + r.w - 12, r.y + 14, 9, 9); }
@@ -497,7 +524,7 @@ const char *menuSlot2Hint(const LibGameSettings &g) { return addonTable[addonsOf
 //---------------------------------------------------------------------------
 class SettingsPage : public MenuPage {
 public:
-	SettingsPage() : MenuPage("Settings for this game", 292), failed(false), hiresRow(-1), borderRow(-1), flickerRow(-1), tvRow(-1), speedRow(-1), langRow(-1), slot2Row(-1) {}
+	SettingsPage() : MenuPage("Settings for this game", 292), hiresRow(-1), borderRow(-1), flickerRow(-1), tvRow(-1), speedRow(-1), langRow(-1), slot2Row(-1) {}
 
 	void build()
 	{
@@ -548,7 +575,6 @@ public:
 	}
 	std::string sub()
 	{
-		if (failed) return "Could not write game.ini.";
 		if (focus.isFocused(tvRow)) return "For CRT TVs. Many newer TVs cannot show it.";
 		if (focus.isFocused(flickerRow)) return "Steadier on interlaced TVs, but slightly softer.";
 		if (speedRow >= 0 && focus.isFocused(speedRow)) return "For a stick pushed far. Small pushes stay slow.";
@@ -562,7 +588,6 @@ public:
 	}
 
 private:
-	bool failed;
 	int hiresRow, borderRow, flickerRow, tvRow, speedRow, langRow, slot2Row;
 	// Why Double does nothing now, if it does not.
 	static std::string hiresNote()
@@ -586,7 +611,7 @@ private:
 		if (libTv240On(v) && !g_tv240) {   // (game.ini gets it with the yes)
 			guiPush(newTv240Question(true, setTv240, [v]() {
 				s_m->game->tv240 = v;
-				if (!s_m->apply(*s_m)) *s_note = "Could not write game.ini.";
+				if (!s_m->apply(*s_m)) guiWriteFailed("game.ini");
 			}));
 			return;
 		}
@@ -594,7 +619,7 @@ private:
 		if (libTv240On(v) != g_tv240) setTv240(false);
 		apply();
 	}
-	void apply() { failed = !s_m->apply(*s_m); enter(); }
+	void apply() { if (!s_m->apply(*s_m)) guiWriteFailed("game.ini"); enter(); }
 
 	// A setting the library has too: "Default (<global>)", then 1..last.
 	template<class T> void override(const char *label, T &v, const char *global, T last, const char *(*name)(T), bool enabled = true)
@@ -626,7 +651,7 @@ public:
 	bool raw() const { return true; }
 	void update(const GuiInput &in)
 	{
-		const u32 b = ctrlsPressed(kind);
+		const u32 b = ctrlsPressed(btnBase(kind));
 		if (b) set(b);
 		if (b || (in.down & GUI_BTN_HOME) || left() <= 0) guiPop();
 	}
@@ -660,7 +685,7 @@ static const ControlRow kControls[] = {
 	{ ACT_START, "Start", false }, { ACT_SELECT, "Select", false },
 	{ ACT_UP, "Control Pad Up", false }, { ACT_DOWN, "Control Pad Down", false }, { ACT_LEFT, "Control Pad Left", false }, { ACT_RIGHT, "Control Pad Right", false },
 	{ ACT_TOUCH, "Touch", false }, { ACT_MIC, "Blow (microphone)", true }, { ACT_LAYOUT, "Next screen layout", true }, { ACT_CURSOR, "Touch cursor on / off", true },
-	{ ACT_SKIP_MORE, "More frame skip", false }, { ACT_SKIP_LESS, "Less frame skip", false }, { ACT_CONSOLE, "Debug console", false },
+	{ ACT_SKIP_MORE, "More frame skip", false }, { ACT_SKIP_LESS, "Less frame skip", false },
 	{ ACT_HOLD, "Hold for the hotkeys", false },
 };
 
@@ -670,6 +695,8 @@ public:
 	{
 		for (int k = 0; k < BK_N; k++) hadOwn[k] = false;
 		if (!g.running) bar = g.game ? "Controls - " + g.title : "Controls";
+		if (g.game && !g.gba && addonTable[addonsOffered(g.game->slot2.c_str())].dev->sticks)
+			kind = hand == BK_GC ? BK_GC_PAK : hand == BK_CLASSIC ? BK_CLASSIC_PAK : hand;
 	}
 
 	void build()
@@ -687,32 +714,42 @@ public:
 		}
 		const u32 *m = map().b[kind];
 		// The sticks may belong to the slot-2 accessory (ctrlssdl.cpp). The D-pad is the Control Pad then, and its jobs need the hold button.
-		const bool taken = g.game && !g.gba && addonTable[addonsOffered(g.game->slot2.c_str())].dev->sticks;
+		const bool taken = kind == BK_GC_PAK || kind == BK_CLASSIC_PAK || kind == BK_NUNCHUK ? g.game && !g.gba && addonTable[addonsOffered(g.game->slot2.c_str())].dev->sticks : false;
 		const u32 dpad = taken ? btnDpad(map(), kind) : 0;
+		const BtnKind pad = btnBase(kind);
 		for (const ControlRow &r : kControls) {
 			if (g.gba && r.dsOnly) continue;
 			const int a = r.act;
-			const u32 pad = dpad && a >= ACT_RIGHT && a <= ACT_DOWN ? dpad & btnDpadBit(kind, a) : 0;
-			std::string v = btnNames(kind, (m[a] & ~dpad) | pad, " or ");
+			const u32 way = dpad && a >= ACT_RIGHT && a <= ACT_DOWN ? dpad & btnDpadBit(kind, a) : 0;
+			std::string v = btnNames(kind, (m[a] & ~dpad) | way, " or ");
 			if ((m[a] & dpad) && m[ACT_HOLD]) {
 				const std::string c = btnNames(kind, m[ACT_HOLD], "/") + " and " + btnNames(kind, m[a] & dpad, "/");
 				v = v == "-" ? c : v + " or " + c;
 			}
-			if (a >= ACT_RIGHT && a <= ACT_DOWN && kind != BK_WIIMOTE && !taken) {
-				const char *stick = kind == BK_GC ? "Control Stick" : kind == BK_CLASSIC ? "Left stick" : "Nunchuk stick";
+			if (a >= ACT_RIGHT && a <= ACT_DOWN && pad != BK_WIIMOTE && !taken) {
+				const char *stick = pad == BK_GC ? "Control Stick" : pad == BK_CLASSIC ? "Left stick" : "Nunchuk stick";
 				v = m[a] ? std::string(stick) + " or " + v : stick;
 			}
 			acts.resize(rows.size(), -1);
 			acts.push_back(a);
-			button(r.what, [this, a]() { guiPush(new PressBox(kind, name(a), [this, a](u32 b) { pick(a, b); })); }, true, v.c_str());
+			button(r.what, [this, a]() { guiPush(new PressBox(kind, name(a), [this, a](u32 b) { assign(a, b, false); })); }, true, v.c_str());
 			if (a == ACT_TOUCH)
-				button("Move the cursor", 0, false, kind == BK_GC ? taken ? "Hold and C-Stick" : "C-Stick" : kind == BK_CLASSIC ? taken ? "Hold and right stick" : "Right stick" : (~(btnUsed(map(), kind) | dpad) & kWiiDpad) ? "Pointer or D-pad" : "Pointer");
+				{
+				const std::string stick = pad == BK_GC ? "C-Stick" : "Right stick";
+				const bool sticks = pad == BK_GC || pad == BK_CLASSIC;
+				const std::string how = !sticks ? ((~(btnUsed(map(), kind) | dpad) & kWiiDpad) ? "Pointer or D-pad" : "Pointer")
+				                        : !taken ? stick : m[a] ? btnNames(kind, m[a], "/") + " and " + stick : "Pointer";
+				button("Move the cursor", 0, false, how.c_str());
+			}
 		}
 		// The hotkeys, and the one way to the menu that is always there (btnDown()).
-		const std::string h = btnNames(kind, m[ACT_HOLD], "/"), l = btnNames(kind, m[ACT_L], "/"), r = btnNames(kind, m[ACT_R], "/");
-		const bool lr = m[ACT_HOLD] && m[ACT_L] && m[ACT_R], menu = m[ACT_HOLD] && m[ACT_START];
-		std::string open = menu ? h + " and " + btnNames(kind, m[ACT_START], "/") : kind == BK_GC ? "Z and Start" : kind == BK_CLASSIC ? "ZL/ZR and Plus" : "";
-		if (kind != BK_GC) open = open.empty() ? "HOME" : "HOME, or " + open;
+		// L and R of the hotkeys are the ones without the pak (btnChordHeld()).
+		const u32 *const n = (g.game && g.game->ownButtons[pad] ? g.game->buttons : libConfig().buttons).b[pad];
+		const u32 hl = n[ACT_L] & ~m[ACT_HOLD], hr = n[ACT_R] & ~m[ACT_HOLD], hs = m[ACT_START] & ~m[ACT_HOLD];
+		const std::string h = btnNames(kind, m[ACT_HOLD], "/"), l = btnNames(kind, hl, "/"), r = btnNames(kind, hr, "/");
+		const bool lr = m[ACT_HOLD] && hl && hr, menu = m[ACT_HOLD] && hs;
+		std::string open = menu ? h + " and " + btnNames(kind, hs, "/") : pad == BK_GC ? "Z and Start" : pad == BK_CLASSIC ? "ZL/ZR and Plus" : "";
+		if (pad != BK_GC) open = open.empty() ? "HOME" : "HOME, or " + open;
 		button("Menu during a game", 0, false, open.c_str());
 		button("Save / load slot 0", 0, false, lr ? (h + " and " + l + " / " + r).c_str() : "-");
 		button("Quit at once", 0, false, lr ? (h + ", " + l + " and " + r).c_str() : "-");
@@ -732,15 +769,20 @@ public:
 		const int f = focus.focused();
 		if (g.game && f == 1) return own() ? "This game has its own buttons." : g.running ? "A change here is for all games." : "If you change one, it is for this game only.";
 		if (f >= 0 && f < (int)acts.size() && acts[f] >= 0)
-			return hand == BK_WIIMOTE || hand == BK_NUNCHUK ? "A: another button    1: no button" : "A: another button    X: no button";
+			return hand == BK_WIIMOTE || hand == BK_NUNCHUK ? "A: change    2: add a button    1: none" : "A: change    Y: add a button    X: none";
 		return "What the buttons do in a game.";
 	}
 	void focusChanged(int) { note = ""; }
 	void update(const GuiInput &in)
 	{
 		const int f = focus.focused();
-		if (!(in.down & GUI_BTN_X) || f < 0 || f >= (int)acts.size() || acts[f] < 0) return;
+		if (!(in.down & (GUI_BTN_X | GUI_BTN_Y)) || f < 0 || f >= (int)acts.size() || acts[f] < 0) return;
 		note = "";
+		const int a = acts[f];
+		if (in.down & GUI_BTN_Y) {
+			guiPush(new PressBox(kind, name(a), [this, a](u32 b) { assign(a, b, true); }));
+			return;
+		}
 		forThisGame();
 		map().b[kind][acts[f]] = 0;
 		save();
@@ -761,26 +803,12 @@ private:
 		for (const ControlRow &r : kControls) if (r.act == a) return r.what;
 		return "";
 	}
-	static std::string quoted(int a) { return std::string("\"") + name(a) + "\""; }
-	// Button b for action a. If another action is on a's button too (Touch and the hold button on Z) and b is taken, that is asked about first.
-	void pick(int a, u32 b)
-	{
-		const int with = btnPartner(map(), kind, a, b);
-		if (with < 0) { assign(a, b, false); return; }
-		const std::string to = btnNames(kind, b, "/");
-		BtnMap m = map();
-		const int lost = btnAssign(m, kind, a, b, true);
-		std::string t = quoted(with) + " is on " + btnNames(kind, map().b[kind][with], "/") + " as well. Move both to " + to + "?";
-		if (!m.b[kind][lost]) t += "\nWith only this one, " + quoted(lost) + " has no button.";
-		guiPush(new ConfirmBox(t, "Move both", [this, a, b]() { assign(a, b, false); }, "Only this one", [this, a, b]() { assign(a, b, true); }));
-	}
-	void assign(int a, u32 b, bool alone)
+	// Button b for action a, in place of its buttons or (add) with them. No other action changes: a button may do any number.
+	void assign(int a, u32 b, bool add)
 	{
 		note = "";
 		forThisGame();
-		const int lost = btnAssign(map(), kind, a, b, alone);
-		const u32 now = lost >= 0 ? map().b[kind][lost] : 0;
-		if (lost >= 0) note = quoted(lost) + (now ? " is now on: " + btnNames(kind, now, " or ") : " has no button now.");
+		btnAssign(map(), kind, a, b, add);
 		save();
 	}
 	// On a game's page in the library: what is shown is the game's own from its first change on.
@@ -797,12 +825,12 @@ private:
 		hadOwn[kind] = true;
 		g.game->ownButtons[kind] = on;
 		note = "";
-		if (!g.save()) note = "Could not write game.ini.";
+		if (!g.save()) guiWriteFailed("game.ini");
 		enter();
 	}
 	void save()
 	{
-		if (own() ? !g.save() : !libRoot().empty() && !libSaveConfig()) note = own() ? "Could not write game.ini." : "Could not write config.ini.";
+		if (own() ? !g.save() : !libRoot().empty() && !libSaveConfig()) guiWriteFailed(own() ? "game.ini" : "config.ini");
 		enter();
 	}
 };
@@ -851,14 +879,19 @@ private:
 
 GameMenuAction guiGameMenu(GameMenu &m)
 {
-	std::string note = m.note;
+	std::string note;
 	s_m = &m;
 	s_note = &note;
+	const GameMessage *const msg = m.page == GM_PAGE_MESSAGE ? m.message : 0;
+	char date[40];
 	GuiScreen *root;
-	if (m.page == GM_PAGE_MENU) root = new RootPage;
+	if (msg) root = newMessageBox(msg->text.c_str(), msg->safe, msg->other, [msg]() { finish(msg->otherAction); });
+	else if (m.page == GM_PAGE_MENU) root = new RootPage;
+	else if (m.page == GM_PAGE_QUICKLOAD && !stateDate(0, date, sizeof(date))) root = newMessageBox("Slot 0 is empty.");
 	else root = new QuickSlot(m.page == GM_PAGE_QUICKSAVE);
 	const int r = guiRunOverlay(root, m.picture, m.edges);
 	s_m = 0;
 	s_note = 0;
+	if (msg && (r == GM_RESUME || r == GUI_CLOSE)) return msg->safeAction;
 	return r == GUI_EXIT ? GM_QUIT : r == GUI_CLOSE ? GM_RESUME : (GameMenuAction)r;
 }

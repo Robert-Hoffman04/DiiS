@@ -23,6 +23,7 @@
 #include <sys/wait.h>
 #include <zlib.h>
 #include "library/lib_rom.h"
+#include "library/lib_args.h"
 #include "library/lib_png.h"
 #include "library/lib_ini.h"
 #include "library/library.h"
@@ -235,6 +236,43 @@ static bool sh_drop_line(const std::string &file, const char *key)
 	return f && fwrite(out.data(), 1, out.size(), f) == out.size() && fclose(f) == 0;
 }
 
+// The game named by the arguments DiiS is started with (lib_args.h).
+static void test_args()
+{
+	const char *const dol = "sd:/apps/DiiS/boot.dol";
+	auto game = [&](const char *a, const char *b = NULL, const char *c = NULL) {
+		const char *argv[] = { dol, a, b, c };
+		return libArgGame(c ? 4 : b ? 3 : a ? 2 : 1, argv);
+	};
+	CHECK(libArgGame(0, NULL) == "");
+	CHECK(libArgGame(3, NULL) == "");
+	CHECK(game(NULL) == "");
+	CHECK(game("sd:/ROMS/DS/a.nds") == "sd:/ROMS/DS/a.nds");
+	CHECK(game("usb:/g b/\xc3\xa9 (U).GBA") == "usb:/g b/\xc3\xa9 (U).GBA");
+	CHECK(game("SD:\\ROMS\\\\DS\\a.nds") == "sd:/ROMS/DS/a.nds");
+	CHECK(game("usb1://roms//ds/a.nds") == "usb:/roms/ds/a.nds");
+	CHECK(game("sd:roms/a.nds") == "sd:/roms/a.nds");
+	// Folder and file name (WiiFlow, {loader} too).
+	CHECK(game("sd:/ROMS/DS", "My Game (E).nds") == "sd:/ROMS/DS/My Game (E).nds");
+	CHECK(game("sd:/ROMS/DS/", "a.gba", "sd:/wiiflow/plugins/WiiFlowLoader.dol") == "sd:/ROMS/DS/a.gba");
+	CHECK(game("usb:/", "a.nds") == "usb:/a.nds");
+	CHECK(game("-x", "sd:/a.nds", "extra") == "sd:/a.nds");
+	CHECK(game("verbose=1", "sd:/r", "a.nds") == "sd:/r/a.nds");
+	CHECK(game("sd:/b.nds", "a.nds") == "sd:/b.nds");   // the first one
+	CHECK(game("a.nds") == "a.nds");                    // no folder: kept, so that "not found" is said
+	CHECK(game("-x", "a.nds") == "a.nds");
+	CHECK(game("ntfs:/r", "a.nds") == "ntfs:/r/a.nds");
+	CHECK(game("sd:/r/a.zip") == "sd:/r/a.zip");
+	// Not a game.
+	CHECK(game("") == "" && game("sd:/ROMS/DS") == "" && game("--help", "sd:/x.dol", "rompath = x") == "");
+	const char *withNull[] = { dol, NULL, "sd:/a.nds" };
+	CHECK(libArgGame(3, withNull) == "sd:/a.nds");
+	const char *noArg0[] = { NULL };
+	CHECK(libArgGame(1, noArg0) == "");
+	CHECK(libArgPath(NULL) == "");
+	CHECK(libArgPath("USB2:/apps/DiiS/boot.dol") == "usb:/apps/DiiS/boot.dol");
+}
+
 // The "running behind" detector (source/skip3d_pace.h) on made-up frame times, us; a DS frame is 16715.
 static void test_pace()
 {
@@ -286,38 +324,46 @@ static bool same_map(const BtnMap &a, const BtnMap &b) { return !memcmp(a.b, b.b
 static void test_buttons()
 {
 	const uint32_t A = 0x100, X = 0x400, Z = 0x10, START = 0x1000, RIGHT = 2, UP = 8, LEFT = 1;   // PAD_*
-	const uint32_t cZL = 0x80u << 16, cZR = 4u << 16, cL = 0x2000u << 16, cY = 0x20u << 16, cMINUS = 0x1000u << 16, cRIGHT = 0x8000u << 16, cPLUS = 0x400u << 16;
+	const uint32_t cZL = 0x80u << 16, cZR = 4u << 16, cL = 0x2000u << 16, cMINUS = 0x1000u << 16, cRIGHT = 0x8000u << 16, cPLUS = 0x400u << 16;
 	const BtnMap d;
 	CHECK(d.b[BK_GC][ACT_A] == A && d.b[BK_GC][ACT_SELECT] == RIGHT && d.b[BK_GC][ACT_CURSOR] == RIGHT && d.b[BK_GC][ACT_TOUCH] == Z && d.b[BK_GC][ACT_HOLD] == Z && d.b[BK_GC][ACT_UP] == 0);
 	CHECK(d.b[BK_CLASSIC][ACT_SELECT] == (cRIGHT | cMINUS) && d.b[BK_CLASSIC][ACT_HOLD] == (cZL | cZR));
 	CHECK(d.b[BK_WIIMOTE][ACT_TOUCH] == 8 && d.b[BK_WIIMOTE][ACT_A] == 0 && d.b[BK_NUNCHUK][ACT_A] == 2u << 16 && d.b[BK_NUNCHUK][ACT_B] == 1u << 16);
 
 	BtnMap m;
-	CHECK(btnAssign(m, BK_GC, ACT_A, X) == ACT_X && m.b[BK_GC][ACT_A] == X && m.b[BK_GC][ACT_X] == A);
-	CHECK(btnToIni(m, BK_GC) == "A:X X:A" && btnToIni(m, BK_CLASSIC) == "Default" && !m.isDefault(BK_GC));
-	CHECK(btnAssign(m, BK_GC, ACT_A, A) == ACT_X && same_map(m, d));
-	// Z is the touch and the chords: both go along
-	CHECK(btnAssign(m, BK_GC, ACT_TOUCH, X) == ACT_X && m.b[BK_GC][ACT_TOUCH] == X && m.b[BK_GC][ACT_HOLD] == X && m.b[BK_GC][ACT_X] == Z);
-	m = d;   // or the touch alone; the chords, and with them the menu, stay on Z
-	CHECK(btnPartner(m, BK_GC, ACT_TOUCH, X) == ACT_HOLD && btnPartner(m, BK_GC, ACT_HOLD, X) == ACT_TOUCH && btnPartner(m, BK_GC, ACT_A, X) == -1 && btnPartner(m, BK_GC, ACT_TOUCH, Z) == -1);
-	CHECK(btnAssign(m, BK_GC, ACT_TOUCH, X, true) == ACT_X && btnToIni(m, BK_GC) == "X:None Touch:X" && btnPartner(m, BK_GC, ACT_TOUCH, A) == -1);
-	CHECK(btnHeld(m, X, 0, BK_WIIMOTE) == ACT_BIT(ACT_TOUCH) && btnHeld(m, Z, 0, BK_WIIMOTE) == ACT_BIT(ACT_HOLD));
-	CHECK(btnAssign(m, BK_GC, ACT_TOUCH, Z) == -1 && m.b[BK_GC][ACT_HOLD] == Z && btnHeld(m, Z, 0, BK_WIIMOTE) == (ACT_BIT(ACT_TOUCH_LATE) | ACT_BIT(ACT_HOLD)));
-	m = d;   // the chords alone, onto Start: no chord is left, so Z + Start is the menu
-	CHECK(btnAssign(m, BK_GC, ACT_HOLD, START, true) == ACT_START && m.b[BK_GC][ACT_START] == 0 && (btnDown(m, Z | START, START, 0, 0, BK_WIIMOTE) & ACT_BIT(ACT_MENU)));
-	m = d;   // ZL and ZR: one for each
-	CHECK(btnPartner(m, BK_CLASSIC, ACT_TOUCH, cZL) == -1 && btnAssign(m, BK_CLASSIC, ACT_TOUCH, cZL) == -1 && btnAssign(m, BK_CLASSIC, ACT_HOLD, cZR) == -1);
-	CHECK(m.b[BK_CLASSIC][ACT_TOUCH] == cZL && m.b[BK_CLASSIC][ACT_HOLD] == cZR);
-	m = d;   // one of two buttons taken: the other one stays
-	btnAssign(m, BK_CLASSIC, ACT_L, cZR);
-	CHECK(m.b[BK_CLASSIC][ACT_L] == cZR && m.b[BK_CLASSIC][ACT_TOUCH] == cZL && m.b[BK_CLASSIC][ACT_HOLD] == cZL);
-	m = d;   // D-pad Right is also the cursor's: Y gets Minus
-	btnAssign(m, BK_CLASSIC, ACT_SELECT, cY);
-	CHECK(m.b[BK_CLASSIC][ACT_Y] == cMINUS && m.b[BK_CLASSIC][ACT_CURSOR] == cRIGHT);
-	m = d;   // a free button: nothing else moves
-	m.b[BK_GC][ACT_CONSOLE] = 0;
-	CHECK(btnAssign(m, BK_GC, ACT_CURSOR, LEFT) == -1 && m.b[BK_GC][ACT_SELECT] == RIGHT);
-	CHECK(btnAssign(m, BK_GC, ACT_CURSOR, RIGHT) == -1 && m.b[BK_GC][ACT_SELECT] == RIGHT);
+	// A button may do any number of things, and giving a job a button changes nothing else
+	btnAssign(m, BK_GC, ACT_A, X);
+	CHECK(m.b[BK_GC][ACT_A] == X && m.b[BK_GC][ACT_X] == X && btnToIni(m, BK_GC) == "A:X" && btnToIni(m, BK_CLASSIC) == "Default");
+	for (int a = 0; a < ACT_N; a++) btnAssign(m, BK_GC, a, Z);   // everything on Z
+	for (int a = 0; a < ACT_N; a++) CHECK(m.b[BK_GC][a] == Z);
+	{
+		BtnMap r;
+		CHECK(btnFromIni(r, BK_GC, btnToIni(m, BK_GC)) && !memcmp(r.b[BK_GC], m.b[BK_GC], sizeof(m.b[BK_GC])));
+		// ...and the menu is still there, and Z by itself saves, loads and quits nothing
+		CHECK(btnDown(m, Z | START, START, 0, 0, BK_WIIMOTE) & ACT_BIT(ACT_MENU));
+		CHECK(!btnChordHeld(m, m, Z, 0, BK_WIIMOTE) && !btnChordDown(m, m, Z, Z, 0, 0, BK_WIIMOTE));
+	}
+	m = d;   // a second button
+	btnAssign(m, BK_GC, ACT_R, Z, true);
+	CHECK(m.b[BK_GC][ACT_R] == (Z | 0x20u) && m.b[BK_GC][ACT_HOLD] == Z);
+
+	// The Controller Pak: Z is DS R and all it was for the hotkeys, the triggers press no DS button
+	{
+		const uint32_t L = 0x40, R = 0x20;
+		const BtnMap e = btnEffective(d, true);
+		CHECK(!memcmp(btnEffective(d, false).b, d.b, sizeof(d.b)));
+		CHECK(e.b[BK_GC][ACT_R] == Z && e.b[BK_GC][ACT_L] == 0 && e.b[BK_GC][ACT_HOLD] == Z && e.b[BK_GC][ACT_TOUCH] == 0);
+		CHECK(e.b[BK_CLASSIC][ACT_L] == cZL && e.b[BK_CLASSIC][ACT_R] == cZR && e.b[BK_CLASSIC][ACT_HOLD] == (cZL | cZR));
+		CHECK(btnHeld(e, Z, 0, BK_WIIMOTE) == (ACT_BIT(ACT_R) | ACT_BIT(ACT_HOLD)) && btnHeld(e, L | R, 0, BK_WIIMOTE) == 0);
+		CHECK(!btnChordHeld(d, e, Z, 0, BK_WIIMOTE) && !btnChordDown(d, e, Z, Z, 0, 0, BK_WIIMOTE));   // no load on Z alone
+		CHECK(btnChordHeld(d, e, Z | L, 0, BK_WIIMOTE) == ACT_BIT(ACT_L) && btnChordDown(d, e, Z | R, R, 0, 0, BK_WIIMOTE) == ACT_BIT(ACT_R));
+		CHECK(btnChordHeld(d, e, Z | L | R, 0, BK_WIIMOTE) == (ACT_BIT(ACT_L) | ACT_BIT(ACT_R)));
+		CHECK(btnChordDown(d, e, Z | START, START, 0, 0, BK_WIIMOTE) == ACT_BIT(ACT_START));
+		CHECK(!btnChordHeld(d, e, 0, cZR, BK_CLASSIC) && btnChordHeld(d, e, 0, cZL | cL, BK_CLASSIC) == ACT_BIT(ACT_L));
+		BtnMap p;
+		btnAssign(p, BK_GC_PAK, ACT_L, L);   // the player may still put DS L on the trigger
+		CHECK(btnToIni(p, BK_GC_PAK) == "L:L" && btnHeld(btnEffective(p, true), L, 0, BK_WIIMOTE) == ACT_BIT(ACT_L) && p.isDefault(BK_GC));
+	}
 
 	// The menu: Z + Start as long as the table has no such chord
 	m = d;
@@ -344,8 +390,8 @@ static void test_buttons()
 		CHECK(c == RIGHT && btnDpadKeys(m, BK_GC, RIGHT | UP, off) == ACT_BIT(ACT_UP));
 		off = btnDpadOff(m, BK_GC, 0, 0, c);
 		CHECK(!c && off == ALL);
-		btnAssign(m, BK_GC, ACT_X, UP);                                       // the player's own: X on Up stays, Layout goes to X
-		CHECK(btnDpad(m, BK_GC) == (ALL & ~UP) && m.b[BK_GC][ACT_LAYOUT] == X);
+		btnAssign(m, BK_GC, ACT_X, UP);                                       // the player's own: X on Up stays
+		CHECK(btnDpad(m, BK_GC) == (ALL & ~UP) && m.b[BK_GC][ACT_LAYOUT] == UP);
 		m = d;
 		btnAssign(m, BK_GC, ACT_LAYOUT, LEFT);                                // a job moved to another direction still needs hold
 		CHECK(btnDpad(m, BK_GC) == ALL);
@@ -353,7 +399,7 @@ static void test_buttons()
 		CHECK(btnDpad(m, BK_NUNCHUK) == 0x700);
 	}
 
-	// Anything at random: no button is lost by a swap, only the pairs share one, the line gives the same table back
+	// Anything at random: only that action changes, and the line gives the same table back
 	srand(3);
 	for (int n = 0; n < 200000; n++) {
 		if (n % 50 == 0) m = d;
@@ -364,27 +410,17 @@ static void test_buttons()
 		const BtnMap before = m;
 		if (rand() % 12 == 0) m.b[k][a] = 0;
 		else {
-			const bool alone = rand() % 4 == 0;
-			const int with = btnPartner(m, k, a, b);
-			btnAssign(m, k, a, b, alone);
-			CHECK(m.b[k][a] == b);
-			if (alone && with >= 0) CHECK(m.b[k][with] == before.b[k][with]);
-			// the menu: a GameCube or Classic Controller always has one
-			for (int c = BK_GC; c <= BK_CLASSIC; c++) {
-				const uint32_t *t = m.b[c], h = t[ACT_HOLD] & -t[ACT_HOLD], s = t[ACT_START] & -t[ACT_START];
-				const uint32_t z = c == BK_GC ? Z : cZL, st = c == BK_GC ? START : cPLUS, both = h && s ? h | s : z | st, dn = h && s ? s : st;
-				const uint32_t dw = c == BK_GC ? btnDown(m, both, dn, 0, 0, BK_WIIMOTE) : btnDown(m, 0, 0, both, dn, BK_CLASSIC);
-				CHECK(h && s ? (dw & ACT_BIT(ACT_START)) != 0 && h != s : (dw & ACT_BIT(ACT_MENU)) != 0);
-			}
-			if (!alone && before.b[k][a]) for (int i = 0; i < ACT_N; i++) CHECK(!before.b[k][i] || m.b[k][i]);
+			const bool add = rand() % 4 == 0;
+			btnAssign(m, k, a, b, add);
+			CHECK(m.b[k][a] == (add ? before.b[k][a] | b : b));
 		}
-		for (int i = 0; i < BK_N; i++) if (i != k) CHECK(!memcmp(before.b[i], m.b[i], sizeof(m.b[i])));
+		for (int i = 0; i < BK_N; i++) for (int j = 0; j < ACT_N; j++) if (i != k || j != a) CHECK(m.b[i][j] == before.b[i][j]);
 		BtnMap r;
-		CHECK(btnFromIni(r, k, btnToIni(m, k)) && !memcmp(r.b[k], m.b[k], sizeof(m.b[k])));   // (false also if two others share one)
+		CHECK(btnFromIni(r, k, btnToIni(m, k)) && !memcmp(r.b[k], m.b[k], sizeof(m.b[k])));
 		if (g_failures) { printf("  after: %s\n", btnToIni(m, k).c_str()); break; }
 	}
 
-	const char *broken[] = { "A:X", "A:Q X:A", "Jump:A", "A", "A:", "A:X+ X:A", ":", "A:C", "\x01\xff garbage", "A:X X:A Y:HOME", "Hold:Start Start:Start" };
+	const char *broken[] = { "A:Q X:A", "Jump:A", "A", "A:", "A:X+ X:A", ":", "A:C", "\x01\xff garbage", "A:X X:A Y:HOME" };
 	for (const char *s : broken) { BtnMap r; CHECK(!btnFromIni(r, BK_GC, s) && same_map(r, d)); }
 	BtnMap r;
 	CHECK(btnFromIni(r, BK_GC, "  a:x   X:a ") && r.b[BK_GC][ACT_A] == X && btnFromIni(r, BK_GC, "") && !btnFromIni(r, BK_WIIMOTE, "A:C"));
@@ -599,7 +635,7 @@ static void test_button_files(const std::string &root, const std::string &legacy
 	LibIni f;
 	CHECK(libSaveConfig() && f.load(ini.c_str()) && !f.find("buttons_gamecube"));
 	btnAssign(libConfig().buttons, BK_GC, ACT_A, 0x200);
-	CHECK(libSaveConfig() && f.load(ini.c_str()) && f.get("buttons_gamecube") == "A:B B:A" && !f.find("buttons_classic"));
+	CHECK(libSaveConfig() && f.load(ini.c_str()) && f.get("buttons_gamecube") == "A:B" && !f.find("buttons_classic"));
 	libInit(root.c_str(), legacy.c_str());
 	CHECK(libConfig().buttons.b[BK_GC][ACT_A] == 0x200);
 
@@ -612,7 +648,7 @@ static void test_button_files(const std::string &root, const std::string &legacy
 	CHECK(libLoadGameSettings(dir, h) && h.ownButtons[BK_GC] && !h.ownButtons[BK_CLASSIC] && libButtons(h).b[BK_GC][ACT_A] == 0x100);
 	f.set("buttons_gamecube", "A:Banana"); f.set("buttons_classic", "");
 	CHECK(f.save((dir + "game.ini").c_str(), 0) && libLoadGameSettings(dir, h) && !h.ownButtons[BK_GC] && !h.ownButtons[BK_CLASSIC]);
-	f.load(ini.c_str()); f.set("buttons_gamecube", "A:B");
+	f.load(ini.c_str()); f.set("buttons_gamecube", "A:Banana");
 	CHECK(f.save(ini.c_str(), 0));
 	libInit(root.c_str(), legacy.c_str());
 	CHECK(libConfig().buttons.isDefault(BK_GC));
@@ -1087,6 +1123,7 @@ int main(int argc, char **argv)
 	test_crc_and_clean();
 	test_png_roundtrip();
 	test_pace();
+	test_args();
 	test_buttons();
 	std::vector<Probed> probed;
 	dump_roms(romDir, outDir, probed);

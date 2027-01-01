@@ -16,15 +16,20 @@ case "${DOLPHIN:-fast}" in
 	*) echo "DOLPHIN must be fast, picture or exact" >&2; exit 2 ;;
 esac
 
-# Dolphin can lock up this laptop's Intel graphics chip and take the whole machine down (2026-09-14, 2026-12-28, killed cleanly each time).
-# So test runs never get the chip: no /dev/dri in the sandbox, OpenGL drawn by the CPU (llvmpipe), and a memory limit.
+# Two Dolphins on the graphics chip lock up this laptop's Intel chip and the whole machine with it (owner, 2026-12-31:
+# one alone is fine). So one at a time, enforced here: a test run holds a lock and waits for the others, and does not
+# start while a Dolphin from elsewhere (the owner's play copy) is open. DOLPHIN_CPU=1 draws on the CPU instead.
 # Every script that starts Dolphin must source this file and call plain "flatpak run org.DolphinEmu.dolphin-emu ...".
 DOLPHIN_SHIM="${XDG_RUNTIME_DIR:-/tmp}/diis-dolphin-shim"; mkdir -p "$DOLPHIN_SHIM"
 cat > "$DOLPHIN_SHIM/flatpak" <<'SHIM'
 #!/usr/bin/env bash
 if [ "$1" = run ]; then shift
-	exec systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 nice -n 5 /usr/bin/flatpak run --nodevice=all \
-		--env=LIBGL_ALWAYS_SOFTWARE=1 --env=GALLIUM_DRIVER=llvmpipe --env=LP_NUM_THREADS=4 "$@"
+	exec 9> "${XDG_RUNTIME_DIR:-/tmp}/diis-dolphin.lock"
+	flock -w 1800 9 || { echo "shim: another test Dolphin still runs: not started" >&2; exit 75; }
+	for i in $(seq 1 20); do pgrep -x dolphin-emu >/dev/null || break; sleep 0.5; done
+	pgrep -x dolphin-emu >/dev/null && { echo "shim: a Dolphin is already open: not started" >&2; exit 75; }
+	cpu=(); [ "${DOLPHIN_CPU:-}" = 1 ] && cpu=(--nodevice=all --env=LIBGL_ALWAYS_SOFTWARE=1 --env=GALLIUM_DRIVER=llvmpipe --env=LP_NUM_THREADS=4)
+	exec systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 nice -n 5 /usr/bin/flatpak run "${cpu[@]}" "$@"
 fi
 exec /usr/bin/flatpak "$@"
 SHIM

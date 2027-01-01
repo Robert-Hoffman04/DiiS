@@ -3,6 +3,7 @@
 To install DiiS, see the [README](README.md#installation).
 
 - [Starting a game](#starting-a-game)
+- [Starting from WiiFlow or a forwarder](#starting-from-wiiflow-or-a-forwarder)
 - [In-game controls](#in-game-controls)
 - [Hotkeys](#hotkeys)
 - [Changing the buttons](#changing-the-buttons)
@@ -20,6 +21,11 @@ DiiS opens on the **Library**: an icon grid of every game in your ROM
 folders, filtered by All / DS / GBA. Pick a game to see its details, then
 **Play**, or **Load state** to jump straight into one of its save states.
 
+- **Search:** press **Y** (Wiimote: **2**) and type on the keyboard part of a title,
+  the file name or the game id. **OK** (**+**, GC pad **Start**) shows only the games that have every word you typed, in any
+  order; capitals and accents do not matter. The filters and both views work on what was found. The words are shown beside the filters;
+  **B** ends the search (so does **Clear**, then **OK**, on the keyboard). On the keyboard **B** deletes, and leaves the
+  search as it was when there is nothing to delete. A search lasts until you start a game or quit.
 - **Icons or list:** press **X** (Wiimote, also with a Nunchuk: **1**) to see the games as a list of names instead, and again
   for the icons; the top right corner says so. DiiS remembers it. The list is in alphabetical order, each line marked DS or
   GBA. A GBA game is listed by its file name (or by the first line of its `banner.ini`). Left / Right, Plus / Minus (GameCube:
@@ -48,6 +54,12 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
   (480i or 576i) TV. The picture gets slightly softer. It does the same in 480p and 240p, where nothing flickers to begin with.
 - **TV shape** (Settings): **Wii setting** by default, so DiiS follows the screen setting in the Wii's own menu. If games still look too
   wide or too narrow, choose **16:9** or **4:3** here. The big and full layouts always fill the picture.
+- **Check for updates** (Settings): **On** by default. While the Library is up DiiS asks GitHub (api.github.com, over
+  HTTPS) for the latest release of DiiS; when it is newer than this one a box offers **A: Update now** or **B: Later**.
+  Updating downloads the release (**B** cancels), replaces the files in the folder DiiS was started from
+  (`apps/DiiS/` on the SD card or USB drive; your settings and saves are not in it), and returns to the loader.
+  Start DiiS again afterwards. It checks once per start and stops when a game starts. **Off** means DiiS never
+  goes on the network by itself.
 - **240p (CRT TV)** (Settings and per game): **Off** by default. See [240p for CRT TVs](#240p-for-crt-tvs).
 - **Slot-2 accessory** (per game, DS only): what is plugged into the GBA slot. **None** by default.
   **Controller Pak** gives games made for it both sticks and analog triggers. See [Controller Pak](#controller-pak).
@@ -68,6 +80,51 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
 | Select | A |
 | Back | B |
 | Quit to loader | HOME, or console Reset / Power |
+
+## Starting from WiiFlow or a forwarder
+
+DiiS can start straight into a game, without the Library. The game has the same saves, save states, cheats and settings as
+when you pick it in the Library, and it does not have to be in one of your ROM folders. **Quit to library** still works.
+**Quit DiiS** leaves as it always does, to the return point set up by whatever started it: after WiiFlow, where you land
+depends on WiiFlow's own settings.
+
+**WiiFlow Lite** (not yet tried with a real WiiFlow):
+
+1. Have DiiS in `apps/DiiS/` as in the [installation](README.md#installation).
+2. Copy [`diis_ds.ini`](res/wiiflow/diis_ds.ini) and [`diis_gba.ini`](res/wiiflow/diis_gba.ini) to `wiiflow/plugins/`. They are also
+   in the release download, in `apps/DiiS/wiiflow/`.
+3. They look for games in `ROMS/DS/`. For another folder, change the `romDir` line. For games on a USB drive, add the line
+   `rompartition=1`.
+4. In WiiFlow, turn on the two plugins, and use **Reload Cache** after adding games.
+
+The drive must be FAT32: DiiS does not read NTFS.
+
+**The Homebrew Channel and forwarders:** give DiiS the game in the `<arguments>` of a `meta.xml`, either as one full path or as
+folder and file name:
+
+```xml
+<arguments>
+  <arg>sd:/ROMS/DS</arg>
+  <arg>My Game.nds</arg>
+</arguments>
+```
+
+Put them inside `<app>`, in the `meta.xml` of a copy of the DiiS folder, such as `apps/mygame/` with its own `boot.dol`. A `&`
+in a name is written `&amp;`. If the game is not found or does not load, DiiS says so and opens the Library.
+
+**One entry per game:** `tools/forwarder` makes a Homebrew Channel entry of its own for a game. It is a small `boot.dol`
+with the game's path written into it, which starts `apps/DiiS/boot.dol` (SD card, else USB drive), so one copy of DiiS
+serves every game and updates as usual. It needs devkitPPC to build (once) and Python 3:
+
+```
+make -C tools/forwarder
+python3 tools/forwarder/make_forwarder.py "sd:/ROMS/DS/My Game.nds" --out /path/to/the/card
+```
+
+That writes `apps/diis-my-game/` (`boot.dol`, `meta.xml`, `icon.png`). DiiS does not make Wii Menu channels (WAD files).
+A channel made with another tool from that `boot.dol`, or pointing at it, starts the game too, because the path is inside
+the file (not tried as a channel yet). A damaged or badly made WAD can brick a Wii: install one only with BootMii or
+Priiloader in place.
 
 ## In-game controls
 
@@ -115,7 +172,6 @@ These move with the buttons you choose: "Hold Z, tap L" is the button for "Hold 
 | Next screen layout (of those checked in the menu, **Screen layout**) | D-pad Up | 2 |
 | Show / hide the touch cursor | D-pad Right (also Select) | in the menu |
 | More / less frame skip | in the menu | Plus / Minus |
-| Debug console | D-pad Left | 1 |
 | Quit at once | Z + L + R together | in the menu |
 
 Quick-save/load happen when L/R is released, and are skipped if R/L is also
@@ -126,14 +182,15 @@ slot 0. What the hotkeys change is not kept; what the menu changes is.
 
 Open **Controls** in **Settings**, on a game's page in the library, or in the menu during a game. It shows what every button does.
 
-1. Choose the controller: GameCube, Classic, Wiimote alone, or Wiimote + Nunchuk. The one in your hand is shown first.
+1. Choose the controller: GameCube, Classic, Wiimote alone, Wiimote + Nunchuk, or a controller with the
+   [Controller Pak](#controller-pak) in. The one in your hand is shown first.
 2. Go to a line, press A, then press the new button. Without a press nothing changes after 5 seconds.
-3. If that button was already used, the two swap. The second line says what moved.
-4. **Touch** and **Hold for the hotkeys** are both on Z (ZL and ZR). If you give one of them a button that is in use, DiiS asks:
-   **Move both**, or **Only this one**. With "Only this one" the other stays where it is, and what was on the new button has none until you
-   give it one. On a Classic Controller you can also split them without losing a button: ZL for one, ZR for the other.
 
-- X (Wiimote: 1) takes the button away from a line, so that it has none.
+- Any button can do any number of things: giving a line a button changes no other line. You can put every line on Z if you like.
+- Y (Wiimote: 2) **adds** a button to a line, so that either one does it.
+- X (Wiimote: 1) takes the buttons away from a line, so that it has none.
+- A hold button that is also L, R or Start does not count as the other half of its own hotkey: pressing it alone saves,
+  loads, quits and opens nothing.
 - **Buttons for**, during a game and on a game's page: **All games**, or **This game only**. A game's own buttons win over those for
   all games. What you change on a game's page in the library is always for that game only.
 - **Back to default** is at the end of the list, and is for the controller shown.
@@ -279,18 +336,58 @@ Games that do not know it gain nothing from it, so leave it at **None** for them
 | Wiimote + Nunchuk | the Nunchuk's stick, rumble |
 | Wiimote alone | rumble |
 
-If several are connected, the one you touched last counts. The buttons work as always, with your own choices from **Controls**.
+If several are connected, the one you touched last counts. The pak has its own button tables (**Controls**: "GameCube + Pak" and
+"Classic + Pak"), and the analog triggers are the game's:
+
+- GameCube: **Z is DS R**, and still the button you hold for the hotkeys. There is no DS L.
+- Classic Controller: **ZL is DS L, ZR is DS R**, both still hold buttons.
+- Save / load a quicksave is still Z (ZL or ZR) and a trigger.
 
 While it is plugged in, the sticks belong to the game:
 
 - The D-pad is the DS's Control Pad instead of the stick (GameCube and Classic Controller, Wiimote + Nunchuk). What the D-pad does
-  otherwise (screen layout, blowing, debug console, touch cursor and Select) needs Z (ZL or ZR) held as well: hold Z, then press the direction.
+  otherwise (screen layout, blowing, touch cursor and Select) needs Z (ZL or ZR) held as well: hold Z, then press the direction.
   A DS button you put on the D-pad yourself (**Controls**) stays as it is.
-- To move the touch cursor, hold Z (ZL or ZR on a Classic Controller) and use the right stick. Push the stick first, or at once, and
-  it only moves; hold Z alone and it touches, and the stick then drags. The Wiimote's pointer works as always.
-- The touch cursor shows only while you use it: Z held, or the Wiimote pointing at the screen.
+- The Wiimote's pointer works as always. No other button touches the screen with the pak: put **Touch** on one in **Controls**
+  if you want it, and hold that with the right stick to move the cursor.
+- The touch cursor shows only while you use it: the touch button held, or the Wiimote pointing at the screen.
 
 A save state made with it does not load in DiiS v0.1.7 and older.
+
+## Memory Pak
+
+The Nintendo DS Browser only starts with its Memory Expansion Pak in the GBA slot. Set **Slot-2 accessory** to **Memory Pak** on
+its page. No other game needs it. The browser cannot go online: DiiS has no DS Wi-Fi.
+
+A save state made with it does not load in DiiS v0.1.10 and older.
+
+## Rumble Pak
+
+Some DS games rumble when a **Rumble Pak** is in the GBA slot. Set **Slot-2 accessory** to **Rumble Pak** on the game's page, or
+in the menu during the game; the game then rumbles the controller you touched last: the GameCube controller's motor, or the Wiimote.
+Some games look for the pak only when they start: restart the game after choosing it. The motor stops when the game stops asking, when you
+open the menu's accessory choice to another device, and when the game ends.
+
+## GBA games you tilt or turn
+
+Some GBA cartridges have a sensor or a motor in them. DiiS knows them by their game code; there is nothing to set.
+
+| Game | The cartridge has |
+|---|---|
+| Yoshi Topsy-Turvy (Yoshi's Universal Gravitation), Koro Koro Puzzle | a tilt sensor |
+| WarioWare: Twisted! | a turning sensor and rumble |
+| Drill Dozer | rumble |
+
+| Controller | Tilt | Turn |
+|---|---|---|
+| Wiimote alone | hold it sideways, the D-pad on the left, and tilt it | hold it sideways with the buttons towards you and turn it like a steering wheel |
+| Wiimote + Nunchuk | point the Wiimote at the TV and tilt it | roll the Wiimote |
+| GameCube, Classic Controller | the right stick | the right stick, left and right |
+
+If several are connected, the one you touched last counts. A Wiimote alone has no A and B for the game at first: choose them in **Controls**.
+Turning a Wiimote that lies flat is not noticed, and MotionPlus is not used.
+
+A save state of these games does not load in older versions of DiiS.
 
 ## Files on the SD card
 

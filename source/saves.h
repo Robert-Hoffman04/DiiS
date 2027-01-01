@@ -59,6 +59,17 @@ void sram_write (u32 address, u8 value);
 int sram_load (const char *file_name);
 int sram_save (const char *file_name);
 
+// How a load ended. Below STATE_BROKE the running game was not touched.
+enum StateLoad {
+	STATE_LOADED,
+	STATE_EMPTY,           // no file, or an empty one
+	STATE_DAMAGED,
+	STATE_OTHER_VERSION,
+	STATE_UNREADABLE,      // the card
+	STATE_NOMEM,
+	STATE_BROKE            // it failed after the check: the game was reset
+};
+StateLoad savestate_try (const char *file_name);
 bool savestate_load (const char *file_name);
 bool savestate_save (const char *file_name);
 

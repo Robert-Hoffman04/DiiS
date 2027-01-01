@@ -31,13 +31,14 @@
 
 struct ThumbVec {
 	const char* name;
-	u16 code[8];
+	u16 code[24];
 	u8  nreal;       // real instructions (padding SWI follows)
 	u32 r[16];
 	u32 cpsr;        // full word; NZCV live in bits 31..28
 };
 
 // LSL r1,r1,#1 ; ADD r0,r1,r2 ; SUB r3,r0,#5 ; MOVS r4,#0 ; ...
+#define X16(v) v,v,v,v,v,v,v,v,v,v,v,v,v,v,v,v
 static const ThumbVec kVecs[] = {
 	{ "lsl_imm",   {0x0049},                 1, {0,0x40000001,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
 	{ "lsr_imm",   {0x08C9},                 1, {0,0x00000003,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
@@ -103,7 +104,34 @@ static const ThumbVec kVecs[] = {
 	{ "stmia_ldmia",{0xC10C,0xCC60},         2, {0,JITT_DATA2,0xdddd,0xeeee,JITT_DATA2,0,0,0,0,0,0,0,0,0,0,0} }, // stmia r1!,{r2,r3} ; ldmia r4!,{r5,r6}
 	{ "bx_r3",     {0x4718},                 1, {0,0,0,JITT_SCRATCH+0x21,0,0,0,0,0,0,0,0,0,0,0,0} }, // bx r3 (thumb target)
 	{ "bl_call",   {0xF000,0xF803},          2, {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0} },             // bl +6
+
+	// --- ADDS Rd,Rs,#0 (a move that also clears C and V) and ADDS/SUBS Rd,Rs,#imm3 whose flags die at once ---
+	{ "adds0_pos",  {0x1C08},                1, {0,5,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0x30000000 },        // adds r0,r1,#0: C and V were set
+	{ "adds0_zero", {0x1C08},                1, {9,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0x30000000 },        // Z
+	{ "adds0_neg",  {0x1C08},                1, {0,0x80000000,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0x30000000 },   // N
+	{ "adds0_same", {0x1C09},                1, {0,0x80000001,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0x10000000 },   // adds r1,r1,#0
+	{ "adds0_hi",   {0x1C3F},                1, {0,0,0,0x7fffffff,0,0,0,0,0,0,0,0,0,0,0,0}, 0x20000000 },   // adds r7,r7?  (rd 7, rs 7)
+	{ "adds0_adc",  {0x1C08,0x4148},         2, {0,5,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0x20000000 },        // adds r0,r1,#0 ; adc r0,r1: C is 0 now
+	{ "adds0_bcs",  {0x1C08,0xD202},         2, {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0x20000000 },        // C cleared: not taken
+	{ "adds0_bvs",  {0x1C08,0xD602},         2, {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0x10000000 },        // V cleared: not taken
+	{ "adds0_dead", {0x1C08,0x2800},         2, {0,5,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0x30000000 },        // flags die at the cmp
+	{ "adds_imm3_dead", {0x1D48,0x2800},     2, {0,0x7ffffffe,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },        // adds r0,r1,#5 ; cmp r0,#0
+	{ "subs_imm3_dead", {0x1F48,0x2800},     2, {0,0x80000000,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },        // subs r0,r1,#5 ; cmp r0,#0
+	{ "adds_imm3_ov",   {0x1D48},            1, {0,0x7ffffffe,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },        // V live
+	{ "subs_imm3_ov",   {0x1F48},            1, {0,0x80000000,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
+	{ "adds_imm3_cy",   {0x1DC8},            1, {0,0xfffffffc,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },        // C live
+	{ "subs_imm3_bor",  {0x1EC8},            1, {0,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
+	// sixteen in a row, so that what they save shows in the size (it is counted in cache lines): every flag but the last one's is dead
+	{ "adds0_x16",      {X16(0x1C08)},      16, {0,7,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0x30000000 },
+	{ "adds_imm3_x16",  {X16(0x1D40)},      16, {1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
+	{ "subs_imm3_x16",  {X16(0x1F40)},      16, {1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
 };
+
+// What the last run found, for a harness that reads the console's memory instead of sd:/jit.log: result per vector
+// (1 pass, 2 fail, 3 skip) and the words each compiled to.
+__attribute__((used)) int g_jitThumbPass, g_jitThumbFail, g_jitThumbSkip;
+__attribute__((used)) u8  g_jitThumbResult[sizeof(kVecs) / sizeof(kVecs[0])];
+__attribute__((used)) u16 g_jitThumbWords[sizeof(kVecs) / sizeof(kVecs[0])];
 
 static void primeThumb(u32 pc)
 {
@@ -130,10 +158,11 @@ int jitThumbSelfTest()
 	int pass = 0, fail = 0, skip = 0;
 
 	for (const ThumbVec& v : kVecs) {
-		// stage code + a SWI terminator past the real instructions
+		const int vi = (int)(&v - kVecs);
+		// stage code + a branch terminator past the real instructions
 		for (int j = 0; j < v.nreal; j++)
 			_MMU_write16<ARMCPU_ARM7>(JITT_SCRATCH + j * 2, v.code[j]);
-		_MMU_write16<ARMCPU_ARM7>(JITT_SCRATCH + v.nreal * 2, 0xDF00); // SWI = trace terminator
+		_MMU_write16<ARMCPU_ARM7>(JITT_SCRATCH + v.nreal * 2, 0xE000); // B +0: an ordinary branch ends the trace, and is run by the interpreter too (a SWI is compiled and run now)
 
 		// (re)seed data scratch so both runs start from the same memory
 		for (int k = 0; k < 8; k++) {
@@ -144,9 +173,11 @@ int jitThumbSelfTest()
 		// ---- JIT ----
 		jitCacheArm7.flushCache();
 		BasicBlock* b = jitCompileTrace(JITT_SCRATCH, jitCacheArm7, *jitProfile[JIT_ARM7], /*thumb=*/true);
+		g_jitThumbWords[vi] = (u16)(jitCacheArm7.getArenaOffset() / 4);
 		if (!b || !b->execute) {
 			if (f) fprintf(f, "[jit] thumb %-12s SKIP (not compiled)\n", v.name);
 			skip++;
+			g_jitThumbResult[vi] = 3;
 			continue;
 		}
 		loadState(v);
@@ -158,7 +189,7 @@ int jitThumbSelfTest()
 		u32 jCPSR = NDS_ARM7.CPSR.val;
 
 		// ---- interpreter reference: same number of steps the JIT actually ran ----
-		const int steps = (int)((r.bailedOut && r.instructions < v.nreal) ? r.instructions : v.nreal);
+		const int steps = (int)r.instructions;   // (the terminator branch counts: straight-line vectors run one past nreal)
 		loadState(v);
 		primeThumb(JITT_SCRATCH);
 		for (int k = 0; k < steps; k++) armcpu_exec<ARMCPU_ARM7>();
@@ -188,8 +219,9 @@ int jitThumbSelfTest()
 		}
 
 		if (ok) pass++; else fail++;
-		if (f) fprintf(f, "[jit] thumb %-12s %-4s ins=%u/%u bail=%u%s\n",
-		               v.name, ok ? "PASS" : "FAIL",
+		g_jitThumbResult[vi] = ok ? 1 : 2;
+		if (f) fprintf(f, "[jit] thumb %-12s %-4s words=%u ins=%u/%u bail=%u%s\n",
+		               v.name, ok ? "PASS" : "FAIL", (unsigned)g_jitThumbWords[vi],
 		               (unsigned)r.instructions, (unsigned)v.nreal, (unsigned)r.bailedOut, detail);
 	}
 
@@ -213,6 +245,7 @@ int jitThumbSelfTest()
 		fclose(f);
 	}
 	printf("[jit] thumb selftest: %d pass, %d fail, %d skip\n", pass, fail, skip);
+	g_jitThumbPass = pass; g_jitThumbFail = fail; g_jitThumbSkip = skip;
 	return fail;
 }
 

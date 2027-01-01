@@ -6,6 +6,7 @@
 #     apps/DiiS/boot.dol    the build
 #     apps/DiiS/icon.png    res/hbc/icon.png
 #     apps/DiiS/meta.xml    res/hbc/meta.xml, release_date set to today
+#     apps/DiiS/wiiflow/    res/wiiflow/*.ini, the WiiFlow Lite plugins
 #
 # Written to build/release/. Refuses a working tree with uncommitted
 # changes (the zip is named after HEAD) unless --dirty is given. Prints
@@ -30,7 +31,8 @@ make -j"$(nproc)"
 OUT=build/release
 STAGE="$OUT/stage"
 rm -rf "$STAGE" "$OUT/$NAME.zip"
-mkdir -p "$STAGE/apps/DiiS"
+mkdir -p "$STAGE/apps/DiiS/wiiflow"
+cp res/wiiflow/*.ini "$STAGE/apps/DiiS/wiiflow/"
 cp diis.dol "$STAGE/apps/DiiS/boot.dol"
 cp res/hbc/icon.png "$STAGE/apps/DiiS/icon.png"
 sed "s#<release_date>[^<]*</release_date>#<release_date>$(date +%m/%d/%Y)</release_date>#" \

@@ -209,7 +209,9 @@ struct POLY {
 	}
 };
 
-#define POLYLIST_SIZE 40000
+// Every polygon, stored or dropped, adds at least one vertex to the list, so VERTLIST_SIZE is the limit that is reached
+// and a longer polygon list is never used (static_assert below; it was 40000, 1.8 MB of MEM2 and 220 KB of MEM1 more).
+#define POLYLIST_SIZE 20000
 // Task gespeed: the projection/modelview pair a run of polygons was built with. SetVertex()
 // appends one when a matrix command ran since the last polygon. POLYMTX_SIZE is headroom over
 // the hardware's 2048 polygons a frame (see SOFTRAST_MAX_CLIPPED_POLYS); past it the polygons
@@ -367,6 +369,7 @@ struct VERT {
 // SetVertex() refuses a vertex that could index past the end, and gfx3d_loadstate() drops
 // the in-progress lists of an old savestate that holds more than this.
 #define VERTLIST_SIZE 20000
+static_assert(POLYLIST_SIZE >= VERTLIST_SIZE, "POLYLIST_SIZE must not be the binding limit");
 struct VERTLIST {
 	VERT list[VERTLIST_SIZE];
 	int count;

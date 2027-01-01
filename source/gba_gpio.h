@@ -26,9 +26,9 @@ class EMUFILE;
 
 // GBA cartridge GPIO port (080000C4-080000C9) with the S-3511A real-time
 // clock, present when the ROM embeds Nintendo's "SIIRTC_Vnnn" library string.
-// The clock shows the console's time.
+// The clock shows the console's time. A gyro sensor or a motor on it: gba_motion.h.
 bool gbaGpioScan(const u8* p, u32 bytes);         // the string is in this piece of the ROM (word-aligned)
-void gbaGpioInit(bool present);                   // at ROM load
+void gbaGpioInit(bool rtc);                       // at ROM load
 void gbaGpioReset();
 
 // A CPU write to the cartridge ROM window; `offset` is the window offset.
