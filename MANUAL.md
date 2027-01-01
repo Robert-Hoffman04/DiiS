@@ -345,6 +345,19 @@ in the menu during the game; the game then rumbles the controller you touched la
 Some games look for the pak only when they start: restart the game after choosing it. The motor stops when the game stops asking, when you
 open the menu's accessory choice to another device, and when the game ends.
 
+## Paddle
+
+Arkanoid DS can be played with Taito's paddle in the GBA slot. Set **Slot-2 accessory** to **Paddle** on the game's page, and start the
+game again (it looks for the paddle when it starts). Its own **Control** setting then offers **Paddle**; the game tells you so when it
+finds it. No other game uses it.
+
+The left stick turns the knob: the further you push, the faster the Vaus moves. This works with a GameCube controller, a Classic
+Controller and a Wiimote with a Nunchuk. With a Wiimote alone there is no stick: choose **Stylus** or **Control Pad** in the game instead.
+While the paddle is plugged in, the sticks belong to the game like with the [Controller Pak](#controller-pak): the D-pad is the DS's
+Control Pad, and the touch cursor needs Z held as well.
+
+A save state made with it does not load in DiiS v0.1.12 and older.
+
 ## GBA games you tilt or turn
 
 Some GBA cartridges have a sensor or a motor in them. DiiS knows them by their game code; there is nothing to set.
