@@ -367,6 +367,9 @@ struct JitTraceCtx {
 	u8   spinLoopLen;
 	u8   spinBase;
 	s32  spinOff;
+	// Non-zero for a count-down delay loop instead of a poll loop:
+	// SUBS spinBase,#spinStep / B<spinOff> back to itself (no load).
+	u32  spinStep;
 	// At a taken back-edge to startPC: emit the fast-forward when this block is
 	// a detected spin loop and this is its closing branch (no-op otherwise).
 	// c: the cycles of one iteration, on the GBA without its load's.

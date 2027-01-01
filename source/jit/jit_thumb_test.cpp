@@ -125,6 +125,22 @@ static const ThumbVec kVecs[] = {
 	{ "adds0_x16",      {X16(0x1C08)},      16, {0,7,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0x30000000 },
 	{ "adds_imm3_x16",  {X16(0x1D40)},      16, {1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
 	{ "subs_imm3_x16",  {X16(0x1F40)},      16, {1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
+
+	// --- count-down delay loops (emitSpinSkip()): SUBS r0,#k ; Bcc back to it ---
+	{ "dly_ne_exit", {0x3801,0xD1FD}, 2, {5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
+	{ "dly_ne_last", {0x3801,0xD1FD}, 2, {1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
+	{ "dly_ne_two", {0x3801,0xD1FD}, 2, {2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
+	{ "dly_ne_long", {0x3801,0xD1FD}, 2, {100000,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
+	{ "dly_ne_wrap0", {0x3801,0xD1FD}, 2, {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
+	{ "dly_ne_odd", {0x3803,0xD1FD}, 2, {10,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
+	{ "dly_ne_imm3", {0x1EC0,0xD1FD}, 2, {300,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
+	{ "dly_cs_exit", {0x3803,0xD2FD}, 2, {9,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
+	{ "dly_cs_rem", {0x3803,0xD2FD}, 2, {11,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
+	{ "dly_cs_long", {0x3803,0xD2FD}, 2, {0x90000000,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
+	{ "dly_gt_exit", {0x3802,0xDCFD}, 2, {7,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
+	{ "dly_gt_even", {0x3802,0xDCFD}, 2, {8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
+	{ "dly_gt_long", {0x3801,0xDCFD}, 2, {0x7fffffff,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
+	{ "dly_gt_neg", {0x3801,0xDCFD}, 2, {0x80000005,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 },
 };
 
 // What the last run found, for a harness that reads the console's memory instead of sd:/jit.log: result per vector
@@ -223,6 +239,46 @@ int jitThumbSelfTest()
 		if (f) fprintf(f, "[jit] thumb %-12s %-4s words=%u ins=%u/%u bail=%u%s\n",
 		               v.name, ok ? "PASS" : "FAIL", (unsigned)g_jitThumbWords[vi],
 		               (unsigned)r.instructions, (unsigned)v.nreal, (unsigned)r.bailedOut, detail);
+	}
+
+	// ARM delay loops: SUBS r0,r0,#k ; B<cond> back to it.
+	static const struct { const char* name; u32 sub, br, r0; } kArmVecs[] = {
+		{ "a_ne_exit", 0xE2500001, 0x1AFFFFFD, 5 },        { "a_ne_one",  0xE2500001, 0x1AFFFFFD, 1 },
+		{ "a_ne_long", 0xE2500001, 0x1AFFFFFD, 100000 },   { "a_ne_wrap0",0xE2500001, 0x1AFFFFFD, 0 },
+		{ "a_ne_rot",  0xE2500C01, 0x1AFFFFFD, 0x10000 },  { "a_cs_rem",  0xE2500003, 0x2AFFFFFD, 11 },
+		{ "a_cs_long", 0xE2500003, 0x2AFFFFFD, 0x90000000u }, { "a_gt_even", 0xE2500002, 0xCAFFFFFD, 8 },
+		{ "a_gt_long", 0xE2500001, 0xCAFFFFFD, 0x7fffffff },
+	};
+	for (const auto& v : kArmVecs) {
+		_MMU_write32<ARMCPU_ARM7>(JITT_SCRATCH, v.sub);
+		_MMU_write32<ARMCPU_ARM7>(JITT_SCRATCH + 4, v.br);
+		_MMU_write32<ARMCPU_ARM7>(JITT_SCRATCH + 8, 0xEAFFFFFF);   // B +0
+		auto loadArm = [&]() {
+			memset(NDS_ARM7.R, 0, sizeof NDS_ARM7.R);
+			NDS_ARM7.R[0] = v.r0;
+			NDS_ARM7.CPSR.val = 0;
+			NDS_ARM7.CPSR.bits.mode = SYS;
+		};
+		jitCacheArm7.flushCache();
+		BasicBlock* b = jitCompileTrace(JITT_SCRATCH, jitCacheArm7, *jitProfile[JIT_ARM7], /*thumb=*/false);
+		if (!b || !b->execute) { skip++; continue; }
+		loadArm();
+		NDS_ARM7.R[15] = JITT_SCRATCH + 8;
+		jit_cpu_state st = { &NDS_ARM7.R[0], &NDS_ARM7.CPSR.val, nullptr };
+		JITResult r; memset(&r, 0, sizeof r);
+		ExecuteJITTrace(b->execute, &r, &st, 0);
+		const u32 jR0 = NDS_ARM7.R[0], jCPSR = NDS_ARM7.CPSR.val;
+		loadArm();
+		NDS_ARM7.instruction      = _MMU_read32<ARMCPU_ARM7, MMU_AT_CODE>(JITT_SCRATCH);
+		NDS_ARM7.instruct_adr     = JITT_SCRATCH;
+		NDS_ARM7.next_instruction = JITT_SCRATCH + 4;
+		NDS_ARM7.R[15]            = JITT_SCRATCH + 8;
+		for (u32 k = 0; k < r.instructions; k++) armcpu_exec<ARMCPU_ARM7>();
+		const bool ok = jR0 == NDS_ARM7.R[0] && (jCPSR >> 28) == (NDS_ARM7.CPSR.val >> 28) && r.nextPC == NDS_ARM7.instruct_adr;
+		if (ok) pass++; else fail++;
+		if (f) fprintf(f, "[jit] arm %-12s %-4s ins=%u r0 j=%08x i=%08x NZCV j=%x i=%x PC j=%08x i=%08x\n", v.name,
+		               ok ? "PASS" : "FAIL", (unsigned)r.instructions, (unsigned)jR0, (unsigned)NDS_ARM7.R[0],
+		               (unsigned)(jCPSR >> 28), (unsigned)(NDS_ARM7.CPSR.val >> 28), (unsigned)r.nextPC, (unsigned)NDS_ARM7.instruct_adr);
 	}
 
 	// The divider / sqrt result must be there before the event that ends the busy state: a chain runs on

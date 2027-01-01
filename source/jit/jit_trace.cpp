@@ -3154,6 +3154,38 @@ static u8 jitThumbSpinLoop(const JitCpuProfile& cpu, u32 startPC, u8& base, s32&
 	return (u8)(len + 1);
 }
 
+// Count-down delay loops: one SUBS Rd,Rd,#k, then BNE, BCS/BHS or BGT back to
+// it (the shape of the BIOS and SDK wait loops). Nothing but Rd and the flags
+// changes, so the taken back-edge can subtract many iterations at once.
+static inline bool jitDelayCond(u32 cond) { return cond == 0x1 || cond == 0x2 || cond == 0xC; }
+
+static u8 jitThumbDelayLoop(const JitCpuProfile& cpu, u32 startPC, u8& reg, s32& cond, u32& step)
+{
+	const u16 op = (u16)cpu.fetch16(startPC), bcc = (u16)cpu.fetch16(startPC + 2);
+	if ((bcc & 0xF000) != 0xD000 || !jitDelayCond((bcc >> 8) & 0xF) || (bcc & 0xFF) != 0xFD) return 0;
+	if ((op & 0xF800) == 0x3800) {                                      // SUB Rd,#imm8
+		reg = (op >> 8) & 7; step = op & 0xFF;
+	} else if ((op & 0xFE00) == 0x1E00 && ((op >> 3) & 7) == (op & 7)) { // SUB Rd,Rd,#imm3
+		reg = op & 7; step = (op >> 6) & 7;
+	} else return 0;
+	if (!step) return 0;
+	cond = (bcc >> 8) & 0xF;
+	return 2;
+}
+
+static u8 jitArmDelayLoop(const JitCpuProfile& cpu, u32 startPC, u8& reg, s32& cond, u32& step)
+{
+	const u32 op = cpu.fetch32(startPC), br = cpu.fetch32(startPC + 4);
+	if ((op & 0xFFF00000u) != 0xE2500000u) return 0;                    // SUBS Rd,Rn,#imm, unconditional
+	if ((br & 0x0FFFFFFFu) != 0x0AFFFFFDu || !jitDelayCond(br >> 28)) return 0;
+	const u32 rn = (op >> 16) & 0xF, rd = (op >> 12) & 0xF;
+	const u32 rot = ((op >> 8) & 0xF) * 2, imm = op & 0xFF;
+	const u32 k = rot ? ((imm >> rot) | (imm << (32 - rot))) : imm;
+	if (rd != rn || rd == 15 || !k || k > 0x7FFF) return 0;             // k: a mulli immediate
+	reg = (u8)rd; step = k; cond = br >> 28;
+	return 2;
+}
+
 // ARM counterpart of jitThumbSpinLoop(): 1..4 unconditional instructions
 // from {data-processing without pc operands (not ADC/SBC/RSC, RRX, MRS/MSR,
 // or an S-form logical op with a register shift, whose C may be left over from
@@ -3244,6 +3276,38 @@ void JitTraceCtx::emitSpinSkip(u32 targetPC, u32 c)
 	if (!spinLoopLen || instrCount + 1 != spinLoopLen || targetPC != startPC) return;
 	JIT_STAT_SCOPE(*this, JCS_SPIN, false);
 	u32*& p = emitPtr;
+	if (spinStep) {
+		// Skip all but one of the iterations that would still run, and leave
+		// that one to set the flags and take the quota or loop exit itself.
+		const u8 hReg = hostRegFor(spinBase);
+		*p++ = PPC_CMPWI(0, PPC_R3, JIT_YIELD_NUMBER);
+		u32* skipQ = p++;                                             // BGE: already at quota
+		// Further taken iterations: Rd/k for BCS, (Rd-1)/k for BNE and BGT.
+		*p++ = PPC_ADDI(PPC_R12, hReg, spinOff == 0x2 ? 0 : -1);
+		if (spinStep != 1) {
+			*p++ = PPC_LI(PPC_R11, (s32)spinStep);
+			*p++ = PPC_DIVWU(PPC_R12, PPC_R12, PPC_R11);
+		}
+		*p++ = PPC_CMPLI(0, PPC_R12, 0);
+		u32* skipZ = p++;                                             // BEQ: the next one exits
+		*p++ = PPC_ADDI(PPC_R12, PPC_R12, -1);
+		*p++ = PPC_LI(PPC_R11, JIT_YIELD_NUMBER - 1);
+		*p++ = PPC_SUBF(PPC_R11, PPC_R3, PPC_R11);                    // Y - 1 - r3 (>= 0)
+		*p++ = PPC_LI(PPC_R10, (s32)c);
+		*p++ = PPC_DIVWU(PPC_R11, PPC_R11, PPC_R10);                  // iterations the quota allows, less one
+		*p++ = PPC_CMPLW(0, PPC_R12, PPC_R11);
+		*p++ = PPC_BC(4, 1, 8);                                       // ble: keep r12
+		*p++ = PPC_OR(PPC_R12, PPC_R11, PPC_R11);                     // n = min
+		*p++ = PPC_MULLI(PPC_R11, PPC_R12, (s32)spinStep);
+		*p++ = PPC_SUBF(hReg, PPC_R11, hReg);                         // Rd -= n * k
+		*p++ = PPC_MULLI(PPC_R11, PPC_R12, (s32)c);
+		*p++ = PPC_ADD(PPC_R3, PPC_R3, PPC_R11);                      // r3 += n * c
+		*p++ = PPC_MULLI(PPC_R11, PPC_R12, (s32)spinLoopLen);
+		*p++ = PPC_ADD(PPC_R31, PPC_R31, PPC_R11);                    // icount += n * len
+		*skipQ = PPC_BGE((u32)((p - skipQ) * 4));
+		*skipZ = PPC_BEQ((u32)((p - skipZ) * 4));
+		return;
+	}
 	*p++ = PPC_ADDI(PPC_R12, hostRegFor(spinBase), spinOff);
 	*p++ = PPC_SRWI(PPC_R12, PPC_R12, 20);
 	*p++ = PPC_CMPLI(0, PPC_R12, 0x041);
@@ -3378,6 +3442,10 @@ BasicBlock* jitCompileTrace(u32 startPC, JITCache& cache, const JitCpuProfile& c
 #if JIT_SPIN_SKIP
 	ctx.spinLoopLen = thumb ? jitThumbSpinLoop(cpu, startPC, ctx.spinBase, ctx.spinOff)
 	                        : jitArmSpinLoop(cpu, startPC, ctx.spinBase, ctx.spinOff);
+	ctx.spinStep = 0;
+	if (!ctx.spinLoopLen)
+		ctx.spinLoopLen = thumb ? jitThumbDelayLoop(cpu, startPC, ctx.spinBase, ctx.spinOff, ctx.spinStep)
+		                        : jitArmDelayLoop(cpu, startPC, ctx.spinBase, ctx.spinOff, ctx.spinStep);
 #endif
 	// Guest-side length cut, fixed before anything is emitted.
 	const u32 cutLimit = jitCutLimit(cpu, startPC, thumb);
