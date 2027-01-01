@@ -2755,7 +2755,9 @@ static void harness_poll_host()
 	while ((_rn = harness_recv(&_pt, _rx, sizeof(_rx) - 1)) != 0) {
 		if (_pt == HARNESS_PKT_CTRL) {
 			_rx[_rn] = 0;
-			if (!strncmp(_rx, "next_rom", 8)) {
+			if (!strncmp(_rx, "quit", 4)) {
+				quit_game = true;   // back to whatever started it: the Homebrew Channel takes the next wiiload
+			} else if (!strncmp(_rx, "next_rom", 8)) {
 				harness_boot_request_next();
 			} else if (!strncmp(_rx, "capture_frame", 13)) {
 				const char *_a = _rx + 13;

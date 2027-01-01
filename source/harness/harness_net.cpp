@@ -30,16 +30,30 @@ static void net_set_nonblocking(s32 s)
 	net_ioctl(s, FIONBIO, &on);
 }
 
-// libogc's net_init() can return -EAGAIN while the IOS stack is still coming
-// up; retry a few times. On Dolphin it succeeds on the first call.
+// On a Wii the stack has no address until DHCP is done, some seconds after net_init()
+// would return: wait for one, as the updater does (libwiiupdate net_up). The result
+// of the last try is kept for the note on the SD card.
+static s32 s_netErr;
 static bool net_stack_up(void)
 {
-	for (int i = 0; i < 20; i++) {
-		s32 r = net_init();
-		if (r >= 0) return true;
-		usleep(200 * 1000);
+	for (int i = 0; i < 3; i++) {
+		if (net_gethostip()) return true;
+		char ip[16] = "", mask[16] = "", gw[16] = "";
+		s_netErr = if_config(ip, mask, gw, true, 20);
+		if (s_netErr >= 0) return true;
 	}
 	return false;
+}
+
+// Why there is no connection, for a Wii with nothing else to tell it with.
+static void net_note(const char *what, s32 err)
+{
+	FILE *f = fopen("sd:/harness_net.txt", "a");
+	if (!f) return;
+	const u32 ip = net_gethostip();
+	fprintf(f, "%s err=%d ip=%u.%u.%u.%u host=%s:%d\n", what, (int)err, (unsigned)(ip >> 24), (unsigned)(ip >> 16) & 255,
+		(unsigned)(ip >> 8) & 255, (unsigned)ip & 255, HARNESS_HOST, HARNESS_PORT);
+	fclose(f);
 }
 
 static bool resolve_host(struct sockaddr_in *sa)
@@ -66,6 +80,7 @@ bool harness_net_init(void)
 
 	if (!net_stack_up()) {
 		printf("harness: net_init() failed; harness disabled\n");
+		net_note("no network", s_netErr);
 		return false;
 	}
 
@@ -73,11 +88,12 @@ bool harness_net_init(void)
 	if (!resolve_host(&sa))
 		return false;
 
+	s32 err = 0;
 	for (int attempt = 0; attempt < HARNESS_CONNECT_RETRIES; attempt++) {
 		s32 sock = net_socket(AF_INET, SOCK_STREAM, 0);
 		if (sock < 0) { usleep(250 * 1000); continue; }
 
-		if (net_connect(sock, (struct sockaddr *)&sa, sizeof(sa)) >= 0) {
+		if ((err = net_connect(sock, (struct sockaddr *)&sa, sizeof(sa))) >= 0) {
 			net_set_nonblocking(sock);
 			s_sock = sock;
 			s_rxlen = 0;
@@ -92,6 +108,7 @@ bool harness_net_init(void)
 
 	printf("harness: connect to %s:%d failed; harness disabled\n",
 	       HARNESS_HOST, HARNESS_PORT);
+	net_note("connect failed", err);
 	return false;
 }
 
