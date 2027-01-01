@@ -1,5 +1,5 @@
-// A real microphone: see wiiinput_mic.h.
-#ifdef DIIS_WIIINPUT_MIC
+// A Wii Speak: see wiiinput_mic.h.
+#ifdef DIIS_WIIINPUT_WIISPEAK
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,25 +7,19 @@
 #include <string>
 #include <gccore.h>
 #include <ogc/lwp_watchdog.h>
-extern "C" {   // (these two headers of libwiiinput have no C++ guard)
-#include <input_usbmic.h>
+extern "C" {   // (libwiiinput's input_wiispeak.h has no C++ guard)
 #include <input_wiispeak.h>
 }
 #include "wiiinput_mic.h"
 #include "wiiinput_mic_resample.h"
 #include "../library/library.h"
 
-enum Kind { NONE, USB, SPEAK };
-static Kind s_kind;
+static bool s_live;
 static MicResampler s_rs;
 static char s_name[64];
 static u64 s_tried;                       // when it last looked
 
 namespace {
-struct UsbStream {
-	uint32_t avail() { return UM_Available(); }
-	uint32_t read(int16_t *dst, uint32_t n) { return UM_Read(dst, n); }
-};
 struct SpeakStream {
 	uint32_t avail() { return WS_Available(); }
 	uint32_t read(int16_t *dst, uint32_t n) { return WS_Read(dst, n); }
@@ -51,21 +45,10 @@ static u8 *loadFirmware(u32 &size)
 
 void wiiinputMicOpen()
 {
-	if (s_kind != NONE) return;
+	if (s_live) return;
 	const u64 now = gettime();
 	if (s_tried && diff_sec(s_tried, now) < 3) return;   // (a game restarting, or a state loading, asks again)
 	s_tried = now;
-	um_info info;
-	if (UM_Open(&info) == UM_OK) {
-		if (info.has_volume) UM_SetVolume(100);
-		if (UM_Start() == UM_OK) {
-			s_kind = USB;
-			s_rs.reset(info.rate, 0);
-			snprintf(s_name, sizeof s_name, "%s", info.name);
-			return;
-		}
-		UM_Close();
-	}
 	u32 fwSize;
 	if (u8 *fw = loadFirmware(fwSize)) {
 		const s32 r = WS_Open(fw, fwSize);
@@ -74,7 +57,7 @@ void wiiinputMicOpen()
 			WS_SetFreq(WS_FREQ_16KHZ);
 			WS_SetSignalProcessing(false);
 			if (WS_Start() == WS_OK) {
-				s_kind = SPEAK;
+				s_live = true;
 				s_rs.reset(WS_FreqToHz(WS_FREQ_16KHZ), 0);
 				snprintf(s_name, sizeof s_name, "Wii Speak");
 				return;
@@ -86,20 +69,18 @@ void wiiinputMicOpen()
 
 void wiiinputMicClose()
 {
-	if (s_kind == USB) { UM_Stop(); UM_Close(); }
-	else if (s_kind == SPEAK) { WS_Stop(); WS_Close(); }
-	s_kind = NONE;
+	if (s_live) { WS_Stop(); WS_Close(); }
+	s_live = false;
 	s_name[0] = 0;
 }
 
-bool wiiinputMicLive() { return s_kind != NONE; }
+bool wiiinputMicLive() { return s_live; }
 const char *wiiinputMicName() { return s_name; }
 
 u16 wiiinputMicSample(u64 now)
 {
-	if (s_kind == NONE) return 0x800;
+	if (!s_live) return 0x800;
 	if (!s_rs.last) s_rs.last = now;       // the first call starts the clock (reset() was given none)
-	if (s_kind == USB) { UsbStream st; return s_rs.sample(now, st); }
 	SpeakStream st;
 	return s_rs.sample(now, st);
 }

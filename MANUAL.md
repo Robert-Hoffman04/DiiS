@@ -88,7 +88,7 @@ Without one, the Wiimote's D-pad also moves the touch cursor. Games that need X,
 Select need a Classic or GameCube controller. In the layouts that hide the bottom screen (Top only, Top full)
 there is no touch.
 
-The microphone button makes the sound of someone blowing. Games also hear a real microphone: any USB microphone, or a Wii Speak,
+The microphone button makes the sound of someone blowing. Games also hear a Wii Speak,
 plugged in before the game starts (it is looked for each time a game starts). DiiS does not have the Wii Speak's firmware, which is
 Nintendo's: to use one, copy your own `pmic_firm.bin` (from the Wii SDK's `pmic.a`) into the `DiiS/` folder. A microphone is much quieter
 than a DS's, so DiiS turns it up four times.

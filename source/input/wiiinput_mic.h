@@ -1,14 +1,13 @@
-// A real microphone for the DS's (libwiiinput's USB microphones and Wii Speak), built in by mk/wiiinput-mic.mk. The blow button
+// A real microphone for the DS's (a Wii Speak, through libwiiinput), built in by mk/wiiinput-wiispeak.mk. The blow button
 // stays: it makes the sound of blowing whether or not there is a microphone.
 #ifndef WIIINPUT_MIC_H
 #define WIIINPUT_MIC_H
 
 #include <gctypes.h>
 
-#ifdef DIIS_WIIINPUT_MIC
+#ifdef DIIS_WIIINPUT_WIISPEAK
 
-// Looks for a microphone and starts it: a USB audio class microphone, else a Wii Speak when DiiS/pmic_firm.bin (Nintendo's
-// firmware for it) is on the SD card. Does nothing while one is running, or if it looked less than a few seconds ago. Called when
+// Looks for a Wii Speak and starts it, when DiiS/pmic_firm.bin (Nintendo's firmware for it) is on the SD card. Does nothing while one is running, or if it looked less than a few seconds ago. Called when
 // a game starts, so a microphone is plugged in before it.
 void wiiinputMicOpen();
 void wiiinputMicClose();
