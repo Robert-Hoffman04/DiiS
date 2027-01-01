@@ -76,7 +76,7 @@ void gxSetA3dMode(A3dMode mode);
 // one Wii run. 0 (default) = all fixes on. Set by an autotest playlist line's 7th field or harness
 // PKT_CTRL "gxold <mask>", before the game's first frame (a recorded 3D list keeps its form).
 enum {
-	kGxOldDepthEqual = 1,   // depth-equal polygons without their lane base (gxDs3dDeqMatch)
+	// (1: free)
 	kGxOldFogQuad = 2,      // fog quads exactly on the far plane (gxDs3dFogQuadZ)
 	kGxOldFogMask = 4,      // translucent polygons without POLYGON_ATTR bit 15 fogged (gxDs3dFogRedrawMask)
 	kGxOldLane = 8,         // lane vertices sent by the CPU instead of fetched by GX (gxDs3dLaneDraw)
@@ -106,7 +106,7 @@ enum {
 	kGxOldClearId = 134217728, // the rear plane's polygon ID only from the quad on the far plane, which a real Wii does not draw (gxDs3dClearDepth)
 	kGxOldPinholes = 268435456, // with edge marking, single undrawn pixels between polygons stay (gxDs3dPinholeFill)
 	kGxOldShade = 536870912, // vertex colours always through the rasterizer, linear on the screen (gxDs3dShadeTev)
-	kGxOldDeqMargin = 1073741824, // a depth-equal polygon with a part farther from the ground than the DS's margin allows is not cut there (gxDs3dDeqCut)
+	// (1073741824: free)
 	kGxOldSolid = 2147483648u, // polygons with a texture of a translucent format but no translucent texel as translucent ones, and a fog pass where nothing is fogged (gxDs3dSolid)
 };
 u32 gxOldDraws();

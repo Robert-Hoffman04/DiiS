@@ -32,6 +32,7 @@
 
 std::vector<Logger *> Logger::channels;
 
+#ifdef DEVELOPER   // (the counters, 80 KB of MEM1 with the printer's copy: nothing else reads them)
 DebugStatistics DEBUG_statistics;
 
 DebugStatistics::DebugStatistics()
@@ -132,10 +133,14 @@ void DebugStatistics::printSequencerExecutionCounters()
 	printf("\n");
 }
 
+#endif
+
 void DEBUG_reset()
 {
+#ifdef DEVELOPER
 	DEBUG_statistics = DebugStatistics();
 	//printf("DEBUG_reset: %08X\n",&DebugStatistics::print); //force a reference to this function
+#endif
 }
 
 static void defaultCallback(const Logger& logger, const char * message) {

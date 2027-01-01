@@ -169,6 +169,10 @@
 //      sprites, then a thwomp's shadow volume, all ID 63): flat quads on the floor (ID 63; one textured with alpha-0
 //      holes, two over each other), then two volumes of ID 63 whose draws overlap (the quads must not be darkened),
 //      then an ID-6 volume over some of them (must darken them). GxFast engaged.
+//  105  shadow volumes of one ID over each other with other polygons between (Task mkds-shchain, Mario Kart DS's mission
+//      bosses): three volumes of ID 3, each over the one before (no pixel darkened twice), flat ID-61 quads between
+//      them, away from the overlaps, two depth-writing ID-3 quads (bit 11) over each other under the third volume, partly
+//      over the second (Task mkds-shchain: must not be darkened either), and an ID-6 volume beside them. GxFast engaged.
 //  84-89  translucent polygons whose 3D alpha stays < 31 (Task trans-blendclear; GxFast), BLDCNT 2nd target = backdrop
 //      so that alpha shows. 84: case 34 over a clear of alpha 0 (magenta: first fragments are written, not blended).
 //      85: case 34 over a clear of alpha 12. 86: case 34 with blending off (DISP3DCNT bit 3). 87: 86 over a clear of
@@ -421,7 +425,7 @@
 #define A3_HILITE 0
 // 51-55: shadow volumes (see the header). A3_SHADOW: the variant (1-5).
 #define A3_SHADOW 0
-#if (A3_CASE >= 51 && A3_CASE <= 55) || (A3_CASE >= 77 && A3_CASE <= 83) || A3_CASE == 98 || A3_CASE == 104
+#if (A3_CASE >= 51 && A3_CASE <= 55) || (A3_CASE >= 77 && A3_CASE <= 83) || A3_CASE == 98 || A3_CASE == 104 || A3_CASE == 105
 #undef A3_SHADOW
 #if A3_CASE == 77
 #define A3_SHADOW 6
@@ -441,6 +445,8 @@
 #define A3_SHADOW 13
 #elif A3_CASE == 104
 #define A3_SHADOW 14
+#elif A3_CASE == 105
+#define A3_SHADOW 15
 #elif A3_CASE == 51
 #define A3_SHADOW 1
 #elif A3_CASE == 52
@@ -1430,6 +1436,25 @@ static void shadowScene(void)
 	SH_DRAW(15, 63); box(-0.1f, -0.9f, -0.5f, 0.6f, 0.3f, 0.1f, 20, 20, 40);
 	SH_MASK(15); box(-1.3f, -0.9f, -0.2f, -0.3f, 0.0f, 0.5f, 0, 0, 0);
 	SH_DRAW(20, 6); box(-1.3f, -0.9f, -0.2f, -0.3f, 0.0f, 0.5f, 10, 80, 10);
+#elif A3_SHADOW == 15
+#define SH_SPRITE(x0, z0, x1, z1, r, g, b) do { glBegin(GL_QUADS); \
+		glColor3b(r, g, b); glVertex3f(x0, -0.49f, z1); glColor3b(r, g, b); glVertex3f(x1, -0.49f, z1); \
+		glColor3b(r, g, b); glVertex3f(x1, -0.49f, z0); glColor3b(r, g, b); glVertex3f(x0, -0.49f, z0); glEnd(); } while (0)
+	SH_MASK(15); box(-0.6f, -0.9f, -0.3f, 0.1f, 0.2f, 0.3f, 0, 0, 0);
+	SH_DRAW(15, 3); box(-0.6f, -0.9f, -0.3f, 0.1f, 0.2f, 0.3f, 20, 20, 40);
+	glPolyFmt(POLY_ALPHA(13) | POLY_CULL_NONE | POLY_ID(61));
+	SH_SPRITE(-1.4f, 0.4f, -1.0f, 0.8f, 250, 60, 60);
+	SH_MASK(15); box(-0.2f, -0.9f, -0.5f, 0.6f, 0.3f, 0.1f, 0, 0, 0);
+	SH_DRAW(15, 3); box(-0.2f, -0.9f, -0.5f, 0.6f, 0.3f, 0.1f, 20, 20, 40);
+	glPolyFmt(POLY_ALPHA(13) | POLY_CULL_NONE | POLY_ID(61));
+	SH_SPRITE(1.0f, 0.4f, 1.4f, 0.8f, 60, 250, 250);
+	glPolyFmt(POLY_ALPHA(19) | POLY_CULL_NONE | POLY_ID(3) | (1 << 11));
+	SH_SPRITE(0.45f, -0.1f, 0.75f, 0.35f, 250, 250, 250);
+	SH_SPRITE(0.6f, 0.05f, 0.95f, 0.45f, 250, 250, 60);
+	SH_MASK(15); box(0.3f, -0.9f, -0.2f, 1.0f, 0.1f, 0.4f, 0, 0, 0);
+	SH_DRAW(15, 3); box(0.3f, -0.9f, -0.2f, 1.0f, 0.1f, 0.4f, 20, 20, 40);
+	SH_MASK(15); box(-1.4f, -0.9f, -0.6f, -0.9f, 0.0f, -0.2f, 0, 0, 0);
+	SH_DRAW(20, 6); box(-1.4f, -0.9f, -0.6f, -0.9f, 0.0f, -0.2f, 10, 80, 10);
 #else
 	SH_MASK(15); box(-0.5f, -0.9f, -0.3f, 0.3f, 0.2f, 0.3f, 0, 0, 0);
 	SH_DRAW(15, 5); box(-0.5f, -0.9f, -0.3f, 0.3f, 0.2f, 0.3f, 20, 20, 40);

@@ -203,34 +203,62 @@ void guiTextBox(GuiFont fi, const GuiRect &r, const char *utf8, GuiColor c, GuiA
 	guiText(fi, x, base - f.asc, utf8, c, align, r.w);
 }
 
-int guiTextWrap(GuiFont fi, const GuiRect &r, const char *utf8, GuiColor c, GuiAlign align)
+// The end of the line that starts at p, in w pixels: as many words as fit. A word wider than that is broken, after its
+// last '/' that fits if there is one in the second half.
+static const char *lineEnd(const FontDef &f, const char *p, int w)
+{
+	const char *end = p, *q = p;
+	while (*q && *q != '\n') {
+		const char *s = q;
+		while (*s == ' ')
+			s++;
+		while (*s && *s != ' ' && *s != '\n')
+			s++;
+		if (end != p && width16(f, p, s) > w * 16)
+			break;
+		end = q = s;
+	}
+	if (width16(f, p, end) <= w * 16)
+		return end;
+	const char *keep = p, *slash = p;
+	for (const char *s = p; s < end; ) {
+		guiUtf8Next(s);
+		if (keep != p && width16(f, p, s) > w * 16)
+			break;
+		keep = s;
+		if (s[-1] == '/')
+			slash = s;
+	}
+	return slash - p > (keep - p) / 2 ? slash : keep;
+}
+
+// Draws the lines that end above yMax (color NULL: only counts them) and returns their height.
+static int wrap(GuiFont fi, int x, int y0, int w, int yMax, const char *utf8, const GuiColor *c, GuiAlign align)
 {
 	const FontDef &f = s_fonts[fi];
 	const int lh = f.asc + f.desc;
-	const int x = align == GUI_ALIGN_CENTER ? r.x + r.w / 2 : align == GUI_ALIGN_RIGHT ? r.x + r.w : r.x;
-	int y = r.y;
+	int y = y0;
 	const char *p = utf8;
-	while (*p && y + lh <= r.y + r.h) {
-		// Greedy: extend the line word by word while it fits.
-		const char *lineEnd = p, *q = p;
-		while (*q && *q != '\n') {
-			const char *w = q;
-			while (*w == ' ')
-				w++;
-			while (*w && *w != ' ' && *w != '\n')
-				w++;
-			if (lineEnd != p && width16(f, p, w) > r.w * 16)
-				break;
-			lineEnd = q = w;
+	while (*p && y + lh <= yMax) {
+		const char *end = lineEnd(f, p, w);
+		if (c) {
+			std::string line(p, end - p);
+			guiText(fi, x, y, line.c_str(), *c, align, w);
 		}
-		std::string line(p, lineEnd - p);
-		guiText(fi, x, y, line.c_str(), c, align, r.w);
 		y += lh;
-		p = lineEnd;
+		p = end;
 		while (*p == ' ')
 			p++;
 		if (*p == '\n')
 			p++;
 	}
-	return y - r.y;
+	return y - y0;
 }
+
+int guiTextWrap(GuiFont fi, const GuiRect &r, const char *utf8, GuiColor c, GuiAlign align)
+{
+	const int x = align == GUI_ALIGN_CENTER ? r.x + r.w / 2 : align == GUI_ALIGN_RIGHT ? r.x + r.w : r.x;
+	return wrap(fi, x, r.y, r.w, r.y + r.h, utf8, &c, align);
+}
+
+int guiTextHeight(GuiFont fi, int w, const char *utf8) { return wrap(fi, 0, 0, w, 1 << 20, utf8, 0, GUI_ALIGN_LEFT); }

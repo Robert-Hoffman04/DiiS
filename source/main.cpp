@@ -45,13 +45,14 @@
 #include "lwp_entry.h"
 #include "ctrlssdl.h"
 #include "input/wiiinput.h"
+#include "update/diis_update.h"
 #include "GPU.h"
 #include "render3D.h"
 #include "FrontEnd.h"
 #include "version.h"
-#include "log_console.h"
 #include "gba_backup.h"
 #include "gba_rom.h"
+#include "gba_motion.h"
 #include "cheats.h"
 #include "library/lib_cheats.h"
 #include "saves.h"
@@ -86,9 +87,11 @@
 #if !defined(DIIS_FORCE_ROM) && !defined(DIIS_AUTOLOADSTATE) && !defined(DIIS_HARNESS) && !defined(DIIS_FORCE_CORE) && !defined(DIIS_AUTO_PLAYLIST)
 #define DIIS_USE_LIBRARY 1
 #endif
+#include <sys/stat.h>
 #include "path.h"
 #include "addons.h"
 #include "library/library.h"
+#include "library/lib_args.h"
 #include "gui/gui_ingame.h"   // the menus: gui/gui_library.cpp, gui/gui_ingame.cpp
 
 #include "mem_track.h"
@@ -281,28 +284,14 @@ static void autoPrepEntryDir(const AutoPlaylistEntry &e) {
 }
 
 // Where the card's files lie (status.log, once a run; only reads): libfat reads pages of 32 KB aligned on the card, so clusters
-// off that grid cost a GBA ROM's page two SD commands instead of one. FAT16 / FAT32, with or without a partition table.
+// off that grid cost two SD commands for 32 KB of a file (gba_rom.cpp shifts a GBA ROM's pages to it).
 static void autoLogCard() {
-	u8 *const s = (u8 *)memalign(32, 512);
-	u32 part = 0;
-	bool ok = s && __io_wiisd.readSectors(0, 1, s);
-	const auto le16 = [s](int at) { return (u32)(s[at] | s[at + 1] << 8); };
-	const auto le32 = [&le16](int at) { return le16(at) | le16(at + 2) << 16; };
-	const auto fat = [s, &le16]() { return (s[0] == 0xEB || s[0] == 0xE9) && le16(11) == 512 && s[13] && (s[16] == 1 || s[16] == 2); };
-	if (ok && !fat()) {   // a partition table: the first partition with a FAT in it
-		u32 start[4];
-		for (int i = 0; i < 4; i++) start[i] = s[446 + i * 16 + 4] ? le32(446 + i * 16 + 8) : 0;
-		ok = false;
-		for (int i = 0; i < 4 && !ok; i++) ok = start[i] && __io_wiisd.readSectors(part = start[i], 1, s) && fat();
-	}
-	if (ok) {
-		const u32 cluster = s[13], fatSize = le16(22) ? le16(22) : le32(36), root = (le16(17) * 32 + 511) / 512;
-		const u32 data = part + le16(14) + s[16] * fatSize + root;
+	u32 part, data, cluster;
+	if (sdCardLayout(&part, &data, &cluster))
 		autoLogStatus("SD ok=1 cluster_bytes=%u partition_start=%u data_start=%u partition_mod64=%u data_mod64=%u", (unsigned)(cluster * 512),
 		              (unsigned)part, (unsigned)data, (unsigned)(part & 63), (unsigned)(data & 63));
-	} else
+	else
 		autoLogStatus("SD ok=0 (no FAT found)");
-	free(s);
 }
 
 // A console that crashed or was switched off goes on where it was: status.log (written before and
@@ -659,7 +648,6 @@ static void sys_exit()
 	exit(0);
 }
 volatile bool execute = false;
-static bool show_console = false;
 static int SkipFrame = 0;
 static int SkipFrameTracker = 0;
 static u32 acts;   // what the buttons pressed this frame do (ACT_BIT, library/lib_buttons.h)
@@ -690,13 +678,17 @@ static void ApplyLibrary(const char *rom);
 static void launchCheats();
 static bool pickGame(std::string &rom, int &slot, const char *note);
 static const char *loadError(int r);
+static bool startSlot(int slot);
+static bool cardLost(const char *file);
+static void cardIdentify();
+static lwp_t s_emuThread;
 #else
 bool PickDevice();
 #endif
 static void Draw(void);
 void ShowFPS();
 void DSExec();
-static void gameMenu(const char *note, GameMenuPage page = GM_PAGE_MENU) __attribute__((cold, noinline));
+static void gameMenu(GameMenuPage page = GM_PAGE_MENU) __attribute__((cold, noinline));
 static inline void gameActionTick();
 static inline bool gameActionDue();
 static bool s_saving;              // the game is writing its save, as of this frame, or may be about to:
@@ -812,9 +804,6 @@ int main(int argc, char **argv){
 	init();
 	borderBoot();
 
-	log_console_init(&viMode, 0, XFB_PAD + 20, 30, rmode->fbWidth - 40, rmode->xfbHeight - 60);
-	log_console_enable_video(true);
-	//log_console_enable_log(true);
 
 	VIDEO_WaitVSync();
 
@@ -822,8 +811,9 @@ int main(int argc, char **argv){
 	// DiiS/ lives on whichever device boot.dol was started from (argv[0] from
 	// the loader; sd: when there's none, e.g. Dolphin); that device also
 	// holds DS/BIOS. sd: is mounted either way (default ROM folders, old
-	// saves), usb: also when a ROM folder is on it.
-	const bool device = argc > 0 && argv && argv[0] && !strncmp(argv[0], "usb:", 4);
+	// saves), usb: also when a ROM folder or the game to start is on it.
+	const bool device = argc > 0 && argv && !libArgPath(argv[0]).compare(0, 4, "usb:");
+	const std::string argGame = libArgGame(argc, argv);   // WiiFlow, forwarders (lib_args.h); "": the library
 	int bootStateSlot = -1;
 	{
 		fatMountSimple("sd", &__io_wiisd);
@@ -835,25 +825,38 @@ int main(int argc, char **argv){
 		bool usbFolder = false;
 		for (size_t i = 0; i < libConfig().folders.size(); i++)
 			usbFolder |= !strncmp(libConfig().folders[i].path.c_str(), "usb:", 4);
-		if (!device && usbFolder) {
-			for (int i = 0; i < 3 && !fatMountSimple("usb", &__io_usbstorage); i++)
+		const bool usbGame = !argGame.compare(0, 4, "usb:");   // (a drive may take as long as the app's own)
+		if (!device && (usbFolder || usbGame)) {
+			for (int i = 0; i < (usbGame ? 11 : 3) && !fatMountSimple("usb", &__io_usbstorage); i++)
 				sleep(1);
 		}
 		tvSetShape(libConfig().tvShape);
+		diisUpdateStart(argc > 0 ? argv[0] : NULL);   // the check runs while the menu is up
 		if (libConfig().tv240 == LIB_TV240_ON) {
 			if (startHeldB()) menuTv240Off();
 			else tvMode240(true);
 		}
 	}
-	// The menu (gui/gui_library.cpp): Library -> Game -> Play / Load state.
-	// Home, Reset or Power there leave the app.
+	// The game named by the arguments, else the menu (gui/gui_library.cpp):
+	// Library -> Game -> Play / Load state. Home, Reset or Power there leave the app.
 	{
-		std::string rom;
-		if (guiLibraryRun(rom, bootStateSlot, dolphinDropsCopies() ? "Games will look wrong with this Dolphin setting: Graphics, Hacks, "
-		                  "Store EFB Copies to Texture Only. Turn it off." : NULL) == GUI_EXIT) {
-			tvMode240(false);
-			sys_exit();
+		const char *const dolphin = dolphinDropsCopies() ? "Games will look wrong with this Dolphin setting.\nTurn off Graphics, Hacks,\n"
+		                            "Store EFB Copies to Texture Only." : NULL;
+		std::string rom = argGame, note;
+		struct stat st;
+		if (!rom.empty() && !libIsRomName(rom.c_str()))
+			note = "DiiS only opens .nds and .gba files.\nIt can't open this one:\n" + rom;
+		else if (!rom.empty() && (stat(rom.c_str(), &st) || !S_ISREG(st.st_mode)))
+			note = "Game not found:\n" + rom + "\nPick it from the library instead.";
+		if (rom.empty() || !note.empty()) {
+			if (guiLibraryRun(rom, bootStateSlot, !note.empty() ? note.c_str() : dolphin) == GUI_EXIT) {
+				tvMode240(false);
+				sys_exit();
+			}
+		} else if (dolphin) {
+			guiNote(dolphin);
 		}
+		diisUpdateStop();   // no network thread while a game runs
 		strncpy(rom_filename, rom.c_str(), MAXPATHLEN - 1);
 		rom_filename[MAXPATHLEN - 1] = 0;
 	}
@@ -1072,9 +1075,16 @@ int main(int argc, char **argv){
 		exit(0);
 	}
 #elif defined(DIIS_USE_LIBRARY)
-	for (int r; (r = NDS_LoadROM(rom_filename, cflash_disk_image_file)) < 0; ) {
+	// launchCheats() and "Load state" come with the load: a state that does not load may send the player back.
+	for (int r;;) {
 		std::string rom;
-		if (!pickGame(rom, bootStateSlot, loadError(r))) sys_exit();
+		if ((r = NDS_LoadROM(rom_filename, cflash_disk_image_file)) >= 0) {
+			launchCheats();
+			if (bootStateSlot < 0 || startSlot(bootStateSlot)) break;
+			NDS_CloseROM();
+			r = 0;
+		}
+		if (!pickGame(rom, bootStateSlot, r < 0 ? loadError(r) : NULL)) sys_exit();
 		strncpy(rom_filename, rom.c_str(), MAXPATHLEN - 1);
 		rom_filename[MAXPATHLEN - 1] = 0;
 	}
@@ -1094,16 +1104,10 @@ int main(int argc, char **argv){
 	if (harness_boot_frame_every() > 0)
 		harness_frame_set_every(harness_boot_frame_every());
 #endif
-#ifdef DIIS_USE_LIBRARY
-	launchCheats();
-	if (bootStateSlot >= 0)   // "Load state" on the Game screen
-		loadstate_slot(bootStateSlot);
-#endif
 
 	execute = true;
 	ctrls_block_held();   // the button that started it is not the game's
 
-	log_console_enable_video(false);
 
 	Execute();
 	
@@ -1889,9 +1893,6 @@ static void drawPicture(bool withCursor)
 // The game's picture inside the screen border, with everything that lies over both, for XFB currfb. Under vidmutex.
 static void drawWithBorder()
 {
-	static bool wasConsole;
-	if (show_console || wasConsole) borderInvalidate();   // (it writes in the XFBs)
-	wasConsole = show_console;
 
 	BorderOver over[3];
 	int n = 0, cx, cy;
@@ -2070,6 +2071,9 @@ static void startThreads()
 #endif
 }
 
+// Whatever shakes the controller (a device in slot 2, a GBA cartridge) stands still, or goes on.
+static void motorPause(bool on) { addonsPause(on); gbaMotionPause(on); }
+
 void Execute() {
 	if(vidthread == LWP_THREAD_NULL) {
 		s_presentDispFb = currfb;   // the menu's last flip (gui_draw.cpp) is on screen
@@ -2161,6 +2165,11 @@ void Execute() {
 	// A save is many pages over many frames: quitting in the middle of one would leave half of it, so
 	// the game runs on until it has been quiet for half a second (10 s at most).
 	u32 held = 0;
+#ifdef DIIS_USE_LIBRARY
+	s_emuThread = LWP_GetSelf();
+	cardIdentify();
+	g_cardLost = cardLost;
+#endif
 	for(;;){
 		if(quit_game && (!s_saving || ++held > 600)) break;
 
@@ -2173,6 +2182,9 @@ void Execute() {
 		if(SkipFrameTracker > SkipFrame) SkipFrameTracker = 0;
 
 	}
+#ifdef DIIS_USE_LIBRARY
+	g_cardLost = NULL;
+#endif
 #endif
 
 	/*
@@ -2186,7 +2198,7 @@ void Execute() {
 	//*/
 	
 
-	addonsPause(true);
+	motorPause(true);
 	abort_thread = true;
 	LWP_JoinThread(vidthread, NULL);
 	vidthread = LWP_THREAD_NULL;
@@ -2737,7 +2749,9 @@ static void harness_poll_host()
 	while ((_rn = harness_recv(&_pt, _rx, sizeof(_rx) - 1)) != 0) {
 		if (_pt == HARNESS_PKT_CTRL) {
 			_rx[_rn] = 0;
-			if (!strncmp(_rx, "next_rom", 8)) {
+			if (!strncmp(_rx, "quit", 4)) {
+				quit_game = true;   // back to whatever started it: the Homebrew Channel takes the next wiiload
+			} else if (!strncmp(_rx, "next_rom", 8)) {
 				harness_boot_request_next();
 			} else if (!strncmp(_rx, "capture_frame", 13)) {
 				const char *_a = _rx + 13;
@@ -2914,33 +2928,86 @@ static BorderAction borderTick()
 static bool s_menuDue;           // the menu opens as soon as there is one
 static int s_menuWait;           // frames; a DS that sleeps draws none
 static GameMenuPage s_menuPage;
-static const char *s_menuNote = "";   // the message it opens with
+static GameMessage s_message;    // of the box it opens with (GM_PAGE_MESSAGE)
 static void __attribute__((cold, noinline)) openMenu(GameMenuPage page)
 {
 	if (!s_menuDue) s_menuWait = 0;
 	s_menuDue = s_boundHas != 3 && ++s_menuWait <= 60;
 	s_menuPage = page;
 	if (s_menuDue) ctrls_block_held();   // as when the menu closes: the frames until then do not see its buttons
-	else {
-		const char *const note = s_menuNote;
-		s_menuNote = "";
-		gameMenu(note, page);
-	}
+	else gameMenu(page);
 }
 
-// What the player asked for did not happen: the menu opens at the next frame and says why.
-static void __attribute__((cold, noinline)) menuTell(const char *note)
+// Something for the player: a box (docs/ARCHITECTURE.md "Messages") opens over the game at the next frame. An autotest,
+// harness or benchmark build waits for nobody: it logs the text.
+static void __attribute__((cold, noinline)) menuTell(const std::string &text, const char *safe = "OK", const char *other = NULL,
+                                                     GameMenuAction safeAction = GM_RESUME, GameMenuAction otherAction = GM_RESUME)
 {
-#if !defined(DIIS_AUTO_PLAYLIST) && !defined(DIIS_HARNESS) && !defined(DIIS_BENCH)
-	if (!s_menuDue) { s_menuPage = GM_PAGE_MENU; s_menuWait = 0; s_menuDue = true; }
-	s_menuNote = note;
+#if defined(DIIS_AUTO_PLAYLIST) || defined(DIIS_HARNESS) || defined(DIIS_BENCH)
+	std::string line = text;
+	for (size_t i = 0; i < line.size(); i++)
+		if (line[i] == '\n') line[i] = ' ';
+#ifdef DIIS_AUTO_PLAYLIST
+	autoLogStatus("MESSAGE %s", line.c_str());
+#else
+	printf("%s\n", line.c_str());
+#ifdef DIIS_HARNESS
+	harness_send(HARNESS_PKT_LOG, line.c_str(), line.size());
 #endif
+#endif
+#else
+	const GameMessage m = { text, safe, other, safeAction, otherAction };
+	s_message = m;
+	if (!s_menuDue) { s_menuWait = 0; s_menuDue = true; }
+	s_menuPage = GM_PAGE_MESSAGE;
+#endif
+}
+
+static std::string menuStatePath(int slot)
+{
+	char p[MAX_PATH + 1];
+	path.getstatepath(slot, p);
+	return p;
+}
+
+static const char *driveName(const std::string &file) { return file.compare(0, 4, "usb:") ? "SD card" : "USB drive"; }
+
+// Why slot did not load (saves.h). running: the game was on and still is.
+static std::string stateMessage(StateLoad r, int slot, bool running)
+{
+	char b[128];
+	const char *const drive = driveName(menuStatePath(slot));
+	switch (r) {
+	case STATE_EMPTY: snprintf(b, sizeof(b), "Slot %d is empty.", slot); return b;
+	case STATE_DAMAGED: snprintf(b, sizeof(b), "Slot %d is damaged and can't be loaded.", slot); break;
+	case STATE_OTHER_VERSION: snprintf(b, sizeof(b), "Slot %d is from another version of DiiS\nand can't be loaded.", slot); break;
+	case STATE_UNREADABLE: snprintf(b, sizeof(b), "Slot %d couldn't be read from the %s.", slot, drive); break;
+	case STATE_NOMEM: snprintf(b, sizeof(b), "There isn't enough memory to load slot %d.", slot); break;
+	default: snprintf(b, sizeof(b), "Slot %d couldn't be loaded.\nThe game has to start again.", slot); return b;
+	}
+	return running ? std::string(b) + "\nYour game hasn't changed." : b;
+}
+
+// A state slot loaded into the running game (Z + R, the menu, the border's button); a box tells why not.
+static void __attribute__((cold, noinline)) loadSlot(int slot)
+{
+	const StateLoad r = savestate_try(menuStatePath(slot).c_str());
+	if (r == STATE_LOADED) return;
+	if (r == STATE_BROKE) menuTell(stateMessage(r, slot, true), "Restart game", "Quit to library", GM_RESET, GM_LIBRARY);
+	else menuTell(stateMessage(r, slot, true));
+}
+
+static const char *saveNoMemory() { return "There isn't enough memory to save a state.\nNothing was saved. You can go on playing."; }
+static const char *saveNoWrite()
+{
+	return menuStatePath(0).compare(0, 4, "usb:") ? "Not saved: the SD card couldn't be written.\nCheck that it has room and isn't locked."
+	                                             : "Not saved: the USB drive couldn't be written.\nCheck that it has room and isn't locked.";
 }
 
 static void quickSave()
 {
-	if (!savestate_room()) menuTell("Not saved: memory is full.");
-	else if (!savestate_slot(0)) menuTell("Not saved: card write failed.");
+	if (!savestate_room()) menuTell(saveNoMemory());
+	else if (!savestate_slot(0)) menuTell(saveNoWrite());
 }
 
 static void borderAction(BorderAction a)
@@ -2990,14 +3057,15 @@ void DSExec(){
 		const u32 down = acts | ctrlsWire(GECKO_ButtonsDown());
 		if (const char *const note = gxHiRefusedNow()) menuTell(note);
 		const u32 chords = ACT_BIT(ACT_START) | ACT_BIT(ACT_L) | ACT_BIT(ACT_R);
-		const u32 held = ctrlsHeld();
+		const u32 held = ctrlsChordHeld() | (ctrlsHeld() & ACT_BIT(ACT_HOLD));
+		const u32 pressed = ctrlsChordDown();   // Start, L, R
 		// Pressed together, Start, L or R is often a frame or two ahead of Z: up to 3 frames count.
 		static u32 before[3];
-		if (down & ACT_BIT(ACT_HOLD)) zLate = held & chords & (down | before[0] | before[1] | before[2]);
-		before[2] = before[1]; before[1] = before[0]; before[0] = down & chords;
-		const bool chord = zLate || ((down & chords) && (held & ACT_BIT(ACT_HOLD)));
+		if (down & ACT_BIT(ACT_HOLD)) zLate = held & chords & (pressed | before[0] | before[1] | before[2]);
+		before[2] = before[1]; before[1] = before[0]; before[0] = pressed & chords;
+		const bool chord = zLate || ((pressed & chords) && (held & ACT_BIT(ACT_HOLD)));
 		if (chord || ctrlsDpadChord()) { ctrls_chord(); borderCancel(); }
-		if (s_menuDue || (zLate & ACT_BIT(ACT_START)) || (chord && (down & ACT_BIT(ACT_START))) || (down & ACT_BIT(ACT_MENU)) || home || menuTestDue()) {
+		if (s_menuDue || (zLate & ACT_BIT(ACT_START)) || (chord && (pressed & ACT_BIT(ACT_START))) || (down & ACT_BIT(ACT_MENU)) || home || menuTestDue()) {
 			openMenu(s_menuDue ? s_menuPage : GM_PAGE_MENU);
 			if (!menuClosed()) return;
 			zLate = 0;
@@ -3048,11 +3116,6 @@ void DSExec(){
 	update_keypad(keypad);     /* Update keypad */
 	addonsInput(extPad);
 
-	if (acts & ACT_BIT(ACT_CONSOLE)){
-		show_console = !show_console;
-		log_console_enable_video(show_console);
-	}
-	
 	if (acts & ACT_BIT(ACT_LAYOUT)){
 		want_screen_layout = layoutAt(layoutNext(s_launch.game.layoutsOff, layoutIndex(screen_layout), layoutCount(), g_tv240));   // (GBA: none are off)
 		change_screen_layout = true;
@@ -3076,22 +3139,23 @@ void DSExec(){
 	// that trigger is released, and is dropped if the chord became Z+L+R meanwhile
 	// (otherwise Z, L, R in sequence would overwrite slot 0 on the way to quitting).
 	static u32 pendingQuickState = 0;	// ACT_BIT(ACT_L) (save) / ACT_BIT(ACT_R) (load) / 0
-	const u32 held = ctrlsHeld();
+	const u32 held = ctrlsChordHeld() | (ctrlsHeld() & ACT_BIT(ACT_HOLD));
+	const u32 hot = ctrlsChordDown() | (acts & ACT_BIT(ACT_HOLD));
 	const u32 quitChord = ACT_BIT(ACT_HOLD) | ACT_BIT(ACT_L) | ACT_BIT(ACT_R);
-	const bool padQuit = (held & quitChord) == quitChord && (acts & quitChord);
+	const bool padQuit = (held & quitChord) == quitChord && (hot & quitChord);
 	if ((held & quitChord) == quitChord)
 		pendingQuickState = 0;
 	else if (pendingQuickState && !(held & pendingQuickState) && (g_gxDsHas == 3 || nds.sleeping)) {
 		if (pendingQuickState == ACT_BIT(ACT_L))
 			quickSave();
 		else
-			loadstate_slot(0);
+			loadSlot(0);
 		pendingQuickState = 0;
 	}
 	else if (!pendingQuickState && (held & ACT_BIT(ACT_HOLD))) {
-		if ((acts | zLate) & ACT_BIT(ACT_L))
+		if ((hot | zLate) & ACT_BIT(ACT_L))
 			pendingQuickState = ACT_BIT(ACT_L);
-		else if ((acts | zLate) & ACT_BIT(ACT_R))
+		else if ((hot | zLate) & ACT_BIT(ACT_R))
 			pendingQuickState = ACT_BIT(ACT_R);
 	}
 #ifdef DIIS_AUTOLOADSTATE
@@ -3716,32 +3780,24 @@ static void menuPicture()
 	drawPicture(false);
 }
 
-static std::string menuStatePath(int slot)
-{
-	char p[MAX_PATH + 1];
-	path.getstatepath(slot, p);
-	return p;
-}
-
 // The state is packed in memory first: see that it fits (a GBA game of 32 MB leaves little), as a
 // failed allocation ends the program.
 static const char *menuSaveState(int slot)
 {
-	if (!savestate_room()) return "Not enough free memory.";
+	if (!savestate_room()) return saveNoMemory();
 	guiRestoreGx();   // the renderers may still have to draw what the state holds
-	return savestate_save(menuStatePath(slot).c_str()) ? NULL : "Could not write the state.";
+	return savestate_save(menuStatePath(slot).c_str()) ? NULL : saveNoWrite();
 }
 
 static GameMenuAction s_action = GM_RESUME;   // what the menu was left with, done between two frames
 static int s_actionSlot;
 
-static void gameMenu(const char *note, GameMenuPage page)
+static void gameMenu(GameMenuPage page)
 {
 	const u64 t0 = gettime();
 	spuOutPause(true);
-	addonsPause(true);
+	motorPause(true);
 	presentPark();
-	log_console_enable_video(false);
 
 	GameMenu m;
 	m.gba = gameInfo.isGBA;
@@ -3751,8 +3807,8 @@ static void gameMenu(const char *note, GameMenuPage page)
 	m.canLibrary = false;
 #endif
 	m.page = page;
+	m.message = &s_message;
 	m.title = s_launchOk ? s_launch.info.lines[0] : path.RomName;
-	m.note = note;
 	m.slot = -1;
 	m.game = &s_launch.game;
 	m.layout = layoutIndex(screen_layout);
@@ -3775,11 +3831,11 @@ static void gameMenu(const char *note, GameMenuPage page)
 	m.statePath = menuStatePath;
 	m.saveState = menuSaveState;
 	const GameMenuAction a = guiGameMenu(m);
-	if (a == GM_RESET || a == GM_LIBRARY || a == GM_QUIT) { s_settle = 60; s_saving = true; }
+	// (a box's reset or leave follows a load that failed: that game is not to run on)
+	if (a == GM_QUIT || ((a == GM_RESET || a == GM_LIBRARY) && page != GM_PAGE_MESSAGE)) { s_settle = 60; s_saving = true; }
 	if (a == GM_QUIT) quit_game = true;
 	else { s_action = a; s_actionSlot = m.slot; }
 
-	log_console_enable_video(show_console);
 	presentUnpark();
 	ctrlsSetMap(libButtons(s_launch.game));   // (the Controls page)
 	ctrls_block_held();
@@ -3791,16 +3847,18 @@ static void gameMenu(const char *note, GameMenuPage page)
 #if !defined(DIIS_HARNESS) && !defined(DIIS_BENCH)
 	if (s_limiterDue) s_limiterDue += dt;
 #endif
-	addonsPause(false);
+	motorPause(false);
 	spuOutPause(false);
 }
 
 #ifdef DIIS_USE_LIBRARY
 static const char *loadError(int r)
 {
-	return r == NDS_LOAD_NOMEM ? "Not enough free memory for this game. Quit DiiS, start it again and open this game first."
-	                           : "This game could not be loaded.";
+	return r == NDS_LOAD_NOMEM ? "There isn't enough memory for this game.\nQuit DiiS, start it again and open this game first."
+	                           : "This game couldn't be loaded. The file may be\ndamaged, or the card can't be read.";
 }
+
+static void resetGame();
 
 // The library again, note (or NULL) over it: the next game and its settings. False: the user quits.
 static bool pickGame(std::string &rom, int &slot, const char *note)
@@ -3812,12 +3870,79 @@ static bool pickGame(std::string &rom, int &slot, const char *note)
 	return true;
 }
 
+// "Load state" on the Game screen, before the game's first frame. False: the player goes back to the library.
+static bool startSlot(int slot)
+{
+	const StateLoad r = savestate_try(menuStatePath(slot).c_str());
+	if (r == STATE_LOADED) return true;
+	const bool broke = r == STATE_BROKE;
+	const std::string text = stateMessage(r, slot, false);
+	const int c = broke ? guiMessage(text.c_str(), "Restart game", "Quit to library") : guiMessage(text.c_str(), "Library", "Start from the beginning");
+	if (c == GUI_EXIT) { quit_game = true; return true; }
+	if (!broke) return c == 1;
+	if (c == 1) return false;
+	resetGame();
+	return true;
+}
+
+// A card that cannot be read during a game (g_cardLost, NDSSystem.h). The box waits for the same card: it is told by
+// its first sector, so that what is still to be written never goes to another one. The volume stays mounted (open
+// files and libfat's cache stay good); only the drive is started again.
+static u8 s_cardId[512] ATTRIBUTE_ALIGN(32);
+static bool s_cardKnown;
+static const DISC_INTERFACE *cardDrive() { return path.path.compare(0, 4, "usb:") ? &__io_wiisd : &__io_usbstorage; }
+
+static void cardIdentify()
+{
+	s_cardKnown = cardDrive()->readSectors(0, 1, s_cardId);
+}
+
+static bool cardBack()
+{
+	static u8 now[512] ATTRIBUTE_ALIGN(32);
+	const DISC_INTERFACE *const io = cardDrive();
+	for (int i = 0; i < 2; i++) {
+		if (io->readSectors(0, 1, now)) return !s_cardKnown || !memcmp(now, s_cardId, sizeof(now));
+		io->shutdown();
+		io->startup();
+	}
+	return false;
+}
+
+// On the emulation thread, in the middle of a frame: the box is the pause menu's, over the game's last picture.
+static bool __attribute__((cold, noinline)) cardLost(const char *file)
+{
+	if (LWP_GetSelf() != s_emuThread) return false;
+	g_cardLost = NULL;   // (no box inside the box)
+	const bool inFrame = g_hangFrame & 1;
+	if (inFrame) hangFrameEnd();   // the wait is the player's, not a hang
+	const GameMessage pending = s_message;
+	const GameMenuAction action = s_action;
+	const std::string text = std::string("The ") + driveName(file) + " can't be read.\nPut it back in and try again.";
+	printf("%s\n", text.c_str());
+	bool quit;
+	do {
+		const GameMessage m = { text, "Try again", "Quit DiiS", GM_RESUME, GM_QUIT };
+		s_message = m;
+		s_action = GM_RESUME;
+		gameMenu(GM_PAGE_MESSAGE);
+		quit = quit_game;
+	} while (!quit && !cardBack());
+	if (quit) sys_exit();
+	s_message = pending;
+	s_action = action;
+	if (inFrame) hangFrameBegin();
+	g_cardLost = cardLost;
+	return true;
+}
+
 // Ends the game, runs the library, starts the game picked there. The core stays up, as between the entries of an autotest.
 static void __attribute__((cold, noinline)) changeGame()
 {
 	spuOutPause(true);
-	addonsPause(true);
+	motorPause(true);
 	presentPark();
+	g_cardLost = NULL;   // (loading: a card error there is NDS_LoadROM()'s)
 	NDS_CloseROM();
 	for (int r = 0;;) {
 		std::string rom;
@@ -3826,9 +3951,11 @@ static void __attribute__((cold, noinline)) changeGame()
 		r = NDS_LoadROM(rom.c_str(), NULL);
 		if (r < 0) continue;
 		launchCheats();
-		if (slot >= 0) loadstate_slot(slot);
+		if (slot >= 0 && !startSlot(slot)) { NDS_CloseROM(); r = 0; continue; }
 		break;
 	}
+	if (!quit_game) cardIdentify();
+	g_cardLost = cardLost;
 	s_noGame = quit_game;
 	presentUnpark();
 	ctrls_block_held();
@@ -3837,6 +3964,17 @@ static void __attribute__((cold, noinline)) changeGame()
 	spuOutPause(false);
 }
 #endif
+
+static void resetGame()
+{
+#ifdef DIIS_USE_LIBRARY
+	applyFirmwareUser();
+#endif
+	NDS_Reset();
+#ifdef DIIS_JIT
+	jitFlushAllCaches();   // (it clears main RAM without the MMU's hooks)
+#endif
+}
 
 // Every frame, before it runs, and when the menu closes. What throws the running game away waits until it has written its save (as
 // quitting does, Execute(); 10 s at most).
@@ -3852,20 +3990,10 @@ static void gameActionDo()
 	held = 0;
 	switch (a) {
 	case GM_LOAD:
-		if (!savestate_load(menuStatePath(s_actionSlot).c_str())) {
-			char b[64];
-			snprintf(b, sizeof(b), "Slot %d could not be loaded.", s_actionSlot);
-			gameMenu(b);
-		}
+		loadSlot(s_actionSlot);
 		break;
 	case GM_RESET:
-#ifdef DIIS_USE_LIBRARY
-		applyFirmwareUser();
-#endif
-		NDS_Reset();
-#ifdef DIIS_JIT
-		jitFlushAllCaches();   // (it clears main RAM without the MMU's hooks)
-#endif
+		resetGame();
 		break;
 #ifdef DIIS_USE_LIBRARY
 	case GM_LIBRARY:
@@ -3953,9 +4081,22 @@ static void ApplyLibrary(const char *rom)
 	LibLaunch &L = s_launch;
 	const bool ok = s_launchOk = libPrepareLaunch(rom, L);   // L.cpu / L.render: global defaults even when !ok
 	std::string warn;
+	int kept = 0, stuck = 0;   // old files (libMigrate()): one line says how many, the log which
 	for (size_t i = 0; i < L.messages.size(); i++) {
-		printf("%s\n", L.messages[i].c_str());
-		if (L.messages[i].compare(0, 6, "Moved ") != 0) warn += (warn.empty() ? "" : " ") + L.messages[i];
+		const std::string &m = L.messages[i];
+		printf("%s\n", m.c_str());
+		if (!m.compare(0, 5, "Kept ")) kept++;
+		else if (!m.compare(0, 15, "Could not move ")) stuck++;
+		else if (m.compare(0, 6, "Moved ")) warn += (warn.empty() ? "" : "\n") + m;
+	}
+	char b[128];
+	if (stuck) {
+		snprintf(b, sizeof(b), "Old files that couldn't be moved: %d.\nThey are still where they were.", stuck);
+		warn += (warn.empty() ? "" : "\n") + std::string(b);
+	}
+	if (kept) {
+		snprintf(b, sizeof(b), "Old files left where they are: %d.\nThe game's folder has its own.", kept);
+		warn += (warn.empty() ? "" : "\n") + std::string(b);
 	}
 #ifdef DIIS_JIT
 	jitSetEnabled(L.cpu != LIB_CPU_INTERP);
@@ -3977,101 +4118,29 @@ static void ApplyLibrary(const char *rom)
 		sdLogSetDir(L.dir.c_str());
 		printf("Game folder: %s\n", L.dir.c_str());
 	} else {
+		path.setGameDir("");   // not the last game's folder: this one would write over its save
 		printf("ROM library: couldn't set up a game folder; using sd:/DS/SAVES\n");
 	}
 	if (!warn.empty()) guiNote(warn.c_str());
 }
 #else
 
-// Console device / CPU / render picker of the non-library builds (harness,
-// benchmark and test builds that don't force the core); the normal build
-// has the GUI (gui/gui_library.cpp) instead. They boot DS/ROMS/test.nds on
-// the picked device (or the harness manifest's ROMs).
+// The non-library builds (harness, benchmark and test builds) have no menu: they boot DS/ROMS/test.nds from the SD card
+// (or the harness manifest's ROMs) with the default CPU (JIT) and render mode. The normal build has the GUI
+// (gui/gui_library.cpp) instead.
 bool PickDevice(){
-	bool device = false;
 	current3Dcore = 1; //Soft Raster (only 3D core; see core3DList)
 
 #ifdef DIIS_FORCE_CORE
 	// Hardcoded selection for automated testing (see Makefile TESTDEFS).
 	// DIIS_FORCE_CORE: 1 = software raster (only option; see core3DList)
 	// DIIS_FORCE_USB:  0 = SD, 1 = USB
-	// The CPU and render-mode lines below are skipped too, so the runtime CPU
-	// mode keeps its default (JIT, g_jitOn in jit_exec.cpp) and the render
-	// mode keeps its default (GxAccurate, gx_rendermode.cpp); a test that
-	// wants otherwise sends the harness command "cpumode interp" / the
-	// rendermode= boot-manifest key (applied after PickDevice() either way).
 	current3Dcore = DIIS_FORCE_CORE;
 #ifdef DIIS_FORCE_USB
 	return DIIS_FORCE_USB;
-#else
+#endif
+#endif
 	return false;
-#endif
-#endif
-
-	// F1 runtime CPU mode: Interpreter (both cores interpreted) or JIT (both
-	// cores JITted, the default). Same toggle idiom the old renderer line
-	// used: Left/Right flips the device, Up/Down flips the CPU. A NOJIT=1
-	// build has only the interpreter, so it shows that and ignores Up/Down.
-#ifdef DIIS_JIT
-	bool useJit = true;
-#else
-	const bool useJit = false;
-#endif
-
-	// Render mode (gx_rendermode.h): Software / GxAccurate (default) / GxFast,
-	// cycled with 1/X/X (Wiimote/GC/Classic). Same idiom as the CPU line
-	// above; a harness build with rendermode= in its boot manifest overrides
-	// whatever's picked here (applied after PickDevice() returns).
-	static const RenderMode kRenderModes[] = { RenderMode::Software, RenderMode::GxAccurate, RenderMode::GxFast };
-	static const char *const kRenderModeNames[] = { "Software", "GxAccurate", "GxFast" };
-	int renderModeIdx = 1; // GxAccurate
-
-	while(true){
-		wiiinput_scan();
-		GECKO_Update();   // USB Gecko / EXI debug-serial input (gekko_utils/geckoinput.h);
-		                  // every other input loop in this file calls it, this one hadn't.
-		if (sys_exit_requested()) sys_exit();   // console Reset / Power
-
-		printf("\x1b[2J");
-		printf("\x1b[2;0H");
-		printf("Welcome to DiiS!!!\n\n");
-		printf("Select Device: << ");
-		printf("%s", device ? "USB >>" : "SD >>");
-		printf("\nSelect CPU \\/ ");
-		printf("%s", useJit ? "JIT /\\" : "Interpreter /\\");
-		printf("\nSelect Render (1): %s", kRenderModeNames[renderModeIdx]);
-
-		if(GetInput(LEFT, LEFT, LEFT) || GetInput(RIGHT, RIGHT, RIGHT)) {
-			device = !device;
-		}
-
-#ifdef DIIS_JIT
-		if(GetInput(UP, UP, UP) || GetInput(DOWN, DOWN, DOWN)) {
-			useJit = !useJit;
-		}
-#endif
-
-		if(GetInput(1, X, X)) {
-			renderModeIdx = (renderModeIdx + 1) % 3;
-		}
-
-		if(GetInput(A, A, A)){
-#ifdef DIIS_JIT
-			// Pre-boot (NDS_Init() hasn't run), so apply at once rather than
-			// via jitRequestMode(): nothing is running, and the wrestler
-			// probes' per-core overrides further down main() still win.
-			jitSetEnabled(useJit);
-#endif
-			// Pre-boot, same as above: gxSetRenderMode() is a plain global
-			// write (gx_rendermode.cpp), safe to apply directly here.
-			gxSetRenderMode(kRenderModes[renderModeIdx]);
-			break;
-		}
-
-		VIDEO_WaitVSync();
-	}
-
-	return device;
 }
 
 #endif // !DIIS_USE_LIBRARY

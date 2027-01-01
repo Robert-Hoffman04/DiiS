@@ -89,6 +89,8 @@ build_c   biospark      "BIOSPARK"   "ABPK"
 build_c   eeprom512     "EEPROM512"  "AEE5"  eeprom -DBITS=6
 build_c   eeprom8k      "EEPROM8K"   "AEE8"  eeprom -DBITS=14
 
+build_c   motiont       "MOTIONT"    "KYGE"  motion   # as a tilt cartridge
+build_c   motiong       "MOTIONG"    "RZWE"  motion   # with a gyro and a motor
 build_c   bigrom        "BIGROM"     "ABGR"
 python3 mkbigrom.py bigrom.gba   # 32 MB
 

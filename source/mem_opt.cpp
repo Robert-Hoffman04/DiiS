@@ -18,6 +18,7 @@ u32 g_moLanePf = 0;
 static const u32 kMem1End = 0x81800000u;
 static const u32 kXfbBytes = 2 * XFB_W * 480 * 2;
 static u8 *s_ds, *s_lane;
+static u32 s_laneBytes;
 static s32 s_spare;   // MEM1 left behind the block and the XFBs at boot
 
 static bool inMem1(const void *p, u32 bytes) { return (u32)p >= 0x80000000u && (u32)p + bytes <= kMem1End; }
@@ -32,12 +33,13 @@ void moBoot()
 	u32 lane = 0;
 #ifdef MO_MEM1_RESERVE
 	if (base + MO_DS_BYTES + MO_LANE_BYTES + kXfbBytes + kSlack <= kMem1End) lane = MO_LANE_BYTES;
+	else if (base + MO_DS_BYTES + MO_LANE_RING_BYTES + kXfbBytes + kSlack <= kMem1End) lane = MO_LANE_RING_BYTES;
 #endif
 	s_spare = (s32)(kMem1End - kSlack - kXfbBytes - lane - MO_DS_BYTES - base);
 	u8 *const p = (u8 *)memalign(0x10000, MO_DS_BYTES + lane);
 	if (inMem1(p, MO_DS_BYTES + lane)) {
 		s_ds = p;
-		if (lane) s_lane = p + MO_DS_BYTES;
+		if (lane) { s_lane = p + MO_DS_BYTES; s_laneBytes = lane; }
 	} else
 		free(p);
 #ifdef DIIS_AUTO_PLAYLIST
@@ -50,6 +52,8 @@ void moBoot()
 u8 *moDsMem() { return s_ds; }
 
 u8 *moLaneMem() { return s_lane; }
+
+u32 moLaneBytes() { return s_laneBytes; }
 
 u8 *moMem2(u32 bytes)
 {
