@@ -410,6 +410,7 @@ static void fillExtPad(u32 pad_h, u32 wpad_h, BtnKind kind, bool left, bool righ
 static bool blockHeld;                    // set: the next poll fills the masks
 static u32 blockW, blockP;                // WPAD / PAD buttons without effect until released
 static bool blockStickW, blockStickP;     // Nunchuk / GameCube stick, until it is back in the middle
+static bool blockMouse;                   // the mouse button that clicked "Resume": no touch until released
 
 void ctrls_block_held() { blockHeld = true; }
 
@@ -458,6 +459,7 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 		blockHeld = false;
 		blockW = blockP = ~0u;
 		blockStickW = blockStickP = true;
+		blockMouse = true;
 		zHeld = zTap = 0;
 	}
 	blockW &= wpad_h; wpad_h &= ~blockW;
@@ -496,7 +498,8 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 
 	const bool late = touchZ((acts & ACT_BIT(ACT_TOUCH_LATE)) != 0);
 	const WiiPointer &wp = wiiinput_pointer();   // a USB mouse or pen tablet, if one is built in and in use
-	if ((acts & ACT_BIT(ACT_TOUCH)) || late || wp.touch)
+	blockMouse = blockMouse && wp.touch;
+	if ((acts & ACT_BIT(ACT_TOUCH)) || late || (wp.touch && !blockMouse))
 		cursor.down = true;
 	else if (cursor.down) {
 		cursor.click = true;
