@@ -7,8 +7,42 @@
  ***************************************************************************/
 #pragma GCC optimize ("Os")   // menu code: small, or the static data takes MEM1 from the 3D lane (docs/ARCHITECTURE.md "Memory over a session")
 #include "gui_internal.h"
+#include "../library/library.h"
 
 #define ARROW_W 14   // hit/draw width of each "<" / ">" end of a choice
+
+//---------------------------------------------------------------------------
+// The palette: the light set (the DS menu) and the dark set (Settings > Dark
+// menu). Orange accent and the top bar's look stay in both; the rest inverts.
+//---------------------------------------------------------------------------
+static const GuiColor kPalLight[PAL_COUNT] = {
+	guiRgba(40, 40, 40),     // PAL_TEXT
+	guiRgba(120, 120, 120),  // PAL_DIM
+	guiRgba(248, 248, 248),  // PAL_PANEL
+	guiRgba(120, 120, 120),  // PAL_PANEL_EDGE
+	guiRgba(251, 105, 0),    // PAL_ACCENT
+	guiRgba(255, 228, 204),  // PAL_ROW_FOCUS
+	guiRgba(248, 248, 248),  // PAL_TEXT_LIGHT
+	guiRgba(248, 248, 248),  // PAL_KNOB
+	guiRgba(190, 190, 190),  // PAL_TRACK_OFF
+	guiRgba(200, 200, 200),  // PAL_FAINT
+};
+static const GuiColor kPalDark[PAL_COUNT] = {
+	guiRgba(226, 226, 226),  // PAL_TEXT
+	guiRgba(150, 150, 150),  // PAL_DIM
+	guiRgba(46, 50, 58),     // PAL_PANEL
+	guiRgba(110, 116, 126),  // PAL_PANEL_EDGE
+	guiRgba(251, 105, 0),    // PAL_ACCENT
+	guiRgba(92, 60, 30),     // PAL_ROW_FOCUS
+	guiRgba(248, 248, 248),  // PAL_TEXT_LIGHT
+	guiRgba(226, 226, 226),  // PAL_KNOB
+	guiRgba(80, 84, 92),     // PAL_TRACK_OFF
+	guiRgba(80, 84, 92),     // PAL_FAINT
+};
+
+bool guiMenuDark() { return libConfig().darkMenu; }
+
+GuiColor guiPal(int which) { return guiMenuDark() ? kPalDark[which] : kPalLight[which]; }
 
 //---------------------------------------------------------------------------
 // DS menu backdrop. Measured from the DS menu's bottom-screen background:
@@ -21,11 +55,19 @@
 #define BG_X0 16   // canvas x of the first vertical line (every 48: 16 px margins both sides)
 #define BG_Y0 23   // canvas y of the first horizontal line (as the DS)
 
-static const GuiColor kPaper = guiRgba(247, 247, 247), kPaperLine = guiRgba(222, 222, 222);
-static const GuiColor kGrid = guiRgba(165, 165, 165);
+// The paper, its stripes and the grid lines: the DS menu's, or the dark set's.
+struct Backdrop { GuiColor paper, line, grid; };
+static Backdrop backdrop()
+{
+	if (guiMenuDark())
+		return { guiRgba(34, 37, 44), guiRgba(40, 44, 52), guiRgba(78, 82, 92) };
+	return { guiRgba(247, 247, 247), guiRgba(222, 222, 222), guiRgba(165, 165, 165) };
+}
 
 void guiDsBackground()
 {
+	const Backdrop bd = backdrop();
+	const GuiColor kPaper = bd.paper, kPaperLine = bd.line, kGrid = bd.grid;
 	const int s = GUI_DS_SCALE, cell = BG_CELL * s;
 	guiRect(GuiRect(0, 0, GUI_W, GUI_H), kPaper);
 	for (int y = s; y < GUI_H; y += 2 * s)
@@ -55,7 +97,16 @@ static const u8 kBarRows[16][2] = {   // colour of even, odd pixels
 	{ 3, 2 }, { 2, 3 }, { 3, 3 }, { 3, 3 }, { 3, 3 }, { 3, 3 }, { 3, 3 }, { 4, 4 },
 };
 
-static GuiColor barCol(int i) { return guiRgba(kBarCol[i][0], kBarCol[i][1], kBarCol[i][2]); }
+// The dark set's bar: the same slate, darkened.
+static const u8 kBarColDark[5][3] = {
+	{ 58, 70, 84 }, { 50, 62, 76 }, { 44, 56, 70 }, { 38, 50, 64 }, { 0, 0, 0 },
+};
+
+static GuiColor barCol(int i)
+{
+	const u8 (*t)[3] = guiMenuDark() ? kBarColDark : kBarCol;
+	return guiRgba(t[i][0], t[i][1], t[i][2]);
+}
 
 void guiTopBar()
 {
@@ -78,6 +129,8 @@ GuiColor guiDsEdgeColor(int x, int y)
 		return barCol(0);
 	if (y < GUI_TOPBAR_H)
 		return barCol(kBarRows[y - GUI_SAFE_Y][x & 1]);
+	const Backdrop bd = backdrop();
+	const GuiColor kPaper = bd.paper, kPaperLine = bd.line, kGrid = bd.grid;
 	const int s = GUI_DS_SCALE, cell = BG_CELL * s;
 	const int gy = ((y - BG_Y0) % cell + cell) % cell, gx = ((x - BG_X0) % cell + cell) % cell;
 	if (gy < s || gx < s)
@@ -177,7 +230,7 @@ void guiChoiceDraw(const GuiRect &r, const char *label, const GuiChoice &c, bool
 	if (labelW >= 0)
 		guiTextBox(GUI_FONT_BODY, GuiRect(r.x + GUI_ROW_PAD, r.y, v.x - r.x - GUI_ROW_PAD, r.h), label, enabled ? GUI_COL_TEXT : off);
 	const bool cycles = enabled && c.values.size() > 1;
-	const GuiColor arrow = cycles ? (focused ? GUI_COL_TEXT : GUI_COL_DIM) : guiRgba(200, 200, 200);
+	const GuiColor arrow = cycles ? (focused ? GUI_COL_TEXT : GUI_COL_DIM) : guiPal(PAL_FAINT);
 	const int cy = v.y + v.h / 2;
 	guiTriangle(v.x + 8, cy - 4, v.x + 8, cy + 4, v.x + 4, cy, arrow);
 	guiTriangle(v.x + v.w - 8, cy - 4, v.x + v.w - 4, cy, v.x + v.w - 8, cy + 4, arrow);
@@ -199,6 +252,6 @@ void guiToggleDraw(const GuiRect &r, const char *label, bool on, bool focused)
 	dsBox(r, focused ? GUI_COL_ROW_FOCUS : GUI_COL_PANEL);
 	const GuiRect sw(r.x + r.w - GUI_ROW_PAD - 20, r.y + (r.h - 11) / 2, 20, 11);
 	guiTextBox(GUI_FONT_BODY, GuiRect(r.x + GUI_ROW_PAD, r.y, sw.x - r.x - GUI_ROW_PAD - 4, r.h), label, GUI_COL_TEXT);
-	guiRoundRect(sw, 5, on ? GUI_COL_ACCENT : guiRgba(190, 190, 190));
-	guiRoundRect(GuiRect(on ? sw.x + sw.w - 10 : sw.x + 1, sw.y + 1, 9, 9), 4, GUI_COL_PANEL);
+	guiRoundRect(sw, 5, on ? GUI_COL_ACCENT : guiPal(PAL_TRACK_OFF));
+	guiRoundRect(GuiRect(on ? sw.x + sw.w - 10 : sw.x + 1, sw.y + 1, 9, 9), 4, guiPal(PAL_KNOB));
 }

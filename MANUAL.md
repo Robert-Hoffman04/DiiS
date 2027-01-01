@@ -60,6 +60,8 @@ folders, filtered by All / DS / GBA. Pick a game to see its details, then
   (`apps/DiiS/` on the SD card or USB drive; your settings and saves are not in it), and returns to the loader.
   Start DiiS again afterwards. It checks once per start and stops when a game starts. **Off** means DiiS never
   goes on the network by itself.
+- **Dark menu** (Settings): **Off** by default. **On** shows the menus in dark colours, like pict.chat's dark mode:
+  the paper, panels and text are inverted and the orange accents stay. It works at once and is saved in `config.ini` as `darkmenu=On`.
 - **240p (CRT TV)** (Settings and per game): **Off** by default. See [240p for CRT TVs](#240p-for-crt-tvs).
 - **Slot-2 accessory** (per game, DS only): what is plugged into the GBA slot. **None** by default.
   **Controller Pak** gives games made for it both sticks and analog triggers. See [Controller Pak](#controller-pak).

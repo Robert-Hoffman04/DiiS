@@ -76,6 +76,7 @@ struct LibConfig {
 	LibHires hires;     // never DEFAULT
 	LibBorder border;   // never DEFAULT
 	bool checkUpdates;  // look on GitHub for a newer release when the menu opens (update/diis_update.h)
+	bool darkMenu;      // the menus in dark colours (gui_widgets.cpp guiPal); off = the DS menu's light look
 	LibFlicker flicker;   // never DEFAULT
 	LibCursorStyle curStyle;   // never DEFAULT
 	LibCursorSpeed curSpeed;   // never DEFAULT
