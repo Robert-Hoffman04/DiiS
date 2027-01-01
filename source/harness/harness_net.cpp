@@ -11,7 +11,6 @@
 
 #include <network.h>
 #include <sys/filio.h>   // FIONBIO
-#include <ogc/lwp_watchdog.h>
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -26,9 +25,8 @@ static bool s_ok   = false;
 static u8  s_rx[4096];
 static u32 s_rxlen = 0;
 
-static void net_set_nonblocking(s32 s)
+static void net_set_nonblocking(s32 s, u32 on)
 {
-	u32 on = 1;
 	net_ioctl(s, FIONBIO, &on);
 }
 
@@ -96,7 +94,7 @@ bool harness_net_init(void)
 		if (sock < 0) { usleep(250 * 1000); continue; }
 
 		if ((err = net_connect(sock, (struct sockaddr *)&sa, sizeof(sa))) >= 0) {
-			net_set_nonblocking(sock);
+			net_set_nonblocking(sock, 1);
 			s_sock = sock;
 			s_rxlen = 0;
 			s_ok   = true;
@@ -114,27 +112,24 @@ bool harness_net_init(void)
 	return false;
 }
 
-// The socket does not block: a full send buffer (EAGAIN) or a short IOS heap is a
-// wait, not the end. Dropped only after 10 s without a byte taken. In pieces, for
-// libogc copies each write into its small network heap.
+// With the socket blocking: one that does not block takes part of a write and then answers EAGAIN
+// without saying how much (seen on a Wii), so a retry sends those bytes twice. In pieces, for libogc
+// copies each write into its small network heap.
 static bool write_all(const void *data, s32 len)
 {
 	const u8 *p = (const u8 *)data;
-	u64 since = gettime();
+	net_set_nonblocking(s_sock, 0);
 	while (len > 0) {
 		s32 n = net_write(s_sock, p, len < NET_PIECE ? len : NET_PIECE);
-		if (n > 0) {
-			p   += n;
-			len -= n;
-			since = gettime();
-		} else if (diff_sec(since, gettime()) < 10) {
-			usleep(1000);
-		} else {
+		if (n <= 0) {
 			// peer gone / fatal - drop the transport, keep the app alive
 			harness_net_close();
 			return false;
 		}
+		p   += n;
+		len -= n;
 	}
+	net_set_nonblocking(s_sock, 1);
 	return true;
 }
 
