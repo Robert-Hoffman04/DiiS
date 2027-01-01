@@ -18,7 +18,7 @@
 #include <string.h>
 
 // EXI channel the USB Gecko lives on (Dolphin: memory-card Slot B). Matches
-// gekko_utils/geckoinput.cpp and log_console.cpp.
+// gekko_utils/geckoinput.cpp.
 #define HT_GECKO_CHAN 1
 
 enum { BK_NONE = 0, BK_NET, BK_GECKO, BK_SD };

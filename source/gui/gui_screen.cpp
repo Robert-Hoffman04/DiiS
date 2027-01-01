@@ -17,7 +17,6 @@
 #include "../stick.h"
 #include "../gekko_utils/geckoinput.h"
 #include "../xfb.h"
-#include "../log_console.h"
 
 extern GXRModeObj *rmode;
 bool sys_exit_requested();   // main.cpp: console Reset / Power, Wiimote power
@@ -531,6 +530,7 @@ static int s_quitCode;
 
 void guiPush(GuiScreen *s) { s_pushed.push_back(s); }
 void guiPop() { s_pops++; }
+const GuiScreen *guiTop() { return s_stack.empty() ? nullptr : s_stack.back(); }
 void guiQuit(int code) { s_quit = true; s_quitCode = code; }
 
 #define LAUNCH_FADE_FRAMES 16
@@ -558,9 +558,8 @@ static void focusMoved(GuiScreen *s, int before)
 		s->focusChanged(now);
 }
 
-static int run(GuiScreen *root, bool overlay)
+static int run(GuiScreen *root, bool overlay, bool blockHeld)
 {
-	log_console_enable_video(false);   // its retrace callback would draw over the XFB
 	s_stack.clear();
 	s_pushed.clear();
 	s_pops = 0;
@@ -571,7 +570,7 @@ static int run(GuiScreen *root, bool overlay)
 	root->focus.tick();
 	int fade = overlay ? 0 : FADE_FRAMES;
 	int result = 0;
-	if (overlay) {
+	if (blockHeld) {
 		s_blocked = 0;
 		guiPollInput();
 		s_blocked = s_in.held;
@@ -672,12 +671,12 @@ static int run(GuiScreen *root, bool overlay)
 	return result;
 }
 
-int guiRun(GuiScreen *root) { return run(root, false); }
+int guiRun(GuiScreen *root, bool blockHeld) { return run(root, false, blockHeld); }
 
 int guiRunOverlay(GuiScreen *root, void (*picture)(), void (*edges)(int fb, int keep))
 {
 	guiSetPicture(picture, edges);
-	const int r = run(root, true);
+	const int r = run(root, true, true);
 	guiSetPicture(0, 0);
 	return r;
 }

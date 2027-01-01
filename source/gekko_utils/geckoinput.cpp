@@ -15,7 +15,7 @@
 
 /* -DDIIS_NO_GECKO_INPUT compiles the EXI/USB-Gecko *input* path out entirely:
    the four public entry points become inert stubs. Use it when the same Gecko
-   channel is carrying debug-serial *output* (log_console.cpp) -- Dolphin's
+   channel is carrying debug-serial *output* -- Dolphin's
    emulated Gecko can loop that TX text back into RX, and byte_to_slot() then
    turns stray letters ('a','l','r','s','u','d',...) into phantom button holds,
    which reads as "controller input is broken". Gecko log output is unaffected. */
@@ -27,7 +27,7 @@ unsigned int GECKO_ButtonsHeld(void) { return 0; }
 int          GECKO_Available(void)   { return 0; }
 #else
 
-/* EXI channel the Gecko lives on. Dolphin: Slot B. Matches log_console.cpp. */
+/* EXI channel the Gecko lives on. Dolphin: Slot B. */
 #define GECKO_CHAN        1
 
 /* How many GECKO_Update() calls a single received byte stays "held". At the

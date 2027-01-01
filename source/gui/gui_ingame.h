@@ -16,15 +16,22 @@
 #include "gui_menu.h"
 
 enum GameMenuAction { GM_RESUME, GM_LOAD, GM_RESET, GM_LIBRARY, GM_QUIT };
-// What it opens with: the menu, or only the question and the message of slot 0 (the screen border's buttons).
-enum GameMenuPage { GM_PAGE_MENU, GM_PAGE_QUICKSAVE, GM_PAGE_QUICKLOAD };
+// What it opens with: the menu, only the question and the message of slot 0 (the screen border's buttons), or only a box.
+enum GameMenuPage { GM_PAGE_MENU, GM_PAGE_QUICKSAVE, GM_PAGE_QUICKLOAD, GM_PAGE_MESSAGE };
+
+// The box of GM_PAGE_MESSAGE (newMessageBox(), gui.h), and what its buttons leave the menu with.
+struct GameMessage {
+	std::string text;
+	const char *safe, *other;        // other: NULL, only one button
+	GameMenuAction safeAction, otherAction;
+};
 
 struct GameMenu {
 	GameMenuPage page;
+	const GameMessage *message;      // of GM_PAGE_MESSAGE
 	bool gba;
 	bool canLibrary;                 // "Quit to library" exists
 	std::string title;
-	std::string note;                // shown on the first page (why the last action failed)
 	int slot;                        // result of GM_LOAD
 
 	// Settings in force. The menu changes them here and in `game` (what game.ini holds) and calls apply().

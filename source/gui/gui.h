@@ -38,6 +38,7 @@
 #define DIIS_GUI_H
 
 #include <gccore.h>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -153,8 +154,9 @@ int guiText(GuiFont f, int x, int y, const char *utf8, GuiColor c, GuiAlign alig
 // ellipsis if too wide.
 void guiTextBox(GuiFont f, const GuiRect &r, const char *utf8, GuiColor c, GuiAlign align = GUI_ALIGN_LEFT);
 // Word-wrapped (also at '\n') from the top of r; lines past the bottom are
-// dropped. Returns the height used.
+// dropped, a word wider than r is broken (after a '/' if it can). Returns the height used.
 int guiTextWrap(GuiFont f, const GuiRect &r, const char *utf8, GuiColor c, GuiAlign align = GUI_ALIGN_LEFT);
+int guiTextHeight(GuiFont f, int w, const char *utf8);   // of all of it in that width
 // Next code point of a UTF-8 string (advances p; invalid bytes -> U+FFFD, end -> 0).
 u32 guiUtf8Next(const char *&p);
 
@@ -323,9 +325,11 @@ void guiToggleDraw(const GuiRect &r, const char *label, bool on, bool focused);
 
 // Runs until guiQuit() or the stack empties (returns 0), or GUI_EXIT. Takes
 // ownership of root and of every pushed screen (deleted when popped).
-int guiRun(GuiScreen *root);
+// blockHeld: what is held at the start does nothing until released.
+int guiRun(GuiScreen *root, bool blockHeld = false);
 void guiPush(GuiScreen *s);      // takes effect after this frame
 void guiPop();
+const GuiScreen *guiTop();
 void guiQuit(int code);         // fades the screen to black first; it stays black
 
 // The same over a paused game: `picture` draws the game's last picture (the present state is set up; it
@@ -343,7 +347,14 @@ extern u32 (*g_guiTestInput)();  // scripted buttons (GUI_BTN_*), polled once pe
 // `rom` to boot, then load savestate `stateSlot` (-1: none); GUI_EXIT: leave.
 // note: a message over it at the start (why the last pick did not start).
 int guiLibraryRun(std::string &rom, int &stateSlot, const char *note = 0);
-// A message before the game starts, for some seconds or until A or B.
+// The standard message box (docs/ARCHITECTURE.md "Messages"; gui_ingame.cpp): the text, and one button (`safe`, "OK") or a
+// choice of two. The focus is on `safe`; B, and HOME over a game, do what it does. other: the second button, onOther() its work.
+GuiScreen *newMessageBox(const char *text, const char *safe = "OK", const char *other = 0, std::function<void()> onOther = 0);
+// The same before or between games, over the library's backdrop. 0: `safe`, 1: `other`, GUI_EXIT.
+int guiMessage(const char *text, const char *safe = "OK", const char *other = 0);
+// A notice before the game starts: guiMessage() with OK.
 void guiNote(const char *text);
+// A setting's file could not be written: the box, over the page that changed it. file: game.ini, config.ini or cheats_on.txt.
+void guiWriteFailed(const char *file);
 
 #endif // DIIS_GUI_H

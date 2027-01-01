@@ -32,6 +32,7 @@
 // edge of SCK and puts one out at the falling edge.
 
 #include "gba_gpio.h"
+#include "gba_motion.h"
 #include "gba_rom.h"
 #include "MMU.h"
 #include "mem.h"
@@ -44,7 +45,9 @@ enum { GPIO_DATA = 0xC4, GPIO_DIR = 0xC6, GPIO_CNT = 0xC8 };
 enum { SCK = 1, SIO = 2, CS = 4 };
 enum { RTC_RESET = 0, RTC_STATUS = 1, RTC_DATETIME = 2, RTC_TIME = 3 };   // ccc
 
-static bool s_present = false;
+static bool s_present = false;       // the port, with
+static bool s_rtc = false;           // the clock, or
+static bool s_motion = false;        // the devices of gba_motion.cpp
 static u8 s_romBytes[6];             // what the ROM holds under the registers
 static struct
 {
@@ -71,9 +74,11 @@ bool gbaGpioScan(const u8* p, u32 bytes)
 	return false;
 }
 
-void gbaGpioInit(bool present)
+void gbaGpioInit(bool rtc)
 {
-	s_present = present;
+	s_rtc = rtc;
+	s_motion = (gbaMotionInit(gbaRomHeader()) & (GBA_HAS_GYRO | GBA_HAS_RUMBLE)) != 0;
+	s_present = s_rtc || s_motion;
 	if (s_present) memcpy(s_romBytes, gbaRomHeader() + GPIO_DATA, sizeof(s_romBytes));
 }
 
@@ -81,6 +86,7 @@ void gbaGpioReset()
 {
 	memset(&s_g, 0, sizeof(s_g));
 	s_g.status = 0x40;
+	gbaMotionReset();
 	publish();
 }
 
@@ -154,7 +160,8 @@ void gbaGpioWrite16(u32 offset, u16 val)
 		{
 			const u8 old = s_g.pins;
 			s_g.pins = (u8)((old & ~s_g.dir) | (val & s_g.dir));
-			pinsChanged(old);
+			if (s_rtc) pinsChanged(old);
+			if (s_motion) s_g.pins = gbaMotionPins(s_g.pins, s_g.dir);
 			break;
 		}
 		case GPIO_DIR: s_g.dir = val & 0xF; break;
@@ -167,15 +174,19 @@ void gbaGpioWrite16(u32 offset, u16 val)
 // GBA savestate support.
 void gbaGpioSaveState(EMUFILE* os)
 {
-	write32le(1, os); // version
+	const bool motion = gbaMotionHas() != 0;
+	write32le(motion ? 2 : 1, os); // version (2: gba_motion.cpp at the end, only for the games that have it)
 	os->fwrite((char*)&s_g, sizeof(s_g));   // bytes only
+	if (motion) gbaMotionSaveState(os);
 }
 
 bool gbaGpioLoadState(EMUFILE* is)
 {
 	u32 version;
-	if (!read32le(&version, is) || version != 1) return false;
+	if (!read32le(&version, is) || version < 1 || version > 2) return false;
 	if ((u32)is->fread((char*)&s_g, sizeof(s_g)) != sizeof(s_g)) return false;
+	if (version < 2) gbaMotionReset();
+	else if (!gbaMotionLoadState(is)) return false;
 	if (s_g.pos > 7 || s_g.len > 7 || s_g.bits > 7) gbaGpioReset();
 	publish();
 	return true;

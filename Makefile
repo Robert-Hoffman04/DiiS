@@ -39,7 +39,7 @@ OPTFLAGS    =   -O3 -fno-strict-aliasing -fwrapv -fno-aggressive-loop-optimizati
 
 # TESTDEFS/TESTLDFLAGS: empty by default. Pass e.g.
 #   make TESTDEFS="-DDIIS_FORCE_CORE=1 -DDIIS_FORCE_ROM"
-# to skip the GUI menu and the console device/renderer picker and boot
+# to skip the GUI menu and boot
 # straight into sd:/DS/ROMS/test.nds for automated testing.
 
 # The ARM9 + ARM7 trace JIT (source/jit/) is always compiled in: a plain  make
@@ -114,6 +114,21 @@ WIIINPUT_OPTS :=
 LIBDIRS	:= $(PORTLIBS) $(WIIINPUT_DIR)
 
 #---------------------------------------------------------------------------------
+# libwiiupdate (the libwiiupdate/ submodule: git submodule update --init): looks on
+# GitHub for a newer release and installs it in place (source/update/). It builds
+# with its own Makefile into libwiiupdate/lib, against the libogc this build links.
+# The version it compares with is the one in res/hbc/meta.xml (what the release
+# zip carries too); make DIIS_VERSION=0.0.1 pretends to be older, to see the popup.
+#---------------------------------------------------------------------------------
+UPDATE_ROOT := $(patsubst %/,%,$(dir $(abspath $(firstword $(MAKEFILE_LIST)))))
+UPDATE_DIR  := $(UPDATE_ROOT)/libwiiupdate
+SOURCES     += source/update
+LIBDIRS     += $(UPDATE_DIR)
+LIBS        := -lwiiupdate $(LIBS)
+DIIS_VERSION := $(or $(DIIS_VERSION),$(shell sed -n 's:.*<version>v\{0,1\}\([^<]*\)</version>.*:\1:p' $(UPDATE_ROOT)/res/hbc/meta.xml | head -1))
+CFLAGS      += -DDIIS_VERSION=\"$(DIIS_VERSION)\"
+
+#---------------------------------------------------------------------------------
 # no real need to edit anything past this point unless you need to add additional
 # rules for different file extensions
 #---------------------------------------------------------------------------------
@@ -165,7 +180,14 @@ export LIBPATHS	:=	$(foreach dir,$(LIBDIRS),-L$(dir)/lib) \
 					-L$(LIBOGC_LIB)
 
 export OUTPUT	:=	$(CURDIR)/$(TARGET)
-.PHONY: $(BUILD) clean
+.PHONY: $(BUILD) clean wiiupdate-lib wiiupdate-clean
+$(BUILD): wiiupdate-lib
+clean: wiiupdate-clean
+wiiupdate-lib:
+	@[ -f $(UPDATE_DIR)/Makefile ] || { echo "libwiiupdate is missing: run  git submodule update --init"; exit 1; }
+	@$(MAKE) --no-print-directory -C $(UPDATE_DIR)
+wiiupdate-clean:
+	@[ ! -f $(UPDATE_DIR)/Makefile ] || rm -rf $(UPDATE_DIR)/build $(UPDATE_DIR)/lib
 
 #---------------------------------------------------------------------------------
 $(BUILD): wiiinput-lib

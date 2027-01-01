@@ -198,9 +198,11 @@ static VMemFile* VMem_File(u32 pos)
 	return best;
 }
 
+bool (*g_cardLost)(const char *file) = NULL;   // (NDSSystem.h)
+
 // Reads block num of the ROM into dst; past the end of the file it is 0xFF, as
-// on an empty card bus. A card that cannot be read ends the program.
-static void VMem_ReadBlock(u32 num, u8* dst)
+// on an empty card bus. False: the card cannot be read.
+static bool VMem_TryBlock(u32 num, u8* dst)
 {
 	PR_WAIT(PRW_SD);
 	const u32 pos = num * VMEM_BLOCK;
@@ -208,7 +210,7 @@ static void VMem_ReadBlock(u32 num, u8* dst)
 	u32 got = 0;
 	int err = 0;
 	VMemFile* h = len ? VMem_File(pos) : 0;
-	if (len && !h) exit(0);
+	if (len && !h) return false;
 	if (h) h->used = ++vmem_clock;
 	while (got < len)
 	{
@@ -217,14 +219,37 @@ static void VMem_ReadBlock(u32 num, u8* dst)
 			n = read(h->fd, dst + got, len - got);
 		if (n > 0) { got += n; h->pos = pos + got; continue; }
 		h->pos = ~0u;
-		if (err++ > 15) exit(0);
+		if (err++ > 15) return false;
 	}
 	memset(dst + len, 0xFF, VMEM_BLOCK - len);
+	return true;
+}
+
+static void VMem_CloseFiles()
+{
+	for (int i = 0; i < VMEM_FILES; i++)
+	{
+		if (vmem_file[i].fd >= 0) close(vmem_file[i].fd);
+		vmem_file[i].fd = -1;
+		vmem_file[i].used = 0;
+	}
+}
+
+// The game waits here in the middle of an instruction. Without the block it cannot go on: the player is asked, and
+// the file is opened again, else the program ends.
+static void VMem_ReadBlock(u32 num, u8* dst)
+{
+	while (!VMem_TryBlock(num, dst))
+	{
+		VMem_CloseFiles();
+		if (!g_cardLost || !g_cardLost(path.path.c_str())) exit(0);
+	}
 }
 
 void Free_VMem();
 
-void Init_VMem()
+// False: the card cannot be read.
+bool Init_VMem()
 {
 	Free_VMem();
 
@@ -238,12 +263,17 @@ void Init_VMem()
 
 	vmem_file[0].fd = open(path.path.c_str(), O_RDONLY);
 	struct stat st;
-	if (vmem_file[0].fd < 0 || fstat(vmem_file[0].fd, &st) != 0) exit(0);
+	if (vmem_file[0].fd < 0) return false;
+	vmem_open = true;	// (Free_VMem() closes the file then)
+	if (fstat(vmem_file[0].fd, &st) != 0) return false;
 	vmem_file[0].pos = 0;
 	vmem_size = (u32)st.st_size;
-	vmem_open = true;
 
-	MMU_CART_ROM(0);	// 1st read !
+	// 1st read !
+	if (!VMem_TryBlock(0, VMem_Data(0))) return false;
+	vmem_block[0].num = 0;
+	VMem_Select(0);
+	return true;
 };
 
 void Free_VMem()
@@ -782,7 +812,7 @@ int NDS_LoadROM(const char *filename, const char *logicalFilename)
 	// or the DS game boots with ARM9 held and ARM7 on the GBA memory map.
 	NDS_DebugForceGBAMode(false);
 	
-	Init_VMem(); // Virtual ROM Memory
+	if (!Init_VMem()) return -1; // Virtual ROM Memory
 
 	NDS_Reset();
 

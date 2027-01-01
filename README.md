@@ -25,6 +25,7 @@ games have problems.
 ## Features
 
 - **DS and GBA games** in one library, as icons or as a list
+- **[Start a game directly](MANUAL.md#starting-from-wiiflow-or-a-forwarder)** from WiiFlow or a forwarder
 - **Save states**, ten per game, and battery saves that survive a power cut
 - **Thirteen screen layouts**: both screens, one screen at twice the size, or one large and one small
 - **GameCube, Classic, Wiimote and Nunchuk controls**, with buttons you can change for all games or just one
@@ -56,17 +57,17 @@ Average speed on a real Wii with default settings and no frame limit. 100 % is t
 
 | Game | Of full speed |
 |---|--:|
-| New Super Mario Bros. | 221 % |
+| New Super Mario Bros. | 220 % |
 | Super Mario 64 DS | 216 % |
-| Zelda: Spirit Tracks | 161 % |
+| Zelda: Spirit Tracks | 162 % |
 | Zelda: Phantom Hourglass | 151 % |
-| Sonic Rush | 140 % |
+| Sonic Rush | 141 % |
 | Pokémon HeartGold | 133 % |
 | GTA: Chinatown Wars | 105 % |
 | Mario Kart DS, full field | 99 % |
 | Zelda: The Minish Cap (GBA) | 405 % |
 
-One scene per game, measured with v0.1.10. All 21 games and the details are in the [benchmarks](BENCHMARKS.md).
+One scene per game, measured with a build from just before v0.1.11. All 21 games and the details are in the [benchmarks](BENCHMARKS.md).
 
 ## Installation
 
