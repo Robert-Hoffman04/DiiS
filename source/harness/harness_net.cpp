@@ -11,10 +11,12 @@
 
 #include <network.h>
 #include <sys/filio.h>   // FIONBIO
+#include <ogc/lwp_watchdog.h>
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
 
+enum { NET_PIECE = 4096 };
 static s32  s_sock = INVALID_SOCKET;
 static bool s_ok   = false;
 
@@ -112,20 +114,26 @@ bool harness_net_init(void)
 	return false;
 }
 
+// The socket does not block: a full send buffer (EAGAIN) or a short IOS heap is a
+// wait, not the end. Dropped only after 10 s without a byte taken. In pieces, for
+// libogc copies each write into its small network heap.
 static bool write_all(const void *data, s32 len)
 {
 	const u8 *p = (const u8 *)data;
+	u64 since = gettime();
 	while (len > 0) {
-		s32 n = net_write(s_sock, p, len);
-		if (n <= 0) {
+		s32 n = net_write(s_sock, p, len < NET_PIECE ? len : NET_PIECE);
+		if (n > 0) {
+			p   += n;
+			len -= n;
+			since = gettime();
+		} else if (diff_sec(since, gettime()) < 10) {
+			usleep(1000);
+		} else {
 			// peer gone / fatal - drop the transport, keep the app alive
-			net_close(s_sock);
-			s_sock = INVALID_SOCKET;
-			s_ok   = false;
+			harness_net_close();
 			return false;
 		}
-		p   += n;
-		len -= n;
 	}
 	return true;
 }
@@ -134,6 +142,8 @@ void harness_net_send(u8 packet_type, const void *payload, u32 len)
 {
 	if (!s_ok) return;
 
+	// A small packet goes in one write: header and payload apart would wait for an ACK in between.
+	static u8 one[NET_PIECE];
 	u8 hdr[HARNESS_WIRE_HEADER_LEN];
 	hdr[0] = HARNESS_WIRE_MAGIC0;
 	hdr[1] = HARNESS_WIRE_MAGIC1;
@@ -146,8 +156,15 @@ void harness_net_send(u8 packet_type, const void *payload, u32 len)
 	hdr[8] = (u8)(len >> 8);
 	hdr[9] = (u8)(len);
 
+	if (!payload) len = 0;
+	if (len <= sizeof(one) - sizeof(hdr)) {
+		memcpy(one, hdr, sizeof(hdr));
+		if (len) memcpy(one + sizeof(hdr), payload, len);
+		write_all(one, (s32)(sizeof(hdr) + len));
+		return;
+	}
 	if (!write_all(hdr, sizeof(hdr))) return;
-	if (len && payload) write_all(payload, (s32)len);
+	write_all(payload, (s32)len);
 }
 
 void harness_net_log(const char *line)
