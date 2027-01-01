@@ -21,7 +21,7 @@
 #include "gba_backup.h"
 #include "gba_gpio.h"
 #include "NDSSystem.h"
-#include "log_console.h"
+#include "xfb.h"
 #include "perf_run.h"
 #include <gccore.h>
 #include <ogc/lwp_watchdog.h>
@@ -146,7 +146,8 @@ static void demandPage(u32 page)
 			}
 			else
 			{
-				log_console_enable_video(true);   // (off during a game)
+				// (on the picture that is shown: nothing draws another one any more)
+				console_init(VIDEO_GetCurrentFramebuffer(), 20, 20, 640, viMode.xfbHeight, XFB_W * VI_DISPLAY_PIX_SZ);
 				printf("\n\nThe game's file cannot be read any more: %s\nDiiS ends.\n", s_file);
 				sleep(4);
 				exit(0);

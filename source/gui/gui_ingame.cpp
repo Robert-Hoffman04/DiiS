@@ -685,7 +685,7 @@ static const ControlRow kControls[] = {
 	{ ACT_START, "Start", false }, { ACT_SELECT, "Select", false },
 	{ ACT_UP, "Control Pad Up", false }, { ACT_DOWN, "Control Pad Down", false }, { ACT_LEFT, "Control Pad Left", false }, { ACT_RIGHT, "Control Pad Right", false },
 	{ ACT_TOUCH, "Touch", false }, { ACT_MIC, "Blow (microphone)", true }, { ACT_LAYOUT, "Next screen layout", true }, { ACT_CURSOR, "Touch cursor on / off", true },
-	{ ACT_SKIP_MORE, "More frame skip", false }, { ACT_SKIP_LESS, "Less frame skip", false }, { ACT_CONSOLE, "Debug console", false },
+	{ ACT_SKIP_MORE, "More frame skip", false }, { ACT_SKIP_LESS, "Less frame skip", false },
 	{ ACT_HOLD, "Hold for the hotkeys", false },
 };
 

@@ -34,7 +34,7 @@ static const uint32_t kBits[BK_N] = { 0x1F7F, 0xF6FF0000u, 0x1F1F, 0x31F1F };
 
 static const char *const kActKeys[ACT_N] = {
 	"A", "B", "Select", "Start", "Right", "Left", "Up", "Down", "R", "L", "X", "Y",
-	"Touch", "Mic", "Layout", "Cursor", "Console", "SkipMore", "SkipLess", "Hold"
+	"Touch", "Mic", "Layout", "Cursor", "SkipMore", "SkipLess", "Hold"
 };
 
 uint32_t btnMappable(BtnKind k) { return kBits[k]; }
@@ -74,10 +74,10 @@ BtnMap::BtnMap() { for (int k = 0; k < BK_N; k++) setDefault((BtnKind)k); }
 void BtnMap::setDefault(BtnKind k)
 {
 	static const char *const kDef[BK_N] = {
-		"A:A B:B X:X Y:Y L:L R:R Start:Start Select:Right Touch:Z Mic:Down Layout:Up Cursor:Right Console:Left Hold:Z",
-		"A:A B:B X:X Y:Y L:L R:R Start:Plus Select:Right+Minus Touch:ZL+ZR Mic:Down Layout:Up Cursor:Right Console:Left Hold:ZL+ZR",
-		"Touch:A Mic:B Layout:2 Console:1 SkipMore:Plus SkipLess:Minus",
-		"A:C B:Z Touch:A Mic:B Layout:2 Console:1 SkipMore:Plus SkipLess:Minus"
+		"A:A B:B X:X Y:Y L:L R:R Start:Start Select:Right Touch:Z Mic:Down Layout:Up Cursor:Right Hold:Z",
+		"A:A B:B X:X Y:Y L:L R:R Start:Plus Select:Right+Minus Touch:ZL+ZR Mic:Down Layout:Up Cursor:Right Hold:ZL+ZR",
+		"Touch:A Mic:B Layout:2 SkipMore:Plus SkipLess:Minus",
+		"A:C B:Z Touch:A Mic:B Layout:2 SkipMore:Plus SkipLess:Minus"
 	};
 	static uint32_t def[BK_N][ACT_N];
 	static bool have[BK_N];
@@ -281,6 +281,7 @@ static bool parseLine(uint32_t *m, BtnKind k, const std::string &s)
 		if (t.empty()) continue;
 		const size_t c = t.find(':');
 		if (c == std::string::npos) return false;
+		if (!strcasecmp(t.substr(0, c).c_str(), "Console")) continue;   // (the debug console of older versions: gone)
 		int a = 0;
 		while (a < ACT_N && strcasecmp(kActKeys[a], t.substr(0, c).c_str())) a++;
 		if (a == ACT_N || !parseButtons(k, t.substr(c + 1), m[a])) return false;

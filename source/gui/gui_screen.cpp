@@ -16,7 +16,6 @@
 #include "../stick.h"
 #include "../gekko_utils/geckoinput.h"
 #include "../xfb.h"
-#include "../log_console.h"
 
 extern GXRModeObj *rmode;
 bool sys_exit_requested();   // main.cpp: console Reset / Power, Wiimote power
@@ -546,7 +545,6 @@ static void focusMoved(GuiScreen *s, int before)
 
 static int run(GuiScreen *root, bool overlay, bool blockHeld)
 {
-	log_console_enable_video(false);   // its retrace callback would draw over the XFB
 	s_stack.clear();
 	s_pushed.clear();
 	s_pops = 0;

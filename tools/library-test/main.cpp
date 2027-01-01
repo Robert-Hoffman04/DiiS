@@ -353,7 +353,6 @@ static void test_buttons()
 	btnAssign(m, BK_CLASSIC, ACT_SELECT, cY);
 	CHECK(m.b[BK_CLASSIC][ACT_Y] == cMINUS && m.b[BK_CLASSIC][ACT_CURSOR] == cRIGHT);
 	m = d;   // a free button: nothing else moves
-	m.b[BK_GC][ACT_CONSOLE] = 0;
 	CHECK(btnAssign(m, BK_GC, ACT_CURSOR, LEFT) == -1 && m.b[BK_GC][ACT_SELECT] == RIGHT);
 	CHECK(btnAssign(m, BK_GC, ACT_CURSOR, RIGHT) == -1 && m.b[BK_GC][ACT_SELECT] == RIGHT);
 

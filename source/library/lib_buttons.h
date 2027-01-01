@@ -16,7 +16,7 @@ enum BtnKind { BK_GC, BK_CLASSIC, BK_WIIMOTE, BK_NUNCHUK, BK_N };
 enum BtnAct {
 	// the DS keys, in the order of ds_keys (ctrlssdl.h)
 	ACT_A, ACT_B, ACT_SELECT, ACT_START, ACT_RIGHT, ACT_LEFT, ACT_UP, ACT_DOWN, ACT_R, ACT_L, ACT_X, ACT_Y,
-	ACT_TOUCH, ACT_MIC, ACT_LAYOUT, ACT_CURSOR, ACT_CONSOLE,
+	ACT_TOUCH, ACT_MIC, ACT_LAYOUT, ACT_CURSOR,
 	ACT_SKIP_MORE, ACT_SKIP_LESS,   // frame skip
 	ACT_HOLD,                       // + Start: menu, + L / R: quick save / load, + L + R: quit
 	ACT_N,

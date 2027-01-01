@@ -49,7 +49,6 @@
 #include "render3D.h"
 #include "FrontEnd.h"
 #include "version.h"
-#include "log_console.h"
 #include "gba_backup.h"
 #include "gba_rom.h"
 #include "gba_motion.h"
@@ -647,7 +646,6 @@ static void sys_exit()
 	exit(0);
 }
 volatile bool execute = false;
-static bool show_console = false;
 static int SkipFrame = 0;
 static int SkipFrameTracker = 0;
 static u32 acts;   // what the buttons pressed this frame do (ACT_BIT, library/lib_buttons.h)
@@ -804,9 +802,6 @@ int main(int argc, char **argv){
 	init();
 	borderBoot();
 
-	log_console_init(&viMode, 0, XFB_PAD + 20, 30, rmode->fbWidth - 40, rmode->xfbHeight - 60);
-	log_console_enable_video(true);
-	//log_console_enable_log(true);
 
 	VIDEO_WaitVSync();
 
@@ -1111,7 +1106,6 @@ int main(int argc, char **argv){
 	execute = true;
 	ctrls_block_held();   // the button that started it is not the game's
 
-	log_console_enable_video(false);
 
 	Execute();
 	
@@ -1896,9 +1890,6 @@ static void drawPicture(bool withCursor)
 // The game's picture inside the screen border, with everything that lies over both, for XFB currfb. Under vidmutex.
 static void drawWithBorder()
 {
-	static bool wasConsole;
-	if (show_console || wasConsole) borderInvalidate();   // (it writes in the XFBs)
-	wasConsole = show_console;
 
 	BorderOver over[3];
 	int n = 0, cx, cy;
@@ -3123,11 +3114,6 @@ void DSExec(){
 	update_keypad(keypad);     /* Update keypad */
 	addonsInput(extPad);
 
-	if (acts & ACT_BIT(ACT_CONSOLE)){
-		show_console = !show_console;
-		log_console_enable_video(show_console);
-	}
-	
 	if (acts & ACT_BIT(ACT_LAYOUT)){
 		want_screen_layout = layoutAt(layoutNext(s_launch.game.layoutsOff, layoutIndex(screen_layout), layoutCount(), g_tv240));   // (GBA: none are off)
 		change_screen_layout = true;
@@ -3809,7 +3795,6 @@ static void gameMenu(GameMenuPage page)
 	spuOutPause(true);
 	motorPause(true);
 	presentPark();
-	log_console_enable_video(false);
 
 	GameMenu m;
 	m.gba = gameInfo.isGBA;
@@ -3848,7 +3833,6 @@ static void gameMenu(GameMenuPage page)
 	if (a == GM_QUIT) quit_game = true;
 	else { s_action = a; s_actionSlot = m.slot; }
 
-	log_console_enable_video(show_console);
 	presentUnpark();
 	ctrlsSetMap(libButtons(s_launch.game));   // (the Controls page)
 	ctrls_block_held();
@@ -4138,96 +4122,22 @@ static void ApplyLibrary(const char *rom)
 }
 #else
 
-// Console device / CPU / render picker of the non-library builds (harness,
-// benchmark and test builds that don't force the core); the normal build
-// has the GUI (gui/gui_library.cpp) instead. They boot DS/ROMS/test.nds on
-// the picked device (or the harness manifest's ROMs).
+// The non-library builds (harness, benchmark and test builds) have no menu: they boot DS/ROMS/test.nds from the SD card
+// (or the harness manifest's ROMs) with the default CPU (JIT) and render mode. The normal build has the GUI
+// (gui/gui_library.cpp) instead.
 bool PickDevice(){
-	bool device = false;
 	current3Dcore = 1; //Soft Raster (only 3D core; see core3DList)
 
 #ifdef DIIS_FORCE_CORE
 	// Hardcoded selection for automated testing (see Makefile TESTDEFS).
 	// DIIS_FORCE_CORE: 1 = software raster (only option; see core3DList)
 	// DIIS_FORCE_USB:  0 = SD, 1 = USB
-	// The CPU and render-mode lines below are skipped too, so the runtime CPU
-	// mode keeps its default (JIT, g_jitOn in jit_exec.cpp) and the render
-	// mode keeps its default (GxAccurate, gx_rendermode.cpp); a test that
-	// wants otherwise sends the harness command "cpumode interp" / the
-	// rendermode= boot-manifest key (applied after PickDevice() either way).
 	current3Dcore = DIIS_FORCE_CORE;
 #ifdef DIIS_FORCE_USB
 	return DIIS_FORCE_USB;
-#else
+#endif
+#endif
 	return false;
-#endif
-#endif
-
-	// F1 runtime CPU mode: Interpreter (both cores interpreted) or JIT (both
-	// cores JITted, the default). Same toggle idiom the old renderer line
-	// used: Left/Right flips the device, Up/Down flips the CPU. A NOJIT=1
-	// build has only the interpreter, so it shows that and ignores Up/Down.
-#ifdef DIIS_JIT
-	bool useJit = true;
-#else
-	const bool useJit = false;
-#endif
-
-	// Render mode (gx_rendermode.h): Software / GxAccurate (default) / GxFast,
-	// cycled with 1/X/X (Wiimote/GC/Classic). Same idiom as the CPU line
-	// above; a harness build with rendermode= in its boot manifest overrides
-	// whatever's picked here (applied after PickDevice() returns).
-	static const RenderMode kRenderModes[] = { RenderMode::Software, RenderMode::GxAccurate, RenderMode::GxFast };
-	static const char *const kRenderModeNames[] = { "Software", "GxAccurate", "GxFast" };
-	int renderModeIdx = 1; // GxAccurate
-
-	while(true){
-		PAD_ScanPads();
-		WPAD_ScanPads();
-		GECKO_Update();   // USB Gecko / EXI debug-serial input (gekko_utils/geckoinput.h);
-		                  // every other input loop in this file calls it, this one hadn't.
-		if (sys_exit_requested()) sys_exit();   // console Reset / Power
-
-		printf("\x1b[2J");
-		printf("\x1b[2;0H");
-		printf("Welcome to DiiS!!!\n\n");
-		printf("Select Device: << ");
-		printf("%s", device ? "USB >>" : "SD >>");
-		printf("\nSelect CPU \\/ ");
-		printf("%s", useJit ? "JIT /\\" : "Interpreter /\\");
-		printf("\nSelect Render (1): %s", kRenderModeNames[renderModeIdx]);
-
-		if(GetInput(LEFT, LEFT, LEFT) || GetInput(RIGHT, RIGHT, RIGHT)) {
-			device = !device;
-		}
-
-#ifdef DIIS_JIT
-		if(GetInput(UP, UP, UP) || GetInput(DOWN, DOWN, DOWN)) {
-			useJit = !useJit;
-		}
-#endif
-
-		if(GetInput(1, X, X)) {
-			renderModeIdx = (renderModeIdx + 1) % 3;
-		}
-
-		if(GetInput(A, A, A)){
-#ifdef DIIS_JIT
-			// Pre-boot (NDS_Init() hasn't run), so apply at once rather than
-			// via jitRequestMode(): nothing is running, and the wrestler
-			// probes' per-core overrides further down main() still win.
-			jitSetEnabled(useJit);
-#endif
-			// Pre-boot, same as above: gxSetRenderMode() is a plain global
-			// write (gx_rendermode.cpp), safe to apply directly here.
-			gxSetRenderMode(kRenderModes[renderModeIdx]);
-			break;
-		}
-
-		VIDEO_WaitVSync();
-	}
-
-	return device;
 }
 
 #endif // !DIIS_USE_LIBRARY

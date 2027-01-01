@@ -168,7 +168,6 @@ These move with the buttons you choose: "Hold Z, tap L" is the button for "Hold 
 | Next screen layout (of those checked in the menu, **Screen layout**) | D-pad Up | 2 |
 | Show / hide the touch cursor | D-pad Right (also Select) | in the menu |
 | More / less frame skip | in the menu | Plus / Minus |
-| Debug console | D-pad Left | 1 |
 | Quit at once | Z + L + R together | in the menu |
 
 Quick-save/load happen when L/R is released, and are skipped if R/L is also
@@ -337,7 +336,7 @@ If several are connected, the one you touched last counts. The buttons work as a
 While it is plugged in, the sticks belong to the game:
 
 - The D-pad is the DS's Control Pad instead of the stick (GameCube and Classic Controller, Wiimote + Nunchuk). What the D-pad does
-  otherwise (screen layout, blowing, debug console, touch cursor and Select) needs Z (ZL or ZR) held as well: hold Z, then press the direction.
+  otherwise (screen layout, blowing, touch cursor and Select) needs Z (ZL or ZR) held as well: hold Z, then press the direction.
   A DS button you put on the D-pad yourself (**Controls**) stays as it is.
 - To move the touch cursor, hold Z (ZL or ZR on a Classic Controller) and use the right stick. Push the stick first, or at once, and
   it only moves; hold Z alone and it touches, and the stick then drags. The Wiimote's pointer works as always.
