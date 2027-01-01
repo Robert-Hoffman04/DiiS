@@ -439,6 +439,7 @@ extern struct TCommonSettings {
 		// WIFI mode: adhoc = 0, infrastructure = 1
 		wifi.mode = 0;
 		wifi.infraBridgeAdapter = 0;
+		wifi.dns = 0;
 
 		for(int i=0;i<16;i++)
 			spu_muteChannels[i] = false;
@@ -473,8 +474,9 @@ extern struct TCommonSettings {
 	FAST_ALIGN bool advanced_timing;
 	
 	struct _Wifi {
-		int mode;
+		int mode;               // 0 = no Wi-Fi, 1 = the access point through the host's network (melonwifi/, net/hostnet.h)
 		int infraBridgeAdapter;
+		u32 dns;                // the DNS server the DS is told about, host order; 0 = 8.8.8.8
 	} wifi;
 
 	enum MicMode

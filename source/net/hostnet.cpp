@@ -29,7 +29,8 @@
 #	define H_RECVFROM(s, b, n)   net_recv(s, b, n, 0)
 #	define H_SHUT_WR(s)          net_shutdown(s, 1)
 #	define H_SELECT              net_select
-#	define H_GETERR(s, e)        do { socklen_t l_ = sizeof(int); int v_ = 0; int r_ = net_getsockopt(s, SOL_SOCKET, SO_ERROR, &v_, &l_); (e) = r_ < 0 ? -r_ : v_; } while (0)
+// net_getsockopt may not be supported by the IOS underneath (Dolphin's, for one): then the select result has to do
+#	define H_GETERR(s, e)        do { socklen_t l_ = sizeof(int); int v_ = 0; int r_ = net_getsockopt(s, SOL_SOCKET, SO_ERROR, &v_, &l_); (e) = r_ < 0 ? 0 : v_; } while (0)
 // IOS sockets report -errno; these are the "try again later" ones
 static inline int hErr(int r) { return r < 0 ? -r : 0; }
 static void hNonBlock(int s) { net_fcntl(s, 4 /*F_SETFL*/, 4 /*IOS_O_NONBLOCK*/); }
@@ -429,7 +430,7 @@ void pollTcp()
 			if (H_SELECT(t.fd + 1, NULL, &w, &e, &tv) > 0)
 			{
 				int err = 0; H_GETERR(t.fd, err);
-				if (err == 0 && FD_ISSET(t.fd, &w)) tcpSynAck(t);
+				if (err == 0 && FD_ISSET(t.fd, &w) && !FD_ISSET(t.fd, &e)) tcpSynAck(t);
 				else { tcpRst(t.rip, t.rport, t.gport, 0, t.gnext, true); H_CLOSE(t.fd); t.state = T_FREE; g_stats.tcpClosed++; }
 			}
 			else if (g_now - t.last > 30000) { tcpRst(t.rip, t.rport, t.gport, 0, t.gnext, true); H_CLOSE(t.fd); t.state = T_FREE; g_stats.tcpClosed++; }

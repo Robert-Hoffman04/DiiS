@@ -34,6 +34,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <fstream>
+#include "melonwifi/mw.h"
 #include "saves.h"
 #include "MMU.h"
 #include "NDSSystem.h"
@@ -1309,6 +1310,7 @@ static void writechunks(EMUFILE* os) {
 	// Only with a slot-2 device the player chose: without one a state is what it always was, for older versions too.
 	else if (addonTable[addon_index].label && addon_index != ADDON_DEFAULT)
 		WC(savestate_WriteChunk(os,130,addonsSavestate));
+	if (mwActive()) WC(savestate_WriteChunk(os,132,mwSavestate));
 	savestate_WriteChunk(os,0xFFFFFFFF,(SFORMAT*)0);
 	SSTRACE("writechunks: done, terminator written");
 	#undef WC
@@ -1349,6 +1351,7 @@ static bool ReadStateChunks(EMUFILE* is, s32 totalsize)
 			case 110: if(!ReadStateChunk(is,SF_WIFI,size)) ret=false; break;
 			case 120: if(!ReadStateChunk(is,SF_RTC,size)) ret=false; break;
 			case 130: if(!addonsLoadstate(is,size)) ret=false; break;
+			case 132: if(!mwLoadstate(is,size)) ret=false; break;
 			// GBA savestate support: only present when
 			// the chunk was written by a GBA session (see writechunks()).
 			case 200: if(!ReadStateChunk(is,SF_GBA_MEM,size)) ret=false; break;

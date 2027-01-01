@@ -75,6 +75,8 @@ struct LibConfig {
 	LibSkip3d skip3d;   // never DEFAULT
 	LibHires hires;     // never DEFAULT
 	LibBorder border;   // never DEFAULT
+	bool wifiOnline;    // wifi=online: the DS gets an access point that reaches the internet through the Wii's connection (net/hostnet.h); off by default
+	std::string wifiDns;        // wifi_dns=: the DNS server the DS is told to use (a dotted address); empty = 8.8.8.8
 	bool checkUpdates;  // look on GitHub for a newer release when the menu opens (update/diis_update.h)
 	LibFlicker flicker;   // never DEFAULT
 	LibCursorStyle curStyle;   // never DEFAULT
