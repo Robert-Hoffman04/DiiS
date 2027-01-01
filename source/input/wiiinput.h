@@ -21,7 +21,7 @@ void wiiinput_shutdown();
 // twice between two reads would lose the buttons pressed in the first).
 void wiiinput_scan();
 
-// What the pointing devices that are not a Wii Remote (a USB mouse, a pen tablet) did this frame.
+// What the pointing devices that are not a Wii Remote (a USB mouse, the uDraw) did this frame.
 struct WiiPointer {
 	bool used;       // one of them is in use (its cursor shows, and it is the one that moves it)
 	bool touch;      // the touch screen is touched: the mouse's left button, the pen on the tablet

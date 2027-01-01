@@ -421,7 +421,7 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 	Mic_Blow((acts & ACT_BIT(ACT_MIC)) != 0);
 
 	const bool late = touchZ((acts & ACT_BIT(ACT_TOUCH_LATE)) != 0);
-	const WiiPointer &wp = wiiinput_pointer();   // a USB mouse or pen tablet, if one is built in and in use
+	const WiiPointer &wp = wiiinput_pointer();   // a USB mouse or the uDraw, if one is built in and in use
 	if ((acts & ACT_BIT(ACT_TOUCH)) || late || wp.touch)
 		cursor.down = true;
 	else if (cursor.down) {

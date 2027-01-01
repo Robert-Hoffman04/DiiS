@@ -88,8 +88,7 @@ Without one, the Wiimote's D-pad also moves the touch cursor. Games that need X,
 Select need a Classic or GameCube controller. In the layouts that hide the bottom screen (Top only, Top full)
 there is no touch.
 
-A USB pen tablet (Wacom, Huion, XP-Pen and others) or the uDraw GameTablet is the stylus: the pen is where it is on the touch screen, and
-touching the tablet touches the screen. The tablet's proportions are kept, so on a wide tablet the screen is the middle of it. In the menus
+The uDraw GameTablet is the stylus: the pen is where it is on the touch screen, and touching the tablet touches the screen. In the menus
 the pen points anywhere on the screen and touching is A.
 
 **Cursor style** (in the library's Settings, in a game's panel and in the in-game menu) sets what marks the touch position in a

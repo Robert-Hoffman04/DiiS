@@ -84,7 +84,7 @@ void guiPollInput()
 	if ((pc & (PAD_TRIGGER_Z | PAD_TRIGGER_L | PAD_TRIGGER_R)) == (PAD_TRIGGER_Z | PAD_TRIGGER_L | PAD_TRIGGER_R)) held |= GUI_BTN_QUIT;
 	if ((pc & (PAD_TRIGGER_Z | PAD_BUTTON_START)) == (PAD_TRIGGER_Z | PAD_BUTTON_START)) held |= GUI_BTN_MENU;
 
-	// A USB mouse or pen tablet, if one is built in (source/input/wiiinput.h): its button is A.
+	// A USB mouse or the uDraw, if one is built in (source/input/wiiinput.h): its button is A.
 	const WiiPointer &wp = wiiinput_pointer();
 	if (wp.touch) held |= GUI_BTN_A;
 

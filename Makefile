@@ -95,7 +95,7 @@ LIBS        := -lz -lfat -linput-wii -lwiiuse -lbte -logc -lm -lwiikeyboard
 
 #---------------------------------------------------------------------------------
 # libwiiinput (the libwiiinput/ submodule: git submodule update --init): the
-# controllers beyond the Wii's own, a USB mouse, pen tablets and microphones.
+# controllers beyond the Wii's own, a USB mouse, the uDraw and microphones.
 # The library is built by its own Makefile into libwiiinput/lib. What it
 # builds in is set in mk/wiiinput-*.mk, one small file for each part:
 # each adds its libwiiinput option to WIIINPUT_OPTS, its DIIS_WIIINPUT_*
