@@ -112,6 +112,20 @@ folder and file name:
 Put them inside `<app>`, in the `meta.xml` of a copy of the DiiS folder, such as `apps/mygame/` with its own `boot.dol`. A `&`
 in a name is written `&amp;`. If the game is not found or does not load, DiiS says so and opens the Library.
 
+**One entry per game:** `tools/forwarder` makes a Homebrew Channel entry of its own for a game. It is a small `boot.dol`
+with the game's path written into it, which starts `apps/DiiS/boot.dol` (SD card, else USB drive), so one copy of DiiS
+serves every game and updates as usual. It needs devkitPPC to build (once) and Python 3:
+
+```
+make -C tools/forwarder
+python3 tools/forwarder/make_forwarder.py "sd:/ROMS/DS/My Game.nds" --out /path/to/the/card
+```
+
+That writes `apps/diis-my-game/` (`boot.dol`, `meta.xml`, `icon.png`). DiiS does not make Wii Menu channels (WAD files).
+A channel made with another tool from that `boot.dol`, or pointing at it, starts the game too, because the path is inside
+the file (not tried as a channel yet). A damaged or badly made WAD can brick a Wii: install one only with BootMii or
+Priiloader in place.
+
 ## In-game controls
 
 These are the default buttons. To change them see [Changing the buttons](#changing-the-buttons).
