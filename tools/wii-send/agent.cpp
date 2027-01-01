@@ -1,13 +1,19 @@
-// Test tool, not part of DiiS: receives files from send.py over the network and writes them to the SD card.
-// send.py starts it through the Homebrew Channel (wiiload) with the PC's address and port as arguments.
+// Test tool, not part of DiiS: the Wii's end of wii.py. It is started through the Homebrew Channel (wiiload) with the PC's
+// address and port as arguments, connects back and does what the PC says to the SD card, until "END". HOME or START ends it too.
 //
-// PC -> Wii, per file: "FILE <bytes> <crc32 hex> <path>\n"; Wii: "HAVE\n" (same file there already) or "SEND\n", then the
-// bytes come, and the Wii answers "OK <note>\n" or "ERR <why>\n". "END\n": exit.
-// A DS ROM that replaces one with another header CRC takes the DiiS save folder along (sd:/DiiS/games/<code-crc name>).
-// Before a DS ROM is replaced, and for "SAVES <code>\n", the Wii sends the game's save folders and the installed DiiS to the PC:
-// "KEEP <bytes> <name>\n" and the bytes, per file; "SAVES" ends with "KEPT\n".
+// PC -> Wii, one line each; the Wii's answer ends with "OK ...", "ERR <why>" (FILE: also "HAVE"):
+//   FILE <bytes> <crc32 hex> <path>   "HAVE" (same file there already), or "SEND" and then the bytes come
+//   SAVES <code>                      the game's save folders, the installed DiiS and config.ini
+//   GET <path>                        a file, or a folder with all in it
+//   LS <path>                         "E d|f <bytes> <name>" per entry
+//   RM <path>                         a file or an empty folder
+//   MV <from><tab><to>    MKDIR <path>    DF
+// A file for the PC is "KEEP <bytes> <name>" and the bytes.
+// A DS ROM that replaces one with another header CRC takes the DiiS save folder along (sd:/DiiS/games/<code-crc name>);
+// what it replaces has its saves sent to the PC first, as for SAVES.
 #include <gccore.h>
 #include <network.h>
+#include <wiiuse/wpad.h>
 #include <fat.h>
 #include <ogc/lwp_watchdog.h>
 #include <dirent.h>
@@ -31,7 +37,7 @@ enum { SLOTS = 24, SLOT = 128 * 1024 };
 static u8 *s_buf[SLOTS];
 static u32 s_len[SLOTS];
 static volatile u32 s_in, s_out;        // slots filled / written
-static volatile bool s_fail;
+static volatile bool s_fail, s_stop;
 static FILE *s_file;
 static sem_t s_full, s_free;
 
@@ -174,7 +180,7 @@ static std::string receive(s32 s, const std::string &path, u32 bytes, u32 want)
 	u32 got = 0, crc = 0, shown = 0;
 	const u64 t0 = gettime();
 	bool lost = false;
-	while (got < bytes && !lost && !s_fail) {
+	while (got < bytes && !lost && !s_fail && !s_stop) {
 		LWP_SemWait(s_free);
 		const u32 i = s_in % SLOTS;
 		u32 n = 0;
@@ -204,7 +210,7 @@ static std::string receive(s32 s, const std::string &path, u32 bytes, u32 want)
 	const u32 ms = ticks_to_millisecs(gettime() - t0);
 	const bool closed = !fclose(s_file);
 	printf("\n");
-	const char *why = lost ? "connection lost" : s_fail || !closed ? "card write failed" : crc != want ? "checksum differs" : NULL;
+	const char *why = s_stop ? "stopped on the Wii" : lost ? "connection lost" : s_fail || !closed ? "card write failed" : crc != want ? "checksum differs" : NULL;
 	if (why) {
 		remove(part.c_str());
 		sendLine(s, std::string("ERR ") + why);
@@ -220,10 +226,103 @@ static std::string receive(s32 s, const std::string &path, u32 bytes, u32 want)
 	return moved;
 }
 
+// HOME or START: give the Wii back. The flag ends a copy cleanly; a program that still waits for the PC is left anyway.
+static void *watch(void *)
+{
+	for (;;) {
+		usleep(50 * 1000);
+		PAD_ScanPads();
+		WPAD_ScanPads();
+		if ((PAD_ButtonsDown(0) & PAD_BUTTON_START) || (WPAD_ButtonsDown(0) & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME))) break;
+	}
+	printf("\n  stopping...\n");
+	s_stop = true;
+	sleep(3);
+	exit(0);
+}
+
+// A folder with all in it, or one file, under the name `as`.
+static void sendTree(s32 s, const std::string &path, const std::string &as, int depth)
+{
+	DIR *d = depth < 8 ? opendir(path.c_str()) : NULL;
+	if (!d) { sendFile(s, path, as); return; }
+	while (dirent *e = readdir(d))
+		if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
+			sendTree(s, path + (path[path.size() - 1] == '/' ? "" : "/") + e->d_name, as + "/" + e->d_name, depth + 1);
+	closedir(d);
+}
+
+// One command; false: the last.
+static bool command(s32 s, const std::string &l)
+{
+	const size_t sp = l.find(' ');
+	const std::string op = l.substr(0, sp), arg = sp == std::string::npos ? "" : l.substr(sp + 1);
+	struct stat st;
+	if (op == "FILE") {
+		unsigned bytes = 0, want = 0;
+		int at = 0;
+		if (sscanf(arg.c_str(), "%u %x %n", &bytes, &want, &at) < 2 || !at) return false;
+		const std::string path = arg.substr(at);
+		printf("  %s\n", path.c_str());
+		u32 have;
+		if (fileCrc(path.c_str(), bytes, have) && have == want) {
+			printf("  already there\n\n");
+			sendLine(s, "HAVE");
+			return true;
+		}
+		const std::string old = dsId(path.c_str());
+		if (!old.empty()) backUp(s, old.substr(0, 4));
+		const std::string moved = receive(s, path, bytes, want);
+		printf("  %s\n\n", moved.c_str());
+		return true;
+	}
+	if (op == "END") return false;
+	printf("  %s\n", l.c_str());
+	if (op == "SAVES") {
+		backUp(s, arg);
+		sendLine(s, "OK");
+	} else if (op == "GET") {
+		if (stat(arg.c_str(), &st) && arg != "sd:/") { sendLine(s, "ERR not there"); return true; }
+		const size_t end = arg.find_last_not_of('/'), at = arg.rfind('/', end);
+		sendTree(s, arg, arg.substr(at + 1, end - at), 0);
+		sendLine(s, "OK");
+	} else if (op == "LS") {
+		DIR *d = opendir(arg.c_str());
+		if (!d) { sendLine(s, "ERR not a folder"); return true; }
+		while (dirent *e = readdir(d)) {
+			if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+			const std::string p = arg + (arg[arg.size() - 1] == '/' ? "" : "/") + e->d_name;
+			if (stat(p.c_str(), &st)) continue;
+			char head[32];
+			snprintf(head, sizeof(head), "E %c %u ", S_ISDIR(st.st_mode) ? 'd' : 'f', (unsigned)st.st_size);
+			sendLine(s, head + std::string(e->d_name));
+		}
+		closedir(d);
+		sendLine(s, "OK");
+	} else if (op == "RM") {
+		sendLine(s, arg.size() > 4 && !remove(arg.c_str()) ? "OK" : "ERR cannot remove (a folder has to be empty)");
+	} else if (op == "MV") {
+		const size_t tab = arg.find('\t');
+		const bool ok = tab != std::string::npos && stat(arg.substr(tab + 1).c_str(), &st) &&
+		                !rename(arg.substr(0, tab).c_str(), arg.substr(tab + 1).c_str());
+		sendLine(s, ok ? "OK" : "ERR cannot move (is the target there already?)");
+	} else if (op == "MKDIR") {
+		sendLine(s, !mkdir(arg.c_str(), 0777) ? "OK" : "ERR cannot make it");
+	} else if (op == "DF") {
+		struct statvfs v;
+		if (statvfs("sd:/", &v)) { sendLine(s, "ERR"); return true; }
+		char t[48];
+		snprintf(t, sizeof(t), "OK %u MB free", (unsigned)(((u64)v.f_bfree * v.f_frsize) >> 20));
+		sendLine(s, t);
+	} else sendLine(s, "ERR unknown command (old agent.dol?)");
+	return true;
+}
+
 int main(int argc, char **argv)
 {
 	VIDEO_Init();
 	PAD_Init();
+	WPAD_Init();
 	GXRModeObj *vm = VIDEO_GetPreferredMode(NULL);
 	void *fb = MEM_K0_TO_K1(SYS_AllocateFramebuffer(vm));
 	console_init(fb, 20, 20, vm->fbWidth, vm->xfbHeight, vm->fbWidth * VI_DISPLAY_PIX_SZ);
@@ -232,7 +331,7 @@ int main(int argc, char **argv)
 	VIDEO_SetBlack(false);
 	VIDEO_Flush();
 	VIDEO_WaitVSync();
-	printf("\n\n  DiiS file receiver\n\n");
+	printf("\n\n  DiiS remote: the PC has the SD card.  HOME or START: stop\n\n");
 
 	std::string end = "done";
 	for (int i = 0; i < SLOTS; i++) if (!(s_buf[i] = (u8 *)memalign(32, SLOT))) end = "out of memory";
@@ -243,6 +342,8 @@ int main(int argc, char **argv)
 	memset(&a, 0, sizeof(a));
 	s32 s = -1, err = 0;
 	const bool card = fatInitDefault();
+	static lwp_t watcher;
+	LWP_CreateThread(&watcher, watch, NULL, NULL, 16 * 1024, 60);
 	printf("  connecting to %s:%d (%d arguments)...\n\n", host, port, argc);
 	// (as source/harness/harness_net.cpp: DHCP takes some seconds, and a connect may need another try)
 	bool up = false;
@@ -264,28 +365,7 @@ int main(int argc, char **argv)
 		if (s < 0) end = "cannot reach the PC";
 		else {
 			std::string l;
-			while (readLine(s, l) && (l.compare(0, 5, "FILE ") == 0 || l.compare(0, 6, "SAVES ") == 0)) {
-				if (l[0] == 'S') {
-					backUp(s, l.substr(6));
-					sendLine(s, "KEPT");
-					continue;
-				}
-				unsigned bytes = 0, want = 0;
-				int at = 0;
-				if (sscanf(l.c_str() + 5, "%u %x %n", &bytes, &want, &at) < 2 || !at) break;
-				const std::string path = l.substr(5 + at);
-				printf("  %s\n", path.c_str());
-				u32 have;
-				if (fileCrc(path.c_str(), bytes, have) && have == want) {
-					printf("  already there\n\n");
-					sendLine(s, "HAVE");
-					continue;
-				}
-				const std::string old = dsId(path.c_str());
-				if (!old.empty()) backUp(s, old.substr(0, 4));
-				const std::string moved = receive(s, path, bytes, want);
-				printf("  %s\n\n", moved.c_str());
-			}
+			while (!s_stop && readLine(s, l) && command(s, l)) {}
 		}
 	}
 	if (s >= 0) net_close(s);
