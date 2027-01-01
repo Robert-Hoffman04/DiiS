@@ -9,6 +9,8 @@
 # DS / GBA ROMs and save data - do not commit (copyright)
 *.nds
 *.gba
+*.gb
+*.gbc
 *.sav
 *.dsv
 
