@@ -62,6 +62,10 @@
 #include "gba_apu.h"
 #include "gba_backup.h"
 #include "safe_file.h"
+#include "state_check.h"
+#ifdef DIIS_STATE_TIME
+#include <ogc/lwp_watchdog.h>
+#endif
 #include "gba_gpio.h"
 #include "gba_ppu.h"
 
@@ -1410,7 +1414,34 @@ static void loadstate()
 	execute = 1;//!driver->EMU_IsEmulationPaused();
 }
 
-bool savestate_load(EMUFILE* is)
+// A state file, or the chunks in it, held in memory.
+class EMUFILE_VIEW : public EMUFILE {
+	const u8 *buf;
+	s32 pos, len;
+public:
+	EMUFILE_VIEW(const u8 *buf, s32 len) : buf(buf), pos(0), len(len) {}
+	virtual FILE *get_fp() { return NULL; }
+	virtual int fprintf(const char *format, ...) { failbit = true; return 0; }
+	virtual int fgetc() { u8 c; return _fread(&c, 1) == 1 ? c : EOF; }
+	virtual int fputc(int c) { failbit = true; return EOF; }
+	virtual size_t _fread(const void *ptr, size_t bytes) {
+		const size_t n = std::min<size_t>(bytes, pos < len ? len - pos : 0);
+		memcpy((void*)ptr, buf + pos, n);
+		pos += n;
+		if(n < bytes) failbit = true;
+		return n;
+	}
+	virtual void fwrite(const void *ptr, size_t bytes) { failbit = true; }
+	virtual int fseek(int offset, int origin) {
+		pos = origin == SEEK_CUR ? pos + offset : origin == SEEK_SET ? offset : len + offset;
+		return 0;
+	}
+	virtual int ftell() { return pos; }
+	virtual int size() { return len; }
+};
+
+// payload: the chunks of a compressed state, inflated already (savestate_try()), or NULL.
+static bool loadState(EMUFILE* is, const u8 *payload)
 {
 	SAV_silent_fail_flag = false;
 	char header[16];
@@ -1459,7 +1490,10 @@ bool savestate_load(EMUFILE* is)
 
 	bool x;
 #ifdef HAVE_LIBZ
-	if(comprlen != 0xFFFFFFFF) {
+	if(payload) {
+		EMUFILE_VIEW view(payload, (s32)len);
+		x = ReadStateChunks(&view,(s32)len) && !view.fail();
+	} else if(comprlen != 0xFFFFFFFF) {
 		// Inflated while the chunks are read (EMUFILE_INFLATE): no whole
 		// uncompressed copy of the state in the heap.
 		EMUFILE_INFLATE zin(is, comprlen, len);
@@ -1491,14 +1525,85 @@ bool savestate_load(EMUFILE* is)
 	return true;
 }
 
-bool savestate_load(const char *file_name)
+// What stateCheck() reads from, and where it puts the inflated state.
+struct StateSource { EMUFILE *f; u8 *payload; };
+
+static bool stateRead(void *ctx, void *dst, unsigned n)
+{
+	return ((StateSource*)ctx)->f->fread(dst, n) == n;
+}
+
+// With the room for it the state is inflated once, before the reset, and loaded from that copy.
+// (6 MB stay for what the reset and the load themselves take)
+static unsigned char *stateKeep(void *ctx, unsigned len)
+{
+	StateSource *const s = (StateSource*)ctx;
+#ifndef DIIS_STATE_TWICE   // test builds: as without room
+	if(len && len < 16 * 1024 * 1024 && memMakeRoom(len + 6 * 1024 * 1024, len))
+		s->payload = (u8*)malloc(len);
+#endif
+	return s->payload;
+}
+
+bool savestate_load(EMUFILE* is) { return loadState(is, NULL); }
+
+// Checked from end to end first (state_check.h): anything but STATE_LOADED and STATE_BROKE leaves the game as it was.
+// The file is read once if there is room for it as it is (or for the inflated copy), else once for the check and once
+// for the load.
+StateLoad savestate_try(const char *file_name)
 {
 	struct stat st;
-	if(!sfStat(file_name, &st)) return false;
+	if(!sfStat(file_name, &st)) return STATE_EMPTY;
+	const u32 size = st.st_size;
 	EMUFILE_FILE f(file_name,"rb");
-	if(f.fail()) return false;
+	if(f.fail()) return STATE_UNREADABLE;
 
-	return savestate_load(&f);
+	// (4 MB stay for what the check itself takes)
+	u8 *mem = NULL;
+	if(size < 16 * 1024 * 1024 && memMakeRoom(size + 4 * 1024 * 1024, size))
+		mem = (u8*)malloc(size);
+#ifdef DIIS_STATE_TWICE   // test builds: as without room
+	free(mem);
+	mem = NULL;
+#endif
+	if(mem && f.fread(mem, size) != size) { free(mem); return STATE_UNREADABLE; }
+	EMUFILE_VIEW view(mem, size);
+	EMUFILE *const is = mem ? (EMUFILE*)&view : (EMUFILE*)&f;
+
+#ifdef DIIS_STATE_TIME
+	u32 fr, big;
+	memFreeInfo(&fr, &big);
+	const u64 t0 = gettime();
+#endif
+	StateSource src = { is, NULL };
+	const StateCheck c = stateCheck(stateRead, &src, size, gameInfo.isGBA, stateKeep);
+#ifdef DIIS_STATE_TIME
+	{
+		FILE *const l = fopen("sd:/state_time.log", "a");
+		if(l) { ::fprintf(l, "check %d size %u kept %d us %u free %u big %u %s\n", c, (unsigned)size, src.payload != NULL, (unsigned)ticks_to_microsecs(gettime() - t0), (unsigned)fr, (unsigned)big, file_name); fclose(l); }
+	}
+#endif
+	StateLoad r = c == STATE_CHECK_VERSION ? STATE_OTHER_VERSION : c == STATE_CHECK_READ ? STATE_UNREADABLE :
+	              c == STATE_CHECK_NOMEM ? STATE_NOMEM : STATE_DAMAGED;
+	if(c == STATE_CHECK_OK) {
+		EMUFILE *from = is;
+		if(src.payload) {   // only the header is still read: the copy of the file is not held across the reset
+			free(mem);
+			mem = NULL;
+			from = &f;
+		}
+		from->fseek(0, SEEK_SET);
+		// (the header is checked: no return before the reset)
+		r = loadState(from, src.payload) ? STATE_LOADED : STATE_BROKE;
+	}
+	free(mem);
+	free(src.payload);
+	return r;
+}
+
+bool savestate_load(const char *file_name)
+{
+	return savestate_try(file_name) == STATE_LOADED;
 }
 
 static std::stack<EMUFILE_MEMORY*> rewindFreeList;

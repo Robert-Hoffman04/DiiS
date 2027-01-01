@@ -24,6 +24,7 @@
 #include "ctrlssdl.h"
 #include "stick.h"
 #include "addons.h"
+#include "gba_motion.h"
 #include "harness/harness.h"
 #include "saves.h"
 #include "SPU.h"
@@ -154,6 +155,13 @@ static_assert((int)ACT_A == KEY_A && (int)ACT_SELECT == KEY_SELECT && (int)ACT_R
 
 static BtnMap s_map;
 void ctrlsSetMap(const BtnMap &m) { s_map = m; }
+// The table to play with now: a device in slot 2 that has the sticks has its own.
+static const BtnMap &eff()
+{
+	static BtnMap e;
+	e = btnEffective(s_map, addon.sticks);
+	return e;
+}
 static float s_cursorGain = 3.0f;   // Fast, the default
 void ctrlsSetCursorGain(float gain) { s_cursorGain = gain; }
 
@@ -171,7 +179,7 @@ u32 ctrlsWire(u32 p)
 		{ PAD_TRIGGER_Z, ACT_BIT(ACT_TOUCH_LATE) | ACT_BIT(ACT_HOLD) },
 		// the D-pad is the DS's here, and has the controller's other jobs as well
 		{ PAD_BUTTON_UP, ACT_BIT(ACT_UP) | ACT_BIT(ACT_LAYOUT) }, { PAD_BUTTON_DOWN, ACT_BIT(ACT_DOWN) },
-		{ PAD_BUTTON_LEFT, ACT_BIT(ACT_LEFT) | ACT_BIT(ACT_CONSOLE) }, { PAD_BUTTON_RIGHT, ACT_BIT(ACT_RIGHT) | ACT_BIT(ACT_CURSOR) },
+		{ PAD_BUTTON_LEFT, ACT_BIT(ACT_LEFT) }, { PAD_BUTTON_RIGHT, ACT_BIT(ACT_RIGHT) | ACT_BIT(ACT_CURSOR) },
 	};
 	u32 r = 0;
 	if (p)
@@ -185,24 +193,41 @@ static void dpadOff(BtnKind kind, u32 &offP, u32 &offW)
 {
 	offP = offW = 0;
 	if (!addon.sticks) { s_chordP = s_chordW = 0; return; }
-	offP = btnDpadOff(s_map, BK_GC, PAD_ButtonsHeld(0), PAD_ButtonsDown(0), s_chordP);
-	offW = btnDpadOff(s_map, kind, WPAD_ButtonsHeld(0), WPAD_ButtonsDown(0), s_chordW);
+	offP = btnDpadOff(eff(), BK_GC, PAD_ButtonsHeld(0), PAD_ButtonsDown(0), s_chordP);
+	offW = btnDpadOff(eff(), kind, WPAD_ButtonsHeld(0), WPAD_ButtonsDown(0), s_chordW);
 }
 
 static u32 heldActs(u32 pad, u32 wpad, BtnKind kind)
 {
 	u32 offP, offW;
 	dpadOff(kind, offP, offW);
-	return btnHeld(s_map, pad & ~offP, wpad & ~offW, kind) | btnDpadKeys(s_map, BK_GC, pad, offP) | btnDpadKeys(s_map, kind, wpad, offW);
+	return btnHeld(eff(), pad & ~offP, wpad & ~offW, kind) | btnDpadKeys(eff(), BK_GC, pad, offP) | btnDpadKeys(eff(), kind, wpad, offW);
 }
 
+// L, R and Start for the hotkeys (btnChordHeld()).
+u32 ctrlsChordHeld()
+{
+	const BtnKind kind = wpadKind();
+	u32 offP, offW;
+	dpadOff(kind, offP, offW);
+	return btnChordHeld(s_map, eff(), PAD_ButtonsHeld(0) & ~offP, WPAD_ButtonsHeld(0) & ~offW, kind) |
+	       (ctrlsWire(GECKO_ButtonsHeld()) & (ACT_BIT(ACT_L) | ACT_BIT(ACT_R) | ACT_BIT(ACT_START)));
+}
+u32 ctrlsChordDown()
+{
+	const BtnKind kind = wpadKind();
+	u32 offP, offW;
+	dpadOff(kind, offP, offW);
+	return btnChordDown(s_map, eff(), PAD_ButtonsHeld(0) & ~offP, PAD_ButtonsDown(0) & ~offP, WPAD_ButtonsHeld(0) & ~offW, WPAD_ButtonsDown(0) & ~offW, kind) |
+	       (ctrlsWire(GECKO_ButtonsDown()) & (ACT_BIT(ACT_L) | ACT_BIT(ACT_R) | ACT_BIT(ACT_START)));
+}
 u32 ctrlsHeld() { return heldActs(PAD_ButtonsHeld(0), WPAD_ButtonsHeld(0), wpadKind()) | ctrlsWire(GECKO_ButtonsHeld()); }
 u32 ctrlsDown()
 {
 	const BtnKind kind = wpadKind();
 	u32 offP, offW;
 	dpadOff(kind, offP, offW);
-	return btnDown(s_map, PAD_ButtonsHeld(0) & ~offP, PAD_ButtonsDown(0) & ~offP, WPAD_ButtonsHeld(0) & ~offW, WPAD_ButtonsDown(0) & ~offW, kind);
+	return btnDown(eff(), PAD_ButtonsHeld(0) & ~offP, PAD_ButtonsDown(0) & ~offP, WPAD_ButtonsHeld(0) & ~offW, WPAD_ButtonsDown(0) & ~offW, kind);
 }
 bool ctrlsDpadChord() { return ((s_chordP & PAD_ButtonsDown(0)) | (s_chordW & WPAD_ButtonsDown(0))) != 0; }
 
@@ -281,6 +306,52 @@ static void findInUse(u32 pad_h, u32 wpad_h, s32 x, s32 y, s32 cx, s32 cy)
 	         (wpadKind() == BK_CLASSIC && (WPAD_Data(0)->exp.classic.ljs.mag > 0.25f || WPAD_Data(0)->exp.classic.rjs.mag > 0.25f))) s_padLast = false;
 	s_padInUse = s_padLast || WPAD_Probe(0, &type) != WPAD_ERR_NONE;
 	if (s_rumble) ctrlsRumble(true);       // (goes along)
+}
+
+//---------------------------------------------------------------------------
+// A GBA cartridge with motion sensors (gba_motion.h): what the controller in use feels, else its right stick
+//---------------------------------------------------------------------------
+
+// A turn from the direction of gravity: how fast `angle` changed over the last polls, in rad/s. An accelerometer's noise is a few
+// hundredths of a radian, so one poll's difference is too rough. `ok`: gravity has a direction there to go by.
+static float turnRate(float angle, bool ok)
+{
+	enum { N = 4 };
+	static float old[N];
+	static int have, at;
+	if (!ok) { have = 0; return 0; }
+	float d = have == N ? angle - old[at] : 0;
+	if (d > (float)M_PI) d -= 2 * (float)M_PI;
+	else if (d < -(float)M_PI) d += 2 * (float)M_PI;
+	old[at] = angle;
+	at = (at + 1) % N;
+	if (have < N) have++;
+	const float r = d * (60.0f / N);
+	return fabsf(r) < 0.15f ? 0 : r;
+}
+
+static void motionInput(BtnKind kind, u32 pad_h, u32 wpad_h, s32 cx, s32 cy)
+{
+	if (!gbaMotionHas()) return;
+	findInUse(pad_h, wpad_h, PAD_StickX(0), PAD_StickY(0), PAD_SubStickX(0), PAD_SubStickY(0));
+	if (s_padInUse || kind == BK_CLASSIC) {
+		// all the way: 30 degrees, or half a turn in a second
+		auto axis = [](s32 v) { const float a = std::min((float)abs(v), 80.0f); return a <= 12 ? 0.0f : (v < 0 ? 12 - a : a - 12) / 68.0f; };
+		const float x = axis(cx), y = axis(cy);
+		gbaMotionInput(x * 0.5f, y * 0.5f, x * (float)M_PI);
+		turnRate(0, false);
+		return;
+	}
+	// libogc: x is positive with the Wiimote's right side down, y with its front up, z lying on its back. With a Nunchuk it points
+	// at the TV; alone it is held sideways, the D-pad on the left.
+	// No MotionPlus: libogc 3.1 asks for its id while it still starts, and then waits for good, for a Nunchuk plugged in later too.
+	const gforce_t &g = WPAD_Data(0)->gforce;
+	if (kind == BK_NUNCHUK) {
+		gbaMotionInput(g.x, -g.y, turnRate(atan2f(g.x, g.z), g.x * g.x + g.z * g.z > 0.25f));
+		return;
+	}
+	// turned like a steering wheel, the buttons towards you
+	gbaMotionInput(g.y, g.x, turnRate(atan2f(g.y, -g.x), g.x * g.x + g.y * g.y > 0.25f));
 }
 
 // x right, y up, 1 = as far as every controller gets. Further out the direction stays; the device's y is positive downwards.
@@ -400,7 +471,9 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 
 	// The buttons (lib_buttons.h), and the sticks as the Control Pad.
 	const u32 acts = heldActs(pad_h, wpad_h, kind) | ctrlsWire(gecko_h);
-	const bool stylus = (acts & (ACT_BIT(ACT_HOLD) | ACT_BIT(ACT_TOUCH) | ACT_BIT(ACT_TOUCH_LATE))) != 0;
+	// (a hold button that is L or R as well, Z with the pak: the right stick stays the game's unless that button touches too)
+	const bool stylus = (acts & (ACT_BIT(ACT_TOUCH) | ACT_BIT(ACT_TOUCH_LATE))) != 0 ||
+	                    ((acts & ACT_BIT(ACT_HOLD)) && !(addon.sticks && (acts & (ACT_BIT(ACT_L) | ACT_BIT(ACT_R)))));
 	u16 keys = acts & ACT_DS_KEYS;
 	if (addon.sticks) {
 		// They belong to the device in slot 2. Only while a hold or touch button is down the right one moves the stylus: pushed
@@ -411,6 +484,7 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 		if (!stylus) pad_substickx = pad_substicky = 0;
 		pad_stickx = pad_sticky = 0;
 	}
+	motionInput(kind, pad_h | gecko_h, wpad_h, pad_substickx, pad_substicky);
 	if (pad_stickx > 20)  keys |= KEYMASK_(KEY_RIGHT);
 	if (pad_stickx < -20) keys |= KEYMASK_(KEY_LEFT);
 	if (pad_sticky > 20)  keys |= KEYMASK_(KEY_UP);

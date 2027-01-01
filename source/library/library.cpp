@@ -306,6 +306,7 @@ static void default_config(LibConfig &c)
 	c.skip3d = LIB_SKIP3D_OFF;
 	c.hires = LIB_HIRES_NORMAL;
 	c.border = LIB_BORDER_SILVER;
+	c.checkUpdates = true;
 	c.flicker = LIB_FLICKER_OFF;
 	c.curStyle = LIB_CURSTYLE_HAND;
 	c.curSpeed = LIB_CURSPEED_FAST;
@@ -356,6 +357,7 @@ void libInit(const char *root, const char *legacySaves)
 	if (skip3d != LIB_SKIP3D_DEFAULT) s_cfg.skip3d = skip3d;
 	if (hires != LIB_HIRES_DEFAULT) s_cfg.hires = hires;
 	if (border != LIB_BORDER_DEFAULT) s_cfg.border = border;
+	if (!strcasecmp(ini.get("checkupdates").c_str(), "off")) s_cfg.checkUpdates = false;
 	if (flicker != LIB_FLICKER_DEFAULT) s_cfg.flicker = flicker;
 	if (curStyle != LIB_CURSTYLE_DEFAULT) s_cfg.curStyle = curStyle;
 	if (curSpeed != LIB_CURSPEED_DEFAULT) s_cfg.curSpeed = curSpeed;
@@ -395,6 +397,7 @@ bool libSaveConfig()
 	ini.set("skip3d", skip3d_key(s_cfg.skip3d));
 	ini.set("res3d", hires_key(s_cfg.hires));
 	ini.set("border", kBorderKeys[s_cfg.border]);
+	ini.set("checkupdates", s_cfg.checkUpdates ? "On" : "Off");
 	ini.set("flicker_filter", libFlickerName(s_cfg.flicker));
 	ini.set("cursor_style", kCurStyleKeys[s_cfg.curStyle]);
 	ini.set("cursor_speed", libCursorSpeedName(s_cfg.curSpeed));
@@ -928,7 +931,7 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 	if (!libProbeRom(romPath, out.info)) return false;
 	out.dir = libEnsureGameDir(out.info);
 	if (out.dir.empty()) {
-		out.messages.push_back("Could not create the game folder under " + games_dir());
+		out.messages.push_back("DiiS couldn't make a folder for this game.\nSettings and saves may not be kept.\nCheck the card.");
 		return false;
 	}
 	LibIni ini;
@@ -949,7 +952,7 @@ bool libPrepareLaunch(const char *romPath, LibLaunch &out)
 		const bool want = newer && old.save && !now.save && !now.states;
 		const bool save = want && take_save(old, out.info.isGba, out.dir);
 		if (want && !save)
-			out.messages.push_back("New version of this game. Its save could not be copied from the old one's folder, " + old.id + ".");
+			out.messages.push_back("This new version of the game starts without\nyour save: it couldn't be copied.\nThe old one is unchanged (" + old.id + ").");
 		else if (save || settings)
 			out.messages.push_back(std::string("New version of this game: ") + (!save ? "settings" : settings ? "save and settings" : "save") +
 			                       " copied from the old one." + (old.states ? " Save states stay with the old version." : ""));

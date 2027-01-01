@@ -20,6 +20,7 @@ GxHiStat g_gxHiStat;
 static volatile u8 s_layout[2] = { 0, 0 };   // bit 0: 2x across, bit 1: 2x down
 static int s_mem;                            // 0 not looked at, 1 enough, -1 not
 static const char *s_tell;                   // refused, and the player does not know yet: the message
+static bool s_told, s_capTold;               // each of the two messages: once per game, and again after the setting is changed
 static bool s_capTell;                       // the 2x captures were refused, and no scene has stayed at 1x for it yet
 static u32 s_doubled;                        // frames at 2x in this game: after a second its buffers are there
 
@@ -30,6 +31,7 @@ void gxHiRequest(int mode)
 	g_gxHiMode = mode;
 	++g_gxHiGen;
 	if (s_mem < 0) s_mem = 0;
+	s_told = s_capTold = false;
 }
 
 void gxHiSetLayout(int slot, float zx, float zy)
@@ -46,7 +48,8 @@ GxHiScale gxHiWant(int slot)
 	if (!g_gxHiMode || !l) return s;
 	if (!s_mem) {
 		s_mem = memMakeRoom(HIRES_MIN_FREE, HIRES_MIN_LARGEST) ? 1 : -1;
-		s_tell = s_mem < 0 ? "Double 3D off: memory is full." : NULL;
+		s_tell = s_mem < 0 && !s_told ? "Not enough memory for Double resolution.\nThe game goes on at normal resolution." : NULL;
+		s_told |= s_mem < 0;
 		u32 fr, big;
 		memFreeInfo(&fr, &big);
 		harness_profile_emitf("hires mem free=%u largest=%u ok=%d", (unsigned)fr, (unsigned)big, s_mem);
@@ -107,7 +110,7 @@ bool gxHiCapMem()
 
 void gxHiCapMissed()
 {
-	if (s_capTell) s_tell = "Double 3D off here: memory full.";
+	if (s_capTell && !s_capTold) { s_tell = "Not enough memory for Double in this scene.\nIt is drawn at normal resolution."; s_capTold = true; }
 	s_capTell = false;
 }
 
@@ -130,4 +133,5 @@ void gxHiReset()
 	memset(&g_gxHiStat, 0, sizeof(g_gxHiStat));
 	s_tell = NULL;
 	s_capTell = false;
+	s_told = s_capTold = false;
 }
