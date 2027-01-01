@@ -327,6 +327,7 @@ CodeBreaker codes and cheats for GBA games are not supported.
 The Extended Controller Pak is an accessory for the GBA slot that never existed: homebrew and modded DS games can read
 a modern controller through it. Set **Slot-2 accessory** to **Controller Pak** on the game's page, or in the menu during the game.
 Games that do not know it gain nothing from it, so leave it at **None** for them.
+To support it in your own homebrew or mod, see the [interface reference](docs/controller-pak.md).
 
 | Controller | The game gets |
 |---|---|
