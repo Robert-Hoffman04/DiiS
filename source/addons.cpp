@@ -41,6 +41,7 @@ extern ADDONINTERFACE addonGBAgame;
 extern ADDONINTERFACE addonGuitarGrip;
 extern ADDONINTERFACE addonExpMemory;
 extern ADDONINTERFACE addonExtController;
+extern ADDONINTERFACE addonSlideController;
 
 const AddonDevice addonTable[] = {
 	// A Compact Flash adapter without a card, which is what DiiS has always had in here: reads 0 everywhere.
@@ -48,6 +49,7 @@ const AddonDevice addonTable[] = {
 	{ "ControllerPak", "Controller Pak", "Sticks for games made for it", &addonExtController },
 	{ "MemoryExpansion", "Memory Pak", "8 MB for the DS Browser", &addonExpMemory },
 	{ "RumblePak", "Rumble Pak", "Rumble for games made for it", &addonRumblePak },
+	{ "SlideController", "Slide Controller", "Slide Adventure: Mag Kid", &addonSlideController },
 	// Not offered: see docs/ARCHITECTURE.md "Slot-2 accessories" for what each lacks.
 	{ "GuitarGrip", NULL, "", &addonGuitarGrip },
 	{ "GBAGame", NULL, "", &addonGBAgame },
