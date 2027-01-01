@@ -4116,7 +4116,7 @@ static void ApplyLibrary(const char *rom)
 	applyFirmwareUser();
 	{   // config.ini "wifi = online": the DS gets an access point that goes out through the Wii's network (melonwifi/, net/hostnet.h); "wifi = local": it talks to another console (net/mplink.h)
 		const LibConfig &c = libConfig();
-		CommonSettings.wifi.mode = L.info.isGba ? 0 : c.wifiOnline ? 1 : c.wifiLocal ? 2 : 0;
+		CommonSettings.wifi.mode = L.info.isGba ? 0 : c.wifiOnline ? 1 : c.wifiLocal ? 2 : c.wifiDs ? 3 : 0;
 		{   // "wifi = local": our port, and the other console's address and port
 			unsigned lp = atoi(c.wifiListen.c_str()), ip[4] = {0, 0, 0, 0}, pp = 0;
 			const int n = sscanf(c.wifiPeer.c_str(), "%u.%u.%u.%u:%u", &ip[0], &ip[1], &ip[2], &ip[3], &pp);

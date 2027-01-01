@@ -13,6 +13,7 @@
 #include "../MMU.h"
 #include "../net/hostnet.h"
 #include "../net/mplink.h"
+#include "../net/wdlink.h"
 #include "../NDSSystem.h"
 #ifdef GEKKO
 #   include <network.h>
@@ -32,6 +33,10 @@ Firmware g_fw;
 bool g_netUp;
 MpLink g_mp;          // "wifi = local": the other console
 bool g_mpUp;
+#ifdef GEKKO
+WdLink g_wd;          // "wifi = ds": real DSes, through the Wii's own radio
+#endif
+bool g_wdUp;
 
 struct Ev { EventFunc fn; void *self; u64 time; bool active; } g_ev;
 
@@ -91,13 +96,19 @@ void Log(LogLevel, const char*, ...) {}
 // local wireless: the frames to and from the other console (net/mplink.cpp)
 void MP_Begin(void*) { if (g_mpUp) g_mp.begin(); }
 void MP_End(void*) { if (g_mpUp) g_mp.end(); }
-int MP_SendPacket(u8* data, int len, u64 ts, void*) { return g_mpUp ? g_mp.sendPacket(0, data, len, ts) : 0; }
-int MP_RecvPacket(u8* data, u64* ts, void*) { return g_mpUp ? g_mp.recvPacket(data, ts, false) : 0; }
-int MP_SendCmd(u8* data, int len, u64 ts, void*) { return g_mpUp ? g_mp.sendPacket(1, data, len, ts) : 0; }
+// "wifi = ds" answers the same calls from net/wdlink.h; the game only hosts there, so there is no host's command to wait for
+#ifdef GEKKO
+#   define WD_OR(call, other) (g_wdUp ? g_wd.call : (other))
+#else
+#   define WD_OR(call, other) (other)
+#endif
+int MP_SendPacket(u8* data, int len, u64 ts, void*) { return g_mpUp ? g_mp.sendPacket(0, data, len, ts) : WD_OR(sendPacket(0, data, len, ts), 0); }
+int MP_RecvPacket(u8* data, u64* ts, void*) { return g_mpUp ? g_mp.recvPacket(data, ts, false) : WD_OR(recvPacket(data, ts), 0); }
+int MP_SendCmd(u8* data, int len, u64 ts, void*) { return g_mpUp ? g_mp.sendPacket(1, data, len, ts) : WD_OR(sendPacket(1, data, len, ts), 0); }
 int MP_SendReply(u8* data, int len, u64 ts, u16 aid, void*) { return g_mpUp ? g_mp.sendPacket(2 | ((u32)aid << 16), data, len, ts) : 0; }
 int MP_SendAck(u8* data, int len, u64 ts, void*) { return g_mpUp ? g_mp.sendPacket(3, data, len, ts) : 0; }
 int MP_RecvHostPacket(u8* data, u64* ts, void*) { return g_mpUp ? g_mp.recvHostPacket(data, ts) : 0; }
-u16 MP_RecvReplies(u8* data, u64 ts, u16 aidmask, void*) { return g_mpUp ? g_mp.recvReplies(data, ts, aidmask) : 0; }
+u16 MP_RecvReplies(u8* data, u64 ts, u16 aidmask, void*) { return g_mpUp ? g_mp.recvReplies(data, ts, aidmask) : WD_OR(recvReplies(data, ts, aidmask), 0); }
 
 int Net_SendPacket(u8* data, int len, void*)
 {
@@ -126,11 +137,22 @@ bool mwInit()
 {
     if (g_wifi) return true;
 #ifdef GEKKO
-    static bool tried = false, ok = false;
-    if (!tried) { tried = true; ok = net_init() >= 0; }
-    if (!ok) { printf("wifi: the Wii's network did not start\n"); return false; }
+    // the radio is either the network's or the DS link's (wifi = ds)
+    if (CommonSettings.wifi.mode != 3)
+    {
+        static bool tried = false, ok = false;
+        if (!tried) { tried = true; ok = net_init() >= 0; }
+        if (!ok) { printf("wifi: the Wii's network did not start\n"); return false; }
+    }
 #endif
-    if (CommonSettings.wifi.mode == 2)
+    if (CommonSettings.wifi.mode == 3)
+    {
+#ifdef GEKKO
+        g_wdUp = g_wd.open();
+#endif
+        if (!g_wdUp) { printf("wifi: the DS link did not start\n"); return false; }
+    }
+    else if (CommonSettings.wifi.mode == 2)
     {
         // which of the two consoles is 0 and which is 1 has to come out the same on both: the lower port, and with equal ports
         // the lower address
@@ -157,6 +179,10 @@ void mwShutdown()
     g_netUp = false;
     if (g_mpUp) g_mp.close();
     g_mpUp = false;
+#ifdef GEKKO
+    if (g_wdUp) g_wd.close();
+#endif
+    g_wdUp = false;
 }
 
 void mwReset()

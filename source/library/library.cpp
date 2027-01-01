@@ -309,6 +309,7 @@ static void default_config(LibConfig &c)
 	c.checkUpdates = true;
 	c.wifiOnline = false;
 	c.wifiLocal = false;
+	c.wifiDs = false;
 	c.wifiListen.clear();
 	c.wifiPeer.clear();
 	c.wifiDns.clear();
@@ -365,6 +366,7 @@ void libInit(const char *root, const char *legacySaves)
 	if (!strcasecmp(ini.get("checkupdates").c_str(), "off")) s_cfg.checkUpdates = false;
 	s_cfg.wifiOnline = !strcasecmp(ini.get("wifi").c_str(), "online");
 	s_cfg.wifiLocal = !strcasecmp(ini.get("wifi").c_str(), "local");
+	s_cfg.wifiDs = !strcasecmp(ini.get("wifi").c_str(), "ds");
 	s_cfg.wifiListen = ini.get("wifi_listen");
 	s_cfg.wifiPeer = ini.get("wifi_peer");
 	s_cfg.wifiDns = ini.get("wifi_dns");
@@ -406,7 +408,7 @@ bool libSaveConfig()
 	ini.set("timing", libTimingName(s_cfg.timing));
 	ini.set("skip3d", skip3d_key(s_cfg.skip3d));
 	ini.set("res3d", hires_key(s_cfg.hires));
-	ini.set("wifi", s_cfg.wifiOnline ? "online" : s_cfg.wifiLocal ? "local" : "off");
+	ini.set("wifi", s_cfg.wifiOnline ? "online" : s_cfg.wifiLocal ? "local" : s_cfg.wifiDs ? "ds" : "off");
 	if (!s_cfg.wifiListen.empty()) ini.set("wifi_listen", s_cfg.wifiListen);
 	if (!s_cfg.wifiPeer.empty()) ini.set("wifi_peer", s_cfg.wifiPeer);
 	if (!s_cfg.wifiDns.empty()) ini.set("wifi_dns", s_cfg.wifiDns);

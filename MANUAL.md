@@ -420,6 +420,31 @@ slow, and stalls for short moments if the network drops frames. Two consoles onl
 finds it in its list and joins, and both lobbies show the two players. **Not tried:** starting a race, other games, Download Play,
 two real Wiis, and a real DS talking to a Wii.
 
+## Wii to a real DS (experimental)
+
+The emulated DS can host for **real DSes** over the Wii's own radio, the way PictoChat-Wii hosts a room: the Wii's DS-wireless driver
+(the same IOS driver the Wii's own DS-related channels use) sends the beacon and lets the DSes in, and DiiS passes the game's
+frames to it and the DSes' answers back. It is off by default, for DS games only. In `DiiS/config.ini` (DiiS writes `wifi = off`
+there; change it) and restart the game:
+
+```
+wifi = ds
+```
+
+- The game has to be the one that **hosts**: a multi-card play lobby you create, Download Play you start. The real DS joins it as
+  it would join another DS. An emulated DS that joins a real DS's game is not there.
+- The Wii's radio does one thing at a time: while this is on, the Wii has no network. `wifi = ds` replaces `wifi = online` and
+  `wifi = local`.
+- It needs a real Wii (the Dolphin emulator has no radio).
+
+**Tested so far:** the translation of the frames (`tools/wdxlate_test.cpp`, which builds on a computer), a build for the Wii, and the
+game reaching its wireless lobby in the Dolphin emulator with the setting on (where the driver cannot do anything). **Not tried at
+all: anything with a real Wii and a real DS.** The layout of what the driver hands over, and the order of the calls, are taken from
+PictoChat-Wii, which runs on real consoles; whether a game's own wireless packets pass through the driver unchanged (the byte order
+of the first halfword, how long the DSes are given to answer, what goes into the beacon) is guessed, and each guess is one
+constant at the top of `source/net/wdxlate.h`. If it does not work on your Wii, a log of what the DS and the game did is worth
+more than anything else: please open an issue.
+
 ## Files on the SD card
 
 DiiS keeps its own files in `DiiS/` on the device it starts from:

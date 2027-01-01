@@ -3039,7 +3039,7 @@ void NDS_Reset(bool stateFollows)
 
 	WIFI_Reset();
 	mwShutdown();
-	if (CommonSettings.wifi.mode == 1 || CommonSettings.wifi.mode == 2) mwInit();   // config.ini "wifi = online" or "local": melonDS's Wi-Fi chip (melonwifi/), with an access point to the internet or a link to another console
+	if (CommonSettings.wifi.mode >= 1 && CommonSettings.wifi.mode <= 3) mwInit();   // config.ini "wifi = online", "local" or "ds": melonDS's Wi-Fi chip (melonwifi/), with an access point to the internet, a link to another console, or the Wii's radio for real DSes
 
 	memcpy(FW_Mac, (MMU.fw.data + 0x36), 6);
 
