@@ -1,0 +1,235 @@
+// Test tool, not part of DiiS: receives files from send.py over the network and writes them to the SD card.
+// send.py starts it through the Homebrew Channel (wiiload) with the PC's address and port as arguments.
+//
+// PC -> Wii, per file: "FILE <bytes> <crc32 hex> <path>\n"; Wii: "HAVE\n" (same file there already) or "SEND\n", then the
+// bytes come, and the Wii answers "OK <note>\n" or "ERR <why>\n". "END\n": exit.
+// A DS ROM that replaces one with another header CRC takes the DiiS save folder along (sd:/DiiS/games/<code-crc name>).
+#include <gccore.h>
+#include <network.h>
+#include <fat.h>
+#include <ogc/lwp_watchdog.h>
+#include <dirent.h>
+#include <malloc.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+#include <zlib.h>
+#include <string>
+
+// The network fills these while the card takes them, so neither waits for the other.
+enum { SLOTS = 24, SLOT = 128 * 1024 };
+static u8 *s_buf[SLOTS];
+static u32 s_len[SLOTS];
+static volatile u32 s_in, s_out;        // slots filled / written
+static volatile bool s_fail;
+static FILE *s_file;
+static sem_t s_full, s_free;
+
+static void *writer(void *)
+{
+	for (;;) {
+		LWP_SemWait(s_full);
+		const u32 i = s_out % SLOTS;
+		if (!s_len[i]) break;
+		if (!s_fail && fwrite(s_buf[i], 1, s_len[i], s_file) != s_len[i]) s_fail = true;
+		s_out = s_out + 1;
+		LWP_SemPost(s_free);
+	}
+	return NULL;
+}
+
+static bool sendLine(s32 s, const std::string &l)
+{
+	const std::string t = l + "\n";
+	return net_write(s, t.data(), t.size()) == (s32)t.size();
+}
+static bool readLine(s32 s, std::string &l)
+{
+	char c;
+	l.clear();
+	while (net_read(s, &c, 1) == 1) {
+		if (c == '\n') return true;
+		l += c;
+	}
+	return false;
+}
+
+static bool fileCrc(const char *path, u32 bytes, u32 &crc)
+{
+	struct stat st;
+	if (stat(path, &st) || (u32)st.st_size != bytes) return false;
+	FILE *f = fopen(path, "rb");
+	if (!f) return false;
+	printf("  comparing with the file on the card...\n");
+	crc = 0;
+	for (size_t n; (n = fread(s_buf[0], 1, SLOT, f)) > 0; ) crc = crc32(crc, s_buf[0], n);
+	fclose(f);
+	return true;
+}
+
+// "CODE-CRCC" of a DS ROM, as the save folders are named; empty: not one.
+static std::string dsId(const char *path)
+{
+	const char *ext = strrchr(path, '.');
+	u8 h[0x160];
+	FILE *f = ext && !strcasecmp(ext, ".nds") ? fopen(path, "rb") : NULL;
+	if (!f) return "";
+	const bool ok = fread(h, 1, sizeof(h), f) == sizeof(h);
+	fclose(f);
+	if (!ok) return "";
+	char id[16];
+	snprintf(id, sizeof(id), "%.4s-%04X", (const char *)h + 12, h[0x15E] | h[0x15F] << 8);
+	return id;
+}
+
+static std::string moveSaves(const std::string &from, const std::string &to)
+{
+	if (from.empty() || to.empty() || from == to || from.substr(0, 4) != to.substr(0, 4)) return "";
+	DIR *d = opendir("sd:/DiiS/games");
+	if (!d) return "";
+	std::string old, rest;
+	bool taken = false;
+	while (dirent *e = readdir(d)) {
+		if (!strncasecmp(e->d_name, from.c_str(), from.size())) { old = e->d_name; rest = old.substr(from.size()); }
+		if (!strncasecmp(e->d_name, to.c_str(), to.size())) taken = true;
+	}
+	closedir(d);
+	if (old.empty()) return "";
+	if (taken) return "saves NOT moved: a folder for " + to + " is there";
+	if (rename(("sd:/DiiS/games/" + old).c_str(), ("sd:/DiiS/games/" + to + rest).c_str())) return "saves NOT moved: rename failed";
+	return "saves moved from " + from + " to " + to;
+}
+
+static std::string receive(s32 s, const std::string &path, u32 bytes, u32 want)
+{
+	struct statvfs v;
+	if (!statvfs("sd:/", &v) && (u64)v.f_bfree * v.f_frsize < (u64)bytes + (16u << 20)) { sendLine(s, "ERR no room on the card"); return ""; }
+	for (size_t p = path.find('/', 4); p != std::string::npos; p = path.find('/', p + 1)) mkdir(path.substr(0, p).c_str(), 0777);
+	const std::string part = path + ".part";
+	s_file = fopen(part.c_str(), "wb");
+	if (!s_file) { sendLine(s, "ERR cannot write " + part); return ""; }
+	setvbuf(s_file, NULL, _IONBF, 0);
+	s_in = 0;
+	s_out = 0;
+	s_fail = false;
+	LWP_SemInit(&s_full, 0, SLOTS);
+	LWP_SemInit(&s_free, SLOTS, SLOTS);
+	lwp_t th;
+	LWP_CreateThread(&th, writer, NULL, NULL, 32 * 1024, 70);
+	sendLine(s, "SEND");
+	u32 got = 0, crc = 0, shown = 0;
+	const u64 t0 = gettime();
+	bool lost = false;
+	while (got < bytes && !lost && !s_fail) {
+		LWP_SemWait(s_free);
+		const u32 i = s_in % SLOTS;
+		u32 n = 0;
+		const u32 want_n = bytes - got < SLOT ? bytes - got : (u32)SLOT;
+		while (n < want_n) {
+			const s32 r = net_read(s, s_buf[i] + n, want_n - n < 32768 ? want_n - n : 32768);
+			if (r <= 0) { lost = true; break; }
+			n += r;
+		}
+		crc = crc32(crc, s_buf[i], n);
+		got += n;
+		s_len[i] = n;
+		if (n) { s_in = s_in + 1; LWP_SemPost(s_full); }
+		else LWP_SemPost(s_free);
+		if (got - shown >= (1u << 20) || got == bytes) {
+			const u32 ms = ticks_to_millisecs(gettime() - t0);
+			printf("\r  %u / %u MB   %u KB/s   ", got >> 20, bytes >> 20, (unsigned)(ms ? (u64)got * 1000 / 1024 / ms : 0));
+			shown = got;
+		}
+	}
+	LWP_SemWait(s_free);
+	s_len[s_in % SLOTS] = 0;              // the end
+	LWP_SemPost(s_full);
+	LWP_JoinThread(th, NULL);
+	LWP_SemDestroy(s_full);
+	LWP_SemDestroy(s_free);
+	const u32 ms = ticks_to_millisecs(gettime() - t0);
+	const bool closed = !fclose(s_file);
+	printf("\n");
+	const char *why = lost ? "connection lost" : s_fail || !closed ? "card write failed" : crc != want ? "checksum differs" : NULL;
+	if (why) {
+		remove(part.c_str());
+		sendLine(s, std::string("ERR ") + why);
+		return "";
+	}
+	const std::string before = dsId(path.c_str());
+	remove(path.c_str());
+	if (rename(part.c_str(), path.c_str())) { sendLine(s, "ERR rename failed"); return ""; }
+	const std::string moved = moveSaves(before, dsId(path.c_str()));
+	char note[64];
+	snprintf(note, sizeof(note), "%u KB/s", (unsigned)(ms ? (u64)bytes * 1000 / 1024 / ms : 0));
+	sendLine(s, std::string("OK ") + note + (moved.empty() ? "" : ", " + moved));
+	return moved;
+}
+
+int main(int argc, char **argv)
+{
+#ifdef TEST_HOST                                  // (Dolphin cannot pass arguments)
+	static char *test[] = { (char *)"send", (char *)TEST_HOST, (char *)"4310" };
+	argc = 3;
+	argv = test;
+#endif
+	VIDEO_Init();
+	PAD_Init();
+	GXRModeObj *vm = VIDEO_GetPreferredMode(NULL);
+	void *fb = MEM_K0_TO_K1(SYS_AllocateFramebuffer(vm));
+	console_init(fb, 20, 20, vm->fbWidth, vm->xfbHeight, vm->fbWidth * VI_DISPLAY_PIX_SZ);
+	VIDEO_Configure(vm);
+	VIDEO_SetNextFramebuffer(fb);
+	VIDEO_SetBlack(false);
+	VIDEO_Flush();
+	VIDEO_WaitVSync();
+	printf("\n\n  DiiS file receiver\n\n");
+
+	std::string end = "done";
+	for (int i = 0; i < SLOTS; i++) if (!(s_buf[i] = (u8 *)memalign(32, SLOT))) end = "out of memory";
+	char ip[16], mask[16], gw[16];
+	sockaddr_in a;
+	memset(&a, 0, sizeof(a));
+	s32 s = -1;
+	if (argc < 3) end = "start me with send.py";
+	else if (!fatInitDefault()) end = "no SD card";
+	else if (if_config(ip, mask, gw, true, 20) < 0) end = "no network";
+	else {
+		a.sin_family = AF_INET;
+		a.sin_port = htons(atoi(argv[2]));
+		a.sin_addr.s_addr = inet_addr(argv[1]);
+		s = net_socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+		if (s < 0 || net_connect(s, (sockaddr *)&a, sizeof(a)) < 0) end = "cannot reach the PC";
+		else {
+			std::string l;
+			while (readLine(s, l) && l.compare(0, 5, "FILE ") == 0) {
+				unsigned bytes = 0, want = 0;
+				int at = 0;
+				if (sscanf(l.c_str() + 5, "%u %x %n", &bytes, &want, &at) < 2 || !at) break;
+				const std::string path = l.substr(5 + at);
+				printf("  %s\n", path.c_str());
+				u32 have;
+				if (fileCrc(path.c_str(), bytes, have) && have == want) {
+					printf("  already there\n\n");
+					sendLine(s, "HAVE");
+					continue;
+				}
+				const std::string moved = receive(s, path, bytes, want);
+				printf("  %s\n\n", moved.c_str());
+			}
+		}
+	}
+	if (s >= 0) net_close(s);
+	fatUnmount("sd:");
+	printf("  %s - back to the Homebrew Channel\n", end.c_str());
+	sleep(end == "done" ? 3 : 10);
+#ifdef TEST_HOST
+	printf("  (test copy: waiting to be stopped)\n");
+	for (;;) sleep(60);
+#endif
+	return 0;
+}
