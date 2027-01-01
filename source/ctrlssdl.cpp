@@ -30,6 +30,7 @@
 #include "SPU.h"
 #include "NDSSystem.h"
 #include "mic.h"
+#include "input/wiiinput.h"
 #include "xfb.h"
 #include "screen_layouts.h"
 
@@ -494,7 +495,8 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 	Mic_Blow((acts & ACT_BIT(ACT_MIC)) != 0);
 
 	const bool late = touchZ((acts & ACT_BIT(ACT_TOUCH_LATE)) != 0);
-	if ((acts & ACT_BIT(ACT_TOUCH)) || late)
+	const WiiPointer &wp = wiiinput_pointer();   // a USB mouse or the uDraw, if one is built in and in use
+	if ((acts & ACT_BIT(ACT_TOUCH)) || late || wp.touch)
 		cursor.down = true;
 	else if (cursor.down) {
 		cursor.click = true;
@@ -571,7 +573,24 @@ void process_ctrls_event( u16 *keypad, float nds_screen_size_ratio )
 		cursor.y = ir_y;
 	}
 
-	cursor.used = stylus || cursor.moved || wd_one->ir.valid;
+	if (wp.used) {
+		// It moves the cursor the way the stick does, and a tablet puts it where the pen is on the touch screen. The Wii
+		// Remote's pointer above has set the cursor already, so it comes last: the device in the hand wins.
+		if (wp.abs) {
+			cursor.x = (long)(wp.ax * 256.0f);
+			cursor.y = (long)(wp.ay * 192.0f);
+			cursor.moved = true;
+		} else if ((wp.dx || wp.dy) && sx != 0.0f && sy != 0.0f) {
+			// TV pixels to DS touch-screen pixels, so that the cursor follows the hand on any layout.
+			static float mx, my;
+			mx += wp.dx / sx; my += wp.dy / sy;
+			const long ix = (long)mx, iy = (long)my;
+			cursor.x += ix; cursor.y += iy;
+			mx -= ix; my -= iy;
+			cursor.moved = true;
+		}
+	}
+	cursor.used = stylus || cursor.moved || wd_one->ir.valid || wp.used;
 
 	set_cursor_coord( cursor.x, cursor.y );  
 
