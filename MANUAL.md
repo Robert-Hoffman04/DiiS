@@ -345,6 +345,16 @@ in the menu during the game; the game then rumbles the controller you touched la
 Some games look for the pak only when they start: restart the game after choosing it. The motor stops when the game stops asking, when you
 open the menu's accessory choice to another device, and when the game ends.
 
+## Guitar Grip
+
+Guitar Hero: On Tour and Band Hero play with a Guitar Grip in the GBA slot, and without it they stop at "You can't rock without a
+Guitar Hero Guitar Grip". Set **Slot-2 accessory** to **Guitar Grip** on the game's page, and start the game again (it looks for the grip
+when it starts).
+
+The four frets are the DS's **A** (green), **B** (red), **X** (yellow) and **Y** (blue), with whatever buttons you put on them in
+**Controls**. The pick is the game's own: you strum by touching the strings on the lower screen, with the Wiimote's pointer or with Z held
+and the right stick. No other game needs the grip.
+
 ## GBA games you tilt or turn
 
 Some GBA cartridges have a sensor or a motor in them. DiiS knows them by their game code; there is nothing to set.

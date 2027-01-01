@@ -20,6 +20,7 @@
 */
 
 #include "../addons.h"
+#include "../ctrlssdl.h"
 #include <string.h>
 
 static u8	guitarKeyStatus = 0;
@@ -61,6 +62,13 @@ void guitarGrip_setKey(bool green, bool red, bool yellow, bool blue)
 	guitarKeyStatus = 0 | (green << 6) | (red << 5) | (yellow << 4) | (blue << 3);
 }
 
+// The four frets are the DS's A, B, X and Y, once a frame. The pick is the game's own: you touch the strings on the lower screen.
+static void guitarGrip_input(const ExtPad &)
+{
+	const u16 keys = get_keypad();
+	guitarGrip_setKey(keys & KEYMASK_(KEY_A), keys & KEYMASK_(KEY_B), keys & KEYMASK_(KEY_X), keys & KEYMASK_(KEY_Y));
+}
+
 ADDONINTERFACE addonGuitarGrip = {
 				"Guitar Grip",
 				guitarGrip_init,
@@ -73,4 +81,7 @@ ADDONINTERFACE addonGuitarGrip = {
 				guitarGrip_read08,
 				guitarGrip_read16,
 				guitarGrip_read32,
-				guitarGrip_info};
+				guitarGrip_info,
+				true,		// ownerOnly
+				false,		// sticks
+				guitarGrip_input};
