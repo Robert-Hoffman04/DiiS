@@ -25,6 +25,7 @@
 // an' closer ta' Windows-specific programming fer th' Wifi.
 
 #include <assert.h>
+#include "melonwifi/mw.h"
 #include "wifi.h"
 #include "armcpu.h"
 #include "NDSSystem.h"
@@ -626,9 +627,8 @@ bool WIFI_Init()
 	wifiMac.rfStatus = 0x0000;
 	wifiMac.rfPins = 0x0004;
 
-	if((u32)CommonSettings.wifi.mode >= ARRAY_SIZE(wifiComs))
-		CommonSettings.wifi.mode = 0;
-	wifiCom = wifiComs[CommonSettings.wifi.mode];
+	// mode 1 ("wifi = online") is melonwifi/, which has no wifiCom here
+	wifiCom = (u32)CommonSettings.wifi.mode < ARRAY_SIZE(wifiComs) ? wifiComs[CommonSettings.wifi.mode] : NULL;
 	if(wifiCom)
 		wifiCom->Init();
 
@@ -659,9 +659,8 @@ void WIFI_Reset()
 	wifiMac.rfStatus = 0x0000;
 	wifiMac.rfPins = 0x0004;
 
-	if((u32)CommonSettings.wifi.mode >= ARRAY_SIZE(wifiComs))
-		CommonSettings.wifi.mode = 0;
-	wifiCom = wifiComs[CommonSettings.wifi.mode];
+	// mode 1 ("wifi = online") is melonwifi/, which has no wifiCom here
+	wifiCom = (u32)CommonSettings.wifi.mode < ARRAY_SIZE(wifiComs) ? wifiComs[CommonSettings.wifi.mode] : NULL;
 	if(wifiCom)
 		wifiCom->Reset();
 }
@@ -968,6 +967,7 @@ static void WIFI_BeaconTXStart()
 
 void WIFI_write16(u32 address, u16 val)
 {
+	if (mwActive()) { mwWrite16(address, val); return; }
 	BOOL action = FALSE ;
 	if (!(MMU_read32(ARMCPU_ARM7,REG_PWRCNT) & 0x0002)) return ;		/* access to wifi hardware was disabled */
 
@@ -1342,6 +1342,7 @@ void WIFI_write16(u32 address, u16 val)
 
 u16 WIFI_read16(u32 address)
 {
+	if (mwActive()) return mwRead16(address);
 	BOOL action = FALSE ;
 	u16 temp ;
 	if (!(MMU_read32(ARMCPU_ARM7,REG_PWRCNT) & 0x0002)) return 0 ;		/* access to wifi hardware was disabled */

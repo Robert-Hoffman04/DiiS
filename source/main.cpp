@@ -4102,6 +4102,13 @@ static void ApplyLibrary(const char *rom)
 #endif
 	applyLaunchModes();
 	applyFirmwareUser();
+	{   // config.ini "wifi = online": the DS gets an access point that goes out through the Wii's network (melonwifi/, net/hostnet.h)
+		const LibConfig &c = libConfig();
+		CommonSettings.wifi.mode = c.wifiOnline && !L.info.isGba ? 1 : 0;
+		unsigned a = 0, b = 0, cc = 0, d = 0;
+		CommonSettings.wifi.dns = (sscanf(c.wifiDns.c_str(), "%u.%u.%u.%u", &a, &b, &cc, &d) == 4 && a < 256 && b < 256 && cc < 256 && d < 256)
+			? (a << 24) | (b << 16) | (cc << 8) | d : 0;
+	}
 	tvMode240(L.tv240 == LIB_TV240_ON);
 	want_screen_layout = layoutAt(g_tv240 ? L.game.layout240 : L.game.layout);
 	s_otherLayout = layoutAt(g_tv240 ? L.game.layout : L.game.layout240, !g_tv240);

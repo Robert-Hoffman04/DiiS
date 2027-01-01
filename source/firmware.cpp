@@ -810,7 +810,13 @@ int NDS_CreateDummyFirmware( struct NDS_fw_config_data *user_settings)
 	memset((MMU.fw.data + 0x154), 0x10, 0xE);
 
 	//WFC profiles
-	memcpy((MMU.fw.data + 0x3FA40), &FW_WFCProfile1, sizeof(FW_WFCProfile));
+	// With config.ini "wifi = online" the first connection is set up for the access point melonwifi/ provides (open, DHCP)
+	FW_WFCProfile profile1 = FW_WFCProfile1;
+	if (CommonSettings.wifi.mode == 1) {
+		strcpy(profile1.SSID, "DiiS");
+		profile1.STATUS = 0;
+	}
+	memcpy((MMU.fw.data + 0x3FA40), &profile1, sizeof(FW_WFCProfile));
 	memcpy((MMU.fw.data + 0x3FB40), &FW_WFCProfile2, sizeof(FW_WFCProfile));
 	memcpy((MMU.fw.data + 0x3FC40), &FW_WFCProfile3, sizeof(FW_WFCProfile));
 	T1WriteWord(MMU.fw.data, 0x3FAFE, (u16)calc_CRC16(0, (MMU.fw.data + 0x3FA00), 0xFE));

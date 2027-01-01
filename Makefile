@@ -21,7 +21,7 @@ BUILD		:=	build
 SOURCES		:=	source \
 				source/addons source/utils source/gekko_utils \
 				source/jit source/harness source/gx source/library \
-				source/gui
+				source/gui source/net source/melonwifi
 DATA		:=	data/gui data/borders
 INCLUDES	:=
 

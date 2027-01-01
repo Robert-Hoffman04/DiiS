@@ -385,6 +385,33 @@ Turning a Wiimote that lies flat is not noticed, and MotionPlus is not used.
 
 A save state of these games does not load in older versions of DiiS.
 
+## Online play (Nintendo Wi-Fi Connection)
+
+DiiS can give a DS game an internet connection through the Wii's own network (its Wi-Fi or an Ethernet adapter, set up in the Wii's
+settings). The game sees a Wi-Fi access point named **DiiS** and connects to it the way it would to a router. Off by default, and
+for DS games only: GBA games ignore it.
+
+Turn it on in `DiiS/config.ini` on the SD card (DiiS writes `wifi = off` there; change it, and add the `wifi_dns` line) and restart the game:
+
+```
+wifi = online
+wifi_dns = 178.62.43.212
+```
+
+- `wifi = online` turns the connection on. `wifi = off`, or no line, leaves the DS's Wi-Fi switched off, as before.
+- `wifi_dns` is the name server the game gets. Without the line it is `8.8.8.8`. Nintendo's own servers are gone, so a game that
+  played online needs the address of a community server that replaces them (the example is Wiimmfi's); the game then finds that
+  server's address instead of Nintendo's. Use the address the service gives, and the games it supports.
+
+**Connecting.** The first of the game's three connections is already set up for DiiS (name `DiiS`, no password, address
+from DHCP): pick **Connection 1** in the game's Wi-Fi settings, or let the game use it when it asks. The game's **Test Connection**
+should say "Connection successful". The other two connections are left empty.
+
+**What is there, and what isn't.**
+- Works: finding the access point, DHCP, DNS through `wifi_dns`, UDP and TCP (10 TCP connections and 4 UDP flows at a time).
+- Not there: encryption (WEP, WPA): the access point is open. Local wireless between two DSs is not there either.
+- Tested so far in the Dolphin emulator with Mario Kart DS (up to Test Connection). Not tried on a real Wii.
+
 ## Files on the SD card
 
 DiiS keeps its own files in `DiiS/` on the device it starts from:

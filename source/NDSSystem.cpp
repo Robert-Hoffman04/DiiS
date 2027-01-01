@@ -30,6 +30,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
+#include "melonwifi/mw.h"
 #include "common.h"
 #include "NDSSystem.h"
 #include "render3D.h"
@@ -405,6 +406,7 @@ void NDS_DeInit(void) {
 	gpu3D->NDS_3D_Close();
 
 	WIFI_DeInit();
+	mwShutdown();
 }
 
 BOOL NDS_SetROM(u8 * rom, u32 mask)
@@ -1558,10 +1560,17 @@ static void initSchedule()
 // ARM7_CLOCK   = 33.51 mhz
 //				= 33513982 cycles per second
 // 				= 33.513982 cycles per microsecond
-#ifdef EXPERIMENTAL_WIFI_COMM
-const u64 kWifiCycles = 67;//34*2;
-#endif
 //(this isn't very precise. I don't think it needs to be)
+
+// melonwifi/mwglue.cpp: the Wi-Fi chip's clock is one sequencer event, scheduled by the chip itself
+void NDS_WifiSchedule(bool on, u64 timestamp)
+{
+	sequencer.wifi.enabled = on;
+	if (on) sequencer.wifi.timestamp = timestamp;
+	sequencer.eventsDirty = true;
+	sequencer.reschedule = true;
+}
+u64 NDS_WifiTimer() { return nds_timer; }
 
 void Sequencer::init()
 {
@@ -1590,12 +1599,7 @@ void Sequencer::init()
 	dma_1_3.controller = &MMU_new.dma[1][3];
 
 
-	#ifdef EXPERIMENTAL_WIFI_COMM
-	wifi.enabled = true;
-	wifi.timestamp = kWifiCycles;
-	#else
-	wifi.enabled = false;
-	#endif
+	wifi.enabled = false;   // melonwifi: only while the Wi-Fi chip is on
 }
 
 //this isnt helping much right now. work on it later
@@ -1917,9 +1921,7 @@ u64 Sequencer::scanOthers()
 	if(divider.isEnabled()) n = _fast_min(n,divider.next());
 	if(sqrtunit.isEnabled()) n = _fast_min(n,sqrtunit.next());
 
-#ifdef EXPERIMENTAL_WIFI_COMM
-	n = _fast_min(n,wifi.next());
-#endif
+	if(wifi.enabled) n = _fast_min(n,wifi.next());
 
 #define test(X,Y) if(dma_##X##_##Y .isEnabled()) n = _fast_min(n,dma_##X##_##Y .next());
 	test(0,0); test(0,1); test(0,2); test(0,3);
@@ -1970,13 +1972,7 @@ void Sequencer::execHardware()
 	}
 	eventsDirty = true;   // an item's exec() moves its own (or another item's) event: rescan in findNext()
 
-#ifdef EXPERIMENTAL_WIFI_COMM
-	if(wifi.isTriggered())
-	{
-		WIFI_usTrigger();
-		wifi.timestamp += kWifiCycles;
-	}
-#endif
+	if(wifi.isTriggered()) mwEvent();
 	
 #ifdef DIIS_RTDIAG
 	if(divider.isTriggered()) rtdEvent(RTD_EV_DIV, divider.next());
@@ -3042,6 +3038,8 @@ void NDS_Reset(bool stateFollows)
 	gpu3D->NDS_3D_Reset();
 
 	WIFI_Reset();
+	mwShutdown();
+	if (CommonSettings.wifi.mode == 1) mwInit();   // config.ini "wifi = online": melonDS's Wi-Fi chip and an access point (melonwifi/)
 
 	memcpy(FW_Mac, (MMU.fw.data + 0x36), 6);
 
