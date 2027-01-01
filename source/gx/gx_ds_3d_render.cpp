@@ -5339,8 +5339,8 @@ static inline float gxDs3dDeqCoverBias(const POLY &p, bool wbuf) { return 2.0f *
 // each side, and each quad stands off the ground on the other side.
 struct GxDs3dDeqPiece { float v[10][4]; int n; };
 // A cave of Phantom Hourglass has 89 layers, most of them slivers: with room for 8 the others lost pixel rows. The large
-// tables (170 KB, MEM2) are made by the first frame with more than 8 and stay until the game ends.
-static const int kDeqPieces = 12, kDeqLayersMin = 8, kDeqPartsMin = 48, kDeqLayersMax = 64, kDeqPartsMax = 256;
+// tables (about 215 KB, MEM2) are made by the first frame with more than 8 and stay until the game ends.
+static const int kDeqPieces = 12, kDeqLayersMin = 8, kDeqPartsMin = 48, kDeqLayersMax = 64, kDeqPartsMax = 512;
 struct GxDs3dDeqLayer {
 	GxDs3dDeqPiece piece[kDeqPieces];   // not covered yet
 	int pieces, e;                      // e: s_deq entry
@@ -5371,7 +5371,7 @@ static void gxDs3dDeqFree()
 	s_deqParts = 0;
 	s_deqGrown = false;
 }
-static const int kDeqWork = 4096;   // base polygons looked at in a frame, for all layers together: two looks at a full frame of 2048
+static const int kDeqWork = 16384;   // base polygons looked at in a frame: room for every table of kDeqMax layers (four looks)
 static float s_deqDevW, s_deqDevZ;   // depth difference = devW |1 - w ratio| / w (W-buffer) or devZ |dz| / w
 
 // A point's depth as the margin counts it: linear on the screen, and gxDs3dDeqCut's dev(v) / w is the base's minus the layer's.
