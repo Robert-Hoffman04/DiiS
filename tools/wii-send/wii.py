@@ -5,12 +5,12 @@
                                           DiiS saves along; what it replaces has them copied to the PC first
   wii.py get sd:/PATH...                  files or whole folders, into hw-runs/wii_saves/<time>/ (or --into DIR)
   wii.py saves CODE                       a game's saves, the installed DiiS and config.ini (AZEE: Phantom Hourglass)
-  wii.py ls [sd:/FOLDER]    df    rm sd:/PATH    mv sd:/FROM sd:/TO    mkdir sd:/FOLDER
+  wii.py ls [sd:/FOLDER]    df    rm [-r] sd:/PATH    mv sd:/FROM sd:/TO    mkdir sd:/FOLDER
   wii.py shell                            stays connected: the commands above, one per line on stdin (or a FIFO); exit ends
   wii.py run FILE.dol|.zip [args...]      send a program to run (a .zip installs an app)
   wii.py diis FOLDER                      a DiiS with its menus under remote control: tools/harness-control/remote
 Options before the command: --wii IP (or $WII_IP), --port N, --no-launch (agent started by hand: Dolphin).
-HOME or START on the Wii stops it."""
+It ends when the PC is done; no button on the Wii stops it."""
 import argparse, os, shlex, socket, subprocess, sys, time, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -55,6 +55,7 @@ class Wii:
         except TimeoutError:
             sys.exit('the Wii never connected; nothing was changed on it. The TV and sd:/wiisend.txt say why.')
         self.c.settimeout(120)
+        self.listing = None
         self.into = a.into or os.path.join(ROOT, 'hw-runs/wii_saves', time.strftime('%Y%m%d_%H%M%S'))
 
     def line(self):
@@ -76,6 +77,9 @@ class Wii:
             r = self.line()
             if r.startswith('E '):
                 _, kind, size, name = r.split(' ', 3)
+                if self.listing is not None:
+                    self.listing.append((kind, name))
+                    continue
                 print(f'{"" if kind == "d" else size:>12}  {name}{"/" if kind == "d" else ""}')
             elif r.startswith('KEEP '):
                 _, size, name = r.split(' ', 2)
@@ -118,8 +122,34 @@ class Wii:
         if r.startswith('ERR'):
             raise Fail(r)
 
+    def ask(self, line):
+        self.say(line)
+        r = self.reply()
+        if r.startswith('ERR'):
+            print(f'  {line}: {r}', flush=True)
+        return r
+
+    def remove_tree(self, path):
+        if not path.startswith('sd:/') or path.rstrip('/') in ('sd:', 'sd:/apps', 'sd:/DiiS', 'sd:/ROMS'):
+            raise Fail(f'rm -r {path}: not a folder to remove whole')
+        self.listing = []
+        r = self.ask(f'LS {path}')
+        entries, self.listing = self.listing, None
+        if r.startswith('ERR'):
+            return
+        for kind, name in entries:
+            if kind == 'd':
+                self.remove_tree(f'{path}/{name}')
+            else:
+                self.ask(f'RM {path}/{name}')
+        self.ask(f'RM {path}')
+
     def command(self, words):
         op, args = words[0], words[1:]
+        if op == 'rm' and args[:1] == ['-r']:
+            for a in args[1:]:
+                self.remove_tree(a.rstrip('/'))
+            return
         to = None
         if '--to' in args:
             i = args.index('--to')

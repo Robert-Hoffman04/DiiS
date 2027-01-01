@@ -1,5 +1,6 @@
 // Test tool, not part of DiiS: the Wii's end of wii.py. It is started through the Homebrew Channel (wiiload) with the PC's
-// address and port as arguments, connects back and does what the PC says to the SD card, until "END". HOME or START ends it too.
+// address and port as arguments, connects back and does what the PC says to the SD card, until "END". (No button stops it: a
+// thread that watched the controllers made a real Wii drop out within seconds.)
 //
 // PC -> Wii, one line each; the Wii's answer ends with "OK ...", "ERR <why>" (FILE: also "HAVE"):
 //   FILE <bytes> <crc32 hex> <path>   "HAVE" (same file there already), or "SEND" and then the bytes come
@@ -13,7 +14,6 @@
 // what it replaces has its saves sent to the PC first, as for SAVES.
 #include <gccore.h>
 #include <network.h>
-#include <wiiuse/wpad.h>
 #include <fat.h>
 #include <ogc/lwp_watchdog.h>
 #include <dirent.h>
@@ -37,7 +37,7 @@ enum { SLOTS = 24, SLOT = 128 * 1024 };
 static u8 *s_buf[SLOTS];
 static u32 s_len[SLOTS];
 static volatile u32 s_in, s_out;        // slots filled / written
-static volatile bool s_fail, s_stop;
+static volatile bool s_fail;
 static FILE *s_file;
 static sem_t s_full, s_free;
 
@@ -180,7 +180,7 @@ static std::string receive(s32 s, const std::string &path, u32 bytes, u32 want)
 	u32 got = 0, crc = 0, shown = 0;
 	const u64 t0 = gettime();
 	bool lost = false;
-	while (got < bytes && !lost && !s_fail && !s_stop) {
+	while (got < bytes && !lost && !s_fail) {
 		LWP_SemWait(s_free);
 		const u32 i = s_in % SLOTS;
 		u32 n = 0;
@@ -210,7 +210,7 @@ static std::string receive(s32 s, const std::string &path, u32 bytes, u32 want)
 	const u32 ms = ticks_to_millisecs(gettime() - t0);
 	const bool closed = !fclose(s_file);
 	printf("\n");
-	const char *why = s_stop ? "stopped on the Wii" : lost ? "connection lost" : s_fail || !closed ? "card write failed" : crc != want ? "checksum differs" : NULL;
+	const char *why = lost ? "connection lost" : s_fail || !closed ? "card write failed" : crc != want ? "checksum differs" : NULL;
 	if (why) {
 		remove(part.c_str());
 		sendLine(s, std::string("ERR ") + why);
@@ -224,21 +224,6 @@ static std::string receive(s32 s, const std::string &path, u32 bytes, u32 want)
 	snprintf(note, sizeof(note), "%u KB/s", (unsigned)(ms ? (u64)bytes * 1000 / 1024 / ms : 0));
 	sendLine(s, std::string("OK ") + note + (moved.empty() ? "" : ", " + moved));
 	return moved;
-}
-
-// HOME or START: give the Wii back. The flag ends a copy cleanly; a program that still waits for the PC is left anyway.
-static void *watch(void *)
-{
-	for (;;) {
-		usleep(50 * 1000);
-		PAD_ScanPads();
-		WPAD_ScanPads();
-		if ((PAD_ButtonsDown(0) & PAD_BUTTON_START) || (WPAD_ButtonsDown(0) & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME))) break;
-	}
-	printf("\n  stopping...\n");
-	s_stop = true;
-	sleep(3);
-	exit(0);
 }
 
 // A folder with all in it, or one file, under the name `as`.
@@ -322,7 +307,6 @@ int main(int argc, char **argv)
 {
 	VIDEO_Init();
 	PAD_Init();
-	WPAD_Init();
 	GXRModeObj *vm = VIDEO_GetPreferredMode(NULL);
 	void *fb = MEM_K0_TO_K1(SYS_AllocateFramebuffer(vm));
 	console_init(fb, 20, 20, vm->fbWidth, vm->xfbHeight, vm->fbWidth * VI_DISPLAY_PIX_SZ);
@@ -331,7 +315,7 @@ int main(int argc, char **argv)
 	VIDEO_SetBlack(false);
 	VIDEO_Flush();
 	VIDEO_WaitVSync();
-	printf("\n\n  DiiS remote: the PC has the SD card.  HOME or START: stop\n\n");
+	printf("\n\n  DiiS remote: the PC has the SD card\n\n");
 
 	std::string end = "done";
 	for (int i = 0; i < SLOTS; i++) if (!(s_buf[i] = (u8 *)memalign(32, SLOT))) end = "out of memory";
@@ -342,8 +326,6 @@ int main(int argc, char **argv)
 	memset(&a, 0, sizeof(a));
 	s32 s = -1, err = 0;
 	const bool card = fatInitDefault();
-	static lwp_t watcher;
-	LWP_CreateThread(&watcher, watch, NULL, NULL, 16 * 1024, 60);
 	printf("  connecting to %s:%d (%d arguments)...\n\n", host, port, argc);
 	// (as source/harness/harness_net.cpp: DHCP takes some seconds, and a connect may need another try)
 	bool up = false;
@@ -365,7 +347,7 @@ int main(int argc, char **argv)
 		if (s < 0) end = "cannot reach the PC";
 		else {
 			std::string l;
-			while (!s_stop && readLine(s, l) && command(s, l)) {}
+			while (readLine(s, l) && command(s, l)) {}
 		}
 	}
 	if (s >= 0) net_close(s);
