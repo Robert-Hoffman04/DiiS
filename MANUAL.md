@@ -345,6 +345,18 @@ in the menu during the game; the game then rumbles the controller you touched la
 Some games look for the pak only when they start: restart the game after choosing it. The motor stops when the game stops asking, when you
 open the menu's accessory choice to another device, and when the game ends.
 
+## Slide Controller
+
+Slide Adventure: Mag Kid (Japan) is played by sliding the DS over a table, with a Slide Controller in the GBA slot, and without it the
+game stops at "スライドコントローラ接続エラー". Set **Slot-2 accessory** to **Slide Controller** on the game's page, and start the game
+again (it looks for the controller when it starts).
+
+The left stick slides the DS: push it the way you would push the DS over the table, and the further you push, the faster it goes. This
+works with a GameCube controller, a Classic Controller and a Wiimote with a Nunchuk. While it is plugged in, the sticks belong to the game
+like with the [Controller Pak](#controller-pak). No other game uses it.
+
+A save state made with it does not load in DiiS v0.1.12 and older.
+
 ## GBA games you tilt or turn
 
 Some GBA cartridges have a sensor or a motor in them. DiiS knows them by their game code; there is nothing to set.
