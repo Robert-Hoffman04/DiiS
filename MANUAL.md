@@ -145,6 +145,11 @@ Without one, the Wiimote's D-pad also moves the touch cursor. Games that need X,
 Select need a Classic or GameCube controller. In the layouts that hide the bottom screen (Top only, Top full)
 there is no touch.
 
+The microphone button makes the sound of someone blowing. Games also hear a Wii Speak,
+plugged in before the game starts (it is looked for each time a game starts). DiiS does not have the Wii Speak's firmware, which is
+Nintendo's: to use one, copy your own `pmic_firm.bin` (from the Wii SDK's `pmic.a`) into the `DiiS/` folder. A microphone is much quieter
+than a DS's, so DiiS turns it up four times.
+
 **Cursor style** (in the library's Settings, in a game's panel and in the in-game menu) sets what marks the touch position in a
 game: **Hand** (the default), **Small hand**, or **Dot**, a small white dot with a black outline. The game is touched at the
 hand's fingertip or at the dot's centre. The menus keep their hand.
@@ -155,7 +160,6 @@ default). A small push moves it about as slowly in all three, for aiming. The D-
 To draw on the screen, hold Z and move the stick. For the spin attack in Phantom Hourglass, turn the stick once round, quickly
 (in about half a second), with the cursor just above Link; Slow is too slow for it.
 
-There is no voice input: the microphone button only makes the sound of someone blowing.
 
 ## Hotkeys
 
@@ -395,6 +399,7 @@ DiiS/library.cache              - so the library doesn't re-read every ROM on ea
 DiiS/games/<id> <title>/        - one folder per game: battery save, save states,
                                   per-game settings
 DiiS/crash.txt                  - written if a game freezes; attach it when you report the freeze
+DiiS/pmic_firm.bin              - optional: the Wii Speak's firmware, for using one as the microphone
 ```
 
 Saves from older versions in `sd:/DS/SAVES/` are moved into the game's folder the first time you play it.

@@ -24,9 +24,10 @@
 #include "mic.h"
 #include "readwrite.h"
 #include "emufile.h"
+#include "input/wiiinput_mic.h"
 
 // The DS microphone hangs on the AUX input of the touch screen controller (a TSC2046; GBATEK "DS
-// Touch Screen Controller"). There is no voice input: a button blows into it.
+// Touch Screen Controller"). A button blows into it; a Wii Speak (input/wiiinput_mic.h) is heard too.
 
 extern u64 nds_timer;
 enum { TICKS_MS = 67028, FULL = 1 << 15 };   // nds_timer runs at 67.03 MHz
@@ -47,6 +48,7 @@ BOOL Mic_Init()
 
 void Mic_Reset()
 {
+	wiiinputMicOpen();   // looks for a microphone, if none is running
 	s_level = 0;
 	s_time = 0;
 	s_rng = 1;
@@ -57,15 +59,18 @@ void Mic_Reset()
 
 void Mic_DeInit()
 {
+	wiiinputMicClose();
 }
 
 void Mic_Blow(bool on) { s_blow = on; }
 
 // Silence is the middle of the range. Blowing is loud white noise with extra bass that reaches the ends of the range
 // now and then, as breath does on a real one: any single sample is far from the middle, whatever
-// the rate a game samples at. It follows the emulated time only.
+// the rate a game samples at. It follows the emulated time only. While the button blows, that is what a game hears; when it
+// does not, a Wii Speak is heard, if there is one.
 u16 Mic_Sample()
 {
+	const u16 heard = wiiinputMicLive() ? wiiinputMicSample(nds_timer) : 0x800;   // (it keeps up with the time while blown)
 	const u64 dt = nds_timer - s_time;
 	s_time = nds_timer;
 	const s32 step = dt >= (u64)RELEASE_MS * TICKS_MS ? FULL
@@ -73,7 +78,7 @@ u16 Mic_Sample()
 	s_level += s_blow ? step : -step;
 	if (s_level > FULL) s_level = FULL;
 	if (s_level < 0) s_level = 0;
-	if (!s_level) { s_low = 0; return 0x800; }
+	if (!s_level) { s_low = 0; return heard; }
 
 	s_rng ^= s_rng << 13; s_rng ^= s_rng >> 17; s_rng ^= s_rng << 5;
 	const s32 white = (s32)(s_rng >> 20) - 0x800;      // -2048..2047
