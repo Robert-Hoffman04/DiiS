@@ -174,6 +174,28 @@ int main()
 		if (fr.size() == 1) { CHECK(r32(&fr[0][26]) == 0x7F000001); CHECK(r16(&fr[0][34]) == port); CHECK(r16(&fr[0][36]) == 4000); CHECK(memcmp(&fr[0][42], &d[0], 100) == 0); }
 		shutdown(s, SHUT_RDWR); close(s);
 	}
+	// --- one DS port, two destinations: they see the same NAT port, and a packet from the second one reaches the DS as from it
+	{
+		u16 pa, pb; int sa = listenOn(SOCK_DGRAM, &pa), sb = listenOn(SOCK_DGRAM, &pb);
+		std::vector<u8> d(8, 0x5A);
+		sendFrame(eth(hostnetGatewayMac(), 0x0800, ipv4(17, GIP, 0x7F000001, udp(4200, pa, d))));
+		sendFrame(eth(hostnetGatewayMac(), 0x0800, ipv4(17, GIP, 0x7F000001, udp(4200, pb, d))));
+		char buf[256]; sockaddr_in from; socklen_t fl = sizeof(from);
+		int n = recvfrom(sa, buf, sizeof(buf), 0, (sockaddr *)&from, &fl); CHECK(n == 8);
+		const u16 natA = ntohs(from.sin_port);
+		fl = sizeof(from);
+		n = recvfrom(sb, buf, sizeof(buf), 0, (sockaddr *)&from, &fl); CHECK(n == 8);
+		const u16 natB = ntohs(from.sin_port);
+		CHECK(natA == natB);
+		// the second destination sends to the DS's port: the DS must get it from that destination, to its own port
+		sockaddr_in to; memset(&to, 0, sizeof(to)); to.sin_family = AF_INET; to.sin_port = htons(natA); to.sin_addr.s_addr = htonl(0x7F000001);
+		const char hi[] = "hello";
+		sendto(sb, hi, sizeof(hi), 0, (sockaddr *)&to, sizeof(to));
+		std::vector<std::vector<u8> > fr = pump(100);
+		CHECK(fr.size() == 1);
+		if (fr.size() == 1) { CHECK(r32(&fr[0][26]) == 0x7F000001); CHECK(r16(&fr[0][34]) == pb); CHECK(r16(&fr[0][36]) == 4200); }
+		close(sa); close(sb);
+	}
 	printf("ICMP+UDP done\n");
 	// --- TCP echo, with a close
 	{

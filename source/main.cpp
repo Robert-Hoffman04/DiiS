@@ -3682,6 +3682,25 @@ static void autoFinished()
 }
 #endif
 
+// "a.b.c.d" and nothing else (no trailing text): the DS's DNS server as a host-order address
+static bool parseDottedIPv4(const std::string &str, u32 &out)
+{
+	const char *p = str.c_str();
+	u32 v = 0;
+	for (int i = 0; i < 4; i++) {
+		if (!isdigit((unsigned char)*p)) return false;
+		unsigned x = 0; int digits = 0;
+		while (isdigit((unsigned char)*p) && digits < 4) { x = x * 10 + (unsigned)(*p - '0'); p++; digits++; }
+		if (x > 255 || isdigit((unsigned char)*p)) return false;
+		v = (v << 8) | x;
+		if (i < 3) { if (*p != '.') return false; p++; }
+	}
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+	if (*p) return false;
+	out = v;
+	return true;
+}
+
 // "DS language" and "DS nickname": before a game starts or is reset, which is when it reads them.
 static void applyFirmwareUser()
 {
@@ -4117,9 +4136,14 @@ static void ApplyLibrary(const char *rom)
 	{   // config.ini "wifi = online": the DS gets an access point that goes out through the Wii's network (melonwifi/, net/hostnet.h)
 		const LibConfig &c = libConfig();
 		CommonSettings.wifi.mode = c.wifiOnline && !L.info.isGba ? 1 : 0;
-		unsigned a = 0, b = 0, cc = 0, d = 0;
-		CommonSettings.wifi.dns = (sscanf(c.wifiDns.c_str(), "%u.%u.%u.%u", &a, &b, &cc, &d) == 4 && a < 256 && b < 256 && cc < 256 && d < 256)
-			? (a << 24) | (b << 16) | (cc << 8) | d : 0;
+		u32 dns = 0;
+		if (!c.wifiDns.empty() && !parseDottedIPv4(c.wifiDns, dns)) {
+			printf("wifi: wifi_dns \"%s\" is not a dotted IPv4 address; using 8.8.8.8\n", c.wifiDns.c_str());
+			dns = 0;
+		}
+		CommonSettings.wifi.dns = dns;
+		// the firmware's first WFC profile depends on the mode, and it was built at startup, before this game chose it
+		create_dummy_firmware();
 	}
 	tvMode240(L.tv240 == LIB_TV240_ON);
 	want_screen_layout = layoutAt(g_tv240 ? L.game.layout240 : L.game.layout);

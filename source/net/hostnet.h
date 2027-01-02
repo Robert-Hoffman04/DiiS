@@ -14,7 +14,7 @@
 //   ARP       answered for every address but the DS's own
 //   DHCP      hands the DS its address, the router and a DNS server
 //   ICMP      echo requests are answered (nothing is sent out)
-//   UDP       one host socket per (DS port, destination), so DNS and game traffic pass
+//   UDP       one host socket per DS port, shared by all its destinations; replies keep the sender's real address
 //   TCP       every connection is proxied: the DS's handshake is answered once the host's connect() succeeded, data is relayed,
 //             lost segments are sent again. No options are used but the MSS.
 // The caller feeds frames in with hostnetFromGuest(), takes frames out with hostnetToGuest() and calls hostnetPoll() about every

@@ -296,6 +296,13 @@ int WifiAP::SendPacket(const u8* data, int len)
 
                 int lan_len = (len - 30 - 4) + 14;
 
+                // the length comes from the game's TX header: an Ethernet frame is at least 14 bytes and must fit the buffer
+                if (lan_len < 14 || lan_len > (int)sizeof(LANBuffer))
+                {
+                    Log(LogLevel::Warn, "wifiAP: dropping frame with bad length %d\n", lan_len);
+                    return len;
+                }
+
                 memcpy(&LANBuffer[0], &data[16], 6); // destination MAC
                 memcpy(&LANBuffer[6], &data[10], 6); // source MAC
                 *(le16*)&LANBuffer[12] = *(le16*)&data[30]; // type

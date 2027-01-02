@@ -2121,6 +2121,34 @@ void Wifi::Write(u32 addr, u16 val)
     if (addr >= 0x2000 && addr < 0x4000)
         return;
 
+    if (addr >= 0x1000)
+    {
+        // the mirrors of the register page (+0x1000, +0x6000, +0x7000) have no actions, but they reach the same fields,
+        // so the same limits apply: otherwise an unmasked buffer address ends up in RAM[] on the next action
+        u32 off = addr & 0xFFF;
+        switch (off)
+        {
+        case W_RXBufReadAddr:
+        case W_RXBufGapAddr:
+        case W_TXBufWriteAddr:
+        case W_TXBufGapAddr:
+            val &= 0x1FFE;
+            break;
+        case W_RXBufGapSize:
+        case W_RXBufCount:
+        case W_RXBufWriteAddr:
+        case W_RXBufReadCursor:
+        case W_TXBufGapSize:
+        case W_TXBufCount:
+            val &= 0x0FFF;
+            break;
+        default:
+            break;
+        }
+        IOPORT(off) = val;
+        return;
+    }
+
     switch (addr)
     {
     case W_ModeReset:

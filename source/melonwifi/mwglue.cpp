@@ -122,8 +122,9 @@ bool mwInit()
 {
     if (g_wifi) return true;
 #ifdef GEKKO
-    static bool tried = false, ok = false;
-    if (!tried) { tried = true; ok = net_init() >= 0; }
+    // tried again on every start until it works: a failure must not stay until the next restart
+    static bool ok = false;
+    if (!ok) ok = net_init() >= 0;
     if (!ok) { printf("wifi: the Wii's network did not start\n"); return false; }
 #endif
     g_netUp = hostnetInit(CommonSettings.wifi.dns);

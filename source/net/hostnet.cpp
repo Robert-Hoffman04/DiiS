@@ -26,7 +26,8 @@
 #	define H_SEND(s, b, n)       net_send(s, b, n, 0)
 #	define H_RECV(s, b, n)       net_recv(s, b, n, 0)
 #	define H_SENDTO(s, b, n, a)  net_sendto(s, b, n, 0, (struct sockaddr *)(a), sizeof(struct sockaddr_in))
-#	define H_RECVFROM(s, b, n)   net_recv(s, b, n, 0)
+#	define SOCKADDR_LEN_SET(a)   ((a).sin_len = sizeof(a))
+#	define H_RECVFROM(s, b, n, a, al) net_recvfrom(s, b, n, 0, (struct sockaddr *)(a), (al))
 #	define H_SHUT_WR(s)          net_shutdown(s, 1)
 #	define H_SELECT              net_select
 // net_getsockopt may not be supported by the IOS underneath (Dolphin's, for one): then the select result has to do
@@ -49,7 +50,12 @@ static void hNonBlock(int s) { net_fcntl(s, 4 /*F_SETFL*/, 4 /*IOS_O_NONBLOCK*/)
 #	define H_SEND(s, b, n)       send(s, b, n, 0)
 #	define H_RECV(s, b, n)       recv(s, b, n, 0)
 #	define H_SENDTO(s, b, n, a)  sendto(s, b, n, 0, (struct sockaddr *)(a), sizeof(struct sockaddr_in))
-#	define H_RECVFROM(s, b, n)   recv(s, b, n, 0)
+#	ifdef __APPLE__
+#		define SOCKADDR_LEN_SET(a)  ((a).sin_len = sizeof(a))
+#	else
+#		define SOCKADDR_LEN_SET(a)  ((void)0)
+#	endif
+#	define H_RECVFROM(s, b, n, a, al) recvfrom(s, b, n, 0, (struct sockaddr *)(a), (al))
 #	define H_SHUT_WR(s)          shutdown(s, SHUT_WR)
 #	define H_SELECT              select
 #	define H_GETERR(s, e)        do { socklen_t l_ = sizeof(int); int v_ = 0; getsockopt(s, SOL_SOCKET, SO_ERROR, &v_, &l_); (e) = v_; } while (0)
@@ -71,7 +77,7 @@ const u32 NETMASK    = 0xFFFFFF00u;
 const u8  GATEWAY_MAC[6] = { 0x02, 0x44, 0x69, 0x69, 0x53, 0x01 };
 const u8  BCAST_MAC[6]   = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 
-enum { MSS = 1360, MAX_TCP = 10, MAX_UDP = 4, MAX_QUEUE = 512, TCP_BUF = 65536, RETRY_MS = 1200, IDLE_MS = 300000, UDP_IDLE_MS = 60000 };
+enum { MSS = 1360, MAX_TCP = 10, MAX_UDP = 8, MAX_QUEUE = 512, TCP_BUF = 65536, RETRY_MS = 1200, IDLE_MS = 300000, UDP_IDLE_MS = 60000 };
 
 struct Frame { std::vector<u8> d; };
 
@@ -198,7 +204,9 @@ void handleDhcp(const u8 *d, u32 len)
 
 // ---------------------------------------------------------------------------------------------------------------- UDP
 
-struct UdpFlow { bool used; int fd; u16 gport; u32 rip; u16 rport; u32 last; };
+// One host socket per DS source port, shared by every destination that port sends to, the way a NAT keeps one public port per
+// private port. Replies go back with the address they really came from, so the DS sees the peer it is talking to.
+struct UdpFlow { bool used; int fd; u16 gport; u32 last; };
 UdpFlow g_udp[MAX_UDP];
 
 void closeUdp(UdpFlow &u) { if (u.used) H_CLOSE(u.fd); u.used = false; }
@@ -218,7 +226,7 @@ void handleUdp(const u8 *p, u32 len, u32 dst)
 	{
 		UdpFlow &u = g_udp[i];
 		if (!u.used) { if (!freeSlot) freeSlot = &u; continue; }
-		if (u.gport == sport && u.rip == dst && u.rport == dport) f = &u;
+		if (u.gport == sport) f = &u;
 		if (!oldest->used || u.last < oldest->last) oldest = &u;
 	}
 	if (!f)
@@ -227,17 +235,11 @@ void handleUdp(const u8 *p, u32 len, u32 dst)
 		int fd = H_SOCKET(AF_INET, SOCK_DGRAM);
 		if (fd < 0) { g_stats.dropped++; return; }
 		hNonBlock(fd);
-		f = freeSlot; f->used = true; f->fd = fd; f->gport = sport; f->rip = dst; f->rport = dport;
+		f = freeSlot; f->used = true; f->fd = fd; f->gport = sport;
 	}
 	f->last = g_now;
 	struct sockaddr_in a; memset(&a, 0, sizeof(a));
-#ifndef GEKKO
-#	ifdef __APPLE__
-	a.sin_len = sizeof(a);
-#	endif
-#else
-	a.sin_len = sizeof(a);
-#endif
+	SOCKADDR_LEN_SET(a);
 	a.sin_family = AF_INET; a.sin_port = htons(dport); a.sin_addr.s_addr = htonl(dst);
 	if (H_SENDTO(f->fd, data, dl, &a) >= 0) g_stats.udpSent++; else g_stats.dropped++;
 }
@@ -252,11 +254,13 @@ void pollUdp()
 		for (int k = 0; k < 8; k++)
 		{
 			u8 buf[1500];
-			int n = H_RECVFROM(u.fd, buf, sizeof(buf) - 40);
+			struct sockaddr_in from; memset(&from, 0, sizeof(from));
+			socklen_t fl = sizeof(from);
+			int n = H_RECVFROM(u.fd, buf, sizeof(buf) - 40, &from, &fl);
 			if (n < 0) break;
 			u.last = g_now;
 			g_stats.udpRecv++;
-			sendUdp(u.rip, u.rport, GUEST_IP, u.gport, buf, (u32)n);
+			sendUdp(ntohl(from.sin_addr.s_addr), ntohs(from.sin_port), GUEST_IP, u.gport, buf, (u32)n);
 		}
 	}
 }
